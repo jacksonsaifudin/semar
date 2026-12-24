@@ -1,0 +1,11 @@
+[package]
+name = "semar"
+version = "0.1.0"
+edition = "2021"
+description = "SEMAR Fase 1: asisten kontrol komputer lokal dengan izin hanya untuk aksi berisiko"
+license = "Apache-2.0"
+
+[dependencies]
+
+[lints.rust]
+unsafe_code = "deny"

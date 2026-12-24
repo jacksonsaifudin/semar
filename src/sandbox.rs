@@ -1,0 +1,427 @@
+//! Sandbox satu folder: semua baca/tulis file hanya di dalam folder ini.
+
+use std::fs;
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
+
+use crate::command::is_invisible_format;
+
+pub const MAX_READ_BYTES: u64 = 64 * 1024;
+pub const MAX_WRITE_BYTES: usize = 16 * 1024;
+pub const MAX_LIST_ENTRIES: usize = 200;
+pub const MAX_PATH_BYTES: usize = 512;
+pub const AUDIT_FILE_NAME: &str = ".semar-audit.log";
+
+/// Validasi sintaksis path relatif di dalam sandbox.
+/// Menolak: kosong, absolut, `..`, NUL/karakter kontrol, backslash,
+/// dan nama berkas audit. Mengembalikan path relatif ternormalisasi.
+pub fn validate_relative_path(raw: &str) -> Result<PathBuf, String> {
+    if raw.is_empty() {
+        return Err("path kosong".to_string());
+    }
+    if raw.len() > MAX_PATH_BYTES {
+        return Err("path terlalu panjang".to_string());
+    }
+    if raw.chars().any(|c| c.is_control()) {
+        return Err("path mengandung karakter kontrol".to_string());
+    }
+    if raw.contains('\\') {
+        return Err("path mengandung backslash".to_string());
+    }
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        return Err("path absolut ditolak".to_string());
+    }
+    // Pola drive Windows seperti "C:..." juga ditolak walau di Unix.
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+        return Err("path absolut ditolak".to_string());
+    }
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(part) => {
+                let name = part.to_string_lossy();
+                validate_component(&name)?;
+                out.push(part);
+            }
+            Component::CurDir => {}
+            Component::ParentDir => return Err("path mengandung .. ditolak".to_string()),
+            Component::RootDir | Component::Prefix(_) => {
+                return Err("path absolut ditolak".to_string())
+            }
+        }
+    }
+    if out.as_os_str().is_empty() {
+        return Err("path kosong".to_string());
+    }
+    Ok(out)
+}
+
+/// Satu komponen path harus aman di semua platform target, termasuk
+/// Windows/macOS yang filesystem-nya tidak peka kapital: nama audit
+/// dalam kapital apa pun, aliran data alternatif NTFS (`:`), nama
+/// cadangan Windows, dan titik/spasi di akhir komponen ditolak.
+fn validate_component(name: &str) -> Result<(), String> {
+    if name.len() > 255 {
+        return Err("nama berkas terlalu panjang".to_string());
+    }
+    if name.chars().any(is_invisible_format) {
+        return Err("path mengandung karakter tak terlihat".to_string());
+    }
+    if name.contains(':') {
+        return Err("path mengandung ':' (aliran data alternatif) ditolak".to_string());
+    }
+    if name.ends_with('.') || name.ends_with(' ') {
+        return Err("komponen path berakhir titik/spasi ditolak".to_string());
+    }
+    let lower = name.to_ascii_lowercase();
+    // Termasuk hasil rotasi (.semar-audit.log.1).
+    if lower.starts_with(AUDIT_FILE_NAME) {
+        return Err("berkas audit tidak boleh diakses lewat perintah".to_string());
+    }
+    let stem = lower.split('.').next().unwrap_or("");
+    const RESERVED: &[&str] = &[
+        "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
+        "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+    ];
+    if RESERVED.contains(&stem) {
+        return Err("nama berkas cadangan Windows ditolak".to_string());
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub struct Sandbox {
+    root: PathBuf, // sudah dikanonikalisasi
+}
+
+impl Sandbox {
+    /// Buka (buat bila belum ada) folder sandbox lalu kanonikalisasi.
+    pub fn open(dir: &Path) -> Result<Self, String> {
+        let existed = dir.exists();
+        fs::create_dir_all(dir).map_err(|e| format!("tidak bisa membuat folder sandbox: {e}"))?;
+        #[cfg(unix)]
+        if !existed {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        }
+        let root =
+            fs::canonicalize(dir).map_err(|e| format!("tidak bisa membuka folder sandbox: {e}"))?;
+        if !root.is_dir() {
+            return Err("sandbox bukan folder".to_string());
+        }
+        Ok(Self { root })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn audit_path(&self) -> PathBuf {
+        self.root.join(AUDIT_FILE_NAME)
+    }
+
+    /// Periksa tidak ada komponen symlink dari root sampai `rel`
+    /// (komponen terakhir boleh belum ada bila `last_may_be_missing`).
+    fn check_no_symlink_components(
+        &self,
+        rel: &Path,
+        last_may_be_missing: bool,
+    ) -> Result<(), String> {
+        let parts: Vec<_> = rel.components().collect();
+        let mut current = self.root.clone();
+        for (i, part) in parts.iter().enumerate() {
+            current.push(part.as_os_str());
+            match fs::symlink_metadata(&current) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err("path melewati symlink, ditolak".to_string());
+                    }
+                }
+                Err(_) => {
+                    if last_may_be_missing && i == parts.len() - 1 {
+                        return Ok(());
+                    }
+                    return Err("path tidak ditemukan".to_string());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Selesaikan path yang harus sudah ada, dengan containment kanonik.
+    fn resolve_existing(&self, rel: &Path) -> Result<PathBuf, String> {
+        self.check_no_symlink_components(rel, false)?;
+        let joined = self.root.join(rel);
+        let canonical =
+            fs::canonicalize(&joined).map_err(|_| "path tidak ditemukan".to_string())?;
+        if !canonical.starts_with(&self.root) {
+            return Err("path keluar dari sandbox".to_string());
+        }
+        Ok(canonical)
+    }
+
+    /// Daftar isi tingkat atas sandbox (nama saja, terurut, terbatas).
+    pub fn list(&self) -> Result<Vec<String>, String> {
+        let entries =
+            fs::read_dir(&self.root).map_err(|e| format!("tidak bisa membaca sandbox: {e}"))?;
+        let mut names = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("tidak bisa membaca sandbox: {e}"))?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.eq_ignore_ascii_case(AUDIT_FILE_NAME)
+                || name.eq_ignore_ascii_case(&format!("{AUDIT_FILE_NAME}.1"))
+            {
+                continue;
+            }
+            let kind = match entry.file_type() {
+                Ok(t) if t.is_dir() => "folder",
+                Ok(t) if t.is_symlink() => "symlink",
+                _ => "file",
+            };
+            names.push(format!("{kind} {name}"));
+            if names.len() >= MAX_LIST_ENTRIES {
+                break;
+            }
+        }
+        names.sort();
+        Ok(names)
+    }
+
+    /// Baca berkas teks di dalam sandbox, terbatas ukurannya.
+    pub fn read_file(&self, rel: &Path) -> Result<String, String> {
+        #[cfg(unix)]
+        let result = self.read_file_unix(rel);
+        #[cfg(not(unix))]
+        let result = self.read_file_path(rel);
+        result
+    }
+
+    #[cfg(not(unix))]
+    fn read_file_path(&self, rel: &Path) -> Result<String, String> {
+        let path = self.resolve_existing(rel)?;
+        let mut file =
+            fs::File::open(&path).map_err(|e| format!("tidak bisa membuka berkas: {e}"))?;
+        // Metadata dari handle yang sama dengan yang dibaca, bukan path.
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("tidak bisa membaca berkas: {e}"))?;
+        if !meta.is_file() {
+            return Err("bukan berkas biasa".to_string());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.nlink() > 1 {
+                return Err("berkas hardlink ditolak".to_string());
+            }
+        }
+        if meta.len() > MAX_READ_BYTES {
+            return Err(format!(
+                "berkas terlalu besar (batas {MAX_READ_BYTES} byte)"
+            ));
+        }
+        let mut buf = Vec::new();
+        Read::by_ref(&mut file)
+            .take(MAX_READ_BYTES + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("tidak bisa membaca berkas: {e}"))?;
+        if buf.len() as u64 > MAX_READ_BYTES {
+            return Err(format!(
+                "berkas terlalu besar (batas {MAX_READ_BYTES} byte)"
+            ));
+        }
+        String::from_utf8(buf).map_err(|_| "berkas bukan teks UTF-8".to_string())
+    }
+
+    /// Periksa prasyarat membuat berkas baru (tanpa menulis apa pun):
+    /// folder induk ada di dalam sandbox tanpa symlink, target belum ada.
+    pub fn check_create(&self, rel: &Path) -> Result<(), String> {
+        if let Some(parent) = rel.parent() {
+            if !parent.as_os_str().is_empty() {
+                let parent_path = self.resolve_existing(parent)?;
+                if !parent_path.is_dir() {
+                    return Err("folder induk bukan folder".to_string());
+                }
+            }
+        }
+        self.check_no_symlink_components(rel, true)?;
+        let target = self.root.join(rel);
+        if fs::symlink_metadata(&target).is_ok() {
+            return Err("berkas sudah ada, tidak ditimpa".to_string());
+        }
+        Ok(())
+    }
+
+    /// Buat berkas baru (tidak pernah menimpa). Pemeriksaan diulang tepat
+    /// sebelum menulis; `create_new` membuat symlink di komponen terakhir
+    /// gagal dibuka. Sisa risiko TOCTOU pada folder induk dicatat di README.
+    pub fn create_file(&self, rel: &Path, content: &str) -> Result<usize, String> {
+        if content.len() > MAX_WRITE_BYTES {
+            return Err(format!("isi terlalu besar (batas {MAX_WRITE_BYTES} byte)"));
+        }
+        #[cfg(unix)]
+        let result = self.create_file_unix(rel, content);
+        #[cfg(not(unix))]
+        let result = self.create_file_path(rel, content);
+        result
+    }
+
+    #[cfg(not(unix))]
+    fn create_file_path(&self, rel: &Path, content: &str) -> Result<usize, String> {
+        if content.len() > MAX_WRITE_BYTES {
+            return Err(format!("isi terlalu besar (batas {MAX_WRITE_BYTES} byte)"));
+        }
+        self.check_create(rel)?;
+        let target = self.root.join(rel);
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&target)
+            .map_err(|e| format!("tidak bisa membuat berkas: {e}"))?;
+        file.write_all(content.as_bytes())
+            .map_err(|e| format!("tidak bisa menulis berkas: {e}"))?;
+        file.flush()
+            .map_err(|e| format!("tidak bisa menulis berkas: {e}"))?;
+        Ok(content.len())
+    }
+
+    /// Buka path bertingkat per komponen dengan openat + O_NOFOLLOW:
+    /// komponen yang ditukar jadi symlink di tengah jalan tidak bisa
+    /// mengalihkan baca/tulis ke luar sandbox (anti TOCTOU).
+    #[cfg(unix)]
+    fn open_components(&self, rel: &Path, create: bool) -> Result<std::fs::File, String> {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::io::FromRawFd;
+
+        const O_RDONLY: i32 = 0;
+        const O_WRONLY: i32 = 1;
+        const O_CREAT: i32 = 0o100;
+        const O_EXCL: i32 = 0o200;
+        const O_NONBLOCK: i32 = 0o4000;
+        const O_DIRECTORY: i32 = 0o200000;
+        const O_NOFOLLOW: i32 = 0o400000;
+        const O_CLOEXEC: i32 = 0o2000000;
+
+        extern "C" {
+            fn open(path: *const std::ffi::c_char, flags: i32, ...) -> i32;
+            fn openat(dir_fd: i32, path: *const std::ffi::c_char, flags: i32, ...) -> i32;
+            fn close(fd: i32) -> i32;
+        }
+
+        let root_c = CString::new(self.root.as_os_str().as_bytes())
+            .map_err(|_| "path sandbox tidak valid".to_string())?;
+        #[allow(unsafe_code)]
+        let mut dir_fd = unsafe {
+            open(
+                root_c.as_ptr(),
+                O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
+            )
+        };
+        if dir_fd < 0 {
+            return Err("folder sandbox tidak bisa dibuka aman".to_string());
+        }
+        let parts: Vec<_> = rel.components().collect();
+        let mut result: Result<std::fs::File, String> = Err("path kosong".to_string());
+        for (index, part) in parts.iter().enumerate() {
+            let last = index == parts.len() - 1;
+            let name_c = match CString::new(part.as_os_str().as_bytes()) {
+                Ok(name) => name,
+                Err(_) => {
+                    result = Err("path tidak valid".to_string());
+                    break;
+                }
+            };
+            let flags = if last {
+                if create {
+                    O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC
+                } else {
+                    O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC
+                }
+            } else {
+                O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+            };
+            #[allow(unsafe_code)]
+            let fd = unsafe {
+                if create && last {
+                    openat(dir_fd, name_c.as_ptr(), flags, 0o600u32)
+                } else {
+                    openat(dir_fd, name_c.as_ptr(), flags)
+                }
+            };
+            if fd < 0 {
+                result = Err(if create && last {
+                    "berkas sudah ada atau folder induk tidak valid, tidak ditimpa".to_string()
+                } else {
+                    "path tidak ditemukan atau melewati symlink, ditolak".to_string()
+                });
+                break;
+            }
+            if last {
+                #[allow(unsafe_code)]
+                let file = unsafe { std::fs::File::from_raw_fd(fd) };
+                result = Ok(file);
+            } else {
+                #[allow(unsafe_code)]
+                unsafe {
+                    close(dir_fd);
+                }
+                dir_fd = fd;
+            }
+        }
+        #[allow(unsafe_code)]
+        unsafe {
+            close(dir_fd);
+        }
+        result
+    }
+
+    #[cfg(unix)]
+    fn read_file_unix(&self, rel: &Path) -> Result<String, String> {
+        use std::os::unix::fs::MetadataExt;
+        let mut file = self.open_components(rel, false)?;
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("tidak bisa membaca berkas: {e}"))?;
+        if !meta.is_file() {
+            return Err("bukan berkas biasa".to_string());
+        }
+        if meta.nlink() > 1 {
+            return Err("berkas hardlink ditolak".to_string());
+        }
+        if meta.len() > MAX_READ_BYTES {
+            return Err(format!(
+                "berkas terlalu besar (batas {MAX_READ_BYTES} byte)"
+            ));
+        }
+        let mut buf = Vec::new();
+        Read::by_ref(&mut file)
+            .take(MAX_READ_BYTES + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("tidak bisa membaca berkas: {e}"))?;
+        if buf.len() as u64 > MAX_READ_BYTES {
+            return Err(format!(
+                "berkas terlalu besar (batas {MAX_READ_BYTES} byte)"
+            ));
+        }
+        String::from_utf8(buf).map_err(|_| "berkas bukan teks UTF-8".to_string())
+    }
+
+    #[cfg(unix)]
+    fn create_file_unix(&self, rel: &Path, content: &str) -> Result<usize, String> {
+        self.check_create(rel)?;
+        let mut file = self.open_components(rel, true)?;
+        file.write_all(content.as_bytes())
+            .map_err(|e| format!("tidak bisa menulis berkas: {e}"))?;
+        file.flush()
+            .map_err(|e| format!("tidak bisa menulis berkas: {e}"))?;
+        Ok(content.len())
+    }
+}
