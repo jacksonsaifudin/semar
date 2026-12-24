@@ -126,13 +126,20 @@ impl ApprovalStore {
         *seq = seq.saturating_add(1);
     }
 
-    /// Cabut aksi keyboard/klik yang menunggu: sasaran/fokusnya berubah.
+    /// Cabut aksi yang sasaran/konteksnya berubah: input, tangkapan
+    /// layar (isi layar berubah), dan tutup aplikasi (pekerjaan baru).
     pub fn revoke_input(&self) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.retain(|_, p| {
             !matches!(
                 p.action,
-                Action::TypeText { .. } | Action::PressKey { .. } | Action::ClickMouse { .. }
+                Action::TypeText { .. }
+                    | Action::PressKey { .. }
+                    | Action::ClickMouse { .. }
+                    | Action::ActivateElement { .. }
+                    | Action::TypeInElement { .. }
+                    | Action::Screenshot { .. }
+                    | Action::CloseApp { .. }
             )
         });
     }

@@ -12,6 +12,59 @@ pub const MAX_LIST_ENTRIES: usize = 200;
 pub const MAX_PATH_BYTES: usize = 512;
 pub const AUDIT_FILE_NAME: &str = ".semar-audit.log";
 
+/// Flag `open()` berbeda antar arsitektur/OS. Nilai yang salah diam-diam
+/// mematikan O_NOFOLLOW, jadi platform tak dikenal gagal saat build.
+#[cfg(unix)]
+pub(crate) mod oflags {
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64")
+    ))]
+    mod os {
+        pub const NONBLOCK: i32 = 0o4000;
+        pub const CREAT: i32 = 0o100;
+        pub const EXCL: i32 = 0o200;
+        pub const DIRECTORY: i32 = 0o200000;
+        pub const NOFOLLOW: i32 = 0o400000;
+        pub const CLOEXEC: i32 = 0o2000000;
+    }
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    mod os {
+        pub const NONBLOCK: i32 = 0o4000;
+        pub const CREAT: i32 = 0o100;
+        pub const EXCL: i32 = 0o200;
+        pub const DIRECTORY: i32 = 0o40000;
+        pub const NOFOLLOW: i32 = 0o100000;
+        pub const CLOEXEC: i32 = 0o2000000;
+    }
+    #[cfg(target_os = "macos")]
+    mod os {
+        pub const NONBLOCK: i32 = 0x4;
+        pub const CREAT: i32 = 0x200;
+        pub const EXCL: i32 = 0x800;
+        pub const DIRECTORY: i32 = 0x0010_0000;
+        pub const NOFOLLOW: i32 = 0x100;
+        pub const CLOEXEC: i32 = 0x0100_0000;
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "riscv64",
+                target_arch = "aarch64",
+                target_arch = "arm"
+            )
+        )
+    )))]
+    compile_error!("flag open() belum diverifikasi untuk platform ini");
+    pub const RDONLY: i32 = 0;
+    pub const WRONLY: i32 = 1;
+    pub use os::*;
+}
+
 /// Validasi sintaksis path relatif di dalam sandbox.
 /// Menolak: kosong, absolut, `..`, NUL/karakter kontrol, backslash,
 /// dan nama berkas audit. Mengembalikan path relatif ternormalisasi.
@@ -80,10 +133,46 @@ fn validate_component(name: &str) -> Result<(), String> {
     if lower.starts_with(AUDIT_FILE_NAME) {
         return Err("berkas audit tidak boleh diakses lewat perintah".to_string());
     }
-    let stem = lower.split('.').next().unwrap_or("");
+    // Nama pendek 8.3 Windows ("SEMAR-~1.LOG") melewati cek nama audit.
+    if name
+        .as_bytes()
+        .windows(2)
+        .any(|w| w[0] == b'~' && w[1].is_ascii_digit())
+    {
+        return Err("nama pendek 8.3 ('~angka') ditolak".to_string());
+    }
+    let stem = lower.split('.').next().unwrap_or("").trim_end();
     const RESERVED: &[&str] = &[
-        "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
-        "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+        "con",
+        "prn",
+        "aux",
+        "nul",
+        "com1",
+        "com2",
+        "com3",
+        "com4",
+        "com5",
+        "com6",
+        "com7",
+        "com8",
+        "com9",
+        "com\u{b9}",
+        "com\u{b2}",
+        "com\u{b3}",
+        "lpt\u{b9}",
+        "lpt\u{b2}",
+        "lpt\u{b3}",
+        "conin$",
+        "conout$",
+        "lpt1",
+        "lpt2",
+        "lpt3",
+        "lpt4",
+        "lpt5",
+        "lpt6",
+        "lpt7",
+        "lpt8",
+        "lpt9",
     ];
     if RESERVED.contains(&stem) {
         return Err("nama berkas cadangan Windows ditolak".to_string());
@@ -99,6 +188,7 @@ pub struct Sandbox {
 impl Sandbox {
     /// Buka (buat bila belum ada) folder sandbox lalu kanonikalisasi.
     pub fn open(dir: &Path) -> Result<Self, String> {
+        #[cfg(unix)]
         let existed = dir.exists();
         fs::create_dir_all(dir).map_err(|e| format!("tidak bisa membuat folder sandbox: {e}"))?;
         #[cfg(unix)]
@@ -191,10 +281,13 @@ impl Sandbox {
 
     /// Baca berkas teks di dalam sandbox, terbatas ukurannya.
     pub fn read_file(&self, rel: &Path) -> Result<String, String> {
+        // Pertahanan berlapis: jalur Unix openat per komponen tidak
+        // boleh menerima ".." atau path absolut dari pemanggil mana pun.
+        let rel = validate_relative_path(rel.to_str().ok_or("path bukan UTF-8 valid")?)?;
         #[cfg(unix)]
-        let result = self.read_file_unix(rel);
+        let result = self.read_file_unix(&rel);
         #[cfg(not(unix))]
-        let result = self.read_file_path(rel);
+        let result = self.read_file_path(&rel);
         result
     }
 
@@ -301,14 +394,10 @@ impl Sandbox {
         use std::os::unix::ffi::OsStrExt;
         use std::os::unix::io::FromRawFd;
 
-        const O_RDONLY: i32 = 0;
-        const O_WRONLY: i32 = 1;
-        const O_CREAT: i32 = 0o100;
-        const O_EXCL: i32 = 0o200;
-        const O_NONBLOCK: i32 = 0o4000;
-        const O_DIRECTORY: i32 = 0o200000;
-        const O_NOFOLLOW: i32 = 0o400000;
-        const O_CLOEXEC: i32 = 0o2000000;
+        use self::oflags::{
+            CLOEXEC as O_CLOEXEC, CREAT as O_CREAT, DIRECTORY as O_DIRECTORY, EXCL as O_EXCL,
+            NOFOLLOW as O_NOFOLLOW, NONBLOCK as O_NONBLOCK, RDONLY as O_RDONLY, WRONLY as O_WRONLY,
+        };
 
         extern "C" {
             fn open(path: *const std::ffi::c_char, flags: i32, ...) -> i32;
@@ -412,6 +501,53 @@ impl Sandbox {
             ));
         }
         String::from_utf8(buf).map_err(|_| "berkas bukan teks UTF-8".to_string())
+    }
+
+    /// Buat berkas biner baru (mis. tangkapan layar PNG), tidak pernah
+    /// menimpa, dengan batas ukuran eksplisit dari pemanggil.
+    pub fn create_bytes(
+        &self,
+        rel: &Path,
+        bytes: &[u8],
+        max_bytes: usize,
+    ) -> Result<usize, String> {
+        if bytes.len() > max_bytes {
+            return Err(format!("isi terlalu besar (batas {max_bytes} byte)"));
+        }
+        self.check_create(rel)?;
+        #[cfg(unix)]
+        {
+            let mut file = self.open_components(rel, true)?;
+            file.write_all(bytes)
+                .map_err(|e| format!("tidak bisa menulis berkas: {e}"))?;
+            file.flush()
+                .map_err(|e| format!("tidak bisa menulis berkas: {e}"))?;
+            Ok(bytes.len())
+        }
+        #[cfg(not(unix))]
+        {
+            let target = self.root.join(rel);
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            let mut file = options
+                .open(&target)
+                .map_err(|e| format!("tidak bisa membuat berkas: {e}"))?;
+            file.write_all(bytes)
+                .map_err(|e| format!("tidak bisa menulis berkas: {e}"))?;
+            file.flush()
+                .map_err(|e| format!("tidak bisa menulis berkas: {e}"))?;
+            Ok(bytes.len())
+        }
+    }
+
+    /// Ukuran berkas di sandbox, untuk verifikasi sesudah menulis.
+    pub fn file_len(&self, rel: &Path) -> Result<u64, String> {
+        let path = self.resolve_existing(rel)?;
+        let meta = fs::metadata(&path).map_err(|e| format!("tidak bisa membaca berkas: {e}"))?;
+        if !meta.is_file() {
+            return Err("bukan berkas biasa".to_string());
+        }
+        Ok(meta.len())
     }
 
     #[cfg(unix)]

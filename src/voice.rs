@@ -136,8 +136,16 @@ pub fn normalize_voice_transcript(raw: &str) -> Result<String, String> {
         return Err("tidak ada perintah sesudah panggilan Semar".to_string());
     }
     // Darurat: ucapan yang diawali kata berhenti selalu berarti berhenti.
-    let first = trimmed.split([' ', ',', '.', '!']).next().unwrap_or("");
-    if ["berhenti", "stop", "setop"].contains(&first.to_lowercase().as_str()) {
+    const POLITE: &[&str] = &[
+        "tolong", "ayo", "cepat", "eh", "hei", "hey", "hai", "woi", "sudah", "udah", "please",
+        "semar",
+    ];
+    let lower = trimmed.to_lowercase();
+    let first = lower
+        .split([' ', ',', '.', '!'])
+        .find(|w| !w.is_empty() && !POLITE.contains(w))
+        .unwrap_or("");
+    if ["berhenti", "stop", "setop"].contains(&first) {
         return Ok("berhenti".to_string());
     }
     Ok(trimmed.to_string())
@@ -182,13 +190,48 @@ pub fn spoken_summary(classification: &str, message: &str, pending: bool) -> Str
         return "Aksi berisiko, Bos. Periksa aksi persisnya di layar, lalu ucapkan setujui atau klik setujui bila benar."
             .to_string();
     }
+    // Alasan penolakan/kegagalan bisa memuat kata yang diketik atau
+    // diucapkan pengguna (termasuk kata sandi yang salah tempat) dan
+    // nama dari backend. Speaker adalah kanal publik: generik saja,
+    // rincian persisnya tetap tampil di layar.
+    if classification == "BLOCK" || message.starts_with("Ditolak") {
+        return "Ditolak, Bos. Rinciannya di layar.".to_string();
+    }
+    if message.starts_with("Gagal") {
+        return "Gagal, Bos. Rinciannya di layar.".to_string();
+    }
     let first_line = message.lines().next().unwrap_or("").trim();
-    let generic = if first_line.starts_with("Isi ") {
+    // Judul jendela, nama elemen, dan path tangkapan layar tidak
+    // pernah dibacakan: speaker adalah kanal publik di ruangan.
+    let generic = if classification == "BLOCK" && first_line.contains('\'') {
+        // Alasan yang mengutip ucapan bisa memuat kata sandi.
+        Some("Ditolak, Bos. Rinciannya di layar.")
+    } else if first_line.starts_with("Isi ") {
         Some("Isi berkas sudah tampil di layar, Bos.")
     } else if first_line.starts_with("Isi sandbox") || first_line == "Sandbox kosong." {
         Some("Daftar berkas sandbox sudah tampil di layar, Bos.")
     } else if first_line.starts_with("Notifikasi") {
         Some("Notifikasi dicatat, Bos.")
+    } else if first_line.starts_with("Daftar jendela") || first_line.starts_with("Jendela aktif") {
+        Some("Keadaan jendela sudah tampil di layar, Bos.")
+    } else if first_line.starts_with("Daftar elemen") {
+        Some("Daftar elemen sudah tampil di layar, Bos.")
+    } else if first_line.starts_with("Selesai: tombol") {
+        Some("Tombol sudah diaktifkan, Bos. Rinciannya di layar.")
+    } else if first_line.starts_with("Dijalankan tetapi tidak terverifikasi: tombol") {
+        Some("Tombol dijalankan tetapi belum terverifikasi, Bos. Periksa layar.")
+    } else if first_line.starts_with("Selesai: teks diketik di kolom") {
+        Some("Teks sudah diketik di kolom, Bos.")
+    } else if first_line.starts_with("Dijalankan tetapi tidak terverifikasi: teks") {
+        Some("Teks dijalankan tetapi belum terverifikasi, Bos. Periksa layar.")
+    } else if first_line.starts_with("Selesai: file") {
+        Some("Berkas sudah dibuat di sandbox, Bos.")
+    } else if first_line.starts_with("Selesai: membuka") {
+        Some("Halaman sudah dibuka, Bos.")
+    } else if first_line.starts_with("Selesai: tangkapan layar") {
+        Some("Tangkapan layar tersimpan di sandbox, Bos.")
+    } else if first_line.starts_with("Dijalankan tetapi tidak terverifikasi: tangkapan") {
+        Some("Tangkapan layar belum terverifikasi, Bos. Periksa layar.")
     } else {
         None
     };
@@ -201,7 +244,35 @@ pub fn spoken_summary(classification: &str, message: &str, pending: bool) -> Str
         .split_whitespace()
         .filter(|word| {
             let long_hex = word.len() >= 32 && word.chars().all(|c| c.is_ascii_hexdigit());
-            !(word.contains("://") || word.starts_with('/') || long_hex)
+            // Nama berkas dan URL tanpa skema (example.com/reset?token=)
+            // juga tidak dibacakan: speaker kanal publik.
+            let file_like = word.rsplit('.').next().is_some_and(|ext| {
+                word.contains('.')
+                    && matches!(
+                        ext.trim_end_matches(|c: char| !c.is_ascii_alphanumeric())
+                            .to_ascii_lowercase()
+                            .as_str(),
+                        "txt"
+                            | "png"
+                            | "jpg"
+                            | "jpeg"
+                            | "pdf"
+                            | "md"
+                            | "json"
+                            | "zip"
+                            | "csv"
+                            | "docx"
+                            | "xlsx"
+                            | "log"
+                    )
+            });
+            let url_like = word.contains('?')
+                || word.contains("token=")
+                || word.contains(".com")
+                || word.contains(".io")
+                || word.contains(".net")
+                || word.contains(".org");
+            !(word.contains("://") || word.starts_with('/') || long_hex || file_like || url_like)
         })
         .collect();
     let mut text = cleaned.join(" ");
@@ -212,6 +283,91 @@ pub fn spoken_summary(classification: &str, message: &str, pending: bool) -> Str
         };
     }
     truncate_spoken(&text)
+}
+
+/// Pengaturan TTS sistem yang tervalidasi. Nilai di luar rentang
+/// ditolak, bukan dijepit diam-diam, supaya yang dibacakan sesuai
+/// yang diminta.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TtsSettings {
+    /// Kecepatan bicara kata per menit (espeak-ng -s).
+    pub rate_wpm: u16,
+    /// Nada espeak-ng 0-99 (50 bawaan).
+    pub pitch: u8,
+}
+
+impl Default for TtsSettings {
+    fn default() -> Self {
+        Self {
+            rate_wpm: 165,
+            pitch: 50,
+        }
+    }
+}
+
+impl TtsSettings {
+    pub fn new(rate_wpm: u16, pitch: u8) -> Result<Self, String> {
+        let settings = Self { rate_wpm, pitch };
+        settings.validate()?;
+        Ok(settings)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if !(80..=450).contains(&self.rate_wpm) {
+            return Err("kecepatan TTS harus 80-450 kata per menit".to_string());
+        }
+        if self.pitch > 99 {
+            return Err("nada TTS harus 0-99".to_string());
+        }
+        Ok(())
+    }
+
+    /// spd-say memakai skala -100..100 untuk kecepatan dan nada.
+    pub fn spd_rate(&self) -> i32 {
+        ((self.rate_wpm as i32 - 165) * 100 / 285).clamp(-100, 100)
+    }
+
+    pub fn spd_pitch(&self) -> i32 {
+        (self.pitch as i32 - 50) * 2
+    }
+}
+
+pub const MAX_SPEECH_CHARS: usize = 1000;
+
+/// Bersihkan teks untuk dibacakan: buang karakter kontrol dan tak
+/// terlihat, rapikan spasi, dan tolak hasil kosong/terlalu panjang.
+/// Teks tetap lewat stdin proses TTS, tidak pernah jadi argumen,
+/// jadi tanda baca biasa dipertahankan apa adanya.
+pub fn sanitize_speech_text(text: &str) -> Result<String, String> {
+    let cleaned: String = text
+        .chars()
+        .filter(|c| !(c.is_control() && *c != '\n' && *c != '\t') && !is_invisible_format(*c))
+        .collect();
+    // Markup tertanam TTS ([[slnc 5000]] macOS say, mnemonik
+    // espeak-ng) dibuang: teks dibacakan apa adanya, bukan perintah.
+    let mut no_markup = String::with_capacity(cleaned.len());
+    let mut rest = cleaned.as_str();
+    while let Some(start) = rest.find("[[") {
+        no_markup.push_str(&rest[..start]);
+        match rest[start..].find("]]") {
+            Some(end) => rest = &rest[start + end + 2..],
+            None => {
+                rest = "";
+                break;
+            }
+        }
+    }
+    no_markup.push_str(rest);
+    let collapsed = no_markup.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return Err("teks suara kosong".to_string());
+    }
+    if collapsed.chars().count() > MAX_SPEECH_CHARS {
+        return Err(format!(
+            "teks suara terlalu panjang (maks {MAX_SPEECH_CHARS} karakter)"
+        ));
+    }
+    Ok(collapsed)
 }
 
 /// Validasi teks yang akan dibacakan TTS sistem (`semar say`).
@@ -261,37 +417,61 @@ pub fn system_tts_backend() -> Option<&'static str> {
 /// Bacakan teks lewat TTS sistem. Teks selalu lewat stdin proses
 /// langsung tanpa shell, tidak pernah diinterpolasi ke perintah.
 pub fn speak_system(text: &str) -> Result<(), String> {
-    let text = validate_speech_text(text)?;
+    speak_system_with(text, TtsSettings::default())
+}
+
+/// Sama seperti `speak_system`, dengan kecepatan/nada tervalidasi.
+pub fn speak_system_with(text: &str, settings: TtsSettings) -> Result<(), String> {
+    settings.validate()?;
+    let text = sanitize_speech_text(&validate_speech_text(text)?)?;
     #[cfg(target_os = "windows")]
     let mut command = {
-        // Skrip konstan: teks dibaca dari stdin, memilih suara
-        // Indonesia bila terpasang, selain itu suara bawaan.
-        const SCRIPT: &str = "$t=[Console]::In.ReadToEnd(); \
-            Add-Type -AssemblyName System.Speech; \
-            $s=New-Object System.Speech.Synthesis.SpeechSynthesizer; \
-            foreach($v in $s.GetInstalledVoices()){ \
-              if($v.VoiceInfo.Culture.Name -like 'id*'){ $s.SelectVoice($v.VoiceInfo.Name); break } \
-            }; $s.Speak($t)";
+        // Skrip tetap: teks dibaca dari stdin, memilih suara
+        // Indonesia bila terpasang. Hanya angka tervalidasi yang
+        // masuk skrip; teks tidak pernah diinterpolasi.
+        let sapi_rate = ((settings.rate_wpm as i32 - 165) / 28).clamp(-10, 10);
+        let script = format!(
+            "$t=[Console]::In.ReadToEnd(); Add-Type -AssemblyName System.Speech; \
+             $s=New-Object System.Speech.Synthesis.SpeechSynthesizer; $s.Rate={sapi_rate}; \
+             foreach($v in $s.GetInstalledVoices()){{ \
+               if($v.VoiceInfo.Culture.Name -like 'id*'){{ $s.SelectVoice($v.VoiceInfo.Name); break }} \
+             }}; $s.Speak($t)"
+        );
         let mut cmd =
             Command::new("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
-        cmd.args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT]);
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
         cmd
     };
     #[cfg(target_os = "macos")]
     let mut command = {
         let mut cmd = Command::new("/usr/bin/say");
-        cmd.args(["-f", "-"]);
+        cmd.args(["-r", &settings.rate_wpm.to_string(), "-f", "-"]);
         cmd
     };
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     let mut command = {
         if std::path::Path::new("/usr/bin/espeak-ng").exists() {
             let mut cmd = Command::new("/usr/bin/espeak-ng");
-            cmd.args(["-v", "id", "-s", "165"]);
+            cmd.args([
+                "-v",
+                "id",
+                "-s",
+                &settings.rate_wpm.to_string(),
+                "-p",
+                &settings.pitch.to_string(),
+            ]);
             cmd
         } else if std::path::Path::new("/usr/bin/spd-say").exists() {
             let mut cmd = Command::new("/usr/bin/spd-say");
-            cmd.args(["-l", "id", "-w"]);
+            cmd.args([
+                "-l",
+                "id",
+                "-r",
+                &settings.spd_rate().to_string(),
+                "-p",
+                &settings.spd_pitch().to_string(),
+                "-w",
+            ]);
             cmd
         } else {
             return Err(

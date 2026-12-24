@@ -2,7 +2,7 @@
 
 SEMAR adalah asisten kontrol komputer lokal yang dinamai dari tokoh
 punakawan dalam wayang Jawa: penasihat yang tenang, yang menjaga
-tuannya dari keputusan gegabah. Fase 1 adalah inti amannya.
+tuannya dari keputusan gegabah. Inti amannya ada di sini, beserta pembacaan keadaan desktopnya.
 
 Prinsipnya satu: **izin hanya untuk aksi berisiko.** Hal sepele langsung
 jalan tanpa izin, supaya memakai SEMAR tidak terasa seperti mengisi
@@ -31,7 +31,11 @@ browser yang sama, Bahasa Indonesia, tanpa API key:
 4. Mode **"Dengar terus"** (opsional, mati secara bawaan): SEMAR
    mendengarkan terus dan hanya memproses ucapan yang diawali
    panggilan "Semar, …".
-5. `semar say <teks>` membacakan teks lewat TTS sistem (espeak-ng
+5. Tombol **"Tahan untuk bicara"**: tahan untuk mendengar, lepas
+   untuk berhenti. Gunungan di HUD menunjukkan keadaan Semar:
+   diam, mendengar (menyala), atau berhenti darurat (memucat merah).
+   Berhenti darurat memotong dengar seketika.
+6. `semar say <teks>` membacakan teks lewat TTS sistem (espeak-ng
    suara `id` di Linux, SAPI di Windows, `say` di macOS);
    `semar voice-check` melaporkan kesiapan suara di mesin ini.
 
@@ -66,8 +70,11 @@ Sepele — langsung jalan tanpa izin:
 - `buka <aplikasi>` / `open <aplikasi>` (hanya aplikasi daftar izin)
 - `kursor <x> <y>` (gerakkan mouse), `gulir atas|bawah [jumlah]`
 - `fokus <aplikasi>` (aplikasi daftar izin)
-- `volume naik|turun|bisu`
+- `volume naik|turun|bisu`, `volume status` / `status volume`
 - `pengaturan [umum|wifi|bluetooth|suara|tampilan|baterai|privasi]`
+- `daftar jendela` / `list windows`, `jendela aktif` / `active window`
+- `daftar elemen` / `list elements` (elemen aksesibilitas terbaca;
+  isi kolom tidak pernah ditampilkan)
 
 Berisiko — wajib persetujuan eksplisit sekali pakai:
 
@@ -86,6 +93,26 @@ Berisiko — wajib persetujuan eksplisit sekali pakai:
   shift+delete selalu ditolak.
 - `klik [kiri|kanan] [ganda] [x y]` (klik tengah ditolak)
 - `tutup <aplikasi>` (aplikasi daftar izin)
+- `aktifkan tombol <nama>` / `activate button <name>` — elemen harus
+  ditemukan tepat satu dengan peran + nama persis sebelum izin
+  diminta; identitas elemen persisnya (aplikasi, jendela, batas)
+  diikat ke hash persetujuan dan dicari ulang tepat sebelum jalan.
+  Nol hasil, ambigu, nonaktif, atau tersembunyi ditolak. Nama elemen
+  berbahaya (hapus/delete, bayar/pay/transfer, login/password/sandi,
+  kirim/send/submit, install/pasang, confirm/konfirmasi, masuk,
+  keluar, dan sejenisnya) selalu ditolak, termasuk dari suara —
+  juga bentuk berimbuhannya (penghapusan, penjualan, pembelian,
+  penarikan, penginstalan), frasa dua kata (Sign In), dan
+  penyamaran Unicode (aksen, fullwidth, homoglyph, huruf terpisah
+  seperti `H a p u s`). Tombol konfirmasi generik tanpa objek
+  (OK/Ya/Lanjut/Setuju/Izinkan/Allow/Approve/Authorize/Grant/Yes/
+  Continue) juga selalu ditolak karena konteks dialognya tidak
+  diketahui.
+- `ketik di kolom <nama> <teks...>` / `type in field <name> <text...>`
+  (nama ber-spasi ditulis berlapis kutip). Aturan elemen yang sama.
+- `tangkap layar <path.png>` / `screenshot <path.png>` — hanya berkas
+  .png baru di dalam sandbox, tidak menimpa. Isi layar bisa sensitif,
+  karena itu berisiko dan wajib izin (suara Bos tetap mutlak).
 
 Selalu ditolak (BLOCK):
 
@@ -123,7 +150,9 @@ cargo build --release
 ./target/release/semar say "Halo Bos, saya Semar."
 ./target/release/semar voice-check
 
-# Kendali HUD yang sedang berjalan (port + token dari keluaran serve):
+# Kendali HUD yang sedang berjalan: salin token sesi dari tautan
+# HUD keluaran serve ke berkas token.txt (satu baris), port dari
+# tautan yang sama. serve tidak menulis berkas token sendiri.
 ./target/release/semar stop --port 12345 --token-file token.txt
 ./target/release/semar reset --port 12345 --token-file token.txt
 ```
@@ -159,6 +188,27 @@ bisa dipakai menggantikan aksi ini, dan yang kedaluwarsa ditolak.
 Antrian persetujuan hanya hidup di memori; me-restart SEMAR tidak
 melanjutkan persetujuan lama.
 
+## Verifikasi sesudah aksi
+
+Sesudah aksi dijalankan, SEMAR membaca ulang keadaan sebisanya dan
+melaporkan jujur: **terverifikasi** atau **tidak terverifikasi**
+beserta alasannya. Hasil tidak terverifikasi tidak diklaim sukses
+penuh, dan tidak ada pengulangan otomatis — mengulang aksi yang
+mungkin sudah berdampak lebih berbahaya daripada melaporkannya.
+
+- Fokus aplikasi: jendela aplikasi itu yang berfokus sesudahnya.
+- Tutup aplikasi: tidak ada lagi jendela aplikasi itu.
+- Volume: persen/keadaan bisu berubah searah aksi.
+- Aktifkan tombol: keadaan elemen berubah atau elemen hilang.
+- Ketik di kolom: isi kolom memuat teks persis yang diketik.
+- Tangkap layar: PNG sah (magic, chunk, CRC, dimensi, batas ukuran
+  diperiksa murni) dan berkas tertulis utuh di sandbox.
+
+Keadaan yang dibaca terlalu lambat dianggap basi dan tidak
+membuktikan apa-apa. Bila backend tidak bisa membaca keadaan
+(misalnya program bantu tidak terpasang), laporannya tidak
+terverifikasi, bukan sukses.
+
 ## Sandbox dan audit
 
 Semua baca/tulis berkas hanya di satu folder sandbox. Path harus
@@ -169,6 +219,14 @@ tetap di dalam sandbox. Batas ukuran: perintah 4 KiB, isi tulis
 Setiap kejadian dicatat terstruktur (waktu, kejadian, detail aman) ke
 `.semar-audit.log` di dalam sandbox. Audit tidak pernah memuat isi
 berkas, teks notifikasi, query URL, token sesi, atau hash persetujuan.
+Untuk keadaan desktop, audit hanya memuat jenis aksi, aplikasi
+(hanya bentuk aman `[A-Za-z0-9._-]` maksimal 64 byte; selain itu
+diredaksi jadi ringkasan panjang), peran elemen, dan ringkasan
+identitas pendek; tangkapan layar hanya dicatat jenis, ekstensi,
+dan jumlah byte-nya, tidak pernah path-nya — tidak pernah judul
+jendela, nama elemen, teks yang diketik, isi kolom, atau isi
+tangkapan layar. Judul jendela dan nama elemen tampil di layar Bos
+tetapi tidak dibacakan keras-keras.
 Berkas audit sendiri tidak bisa dibaca/ditulis lewat perintah.
 
 ## Keamanan HUD
@@ -224,18 +282,48 @@ Berkas audit sendiri tidak bisa dibaca/ditulis lewat perintah.
   nama aplikasi daftar izin. macOS: keyboard/volume/pengaturan
   lewat osascript, mouse belum tersedia. Jalur desktop Windows dan
   macOS belum teruji di mesin aslinya.
+- **Keadaan desktop jujur per platform.** Di Linux/X11 daftar
+  jendela/jendela aktif dibaca lewat `xdotool` + `xprop`, keadaan
+  volume lewat `pactl`, dan tangkapan layar lewat `import`
+  (ImageMagick) — program absolut tanpa shell; tanpa program itu
+  perintahnya gagal dengan pesan jelas. **Elemen aksesibilitas di
+  Linux belum tersedia**: butuh jembatan AT-SPI yang belum terpasang,
+  jadi `daftar elemen`/`aktifkan tombol`/`ketik di kolom` di Linux
+  gagal jujur sampai jembatan itu ada; logika resolver, persetujuan,
+  dan verifikasinya sudah lengkap dan teruji lewat backend pencatat.
+  Wayland tidak didukung jalur X11 ini. Windows/macOS belum punya
+  pembacaan jendela/elemen/volume/tangkapan layar (menolak dengan
+  pesan jelas), dan belum ada aplikasi tray/Tauri — HUD browser
+  adalah antarmukanya.
+- **Nama elemen dan kelas jendela dinyatakan aplikasi sendiri.**
+  Aplikasi jahat bisa menyamar dengan nama/kesamaan yang menipu;
+  penolakan nama berbahaya dan pencocokan persis adalah daftar
+  tolak, bukan jaminan identitas. Persetujuan aksi persis tetap
+  gerbangnya. Id elemen dari backend aksesibilitas juga bisa berubah
+  antar-snapshot di aplikasi tertentu; SEMAR membatalkan aksi bila
+  identitasnya tidak sama persis saat dicari ulang.
+- **Tangkapan layar sensitif.** Isinya bisa memuat apa pun yang
+  terlihat, termasuk kata sandi yang sedang tampil. Berkasnya hanya
+  di sandbox dan tidak pernah masuk audit, tetapi siapa pun yang
+  bisa membaca sandbox bisa membacanya. OCR tidak dijalankan atas
+  tangkapan layar.
 - Sumber acak token/nonce memakai sumber acak sistem operasi
   (`/dev/urandom`, atau BCryptGenRandom di Windows) dan berhenti
   bila tidak tersedia; tidak ada cadangan yang bisa ditebak.
 
-## Batasan keamanan tambahan
+## Batas tambahan sesudah audit
 
 - "setujui" lewat suara hanya berlaku untuk aksi dari perintah paling akhir.
 - Kursor, gulir, fokus, buka aplikasi/pengaturan, atau aksi desktop lain
   mencabut ketik/tekan/klik yang menunggu.
 - Linux: ketik/tekan ditolak bila fokus di terminal yang dikenal, atau bila
-  fokus tidak bisa dikenali (butuh `xdotool` dan `xprop`). Windows/macOS
-  **belum** punya pemeriksaan ini.
+  fokus tidak bisa dikenali (butuh `xdotool` dan `xprop`). Windows punya
+  pengenal jendela foreground sendiri (proses, kelas jendela, kontrol anak
+  berfokus, dan tingkat integritas dibaca sebelum SendInput dan dicek ulang
+  antar-batch ketikan); terminal/host konsol, shell, peluncur/pencarian
+  sistem, dialog Run, HUD, proses sendiri, jendela administrator, dan apa
+  pun yang tidak terbaca ditolak. macOS **belum** punya pemeriksaan ini,
+  jadi keyboard macOS tetap ditolak.
 - Semua combo win/super/cmd dan ctrl+alt, alt+f2, alt+f4, shift+delete ditolak.
 - Emulator terminal tidak boleh menjadi aplikasi izin.
 - Linux: fokus/tutup mencocokkan WM_CLASS persis dengan nama aplikasi izin.
@@ -268,8 +356,31 @@ Tes mencakup perilaku dan kasus musuh: traversal, symlink, URL jahat,
 string injeksi shell, replay/paralel/kedaluwarsa/substitusi
 persetujuan, CSRF host/origin/token, berhenti darurat mencabut
 persetujuan, aksi sepele tanpa izin, dan tulis tanpa izin yang tidak
-pernah terjadi.
+pernah terjadi. Keadaan desktop diuji lewat backend pencatat:
+resolver elemen (nol/ambigu/nonaktif/tersembunyi/berbahaya),
+identitas terikat persetujuan dan pencarian ulang, verifikasi
+sukses/gagal/basi, PNG sah/rusak, uraian volume, mesin
+tahan-untuk-bicara, sanitasi TTS, dan injeksi nama elemen/judul
+jendela.
 
 ## Lisensi
 
 Apache-2.0. Lihat berkas `LICENSE`.
+
+## Catatan keamanan
+
+- Keyboard Windows hanya jalan bila pengenal foreground memastikan penerima
+  bukan terminal/peluncur/HUD/administrator; klik memeriksa jendela di bawah
+  kursor. Explorer (bilah alamat = peluncur) dan IDE berterminal terintegrasi
+  ditolak seluruhnya. Lokasi pemasangan dihitung dari akar drive.
+- Linux butuh `xdotool`, `xprop`, `xwininfo`. Terminal yang diganti nama dikenali
+  dari pty yang dipegang prosesnya (`_NET_WM_PID`). Aplikasi yang pernah
+  menjalankan terminal sebagai proses anak ikut ditolak. Klik di desktop
+  kosong ditolak.
+- Residu: terminal/konsol di dalam halaman web, bilah alamat browser (ketikan
+  yang disetujui bisa membuka URL lokal), DNS rebinding, terminal yang tidak
+  menyatakan `_NET_WM_PID` dengan kelas samaran, celah satu karakter saat fokus
+  pindah, dan jalur Windows yang belum pernah dijalankan di Windows asli.
+- `tutup <aplikasi>` di Linux butuh `wmctrl` (meminta tutup, bukan menghancurkan jendela).
+- `alt+f1`, `alt+space`, `ctrl+esc`, `ctrl+shift+esc` selalu ditolak.
+- Audit tidak mencatat nama berkas maupun karakter tombol tunggal.

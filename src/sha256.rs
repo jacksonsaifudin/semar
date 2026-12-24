@@ -129,7 +129,7 @@ pub fn random_bytes(n: usize) -> Vec<u8> {
         if status != 0 {
             panic!("sumber acak sistem operasi (BCryptGenRandom) gagal: {status}");
         }
-        return buf;
+        buf
     }
     #[cfg(not(windows))]
     {

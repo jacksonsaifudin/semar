@@ -6,6 +6,10 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use crate::desktop::{MouseButton, SettingsPage, VolumeAction};
+use crate::desktop_state::{
+    dangerous_element_name, generic_confirmation_name, ElementIdentity, ElementRole,
+    MAX_ELEMENT_NAME_BYTES,
+};
 use crate::sandbox::{validate_relative_path, MAX_WRITE_BYTES};
 
 pub const MAX_COMMAND_BYTES: usize = 4096;
@@ -64,6 +68,25 @@ pub enum Action {
     OpenSettings {
         page: SettingsPage,
     },
+    ListWindows,
+    ActiveWindow,
+    VolumeStatus,
+    ListElements,
+    ActivateElement {
+        role: ElementRole,
+        name: String,
+        /// Identitas elemen persis yang ditemukan mesin sebelum
+        /// persetujuan diminta; hash persetujuan mengikatnya.
+        identity: Option<ElementIdentity>,
+    },
+    TypeInElement {
+        name: String,
+        text: String,
+        identity: Option<ElementIdentity>,
+    },
+    Screenshot {
+        path: PathBuf,
+    },
 }
 
 impl Action {
@@ -87,6 +110,13 @@ impl Action {
             Action::CloseApp { .. } => "close_app",
             Action::Volume { .. } => "volume",
             Action::OpenSettings { .. } => "open_settings",
+            Action::ListWindows => "list_windows",
+            Action::ActiveWindow => "active_window",
+            Action::VolumeStatus => "volume_status",
+            Action::ListElements => "list_elements",
+            Action::ActivateElement { .. } => "activate_element",
+            Action::TypeInElement { .. } => "type_in_element",
+            Action::Screenshot { .. } => "screenshot",
         }
     }
 
@@ -126,6 +156,47 @@ impl Action {
             Action::OpenSettings { page } => {
                 format!("buka pengaturan {}", page.label())
             }
+            Action::ListWindows => "daftar jendela".to_string(),
+            Action::ActiveWindow => "jendela aktif".to_string(),
+            Action::VolumeStatus => "volume status".to_string(),
+            Action::ListElements => "daftar elemen".to_string(),
+            Action::ActivateElement {
+                role,
+                name,
+                identity,
+            } => match identity {
+                Some(id) => format!(
+                    "aktifkan {} {} persis di aplikasi {} jendela {} batas {}",
+                    role.label(),
+                    sanitize_for_display(name),
+                    sanitize_for_display(&id.app),
+                    sanitize_for_display(&id.window_id),
+                    id.bounds
+                        .map(|b| format!("{},{},{}x{}", b.x, b.y, b.width, b.height))
+                        .unwrap_or_else(|| "-".to_string())
+                ),
+                None => format!("aktifkan {} {}", role.label(), sanitize_for_display(name)),
+            },
+            Action::TypeInElement {
+                name,
+                text,
+                identity,
+            } => match identity {
+                Some(id) => format!(
+                    "ketik di kolom {} persis di aplikasi {} jendela {} teks persis:\n{text}",
+                    sanitize_for_display(name),
+                    sanitize_for_display(&id.app),
+                    sanitize_for_display(&id.window_id)
+                ),
+                None => format!(
+                    "ketik di kolom {} teks persis:\n{text}",
+                    sanitize_for_display(name)
+                ),
+            },
+            Action::Screenshot { path } => format!(
+                "tangkap layar ke {} di sandbox (isi layar bisa sensitif)",
+                path.display()
+            ),
         }
     }
 
@@ -170,12 +241,59 @@ impl Action {
             Action::CloseApp { name } => push_field(&mut out, name.as_bytes()),
             Action::Volume { action } => push_field(&mut out, action.label().as_bytes()),
             Action::OpenSettings { page } => push_field(&mut out, page.label().as_bytes()),
-            Action::Status | Action::Stop | Action::Reset | Action::List => {}
+            Action::ActivateElement {
+                role,
+                name,
+                identity,
+            } => {
+                push_field(&mut out, role.key().as_bytes());
+                push_field(&mut out, name.as_bytes());
+                match identity {
+                    Some(id) => push_field(&mut out, id.canonical().as_bytes()),
+                    None => push_field(&mut out, b"unresolved"),
+                }
+            }
+            Action::TypeInElement {
+                name,
+                text,
+                identity,
+            } => {
+                push_field(&mut out, name.as_bytes());
+                push_field(&mut out, text.as_bytes());
+                match identity {
+                    Some(id) => push_field(&mut out, id.canonical().as_bytes()),
+                    None => push_field(&mut out, b"unresolved"),
+                }
+            }
+            Action::Screenshot { path } => push_field(&mut out, path.to_string_lossy().as_bytes()),
+            Action::Status
+            | Action::Stop
+            | Action::Reset
+            | Action::List
+            | Action::ListWindows
+            | Action::ActiveWindow
+            | Action::VolumeStatus
+            | Action::ListElements => {}
         }
         push_field(&mut out, &expiry_unix.to_be_bytes());
         push_field(&mut out, nonce);
         out
     }
+}
+
+/// Escape karakter kontrol/format dari teks backend (nama elemen,
+/// aplikasi, id jendela) sebelum ditampilkan di layar persetujuan,
+/// supaya escape ANSI/bidi tidak menipu Bos.
+fn sanitize_for_display(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if (c.is_control() && c != '\n' && c != '\t') || is_invisible_format(c) {
+            out.push_str(&format!("\\u{{{:04x}}}", c as u32));
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -210,7 +328,10 @@ pub fn classify_action(action: &Action) -> Classification {
         | Action::TypeText { .. }
         | Action::PressKey { .. }
         | Action::ClickMouse { .. }
-        | Action::CloseApp { .. } => Classification::Risky,
+        | Action::CloseApp { .. }
+        | Action::ActivateElement { .. }
+        | Action::TypeInElement { .. }
+        | Action::Screenshot { .. } => Classification::Risky,
         _ => Classification::Trivial,
     }
 }
@@ -336,6 +457,13 @@ fn validate_public_host(host: &str) -> Result<(), String> {
         || lower.ends_with(".local")
         || lower.ends_with(".internal")
         || lower.ends_with(".home.arpa")
+        || [".lan", ".home", ".corp", ".intranet", ".localdomain", ".test", ".invalid"]
+            .iter()
+            .any(|suffix| lower.ends_with(suffix))
+        // DNS wildcard publik yang menunjuk ke alamat pilihan (termasuk lokal).
+        || ["nip.io", "sslip.io", "xip.io", "localtest.me", "lvh.me", "vcap.me"]
+            .iter()
+            .any(|d| lower == *d || lower.ends_with(&format!(".{d}")))
         || !lower.contains('.')
     {
         return Err("host URL lokal/internal ditolak".to_string());
@@ -346,7 +474,8 @@ fn validate_public_host(host: &str) -> Result<(), String> {
             && (label.chars().all(|c| c.is_ascii_digit())
                 || label
                     .strip_prefix("0x")
-                    .map(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_hexdigit()))
+                    // "0x" kosong = 0 menurut parser WHATWG (browser).
+                    .map(|rest| rest.chars().all(|c| c.is_ascii_hexdigit()))
                     .unwrap_or(false))
     };
     if labels.iter().all(|label| numeric_label(label)) {
@@ -386,6 +515,39 @@ fn validate_public_host(host: &str) -> Result<(), String> {
         return Err("host URL tidak valid".to_string());
     }
     Ok(())
+}
+
+/// Alamat hasil resolusi DNS yang bukan internet publik.
+fn non_public_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => validate_public_host(&v4.to_string()).is_err(),
+        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => non_public_ip(std::net::IpAddr::V4(v4)),
+            None => {
+                let head = v6.segments()[0];
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6.is_multicast()
+                    || head & 0xfe00 == 0xfc00
+                    || head & 0xffc0 == 0xfe80
+            }
+        },
+    }
+}
+
+/// Tolak nama publik yang DNS-nya menunjuk ke jaringan lokal. Nama yang
+/// tidak bisa diresolusi diteruskan (browser bisa memakai proxy), dan
+/// browser meresolusi sendiri, jadi DNS rebinding tetap residu.
+pub fn url_resolves_locally(url: &str) -> bool {
+    use std::net::ToSocketAddrs;
+    let authority = url_host(url);
+    let host = authority
+        .rsplit_once(':')
+        .map_or(authority.as_str(), |p| p.0);
+    (host, 443u16)
+        .to_socket_addrs()
+        .map(|mut addrs| addrs.any(|a| non_public_ip(a.ip())))
+        .unwrap_or(false)
 }
 
 /// Host saja dari URL yang sudah valid (untuk audit log, tanpa query/token).
@@ -434,10 +596,14 @@ pub fn parse_command(input: &str, allow_apps: &BTreeSet<String>) -> Result<Actio
 
     match verb.as_str() {
         "status" => {
-            if !rest.is_empty() {
-                return Err("status tidak memakai argumen".to_string());
+            let arg = rest.to_ascii_lowercase();
+            if arg.is_empty() {
+                Ok(Action::Status)
+            } else if arg == "volume" {
+                Ok(Action::VolumeStatus)
+            } else {
+                Err("status tidak memakai argumen selain 'status volume'".to_string())
             }
-            Ok(Action::Status)
         }
         "berhenti" | "stop" => {
             if !rest.is_empty() {
@@ -466,12 +632,40 @@ pub fn parse_command(input: &str, allow_apps: &BTreeSet<String>) -> Result<Actio
         }
         "daftar" | "list" => {
             let arg = rest.to_ascii_lowercase();
-            if arg.is_empty() || arg == "file" || arg == "berkas" || arg == "files" {
-                Ok(Action::List)
-            } else {
-                Err("daftar hanya untuk file di sandbox: 'daftar file'".to_string())
+            match arg.as_str() {
+                "" | "file" | "berkas" | "files" => Ok(Action::List),
+                "jendela" | "windows" | "window" => Ok(Action::ListWindows),
+                "elemen" | "elements" | "element" => Ok(Action::ListElements),
+                _ => Err(
+                    "daftar hanya untuk file/jendela/elemen: 'daftar file', 'daftar jendela', 'daftar elemen'"
+                        .to_string(),
+                ),
             }
         }
+        "jendela" => {
+            if rest.eq_ignore_ascii_case("aktif") {
+                Ok(Action::ActiveWindow)
+            } else {
+                Err("bentuknya 'jendela aktif' atau 'daftar jendela'".to_string())
+            }
+        }
+        "active" => {
+            if rest.eq_ignore_ascii_case("window") {
+                Ok(Action::ActiveWindow)
+            } else {
+                Err("bentuknya 'active window'".to_string())
+            }
+        }
+        "aktifkan" | "activate" => parse_activate(rest),
+        "tangkap" => {
+            let (word, after) = split_first_word(rest);
+            if word.eq_ignore_ascii_case("layar") {
+                parse_screenshot(after)
+            } else {
+                Err("bentuknya 'tangkap layar <path.png>'".to_string())
+            }
+        }
+        "screenshot" => parse_screenshot(rest),
         "baca" | "read" => {
             if rest.is_empty() || rest.split_whitespace().count() != 1 {
                 return Err("baca butuh tepat satu path tanpa spasi".to_string());
@@ -529,6 +723,9 @@ pub fn parse_command(input: &str, allow_apps: &BTreeSet<String>) -> Result<Actio
             }
         }
         "ketik" | "type" => {
+            if let Some(action) = parse_type_in_field(rest)? {
+                return Ok(action);
+            }
             if rest.is_empty() {
                 return Err("ketik butuh teks".to_string());
             }
@@ -578,11 +775,16 @@ pub fn parse_command(input: &str, allow_apps: &BTreeSet<String>) -> Result<Actio
             Ok(Action::CloseApp { name })
         }
         "volume" => {
+            if rest.eq_ignore_ascii_case("status") {
+                return Ok(Action::VolumeStatus);
+            }
             let action = match rest.to_ascii_lowercase().as_str() {
                 "naik" | "up" => VolumeAction::Up,
                 "turun" | "down" => VolumeAction::Down,
-                "bisu" | "mute" | "nyala" => VolumeAction::MuteToggle,
-                _ => return Err("volume butuh naik/turun/bisu".to_string()),
+                "bisu" | "mute" => VolumeAction::Mute,
+                "nyala" | "unmute" => VolumeAction::Unmute,
+                "toggle" => VolumeAction::MuteToggle,
+                _ => return Err("volume butuh naik/turun/bisu/nyala".to_string()),
             };
             Ok(Action::Volume { action })
         }
@@ -597,6 +799,118 @@ pub fn parse_command(input: &str, allow_apps: &BTreeSet<String>) -> Result<Actio
         }
         _ => Err(format!("perintah '{verb}' tidak dikenal")),
     }
+}
+
+/// Nama elemen dari perintah: boleh berlapis kutip ganda supaya nama
+/// ber-spasi jelas batasnya, tidak boleh kosong/terlalu panjang, dan
+/// nama berbahaya selalu ditolak di parser (sebelum klasifikasi).
+fn validate_element_name(name: &str) -> Result<String, String> {
+    let name = name.trim();
+    let name = name
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .unwrap_or(name)
+        .trim();
+    if name.is_empty() {
+        return Err("nama elemen kosong".to_string());
+    }
+    if name.len() > MAX_ELEMENT_NAME_BYTES {
+        return Err("nama elemen terlalu panjang".to_string());
+    }
+    if name.contains('"') {
+        return Err("nama elemen mengandung kutip yang tidak seimbang".to_string());
+    }
+    if let Some(word) = dangerous_element_name(name) {
+        return Err(format!(
+            "nama elemen mengandung kata berbahaya '{word}'; selalu ditolak"
+        ));
+    }
+    Ok(name.to_string())
+}
+
+/// `aktifkan tombol <nama...>` / `activate button <name...>`.
+/// Nama adalah seluruh sisa perintah, jadi nama ber-spasi bisa.
+fn parse_activate(rest: &str) -> Result<Action, String> {
+    let (word, after) = split_first_word(rest);
+    let role = ElementRole::parse(word)
+        .filter(|role| *role == ElementRole::Button)
+        .ok_or("bentuknya 'aktifkan tombol <nama>' / 'activate button <name>'")?;
+    let name = validate_element_name(after)?;
+    // Tombol konfirmasi generik (OK/Ya/Lanjut/Setuju/Izinkan/Allow/
+    // Approve/Authorize/Grant/Yes/Continue) tidak menyebut apa yang
+    // dikonfirmasi; konteks dialognya tidak diketahui, jadi selalu
+    // ditolak di parser sebelum klasifikasi.
+    if let Some(word) = generic_confirmation_name(&name) {
+        return Err(format!(
+            "tombol konfirmasi generik '{word}' selalu ditolak karena konteks dialognya tidak diketahui"
+        ));
+    }
+    Ok(Action::ActivateElement {
+        role,
+        name,
+        identity: None,
+    })
+}
+
+/// `ketik di kolom <nama> <teks...>` / `type in field <name> <text...>`.
+/// Nama ber-spasi ditulis berlapis kutip: `ketik di kolom "nama saya" halo`.
+/// Mengembalikan None bila ini ketik biasa di aplikasi fokus.
+fn parse_type_in_field(rest: &str) -> Result<Option<Action>, String> {
+    let lower = rest.to_ascii_lowercase();
+    let body = ["di kolom ", "di field ", "in field ", "in kolom "]
+        .iter()
+        .find_map(|prefix| lower.strip_prefix(prefix).map(|_| &rest[prefix.len()..]));
+    let Some(body) = body else {
+        // Bentuk cacat "ketik di kolom" tanpa nama/teks tidak boleh
+        // jatuh menjadi ketik biasa di aplikasi fokus.
+        if matches!(
+            lower.trim(),
+            "di kolom" | "di field" | "in field" | "in kolom"
+        ) {
+            return Err("ketik di kolom butuh nama kolom dan teks".to_string());
+        }
+        return Ok(None);
+    };
+    let body = body.trim_start();
+    let (name_raw, text) = if let Some(quoted) = body.strip_prefix('"') {
+        let end = quoted
+            .find('"')
+            .ok_or("nama kolom berlapis kutip tidak ditutup")?;
+        (&quoted[..end], quoted[end + 1..].trim_start())
+    } else {
+        split_first_word(body)
+    };
+    if text.is_empty() {
+        return Err("ketik di kolom butuh teks sesudah nama kolom".to_string());
+    }
+    if text.len() > MAX_NOTIFY_BYTES {
+        return Err(format!(
+            "teks ketik terlalu panjang (batas {MAX_NOTIFY_BYTES} byte)"
+        ));
+    }
+    let name = validate_element_name(name_raw)?;
+    Ok(Some(Action::TypeInElement {
+        name,
+        text: text.to_string(),
+        identity: None,
+    }))
+}
+
+/// `tangkap layar <path.png>` / `screenshot <path.png>`: hanya path
+/// relatif sandbox berakhiran .png, berkas baru (tidak menimpa).
+fn parse_screenshot(rest: &str) -> Result<Action, String> {
+    if rest.is_empty() || rest.split_whitespace().count() != 1 {
+        return Err("tangkap layar butuh tepat satu path .png di sandbox".to_string());
+    }
+    let path = validate_relative_path(rest)?;
+    let is_png = path
+        .extension()
+        .map(|ext| ext.to_string_lossy().eq_ignore_ascii_case("png"))
+        .unwrap_or(false);
+    if !is_png {
+        return Err("tangkap layar hanya menyimpan berkas .png".to_string());
+    }
+    Ok(Action::Screenshot { path })
 }
 
 fn parse_allow_app_name(rest: &str, allow_apps: &BTreeSet<String>) -> Result<String, String> {
@@ -726,7 +1040,10 @@ fn parse_key_combo(rest: &str) -> Result<String, String> {
         || has("super")
         || has("cmd")
         || (has("ctrl") && has("alt"))
-        || (has("alt") && matches!(key, "f2" | "f4"))
+        // ctrl+esc membuka Start menu; ctrl+shift+esc membuka Task Manager.
+        || (has("ctrl") && key == "esc")
+        // alt+f1 (menu/overview) dan alt+space (KRunner) membuka peluncur.
+        || (has("alt") && matches!(key, "f1" | "f2" | "f4" | "space"))
         || (has("shift") && key == "delete")
     {
         return Err(format!("combo '{combo}' selalu ditolak"));

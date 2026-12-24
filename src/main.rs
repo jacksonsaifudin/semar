@@ -3,7 +3,7 @@
 //! - `semar serve --sandbox DIR [--allow-app nama=/path/absolut]...`
 //! - `semar demo` — bukti ujung-ke-ujung di proses yang sama
 //! - `semar check [--allow-app nama=/path/absolut]... <perintah...>`
-//! - `semar stop|reset --port N --token T` — kendali HUD yang sedang jalan
+//! - `semar stop|reset --port N --token-file BERKAS` — kendali HUD
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
@@ -20,7 +20,7 @@ use semar::voice::{speak_system, system_tts_backend, CommandSource};
 
 fn print_help() {
     println!(
-        "SEMAR Fase 1 — asisten kontrol komputer, izin hanya untuk aksi berisiko.\n\
+        "SEMAR — asisten kontrol komputer, izin hanya untuk aksi berisiko.\n\
          \n\
          Pakai:\n\
          \x20 semar serve --sandbox DIR [--allow-app nama=/path/absolut]...\n\
@@ -41,7 +41,10 @@ fn print_help() {
          \x20 buka/open https://...              (berisiko: wajib persetujuan)\n\
          \x20 ketik/type <teks> | tekan/press <tombol> | klik/click [x y]\n\
          \x20 kursor <x> <y> | gulir/scroll atas|bawah | fokus/focus <aplikasi>\n\
-         \x20 tutup/close <aplikasi> | volume naik|turun|bisu | pengaturan [halaman]\n\
+         \x20 tutup/close <aplikasi> | volume naik|turun|bisu|status | pengaturan [halaman]\n\
+         \x20 daftar jendela | jendela aktif | daftar elemen   (sepele: baca keadaan)\n\
+         \x20 aktifkan tombol <nama> | ketik di kolom <nama> <teks>  (berisiko)\n\
+         \x20 tangkap layar <path.png>   (berisiko, sandbox saja)\n\
          \n\
          Suara: buka HUD lalu klik \"Bicara ke SEMAR\" (Chrome/Edge,\n\
          Bahasa Indonesia). SEMAR menjawab bersuara; suara Bos mutlak,\n\
@@ -59,12 +62,33 @@ fn parse_allow_app(spec: &str, apps: &mut BTreeMap<String, AllowApp>) -> Result<
     if apps.contains_key(&name) {
         return Err(format!("--allow-app '{name}' dobel"));
     }
+    if path.starts_with("--") {
+        return Err(format!("--allow-app '{name}' path tidak valid: {path}"));
+    }
     let app = AllowApp {
         path: PathBuf::from(path),
         args: Vec::new(),
     };
     // Jalur validasi yang sama untuk serve dan check.
     validate_allow_app(&name, &app)?;
+    // Di CLI, aplikasi izin wajib benar-benar ada: check tidak boleh
+    // bilang SEPELE untuk path yang tidak ada.
+    let meta = std::fs::metadata(&app.path).map_err(|_| {
+        format!(
+            "aplikasi '{name}' tidak ditemukan di {}",
+            app.path.display()
+        )
+    })?;
+    if !meta.is_file() {
+        return Err(format!("aplikasi '{name}' bukan berkas biasa"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 == 0 {
+            return Err(format!("aplikasi '{name}' tidak bisa dieksekusi"));
+        }
+    }
     apps.insert(name, app);
     Ok(())
 }
@@ -76,13 +100,24 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     while i < args.len() {
         match args[i].as_str() {
             "--sandbox" => {
+                if sandbox_dir.is_some() {
+                    return Err("--sandbox dobel".to_string());
+                }
                 i += 1;
                 let value = args.get(i).ok_or("--sandbox butuh folder")?;
+                if value.starts_with("--") {
+                    return Err(format!("--sandbox butuh folder, bukan flag: {value}"));
+                }
                 sandbox_dir = Some(PathBuf::from(value));
             }
             "--allow-app" => {
                 i += 1;
                 let value = args.get(i).ok_or("--allow-app butuh nama=/path/absolut")?;
+                if value.starts_with("--") {
+                    return Err(format!(
+                        "--allow-app butuh nama=/path/absolut, bukan flag: {value}"
+                    ));
+                }
                 parse_allow_app(value, &mut apps)?;
             }
             other => return Err(format!("argumen tidak dikenal: {other}")),
@@ -189,20 +224,15 @@ fn run_demo(dir: &Path) -> Result<(), String> {
     println!("> notifikasi halo dari SEMAR\n{}", out.message);
     check("notifikasi sepele tanpa izin", out.pending.is_none())?;
 
-    let out = engine.handle_command("buka https://example.com/");
-    println!("> buka https://example.com/\n{}", out.message);
-    let url_pending = out
-        .pending
-        .clone()
-        .ok_or("buka URL seharusnya menunggu persetujuan")?;
+    // Klasifikasi saja, tanpa resolusi DNS: demo tidak boleh bergantung
+    // pada jaringan mesin ini. Pemeriksaan tujuan URL yang sebenarnya
+    // terjadi saat perintah dijalankan, bukan saat diklasifikasikan.
+    let names: BTreeSet<String> = ["contoh".to_string()].into_iter().collect();
+    let (classification, _) = classify_command("buka https://example.com/", &names);
+    println!("> buka https://example.com/\nKlasifikasi: {classification:?}");
     check(
-        "buka URL belum terjadi sebelum persetujuan",
-        recording_calls(&launcher).is_empty(),
-    )?;
-    engine.approve(&url_pending.hash)?;
-    check(
-        "buka URL jalan sesudah persetujuan",
-        recording_calls(&launcher).len() == 1,
+        "buka URL berisiko dan menunggu persetujuan",
+        classification == Classification::Risky && recording_calls(&launcher).is_empty(),
     )?;
 
     let out = engine.handle_command("hapus catatan.txt");
@@ -304,6 +334,40 @@ fn run_demo(dir: &Path) -> Result<(), String> {
         dir.join("menunggu.txt").exists(),
     )?;
 
+    // Keadaan desktop: membaca sepele, mengaktifkan elemen berbahaya
+    // dan tangkap layar berisiko. Di mesin tanpa program bantu X11
+    // pembacaan gagal dengan pesan jelas, klasifikasinya tetap sepele.
+    let out = engine.handle_command("daftar jendela");
+    println!("> daftar jendela\n{}", out.message);
+    check(
+        "daftar jendela sepele tanpa izin",
+        out.classification == "SEPELE" && out.pending.is_none(),
+    )?;
+    let out = engine.handle_command("volume status");
+    println!("> volume status\n{}", out.message);
+    check("volume status sepele", out.classification == "SEPELE")?;
+    let out = engine.handle_command("aktifkan tombol Hapus Akun");
+    println!("> aktifkan tombol Hapus Akun\n{}", out.message);
+    check(
+        "tombol berbahaya selalu BLOCK",
+        out.classification == "BLOCK" && out.pending.is_none(),
+    )?;
+    let out = engine.handle_command("tangkap layar layar.png");
+    println!("> tangkap layar layar.png\n{}", out.message);
+    let shot_pending = out
+        .pending
+        .clone()
+        .ok_or("tangkap layar seharusnya menunggu persetujuan")?;
+    check(
+        "tangkap layar berisiko dan belum menulis berkas",
+        out.classification == "BERISIKO" && !dir.join("layar.png").exists(),
+    )?;
+    engine.reject(&shot_pending.hash);
+    check(
+        "tangkap layar yang dibatalkan tidak menulis berkas",
+        !dir.join("layar.png").exists(),
+    )?;
+
     println!(
         "Demo selesai: sepele tanpa izin, teks berisiko wajib izin, suara Bos mutlak, replay ditolak."
     );
@@ -319,6 +383,11 @@ fn cmd_check(args: &[String]) -> Result<ExitCode, String> {
             "--allow-app" if words.is_empty() => {
                 i += 1;
                 let value = args.get(i).ok_or("--allow-app butuh nama=/path/absolut")?;
+                if value.starts_with("--") {
+                    return Err(format!(
+                        "--allow-app butuh nama=/path/absolut, bukan flag: {value}"
+                    ));
+                }
                 parse_allow_app(value, &mut apps)?;
             }
             "--" => {
@@ -365,8 +434,14 @@ fn cmd_remote(action: &str, args: &[String]) -> Result<(), String> {
     while i < args.len() {
         match args[i].as_str() {
             "--port" => {
+                if port.is_some() {
+                    return Err("--port dobel".to_string());
+                }
                 i += 1;
                 let value = args.get(i).ok_or("--port butuh angka")?;
+                if value.starts_with("--") {
+                    return Err(format!("--port butuh angka, bukan flag: {value}"));
+                }
                 port = Some(
                     value
                         .parse()
@@ -381,9 +456,22 @@ fn cmd_remote(action: &str, args: &[String]) -> Result<(), String> {
                 token = Some(args.get(i).ok_or("--token butuh token sesi")?.clone());
             }
             "--token-file" => {
+                if token.is_some() {
+                    return Err("token dobel".to_string());
+                }
                 i += 1;
                 let path = args.get(i).ok_or("--token-file butuh path berkas")?;
-                let content = std::fs::read_to_string(path)
+                if path.starts_with("--") {
+                    return Err(format!("--token-file butuh path, bukan flag: {path}"));
+                }
+                // Baca terbatas: token sah 64 heksa; berkas raksasa
+                // atau /dev/zero tidak boleh menghabiskan memori.
+                let mut file = std::fs::File::open(path)
+                    .map_err(|e| format!("tidak bisa membaca berkas token: {e}"))?;
+                let mut content = String::new();
+                Read::by_ref(&mut file)
+                    .take(4096)
+                    .read_to_string(&mut content)
                     .map_err(|e| format!("tidak bisa membaca berkas token: {e}"))?;
                 token = Some(content.trim().to_string());
             }

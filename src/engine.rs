@@ -10,9 +10,19 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::approval::{ApprovalStore, DEFAULT_TTL_SECS};
-use crate::command::{classify_action, parse_command, url_host, Action, Classification};
+use crate::command::{
+    classify_action, parse_command, url_host, url_resolves_locally, Action, Classification,
+};
 use crate::desktop::{Desktop, SystemDesktop};
+use crate::desktop_state::{
+    re_resolve_element, resolve_element, validate_png, ElementIntent, ElementRole,
+    MAX_SCREENSHOT_BYTES,
+};
 use crate::sandbox::Sandbox;
+use crate::verify::{
+    check_freshness, verify_activate, verify_close, verify_focus, verify_screenshot, verify_typed,
+    verify_volume, with_freshness, Verification,
+};
 use crate::voice::{is_voice_approval, prepare_voice_command, spoken_summary, CommandSource};
 
 /// Aplikasi yang boleh dibuka: nama -> path absolut + argumen tetap.
@@ -92,6 +102,13 @@ const INTERPRETERS: &[&str] = &[
     "go",
     "open",
     "xdg-open",
+    "xdg-terminal-exec",
+    "gio",
+    "gtk-launch",
+    "krunner",
+    "rofi",
+    "dmenu",
+    "wofi",
     "explorer",
     "start",
     "busybox",
@@ -151,6 +168,31 @@ const INTERPRETERS: &[&str] = &[
     "cool-retro-term",
     "st-256color",
     "xterm-256color",
+    "mintty",
+    "putty",
+    "plink",
+    "conemu",
+    "conemu64",
+    "cmder",
+    "gjs",
+    "guile",
+    "julia",
+    "r",
+    "rscript",
+    "swift",
+    "dotnet",
+    "pypy",
+    "ipython",
+    "expect",
+    "nu",
+    "elvish",
+    "xonsh",
+    "ash",
+    "mksh",
+    "yash",
+    "autohotkey",
+    "autoit",
+    "msbuild",
 ];
 
 /// Ekstensi skrip: berkas seperti ini tidak pernah aplikasi izin,
@@ -179,6 +221,10 @@ fn interpreter_basename(base: &str) -> bool {
         if let Some(stripped) = stem.strip_suffix(suffix) {
             stem = stripped;
         }
+    }
+    // Emulator terminal yang belum terdaftar: "deepin-terminal", "mlterm".
+    if stem.contains("terminal") || stem.ends_with("term") {
+        return true;
     }
     INTERPRETERS.iter().any(|interp| {
         stem == *interp
@@ -346,16 +392,88 @@ pub fn sanitize_display(text: &str) -> String {
     out
 }
 
+/// Label aplikasi yang aman untuk audit. Nama aplikasi dari backend
+/// tidak dipercaya: ia bisa mengandung spasi, baris baru, teks mirip
+/// field audit lain, atau isi sensitif. Hanya bentuk aman
+/// `[A-Za-z0-9._-]` sepanjang maksimal 64 byte yang dicatat apa
+/// adanya; selain itu diredaksi menjadi ringkasan panjang byte saja.
+pub fn audit_app_label(app: &str) -> String {
+    let safe = !app.is_empty()
+        && app.len() <= 64
+        && app
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    if safe {
+        app.to_string()
+    } else {
+        format!("redacted-{}b", app.len())
+    }
+}
+
+fn check_url_target_with(url: &str, resolves_locally: fn(&str) -> bool) -> Result<(), String> {
+    if resolves_locally(url) {
+        return Err("host URL mengarah ke jaringan lokal/privat".to_string());
+    }
+    Ok(())
+}
+
+/// Combo untuk audit: karakter tunggal disamarkan, supaya teks yang
+/// ditekan satu per satu tidak bisa dibaca dari log.
+fn audit_combo_label(combo: &str) -> String {
+    let (head, key) = combo.rsplit_once("+").unwrap_or(("", combo));
+    let plain = !head.split('+').any(|m| m == "ctrl" || m == "alt");
+    if key.len() == 1 && plain {
+        "karakter".to_string()
+    } else {
+        combo.to_string()
+    }
+}
+
+/// Path untuk audit: hanya ekstensi aman; nama berkas bisa sensitif.
+fn audit_path_label(path: &Path) -> String {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| e.len() <= 8 && e.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .unwrap_or("none");
+    format!("redacted.{}", ext.to_ascii_lowercase())
+}
+
+/// Detail audit tangkapan layar: hanya jenis, ekstensi yang aman,
+/// dan jumlah byte bila sudah diketahui. Path penuh tidak pernah
+/// dicatat karena nama berkasnya sendiri bisa sensitif.
+pub fn audit_screenshot_detail(path: &Path, bytes: Option<usize>) -> String {
+    let ext = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.to_ascii_lowercase())
+        .filter(|ext| {
+            !ext.is_empty() && ext.len() <= 8 && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
+        .unwrap_or_else(|| "none".to_string());
+    match bytes {
+        Some(bytes) => format!("kind=screenshot ext={ext} bytes={bytes}"),
+        None => format!("kind=screenshot ext={ext}"),
+    }
+}
+
 pub struct Engine {
     sandbox: Sandbox,
     apps: BTreeMap<String, AllowApp>,
+    /// Target asli tiap aplikasi saat start; symlink yang ditukar ditolak.
+    pinned: BTreeMap<String, PathBuf>,
     approvals: ApprovalStore,
     stopped: Mutex<bool>,
+    /// Persetujuan yang dicabut `preempt` sebelum gerbang didapat.
+    preempted: std::sync::atomic::AtomicUsize,
     /// Gerbang serial: berhenti darurat dan persetujuan tidak balapan.
     gate: Mutex<()>,
     notifications: Mutex<Vec<String>>,
     launcher: Box<dyn Launcher>,
     desktop: Box<dyn Desktop>,
+    /// Pemeriksa tujuan URL; bawaan resolusi DNS nyata. Bisa diganti
+    /// penanam/tes supaya tidak bergantung jaringan mesin.
+    url_resolves_locally: fn(&str) -> bool,
 }
 
 impl Engine {
@@ -392,16 +510,40 @@ impl Engine {
         for (name, app) in &apps {
             validate_allow_app(name, app)?;
         }
+        let pinned = apps
+            .iter()
+            .filter_map(|(n, a)| Some((n.clone(), std::fs::canonicalize(&a.path).ok()?)))
+            .collect();
         Ok(Self {
             sandbox,
             apps,
+            pinned,
             approvals: ApprovalStore::new(approval_ttl_secs),
             stopped: Mutex::new(false),
+            preempted: std::sync::atomic::AtomicUsize::new(0),
             gate: Mutex::new(()),
             notifications: Mutex::new(Vec::new()),
             launcher,
             desktop,
+            url_resolves_locally,
         })
+    }
+
+    /// Periksa ulang tepat sebelum meluncurkan.
+    fn check_pinned(&self, name: &str, app: &AllowApp) -> Result<(), String> {
+        validate_allow_app(name, app)?;
+        match self.pinned.get(name) {
+            Some(pinned) if std::fs::canonicalize(&app.path).ok().as_ref() != Some(pinned) => Err(
+                format!("target aplikasi '{name}' berubah sejak SEMAR dijalankan; ditolak"),
+            ),
+            _ => Ok(()),
+        }
+    }
+
+    /// Ganti pemeriksa tujuan URL (untuk tes/penanaman). Bawaan:
+    /// resolusi DNS nyata, host yang menunjuk lokal/privat ditolak.
+    pub fn set_url_local_check(&mut self, check: fn(&str) -> bool) {
+        self.url_resolves_locally = check;
     }
 
     pub fn sandbox(&self) -> &Sandbox {
@@ -461,7 +603,8 @@ impl Engine {
             use std::os::unix::fs::OpenOptionsExt;
             // O_NOFOLLOW | O_NONBLOCK: symlink/FIFO yang ditukar di
             // celah pemeriksaan tidak diikuti dan tidak memblokir.
-            options.mode(0o600).custom_flags(0o400000 | 0o4000);
+            use crate::sandbox::oflags::{NOFOLLOW, NONBLOCK};
+            options.mode(0o600).custom_flags(NOFOLLOW | NONBLOCK);
         }
         let mut file = options
             .open(&path)
@@ -557,7 +700,7 @@ impl Engine {
 
         self.approvals.disarm_voice();
 
-        let action = match parse_command(&effective, &self.app_names()) {
+        let mut action = match parse_command(&effective, &self.app_names()) {
             Ok(action) => action,
             Err(reason) => {
                 // Tanpa alasan/isi: kata tak dikenal bisa saja kata sandi.
@@ -591,11 +734,63 @@ impl Engine {
         if classification == "BERISIKO" {
             // Periksa prasyarat sebelum meminta izin, supaya yang
             // disetujui adalah aksi yang benar-benar bisa jalan.
+            // Aksi elemen: cari elemen persisnya sekarang dan ikat
+            // identitasnya ke hash persetujuan. Nol/ambigu/nonaktif/
+            // tersembunyi/berbahaya ditolak sebelum ada persetujuan.
+            let element_check: Option<Result<(), String>> = match &mut action {
+                Action::ActivateElement {
+                    role,
+                    name,
+                    identity,
+                } => Some(
+                    self.desktop
+                        .elements()
+                        .and_then(|elements| {
+                            resolve_element(&elements, *role, name, ElementIntent::Activate)
+                                .map_err(|e| e.to_string())
+                        })
+                        .map(|found| *identity = Some(found.identity())),
+                ),
+                Action::TypeInElement { name, identity, .. } => Some(
+                    self.desktop
+                        .elements()
+                        .and_then(|elements| {
+                            resolve_element(
+                                &elements,
+                                ElementRole::TextField,
+                                name,
+                                ElementIntent::Type,
+                            )
+                            .map_err(|e| e.to_string())
+                        })
+                        .map(|found| *identity = Some(found.identity())),
+                ),
+                Action::Screenshot { path } => Some(self.sandbox.check_create(path)),
+                Action::OpenUrl { url } => {
+                    Some(check_url_target_with(url, self.url_resolves_locally))
+                }
+                _ => None,
+            };
+            if let Some(Err(reason)) = element_check {
+                self.audit_best_effort(
+                    "blocked",
+                    &format!("kind={} reason=prasyarat", action.kind()),
+                );
+                return Outcome::new(
+                    transcript,
+                    "BLOCK".to_string(),
+                    format!("Ditolak: {reason}"),
+                    None,
+                );
+            }
             if let Action::CreateFile { path, .. } = &action {
                 if let Err(reason) = self.sandbox.check_create(path) {
                     self.audit_best_effort(
                         "blocked",
-                        &format!("kind=create_file path={} reason={reason}", path.display()),
+                        &format!(
+                            "kind=create_file path={} reason={reason}",
+                            audit_path_label(path)
+                        ),
                     );
                     return Outcome::new(
                         transcript,
@@ -609,7 +804,7 @@ impl Engine {
                 Action::CreateFile { path, content } => {
                     format!(
                         "kind=create_file path={} bytes={}",
-                        path.display(),
+                        audit_path_label(path),
                         content.len()
                     )
                 }
@@ -618,12 +813,37 @@ impl Engine {
                 Action::TypeText { text } => {
                     format!("kind=type_text bytes={}", text.len())
                 }
-                Action::PressKey { combo } => format!("kind=press_key combo={combo}"),
+                Action::PressKey { combo } => {
+                    format!("kind=press_key combo={}", audit_combo_label(combo))
+                }
                 Action::ClickMouse { button, count, at } => format!(
                     "kind=click_mouse button={} count={count} at={at:?}",
                     button.label()
                 ),
-                Action::CloseApp { name } => format!("kind=close_app app={name}"),
+                Action::CloseApp { name } => {
+                    format!("kind=close_app app={}", audit_app_label(name))
+                }
+                // Audit elemen hanya kind/app/peran/ringkasan identitas:
+                // nama elemen dan teks ketik tidak pernah dicatat.
+                Action::ActivateElement { role, identity, .. } => match identity {
+                    Some(id) => format!(
+                        "kind=activate_element app={} role={} element={}",
+                        audit_app_label(&id.app),
+                        role.key(),
+                        id.digest_short()
+                    ),
+                    None => "kind=activate_element".to_string(),
+                },
+                Action::TypeInElement { text, identity, .. } => match identity {
+                    Some(id) => format!(
+                        "kind=type_in_element app={} role=text_field element={} bytes={}",
+                        audit_app_label(&id.app),
+                        id.digest_short(),
+                        text.len()
+                    ),
+                    None => "kind=type_in_element".to_string(),
+                },
+                Action::Screenshot { path } => audit_screenshot_detail(path, None),
                 other => format!("kind={}", other.kind()),
             };
             return match self.approvals.request(action.clone(), now_unix()) {
@@ -682,6 +902,7 @@ impl Engine {
                 | Action::FocusApp { .. }
                 | Action::OpenApp { .. }
                 | Action::OpenSettings { .. }
+                | Action::Volume { .. }
         ) {
             self.approvals.revoke_input();
         }
@@ -737,22 +958,28 @@ impl Engine {
                 Ok(content) => {
                     self.audit_best_effort(
                         "read",
-                        &format!("path={} bytes={}", path.display(), content.len()),
+                        &format!("path={} bytes={}", audit_path_label(path), content.len()),
                     );
                     format!("Isi {}:\n{}", path.display(), sanitize_display(&content))
                 }
                 Err(reason) => {
                     self.audit_best_effort(
                         "read_failed",
-                        &format!("path={} reason={reason}", path.display()),
+                        &format!("path={} reason={reason}", audit_path_label(path)),
                     );
                     format!("Gagal: {reason}")
                 }
             },
             Action::OpenApp { name } => match self.apps.get(name) {
-                Some(app) => match self.launcher.launch_app(&app.path, &app.args) {
+                Some(app) => match self
+                    .check_pinned(name, app)
+                    .and_then(|()| self.launcher.launch_app(&app.path, &app.args))
+                {
                     Ok(()) => {
-                        self.audit_best_effort("open_app", &format!("app={name}"));
+                        self.audit_best_effort(
+                            "open_app",
+                            &format!("app={}", audit_app_label(name)),
+                        );
                         format!("Membuka aplikasi {name}.")
                     }
                     Err(reason) => format!("Gagal: {reason}"),
@@ -775,15 +1002,136 @@ impl Engine {
             },
             Action::FocusApp { name } => match self.desktop.focus_app(name) {
                 Ok(()) => {
-                    self.audit_best_effort("focus_app", &format!("app={name}"));
-                    format!("Fokus aplikasi {name}.")
+                    let started = std::time::Instant::now();
+                    let windows = self.desktop.windows().ok();
+                    let verdict = with_freshness(
+                        check_freshness(0, started.elapsed().as_millis() as u64, 5_000),
+                        verify_focus(windows.as_deref(), name),
+                    );
+                    self.audit_best_effort(
+                        "focus_app",
+                        &format!(
+                            "app={} verified={}",
+                            audit_app_label(name),
+                            verdict.is_verified()
+                        ),
+                    );
+                    format!("Fokus aplikasi {name}. {}", verdict.describe())
                 }
                 Err(reason) => format!("Gagal: {reason}"),
             },
-            Action::Volume { action } => match self.desktop.volume(*action) {
-                Ok(()) => {
-                    self.audit_best_effort("volume", &format!("action={}", action.label()));
-                    format!("Volume {}.", action.label())
+            Action::Volume { action } => {
+                let before = self.desktop.volume_status().ok();
+                match self.desktop.volume(*action) {
+                    Ok(()) => {
+                        let started = std::time::Instant::now();
+                        let after = self.desktop.volume_status().ok();
+                        let verdict = with_freshness(
+                            check_freshness(0, started.elapsed().as_millis() as u64, 5_000),
+                            verify_volume(before, after, *action),
+                        );
+                        self.audit_best_effort(
+                            "volume",
+                            &format!(
+                                "action={} verified={}",
+                                action.label(),
+                                verdict.is_verified()
+                            ),
+                        );
+                        format!("Volume {}. {}", action.label(), verdict.describe())
+                    }
+                    Err(reason) => format!("Gagal: {reason}"),
+                }
+            }
+            Action::ListWindows => match self.desktop.windows() {
+                Ok(windows) => {
+                    // Audit hanya jumlah; judul jendela tidak dicatat.
+                    self.audit_best_effort("list_windows", &format!("count={}", windows.len()));
+                    if windows.is_empty() {
+                        "Daftar jendela: tidak ada jendela terlihat.".to_string()
+                    } else {
+                        let lines: Vec<String> = windows
+                            .iter()
+                            .take(100)
+                            .map(|w| {
+                                format!(
+                                    "- [{}] {} — {}{}",
+                                    sanitize_display(&w.app),
+                                    sanitize_display(&w.title),
+                                    w.bounds
+                                        .map(|b| format!(
+                                            " ({}x{} di {},{})",
+                                            b.width, b.height, b.x, b.y
+                                        ))
+                                        .unwrap_or_default(),
+                                    if w.focused { " (aktif)" } else { "" }
+                                )
+                            })
+                            .collect();
+                        format!("Daftar jendela ({}):\n{}", windows.len(), lines.join("\n"))
+                    }
+                }
+                Err(reason) => format!("Gagal: {reason}"),
+            },
+            Action::ActiveWindow => match self.desktop.active_window() {
+                Ok(Some(window)) => {
+                    self.audit_best_effort(
+                        "active_window",
+                        &format!("app={}", audit_app_label(&window.app)),
+                    );
+                    format!(
+                        "Jendela aktif: [{}] {}",
+                        sanitize_display(&window.app),
+                        sanitize_display(&window.title)
+                    )
+                }
+                Ok(None) => {
+                    self.audit_best_effort("active_window", "app=none");
+                    "Jendela aktif: tidak ada yang berfokus.".to_string()
+                }
+                Err(reason) => format!("Gagal: {reason}"),
+            },
+            Action::VolumeStatus => match self.desktop.volume_status() {
+                Ok(status) => {
+                    self.audit_best_effort(
+                        "volume_status",
+                        &format!("percent={} muted={}", status.percent, status.muted),
+                    );
+                    status.describe()
+                }
+                Err(reason) => format!("Gagal: {reason}"),
+            },
+            Action::ListElements => match self.desktop.elements() {
+                Ok(elements) => {
+                    // Audit hanya jumlah; nama/isi elemen tidak dicatat,
+                    // dan isi kolom tidak ditampilkan sama sekali.
+                    self.audit_best_effort("list_elements", &format!("count={}", elements.len()));
+                    if elements.is_empty() {
+                        "Daftar elemen: tidak ada elemen terbaca.".to_string()
+                    } else {
+                        let lines: Vec<String> = elements
+                            .iter()
+                            .take(100)
+                            .map(|e| {
+                                format!(
+                                    "- {} {} [{}]{}{}{}{}",
+                                    e.role.label(),
+                                    sanitize_display(&e.name),
+                                    sanitize_display(&e.app),
+                                    e.bounds
+                                        .map(|b| format!(
+                                            " ({}x{} di {},{})",
+                                            b.width, b.height, b.x, b.y
+                                        ))
+                                        .unwrap_or_default(),
+                                    if e.enabled { "" } else { " (nonaktif)" },
+                                    if e.visible { "" } else { " (tersembunyi)" },
+                                    if e.focused { " (fokus)" } else { "" }
+                                )
+                            })
+                            .collect();
+                        format!("Daftar elemen ({}):\n{}", elements.len(), lines.join("\n"))
+                    }
                 }
                 Err(reason) => format!("Gagal: {reason}"),
             },
@@ -798,7 +1146,10 @@ impl Engine {
             | Action::TypeText { .. }
             | Action::PressKey { .. }
             | Action::ClickMouse { .. }
-            | Action::CloseApp { .. } => {
+            | Action::CloseApp { .. }
+            | Action::ActivateElement { .. }
+            | Action::TypeInElement { .. }
+            | Action::Screenshot { .. } => {
                 "Aksi berisiko tidak pernah jalan tanpa persetujuan.".to_string()
             }
         }
@@ -809,11 +1160,18 @@ impl Engine {
     fn preempt(&self) {
         *self.stopped.lock().unwrap_or_else(|e| e.into_inner()) = true;
         self.desktop.abort();
+        // Cabut sekarang juga: persetujuan yang antre di gerbang tidak
+        // boleh lolos di antara Reset yang mendahului dan stop_locked.
+        let n = self.approvals.clear();
+        self.preempted
+            .fetch_add(n, std::sync::atomic::Ordering::SeqCst);
     }
 
     fn stop_locked(&self) -> usize {
         *self.stopped.lock().unwrap_or_else(|e| e.into_inner()) = true;
-        let revoked = self.approvals.clear();
+        self.desktop.abort();
+        let revoked =
+            self.approvals.clear() + self.preempted.swap(0, std::sync::atomic::Ordering::SeqCst);
         self.audit_best_effort("stop", &format!("revoked={revoked}"));
         revoked
     }
@@ -855,8 +1213,19 @@ impl Engine {
         if !matches!(action, Action::CreateFile { .. } | Action::Reset) {
             self.approvals.revoke_input();
         }
-        if matches!(action, Action::TypeText { .. } | Action::PressKey { .. }) {
+        if matches!(
+            action,
+            Action::TypeText { .. }
+                | Action::PressKey { .. }
+                | Action::TypeInElement { .. }
+                | Action::ClickMouse { .. }
+        ) {
             self.desktop.keyboard_guard()?;
+        }
+        // Berhenti darurat yang tiba selama guard/DNS/audit tidak boleh
+        // kalah balapan: periksa ulang tepat sebelum eksekusi.
+        if self.is_stopped() && !matches!(action, Action::Reset) {
+            return Err("SEMAR sedang berhenti darurat; aksi dibatalkan".to_string());
         }
         match &action {
             Action::CreateFile { path, content } => {
@@ -865,14 +1234,17 @@ impl Engine {
                     "approved",
                     &format!(
                         "kind=create_file path={} bytes={}",
-                        path.display(),
+                        audit_path_label(path),
                         content.len()
                     ),
                 )?;
                 let written = self.sandbox.create_file(path, content)?;
                 self.audit_best_effort(
                     "executed",
-                    &format!("kind=create_file path={} bytes={written}", path.display()),
+                    &format!(
+                        "kind=create_file path={} bytes={written}",
+                        audit_path_label(path)
+                    ),
                 );
                 Ok(format!(
                     "Selesai: file {} dibuat ({written} byte).",
@@ -880,7 +1252,14 @@ impl Engine {
                 ))
             }
             Action::OpenUrl { url } => {
+                check_url_target_with(url, self.url_resolves_locally)?;
+                if self.is_stopped() {
+                    return Err("SEMAR sedang berhenti darurat; URL tidak dibuka".to_string());
+                }
                 self.audit("approved", &format!("kind=open_url host={}", url_host(url)))?;
+                if self.is_stopped() {
+                    return Err("SEMAR sedang berhenti darurat; URL tidak dibuka".to_string());
+                }
                 self.launcher.open_url(url)?;
                 self.audit_best_effort(
                     "executed",
@@ -902,9 +1281,15 @@ impl Engine {
                 Ok("Selesai: teks diketik di aplikasi fokus.".to_string())
             }
             Action::PressKey { combo } => {
-                self.audit("approved", &format!("kind=press_key combo={combo}"))?;
+                self.audit(
+                    "approved",
+                    &format!("kind=press_key combo={}", audit_combo_label(combo)),
+                )?;
                 self.desktop.press_key(combo)?;
-                self.audit_best_effort("executed", &format!("kind=press_key combo={combo}"));
+                self.audit_best_effort(
+                    "executed",
+                    &format!("kind=press_key combo={}", audit_combo_label(combo)),
+                );
                 Ok(format!("Selesai: tombol {combo} ditekan."))
             }
             Action::ClickMouse { button, count, at } => {
@@ -920,10 +1305,219 @@ impl Engine {
                 Ok("Selesai: klik dijalankan.".to_string())
             }
             Action::CloseApp { name } => {
-                self.audit("approved", &format!("kind=close_app app={name}"))?;
+                self.audit(
+                    "approved",
+                    &format!("kind=close_app app={}", audit_app_label(name)),
+                )?;
                 self.desktop.close_app(name)?;
-                self.audit_best_effort("executed", &format!("kind=close_app app={name}"));
-                Ok(format!("Selesai: aplikasi {name} ditutup."))
+                let started = std::time::Instant::now();
+                let windows = self.desktop.windows().ok();
+                let verdict = with_freshness(
+                    check_freshness(0, started.elapsed().as_millis() as u64, 5_000),
+                    verify_close(windows.as_deref(), name),
+                );
+                self.audit_best_effort(
+                    "executed",
+                    &format!(
+                        "kind=close_app app={} verified={}",
+                        audit_app_label(name),
+                        verdict.is_verified()
+                    ),
+                );
+                if verdict.is_verified() {
+                    Ok(format!(
+                        "Selesai: aplikasi {name} ditutup. {}",
+                        verdict.describe()
+                    ))
+                } else {
+                    Ok(format!(
+                        "Dijalankan tetapi tidak terverifikasi: tutup aplikasi {name}. {}",
+                        verdict.describe()
+                    ))
+                }
+            }
+            Action::ActivateElement {
+                role,
+                name,
+                identity,
+            } => {
+                let identity = identity
+                    .as_ref()
+                    .ok_or("elemen belum terikat identitas; batal")?;
+                // Cari ulang tepat sebelum eksekusi: elemen yang
+                // berubah/ambigu/hilang sesudah persetujuan membatalkan.
+                let before = self
+                    .desktop
+                    .elements()
+                    .and_then(|elements| {
+                        re_resolve_element(&elements, identity, ElementIntent::Activate)
+                            .map_err(|e| e.to_string())
+                    })
+                    .map_err(|reason| {
+                        format!("elemen berubah sesudah persetujuan, batal: {reason}")
+                    })?;
+                self.audit(
+                    "approved",
+                    &format!(
+                        "kind=activate_element app={} role={} element={}",
+                        audit_app_label(&identity.app),
+                        role.key(),
+                        identity.digest_short()
+                    ),
+                )?;
+                if self.is_stopped() {
+                    return Err(
+                        "SEMAR sedang berhenti darurat; elemen tidak diaktifkan".to_string()
+                    );
+                }
+                self.desktop.activate_element(identity)?;
+                let started = std::time::Instant::now();
+                let after = self.desktop.elements().ok();
+                let verdict = with_freshness(
+                    check_freshness(0, started.elapsed().as_millis() as u64, 5_000),
+                    verify_activate(&before, after.as_deref()),
+                );
+                self.audit_best_effort(
+                    "executed",
+                    &format!(
+                        "kind=activate_element app={} role={} element={} verified={}",
+                        audit_app_label(&identity.app),
+                        role.key(),
+                        identity.digest_short(),
+                        verdict.is_verified()
+                    ),
+                );
+                if verdict.is_verified() {
+                    Ok(format!(
+                        "Selesai: tombol {} diaktifkan. {}",
+                        sanitize_display(name),
+                        verdict.describe()
+                    ))
+                } else {
+                    Ok(format!(
+                        "Dijalankan tetapi tidak terverifikasi: tombol {}. {}",
+                        sanitize_display(name),
+                        verdict.describe()
+                    ))
+                }
+            }
+            Action::TypeInElement {
+                name,
+                text,
+                identity,
+            } => {
+                let identity = identity
+                    .as_ref()
+                    .ok_or("kolom belum terikat identitas; batal")?;
+                let before = self
+                    .desktop
+                    .elements()
+                    .and_then(|elements| {
+                        re_resolve_element(&elements, identity, ElementIntent::Type)
+                            .map_err(|e| e.to_string())
+                    })
+                    .map_err(|reason| {
+                        format!("kolom berubah sesudah persetujuan, batal: {reason}")
+                    })?;
+                self.audit(
+                    "approved",
+                    &format!(
+                        "kind=type_in_element app={} role=text_field element={} bytes={}",
+                        audit_app_label(&identity.app),
+                        identity.digest_short(),
+                        text.len()
+                    ),
+                )?;
+                if self.is_stopped() {
+                    return Err("SEMAR sedang berhenti darurat; teks tidak diketik".to_string());
+                }
+                self.desktop.type_in_element(identity, text)?;
+                let started = std::time::Instant::now();
+                let after = self.desktop.elements().ok();
+                let verdict = with_freshness(
+                    check_freshness(0, started.elapsed().as_millis() as u64, 5_000),
+                    verify_typed(identity, text, after.as_deref()),
+                );
+                let unchanged = after
+                    .as_deref()
+                    .and_then(|all| all.iter().find(|e| identity.matches(e)))
+                    .is_some_and(|now| now.value == before.value);
+                let verdict = if unchanged && verdict.is_verified() {
+                    Verification::Unverified("isi kolom sama dengan sebelum mengetik".to_string())
+                } else {
+                    verdict
+                };
+                self.audit_best_effort(
+                    "executed",
+                    &format!(
+                        "kind=type_in_element app={} role=text_field element={} verified={}",
+                        audit_app_label(&identity.app),
+                        identity.digest_short(),
+                        verdict.is_verified()
+                    ),
+                );
+                if verdict.is_verified() {
+                    Ok(format!(
+                        "Selesai: teks diketik di kolom {}. {}",
+                        sanitize_display(name),
+                        verdict.describe()
+                    ))
+                } else {
+                    Ok(format!(
+                        "Dijalankan tetapi tidak terverifikasi: teks di kolom {}. {}",
+                        sanitize_display(name),
+                        verdict.describe()
+                    ))
+                }
+            }
+            Action::Screenshot { path } => {
+                self.sandbox.check_create(path)?;
+                self.audit("approved", &audit_screenshot_detail(path, None))?;
+                if self.is_stopped() {
+                    return Err("SEMAR sedang berhenti darurat; layar tidak ditangkap".to_string());
+                }
+                let bytes = self.desktop.screenshot_png()?;
+                if self.is_stopped() {
+                    return Err("SEMAR sedang berhenti darurat; tangkapan dibuang".to_string());
+                }
+                // Byte dari backend tidak dipercaya: PNG divalidasi
+                // murni sebelum apa pun ditulis ke sandbox.
+                let info = validate_png(&bytes)
+                    .map_err(|reason| format!("tangkapan layar ditolak: {reason}"))?;
+                let written = self
+                    .sandbox
+                    .create_bytes(path, &bytes, MAX_SCREENSHOT_BYTES)?;
+                let on_disk = self
+                    .sandbox
+                    .file_len(path)
+                    .ok()
+                    .and_then(|n| usize::try_from(n).ok());
+                let verdict: Verification = verify_screenshot(&info, on_disk);
+                self.audit_best_effort(
+                    "executed",
+                    &format!(
+                        "{} width={} height={} verified={}",
+                        audit_screenshot_detail(path, Some(written)),
+                        info.width,
+                        info.height,
+                        verdict.is_verified()
+                    ),
+                );
+                if verdict.is_verified() {
+                    Ok(format!(
+                        "Selesai: tangkapan layar tersimpan di {} ({}x{}, {written} byte). {}",
+                        path.display(),
+                        info.width,
+                        info.height,
+                        verdict.describe()
+                    ))
+                } else {
+                    Ok(format!(
+                        "Dijalankan tetapi tidak terverifikasi: tangkapan layar {}. {}",
+                        path.display(),
+                        verdict.describe()
+                    ))
+                }
             }
             other => Err(format!(
                 "aksi {} bukan aksi berisiko yang bisa disetujui",

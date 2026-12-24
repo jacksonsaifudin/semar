@@ -59,6 +59,9 @@ impl RecordingDesktop {
 }
 
 impl Desktop for RecordingDesktop {
+    fn keyboard_guard(&self) -> Result<(), String> {
+        Ok(())
+    }
     fn type_text(&self, text: &str) -> Result<(), String> {
         self.record(format!("type {text}"));
         Ok(())
@@ -166,7 +169,10 @@ fn url_lokal_privat_dan_nonkanonik_block() {
 #[test]
 fn buka_url_publik_berisiko_dan_tidak_jalan_sebelum_izin() {
     let dir = temp_dir("url-izin");
-    let (engine, launcher, _) = engine_in(&dir);
+    let (mut engine, launcher, _) = engine_in(&dir);
+    // Tujuan publik dinyatakan eksplisit: tes tidak boleh bergantung
+    // pada DNS mesin (mesin fake-IP memetakan semua nama ke lokal).
+    engine.set_url_local_check(|_| false);
     let out = engine.handle_command("buka https://example.com/jalur?d=rahasia");
     assert_eq!(out.classification, "BERISIKO");
     let pending = out.pending.expect("URL menunggu izin");

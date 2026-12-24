@@ -1339,6 +1339,7 @@ notify_engine_cases! {
     notify_mesin_jadwal_berubah: "jadwal berubah";
 }
 
+#[cfg(unix)]
 symlink_cases! {
     symlink_baca_tautan0: "tautan0.txt";
     symlink_baca_tautan1: "tautan1.txt";

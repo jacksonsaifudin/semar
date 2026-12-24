@@ -54,7 +54,12 @@ impl Server {
         const MAX_CONNECTIONS: usize = 32;
         let open: Arc<Mutex<VecDeque<(u64, TcpStream)>>> = Arc::default();
         for (id, stream) in (0u64..).zip(self.listener.incoming()) {
-            let Ok(stream) = stream else { continue };
+            let Ok(stream) = stream else {
+                // accept gagal berulang (mis. EMFILE) tidak boleh
+                // berputar membakar CPU.
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                continue;
+            };
             let Ok(handle) = stream.try_clone() else {
                 continue;
             };
@@ -286,7 +291,10 @@ pub fn escape_json(text: &str) -> String {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             c if (c as u32) < 0x20 || c == '\u{7f}' || crate::command::is_invisible_format(c) => {
-                out.push_str(&format!("\\u{:04x}", c as u32))
+                let mut units = [0u16; 2];
+                for unit in c.encode_utf16(&mut units) {
+                    out.push_str(&format!("\\u{unit:04x}"));
+                }
             }
             c => out.push(c),
         }
@@ -646,6 +654,15 @@ fn handle_connection(
                     )
                 }
             };
+            if body.matches("\"source\"").count() > 1 {
+                return respond(
+                    &mut stream,
+                    400,
+                    "application/json",
+                    "{\"error\":\"field source dobel\"}",
+                    None,
+                );
+            }
             let source = match json_string_field(&body, "source") {
                 None => CommandSource::Text,
                 Some(value) => match CommandSource::parse(&value) {
@@ -758,6 +775,12 @@ fn hud_page(nonce: &str) -> String {
          min-height:60px; }}
   #approval {{ border-color:#e8b84b; display:none; }}
   button.listening {{ border-color:#c0392b; background:#5a1a12; }}
+  #gunungan {{ transition: filter .25s ease, transform .25s ease; }}
+  #gunungan.dengar {{ filter: drop-shadow(0 0 14px #e8b84b); transform: scale(1.06); }}
+  #gunungan.berhenti {{ filter: grayscale(1) drop-shadow(0 0 10px #c0392b); }}
+  #ptt {{ touch-action:none; user-select:none; -webkit-user-select:none; }}
+  #ptt.listening {{ border-color:#c0392b; background:#5a1a12; }}
+  #visual-state {{ color:#e8b84b; font-style:italic; }}
   .check {{ display:flex; gap:8px; align-items:center; margin-top:10px;
     color:#f3e5c8; font-size:15px; }}
   .check input {{ width:18px; height:18px; }}
@@ -768,7 +791,7 @@ fn hud_page(nonce: &str) -> String {
 <body>
 <main>
   <header>
-    <svg width="90" height="120" viewBox="0 0 90 120" role="img" aria-label="Gunungan">
+    <svg id="gunungan" class="idle" width="90" height="120" viewBox="0 0 90 120" role="img" aria-label="Gunungan">
       <path d="M45 4 C62 26 76 44 76 70 C76 94 62 108 45 116 C28 108 14 94 14 70 C14 44 28 26 45 4 Z"
             fill="none" stroke="#e8b84b" stroke-width="3"/>
       <path d="M45 20 C56 36 64 50 64 68 C64 86 55 96 45 102 C35 96 26 86 26 68 C26 50 34 36 45 20 Z"
@@ -780,6 +803,7 @@ fn hud_page(nonce: &str) -> String {
     <h1>SEMAR</h1>
     <p class="sub">Punakawan penjaga komputer: yang sepele langsung jalan,
     yang berisiko minta izin dulu.</p>
+    <p id="visual-state">Semar diam, siap mendengar.</p>
   </header>
 
   <section class="card">
@@ -802,7 +826,13 @@ fn hud_page(nonce: &str) -> String {
     <code>klik [x y]</code>, <code>tutup &lt;aplikasi&gt;</code>.
     Desktop sepele: <code>kursor &lt;x&gt; &lt;y&gt;</code>, <code>gulir atas/bawah</code>,
     <code>fokus &lt;aplikasi&gt;</code>, <code>volume naik/turun/bisu</code>,
-    <code>pengaturan [wifi/suara/tampilan/...]</code>.
+    <code>pengaturan [wifi/suara/tampilan/...]</code>,
+    <code>daftar jendela</code>, <code>jendela aktif</code>,
+    <code>daftar elemen</code>, <code>volume status</code>.
+    Elemen berisiko: <code>aktifkan tombol &lt;nama&gt;</code>,
+    <code>ketik di kolom &lt;nama&gt; &lt;teks&gt;</code>,
+    <code>tangkap layar &lt;path.png&gt;</code> (sandbox saja).
+    Nama elemen berbahaya (hapus/bayar/sandi/kirim/...) selalu ditolak.
     Shell, hapus, kata sandi, uang, dan URL lokal/privat selalu ditolak.</p>
   </section>
 
@@ -811,6 +841,7 @@ fn hud_page(nonce: &str) -> String {
     <label>Suara</label>
     <div class="row">
       <button id="mic" type="button">Bicara ke SEMAR</button>
+      <button id="ptt" type="button">Tahan untuk bicara</button>
       <button id="hush" type="button">Diamkan suara SEMAR</button>
     </div>
     <label class="check"><input type="checkbox" id="speak-toggle" checked>
@@ -850,9 +881,15 @@ var approvalBox = document.getElementById('approval');
 var approvalAction = document.getElementById('approval-action');
 var approvalExpiry = document.getElementById('approval-expiry');
 var pendingHash = null;
+var sendTimer = null;
+var stopEpoch = 0;
+function cancelDelayed() {{
+  if (sendTimer !== null) {{ clearTimeout(sendTimer); sendTimer = null; return true; }}
+  return false;
+}}
 
 if (location.hash.indexOf('#token=') === 0) {{
-  tokenInput.value = decodeURIComponent(location.hash.slice(7));
+  try {{ tokenInput.value = decodeURIComponent(location.hash.slice(7)); }} catch (e) {{}}
   history.replaceState(null, '', location.pathname);
 }}
 
@@ -879,19 +916,25 @@ function render(data) {{
   if (data.speak) speakAloud(data.speak);
   if (data.pending) {{
     pendingHash = data.pending.hash;
+    approvalBox.dataset.hash = data.pending.hash;
     approvalAction.textContent = data.pending.action;
     approvalExpiry.textContent = 'Persetujuan sekali pakai, kedaluwarsa pada unix ' +
       data.pending.expiry_unix + '. Hash: ' + data.pending.hash;
     approvalBox.style.display = 'block';
-  }} else {{
+  }} else if (!data.transcript || data.transcript === 'berhenti' ||
+      data.transcript === 'reset' ||
+      /^(Selesai|Ditolak|Dijalankan|Persetujuan dibatalkan|Tidak ada persetujuan)/.test(data.message || '')) {{
     pendingHash = null;
     approvalBox.style.display = 'none';
   }}
+  // Respons lain (mis. status) tidak menyembunyikan kotak
+  // persetujuan yang masih hidup.
 }}
 
 function fail(err) {{ show('Gagal menghubungi SEMAR: ' + err); }}
 
 document.getElementById('send').addEventListener('click', function () {{
+  cancelDelayed();
   post('/command', {{ command: commandInput.value }}).then(render).catch(fail);
 }});
 commandInput.addEventListener('keydown', function (ev) {{
@@ -902,28 +945,59 @@ document.getElementById('approve').addEventListener('click', function () {{
   var hash = pendingHash;
   function send() {{ post('/approve', {{ hash: hash }}).then(render).catch(fail); }}
   // Ketik/tekan/klik: beri waktu pindah dari HUD ke jendela tujuan.
-  if (/^(ketik |tekan |klik )/.test(approvalAction.textContent)) {{
+  if (/^(ketik |tekan |klik |aktifkan tombol |tangkap layar )/.test(approvalAction.textContent)) {{
     pendingHash = null;
     show('Pindah ke jendela tujuan. Dijalankan dalam 5 detik.');
-    setTimeout(send, 5000);
+    cancelDelayed();
+    sendTimer = setTimeout(function () {{ sendTimer = null; send(); }}, 5000);
   }} else {{
     send();
   }}
 }});
 document.getElementById('reject').addEventListener('click', function () {{
-  if (!pendingHash) return;
-  post('/reject', {{ hash: pendingHash }}).then(render).catch(fail);
+  cancelDelayed();
+  var hash = pendingHash || approvalBox.dataset.hash;
+  if (!hash) return;
+  post('/reject', {{ hash: hash }}).then(render).catch(fail);
 }});
 document.getElementById('stop').addEventListener('click', function () {{
+  cancelDelayed();
+  voiceWanted = false;
+  if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+  speaking = false;
+  stopEpoch++;
+  if (recognition) {{ try {{ recognition.abort(); }} catch (e) {{}} }}
+  pttHeld = false; pttWanted = false;
+  if (typeof stopListening === 'function') stopListening();
+  setVisual('berhenti');
   post('/stop', {{}}).then(render).catch(fail);
 }});
 document.getElementById('reset').addEventListener('click', function () {{
+  cancelDelayed();
+  setVisual('idle');
   post('/reset', {{}}).then(render).catch(fail);
 }});
 
 // ---- Suara: Bos memerintah, SEMAR menjawab. Suara Bos mutlak:
 // aksi berisiko yang diucapkan langsung jalan.
 var micBtn = document.getElementById('mic');
+var pttBtn = document.getElementById('ptt');
+var gunungan = document.getElementById('gunungan');
+var visualState = document.getElementById('visual-state');
+var pttHeld = false;
+var pttWanted = false;
+var voiceWanted = false;
+
+// Keadaan visual wayang: idle (diam), dengar (mendengar),
+// berhenti (berhenti darurat). Gunungan menyala saat mendengar
+// dan memucat merah saat berhenti.
+function setVisual(state) {{
+  gunungan.className.baseVal = state;
+  visualState.textContent =
+    state === 'dengar' ? 'Semar mendengar…' :
+    state === 'berhenti' ? 'Semar berhenti darurat. Tekan Reset untuk aktif lagi.' :
+    'Semar diam, siap mendengar.';
+}}
 var hushBtn = document.getElementById('hush');
 var speakToggle = document.getElementById('speak-toggle');
 var wakeToggle = document.getElementById('wake-toggle');
@@ -1000,6 +1074,7 @@ function voiceErrorText(code) {{
 }}
 
 function sendVoiceCommand(transcript) {{
+  cancelDelayed();
   commandInput.value = transcript;
   setVoiceStatus('Terdengar: "' + transcript + '" — dikirim ke SEMAR.');
   post('/command', {{ command: transcript, source: 'voice' }}).then(render).catch(fail);
@@ -1012,14 +1087,18 @@ function buildRecognition() {{
   rec.continuous = wakeMode;
   rec.maxAlternatives = 1;
   if (localMode && 'processLocally' in rec) rec.processLocally = true;
+  var born = stopEpoch;
   rec.onresult = function (ev) {{
+    if (born !== stopEpoch) return; // hasil sesudah Stop dibuang
     if (speaking) return; // jangan mendengar suara SEMAR sendiri
     var interim = '';
     for (var i = ev.resultIndex; i < ev.results.length; i++) {{
       var result = ev.results[i];
       var text = result[0].transcript.trim();
       if (result.isFinal) {{
-        if (wakeMode && !/^(hei |hai |halo |hey |ok |oke )?semar\b/i.test(text)) {{
+        // Berhenti darurat tidak butuh panggilan "Semar".
+        var urgent = /^((tolong|ayo|cepat|woi) )?(berhenti|stop|setop)\b/i.test(text);
+        if (wakeMode && !urgent && !/^(hei |hai |halo |hey |ok |oke )?semar\b/i.test(text)) {{
           setVoiceStatus('Mendengarkan… panggil "Semar, …" untuk memerintah.');
           continue;
         }}
@@ -1042,6 +1121,7 @@ function buildRecognition() {{
   }};
   rec.onend = function () {{
     listening = false;
+    if (!wakeMode) setVisual('idle');
     micBtn.classList.remove('listening');
     micBtn.textContent = 'Bicara ke SEMAR';
     if (wakeMode && !speaking) {{
@@ -1062,6 +1142,7 @@ function startListening(fromWake) {{
   try {{
     recognition.start();
     listening = true;
+    setVisual('dengar');
     micBtn.classList.add('listening');
     micBtn.textContent = wakeMode ? 'Mendengarkan… (klik untuk berhenti)' : 'Mendengar… klik untuk berhenti';
     setVoiceStatus(wakeMode
@@ -1073,6 +1154,10 @@ function startListening(fromWake) {{
 }}
 
 function stopListening() {{
+  voiceWanted = false;
+  pttHeld = false;
+  pttBtn.classList.remove('listening');
+  setVisual('idle');
   wakeMode = false;
   wakeToggle.checked = false;
   if (recognition && listening) {{ try {{ recognition.stop(); }} catch (e) {{}} }}
@@ -1084,6 +1169,14 @@ function stopListening() {{
 
 // Coba mode lokal (on-device) dulu; mode cloud tidak pernah diam-diam.
 function prepareVoice(callback) {{
+  var born = stopEpoch;
+  var guarded = function () {{
+    // Berhenti darurat / toggle mati selama persiapan async:
+    // mikrofon tidak boleh terbuka sesudahnya.
+    if (born !== stopEpoch || !voiceWanted) return;
+    callback();
+  }};
+  callback = guarded;
   if (localMode || cloudConfirmed) {{ callback(); return; }}
   var standard = window.SpeechRecognition;
   if (standard && standard.available) {{
@@ -1126,18 +1219,56 @@ function askCloud(callback) {{
 
 if (!RecognitionCtor) {{
   micBtn.disabled = true;
+  pttBtn.disabled = true;
   wakeToggle.disabled = true;
   setVoiceStatus('Browser ini tidak mendukung pengenalan suara. Buka HUD ini di Chrome atau Edge terbaru untuk bicara ke SEMAR; perintah teks tetap jalan.');
 }} else {{
   micBtn.addEventListener('click', function () {{
     if (micBtn.onclick) return; // klik konfirmasi cloud ditangani askCloud
     if (listening) {{ stopListening(); return; }}
+    voiceWanted = true;
     prepareVoice(function () {{ startListening(false); }});
   }});
+  // Tahan-untuk-bicara: tekan mulai mendengar, lepas berhenti.
+  // Debounce sederhana: lepas <50 ms sesudah tekan diabaikan
+  // sebagai pantulan, tekan ulang <150 ms sesudah lepas juga.
+  var pttDownAt = 0;
+  var pttUpAt = 0;
+  pttBtn.addEventListener('pointerdown', function (ev) {{
+    ev.preventDefault();
+    var now = Date.now();
+    if (now - pttUpAt < 150) return;
+    pttDownAt = now;
+    pttHeld = true;
+    pttWanted = true;
+    voiceWanted = true;
+    pttBtn.classList.add('listening');
+    prepareVoice(function () {{
+      if (pttWanted) startListening(false);
+    }});
+  }});
+  function pttRelease() {{
+    if (!pttHeld) return;
+    // Ketukan <50 ms: batalkan mik, jangan biarkan terbuka.
+    if (Date.now() - pttDownAt < 50 && recognition && listening) {{
+      try {{ recognition.abort(); }} catch (e) {{}}
+    }}
+    pttHeld = false;
+    pttWanted = false;
+    voiceWanted = false;
+    pttUpAt = Date.now();
+    pttBtn.classList.remove('listening');
+    if (listening && !wakeMode) stopListening();
+    else setVisual('idle');
+  }}
+  pttBtn.addEventListener('pointerup', pttRelease);
+  pttBtn.addEventListener('pointerleave', pttRelease);
+  pttBtn.addEventListener('pointercancel', pttRelease);
   wakeToggle.addEventListener('change', function () {{
     if (wakeToggle.checked) {{
       wakeMode = true;
-      prepareVoice(function () {{ startListening(true); }});
+      voiceWanted = true;
+      prepareVoice(function () {{ if (wakeMode) startListening(true); }});
     }} else {{
       stopListening();
     }}
