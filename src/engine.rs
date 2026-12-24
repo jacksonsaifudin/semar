@@ -665,6 +665,15 @@ impl Engine {
         tray_summary(state, self.pending_count(), self.has_voice_profile())
     }
 
+    /// Audit rencana Mandor: hanya hitungan, tidak pernah tujuan,
+    /// ringkasan AI, atau isi langkah (bisa memuat teks sensitif).
+    pub fn audit_mandor_plan(&self, planned: usize, executed: usize, halted: bool) {
+        self.audit_best_effort(
+            "mandor_plan",
+            &format!("planned={planned} executed={executed} halted={halted}"),
+        );
+    }
+
     pub fn pending_count(&self) -> usize {
         self.approvals.pending_count(now_unix())
     }
@@ -762,12 +771,15 @@ impl Engine {
         features: Option<&[f64]>,
     ) -> Outcome {
         // "berhenti" tidak boleh antre di belakang aksi yang sedang jalan.
-        let is_stop = match source {
-            CommandSource::Text => Ok(input.to_string()),
-            CommandSource::Voice => prepare_voice_command(input),
-        }
-        .and_then(|c| parse_command(&c, &self.app_names()))
-            == Ok(Action::Stop);
+        // Rencana AI tidak pernah memicu berhenti darurat: kendali
+        // darurat hanya milik Bos (teks/suara langsung).
+        let is_stop = source != CommandSource::AiPlan
+            && match source {
+                CommandSource::Text | CommandSource::AiPlan => Ok(input.to_string()),
+                CommandSource::Voice => prepare_voice_command(input),
+            }
+            .and_then(|c| parse_command(&c, &self.app_names()))
+                == Ok(Action::Stop);
         if is_stop {
             self.preempt();
         }
@@ -799,7 +811,7 @@ impl Engine {
         let _gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
         let transcript = input.to_string();
         let effective: String = match source {
-            CommandSource::Text => input.to_string(),
+            CommandSource::Text | CommandSource::AiPlan => input.to_string(),
             CommandSource::Voice => match prepare_voice_command(input) {
                 Ok(command) => command,
                 Err(reason) => {
@@ -881,7 +893,40 @@ impl Engine {
         if source == CommandSource::Voice {
             self.audit_best_effort("voice_command", &format!("kind={}", action.kind()));
         }
-        let classification = classify_action(&action).label().to_string();
+        // Sadar-asal: usulan AI bukan perintah Bos. Baca/daftar dari
+        // rencana AI naik kelas jadi berisiko; notifikasi, klik,
+        // tangkap layar, dan kendali darurat ditolak dari rencana.
+        if source == CommandSource::AiPlan
+            && matches!(
+                action,
+                Action::Notify { .. }
+                    | Action::Stop
+                    | Action::Reset
+                    | Action::Screenshot { .. }
+                    | Action::ClickMouse { .. }
+            )
+        {
+            self.audit_best_effort("blocked", &format!("source=ai_plan kind={}", action.kind()));
+            return Outcome::new(
+                transcript,
+                "BLOCK".to_string(),
+                "Ditolak: langkah itu tidak boleh datang dari rencana Mandor.".to_string(),
+                None,
+            );
+        }
+        let classification = if source == CommandSource::AiPlan
+            && matches!(
+                action,
+                Action::Read { .. }
+                    | Action::List
+                    | Action::ListWindows
+                    | Action::ListElements
+                    | Action::ActiveWindow
+            ) {
+            "BERISIKO".to_string()
+        } else {
+            classify_action(&action).label().to_string()
+        };
 
         if self.is_stopped() && !matches!(action, Action::Status | Action::Stop | Action::Reset) {
             self.audit_best_effort("blocked_stopped", &format!("kind={}", action.kind()));
@@ -927,7 +972,7 @@ impl Engine {
                         })
                         .map(|found| *identity = Some(found.identity())),
                 ),
-                Action::Screenshot { path } => Some(self.sandbox.check_create(path)),
+                Action::Screenshot { path } => Some(self.sandbox.check_create(path).map(|_| ())),
                 Action::OpenUrl { url } => {
                     Some(check_url_target_with(url, self.url_resolves_locally))
                 }
@@ -1008,7 +1053,13 @@ impl Engine {
                 Action::Screenshot { path } => audit_screenshot_detail(path, None),
                 other => format!("kind={}", other.kind()),
             };
-            return match self.approvals.request(action.clone(), now_unix()) {
+            let request = if source == CommandSource::AiPlan {
+                self.approvals
+                    .request_origin_risky(action.clone(), now_unix())
+            } else {
+                self.approvals.request(action.clone(), now_unix())
+            };
+            return match request {
                 Ok((hash, expiry)) => {
                     // Audit sesudah pendaftaran berhasil; bila audit
                     // gagal, persetujuan dibatalkan (fail-closed).
@@ -1680,6 +1731,19 @@ impl Engine {
                         verdict.describe()
                     ))
                 }
+            }
+            // Baca/daftar asal rencana AI: berisiko karena asalnya,
+            // sesudah Bos menyetujui dijalankan jalur sepele biasa.
+            Action::Read { .. }
+            | Action::List
+            | Action::ListWindows
+            | Action::ListElements
+            | Action::ActiveWindow => {
+                self.audit(
+                    "approved",
+                    &format!("kind={} source=ai_plan", action.kind()),
+                )?;
+                Ok(self.execute_trivial(&action))
             }
             other => Err(format!(
                 "aksi {} bukan aksi berisiko yang bisa disetujui",

@@ -9,21 +9,53 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::engine::Engine;
+use crate::mandor::{execute_plan, preview_display, preview_plan, HttpPlanner, MandorConfig, Plan};
 use crate::sha256::{constant_time_eq, random_hex};
 use crate::voice::{spoken_summary, CommandSource};
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 16 * 1024;
 
+/// Pratinjau rencana yang menunggu keputusan Bos (sekali pakai).
+struct StoredPreview {
+    id: String,
+    plan: Plan,
+    expiry_unix: u64,
+}
+
+/// Sisa rencana yang berhenti di persetujuan langkah berisiko;
+/// dilanjutkan hanya sesudah hash persetujuan itu disetujui Bos.
+struct Continuation {
+    pending_hash: String,
+    summary: String,
+    remaining: Vec<String>,
+}
+
+#[derive(Default)]
+struct MandorState {
+    preview: Option<StoredPreview>,
+    continuation: Option<Continuation>,
+}
+
 pub struct Server {
     listener: TcpListener,
     port: u16,
     token: String,
     engine: Arc<Engine>,
+    mandor: Option<Arc<HttpPlanner>>,
+    mandor_state: Arc<Mutex<MandorState>>,
 }
 
 impl Server {
     pub fn bind(engine: Arc<Engine>) -> std::io::Result<Self> {
+        Self::bind_with_mandor(engine, None)
+    }
+
+    /// Bind dengan Mandor terpasang (bridge lokal) atau tanpa.
+    pub fn bind_with_mandor(
+        engine: Arc<Engine>,
+        mandor: Option<MandorConfig>,
+    ) -> std::io::Result<Self> {
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
         let port = listener.local_addr()?.port();
         Ok(Self {
@@ -31,7 +63,13 @@ impl Server {
             port,
             token: random_hex(32),
             engine,
+            mandor: mandor.map(|config| Arc::new(HttpPlanner::new(config))),
+            mandor_state: Arc::default(),
         })
+    }
+
+    pub fn mandor_label(&self) -> Option<String> {
+        self.mandor.as_ref().map(|m| m.endpoint_label())
     }
 
     pub fn port(&self) -> u16 {
@@ -73,11 +111,20 @@ impl Server {
                 list.push_back((id, handle));
             }
             let engine = Arc::clone(&self.engine);
+            let mandor = self.mandor.clone();
+            let mandor_state = Arc::clone(&self.mandor_state);
             let token = self.token.clone();
             let port = self.port;
             let open = Arc::clone(&open);
             std::thread::spawn(move || {
-                let _ = handle_connection(stream, &engine, &token, port);
+                let _ = handle_connection(
+                    stream,
+                    &engine,
+                    mandor.as_deref(),
+                    &mandor_state,
+                    &token,
+                    port,
+                );
                 open.lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .retain(|(other, _)| *other != id);
@@ -315,6 +362,7 @@ pub fn json_string_field(body: &str, field: &str) -> Option<String> {
         return None;
     }
     let mut found: Option<String> = None;
+    let mut seen: Vec<String> = Vec::new();
     parser.skip_ws();
     if parser.peek() == Some('}') {
         parser.next();
@@ -322,16 +370,123 @@ pub fn json_string_field(body: &str, field: &str) -> Option<String> {
         loop {
             parser.skip_ws();
             let key = parser.string()?;
+            if seen.contains(&key) {
+                return None; // kunci dobel apa pun
+            }
+            seen.push(key.clone());
             parser.skip_ws();
             if parser.next()? != ':' {
                 return None;
             }
             parser.skip_ws();
             if key == field {
-                if found.is_some() {
-                    return None; // kunci dobel
-                }
                 found = Some(parser.string()?);
+            } else {
+                parser.skip_value(0)?;
+            }
+            parser.skip_ws();
+            match parser.next()? {
+                ',' => continue,
+                '}' => break,
+                _ => return None,
+            }
+        }
+    }
+    parser.skip_ws();
+    if parser.next().is_some() {
+        return None;
+    }
+    found
+}
+
+/// Angka JSON ketat: tanpa +1, .5, 1., NaN, inf.
+fn parse_json_number(parser: &mut JsonParser<'_>) -> Option<f64> {
+    parser.skip_ws();
+    let mut tok = String::new();
+    while let Some(c) = parser.peek() {
+        if matches!(c, ',' | ']' | '}' | ' ' | '\t' | '\n' | '\r') {
+            break;
+        }
+        tok.push(c);
+        parser.next();
+    }
+    if tok.is_empty()
+        || tok.starts_with('+')
+        || tok.starts_with('.')
+        || tok.ends_with('.')
+        || (tok.len() > 1 && tok.starts_with('0') && tok.as_bytes()[1].is_ascii_digit())
+        || (tok.len() > 2 && tok.starts_with("-0") && tok.as_bytes()[2].is_ascii_digit())
+    {
+        return None;
+    }
+    let v: f64 = tok.parse().ok()?;
+    if v.is_finite() {
+        Some(v)
+    } else {
+        None
+    }
+}
+
+fn parse_number_vec(parser: &mut JsonParser<'_>, max_len: usize) -> Option<Vec<f64>> {
+    parser.skip_ws();
+    if parser.next()? != '[' {
+        return None;
+    }
+    let mut out = Vec::new();
+    parser.skip_ws();
+    if parser.peek() == Some(']') {
+        parser.next();
+        return Some(out);
+    }
+    loop {
+        if out.len() >= max_len {
+            return None;
+        }
+        out.push(parse_json_number(parser)?);
+        parser.skip_ws();
+        match parser.next()? {
+            ',' => continue,
+            ']' => return Some(out),
+            _ => return None,
+        }
+    }
+}
+
+/// Jelajahi objek JSON tingkat atas secara struktural: kunci di
+/// dalam nilai string tidak pernah tertukar kunci sungguhan, kunci
+/// dobel apa pun ditolak, sisa sesudah objek ditolak.
+fn scan_object<T>(
+    body: &str,
+    field: &str,
+    mut take: impl FnMut(&mut JsonParser<'_>) -> Option<T>,
+) -> Option<T> {
+    let mut parser = JsonParser {
+        chars: body.chars().peekable(),
+    };
+    parser.skip_ws();
+    if parser.next()? != '{' {
+        return None;
+    }
+    let mut found: Option<T> = None;
+    let mut seen: Vec<String> = Vec::new();
+    parser.skip_ws();
+    if parser.peek() == Some('}') {
+        parser.next();
+    } else {
+        loop {
+            parser.skip_ws();
+            let key = parser.string()?;
+            if seen.contains(&key) {
+                return None;
+            }
+            seen.push(key.clone());
+            parser.skip_ws();
+            if parser.next()? != ':' {
+                return None;
+            }
+            parser.skip_ws();
+            if key == field {
+                found = Some(take(&mut parser)?);
             } else {
                 parser.skip_value(0)?;
             }
@@ -353,77 +508,55 @@ pub fn json_string_field(body: &str, field: &str) -> Option<String> {
 /// Ambil field larik angka datar, mis. "features":[0.1,...].
 /// Ketat: hanya angka JSON sah, maks 64 nilai, kunci dobel ditolak.
 pub fn json_number_array(body: &str, field: &str) -> Option<Vec<f64>> {
-    let key = format!("\"{field}\":");
-    let mut parts = body.split(&key);
-    parts.next()?;
-    let rest = parts.next()?;
-    if parts.next().is_some() {
-        return None;
-    }
-    let rest = rest.trim_start();
-    let inner = rest.strip_prefix('[')?;
-    let end = inner.find(']')?;
-    let inner = &inner[..end];
-    if inner.trim().is_empty() {
-        return Some(Vec::new());
-    }
-    let mut out = Vec::new();
-    for part in inner.split(',') {
-        if out.len() >= 64 {
-            return None;
+    scan_object(body, field, |parser| parse_number_vec(parser, 64))
+}
+
+/// Ambil field boolean, mis. "listening":true (spasi boleh).
+pub fn json_bool_field(body: &str, field: &str) -> Option<bool> {
+    scan_object(body, field, |parser| {
+        parser.skip_ws();
+        let mut tok = String::new();
+        while let Some(c) = parser.peek() {
+            if matches!(c, ',' | '}' | ' ' | '\t' | '\n' | '\r') {
+                break;
+            }
+            tok.push(c);
+            parser.next();
         }
-        let v: f64 = part.trim().parse().ok()?;
-        if !v.is_finite() {
-            return None;
+        match tok.as_str() {
+            "true" => Some(true),
+            "false" => Some(false),
+            _ => None,
         }
-        out.push(v);
-    }
-    Some(out)
+    })
 }
 
 /// Ambil "samples":[[...],[...]] untuk pendaftaran sidik suara.
 pub fn json_samples(body: &str) -> Option<Vec<Vec<f64>>> {
-    let key = "\"samples\":";
-    let mut parts = body.split(key);
-    parts.next()?;
-    let rest = parts.next()?.trim_start();
-    if parts.next().is_some() {
-        return None;
-    }
-    let inner = rest.strip_prefix('[')?;
-    let mut samples = Vec::new();
-    let mut rest = inner.trim_start();
-    loop {
-        if let Some(after) = rest.strip_prefix(']') {
-            let _ = after;
-            break;
-        }
-        if samples.len() >= 8 {
+    scan_object(body, "samples", |parser| {
+        parser.skip_ws();
+        if parser.next()? != '[' {
             return None;
         }
-        let arr = rest.strip_prefix('[')?;
-        let end = arr.find(']')?;
-        let mut sample = Vec::new();
-        for part in arr[..end].split(',') {
-            if part.trim().is_empty() {
-                continue;
-            }
-            if sample.len() >= 64 {
+        let mut samples = Vec::new();
+        parser.skip_ws();
+        if parser.peek() == Some(']') {
+            parser.next();
+            return Some(samples);
+        }
+        loop {
+            if samples.len() >= 8 {
                 return None;
             }
-            let v: f64 = part.trim().parse().ok()?;
-            if !v.is_finite() {
-                return None;
+            samples.push(parse_number_vec(parser, 64)?);
+            parser.skip_ws();
+            match parser.next()? {
+                ',' => continue,
+                ']' => return Some(samples),
+                _ => return None,
             }
-            sample.push(v);
         }
-        samples.push(sample);
-        rest = arr[end + 1..].trim_start();
-        if let Some(after) = rest.strip_prefix(',') {
-            rest = after.trim_start();
-        }
-    }
-    Some(samples)
+    })
 }
 
 struct JsonParser<'a> {
@@ -544,7 +677,10 @@ impl JsonParser<'_> {
                     self.next();
                 }
                 let valid = matches!(token.as_str(), "true" | "false" | "null")
-                    || token.parse::<f64>().is_ok();
+                    || (!token.starts_with('+')
+                        && !token.starts_with('.')
+                        && !token.ends_with('.')
+                        && token.parse::<f64>().map(|v| v.is_finite()).unwrap_or(false));
                 if !valid {
                     return None;
                 }
@@ -567,7 +703,28 @@ fn outcome_json(
     message: &str,
     pending: Option<&crate::engine::PendingInfo>,
 ) -> String {
-    let speak = spoken_summary(classification, message, pending.is_some());
+    outcome_json_speak(transcript, classification, message, pending, None)
+}
+
+/// Seperti `outcome_json`, ringkasan lisan bisa dipaksa generik.
+/// Rencana Mandor memakainya: ringkasan/isi langkah AI tidak pernah
+/// dibacakan keras-keras, speaker adalah kanal publik di ruangan.
+fn outcome_json_speak(
+    transcript: &str,
+    classification: &str,
+    message: &str,
+    pending: Option<&crate::engine::PendingInfo>,
+    speak_override: Option<&str>,
+) -> String {
+    // Ringkasan rencana AI tidak pernah dibacakan, termasuk saat
+    // berhenti menunggu persetujuan: generik saja.
+    let speak = match speak_override {
+        Some(_) if pending.is_some() => {
+            "Rencana Mandor berhenti menunggu persetujuan di layar, Bos.".to_string()
+        }
+        Some(text) => text.to_string(),
+        None => spoken_summary(classification, message, pending.is_some()),
+    };
     let pending_json = match pending {
         Some(p) => format!(
             "{{\"hash\":{},\"expiry_unix\":{},\"action\":{}}}",
@@ -587,9 +744,32 @@ fn outcome_json(
     )
 }
 
+/// Jalankan rencana; bila berhenti di langkah berisiko, simpan
+/// sisanya untuk dilanjutkan sesudah Bos menyetujui hash itu.
+fn run_plan_storing(
+    engine: &Engine,
+    mandor_state: &Mutex<MandorState>,
+    plan: &Plan,
+) -> Result<crate::mandor::PlanReport, String> {
+    let report = execute_plan(engine, plan, &mut |_, _| false)?;
+    let mut state = mandor_state.lock().unwrap_or_else(|e| e.into_inner());
+    state.continuation = match (&report.pending, report.remaining.is_empty()) {
+        _ if engine.is_stopped() => None,
+        (Some(pending), false) => Some(Continuation {
+            pending_hash: pending.hash.clone(),
+            summary: plan.summary.clone(),
+            remaining: report.remaining.clone(),
+        }),
+        _ => None,
+    };
+    Ok(report)
+}
+
 fn handle_connection(
     mut stream: TcpStream,
     engine: &Engine,
+    mandor: Option<&HttpPlanner>,
+    mandor_state: &Mutex<MandorState>,
     token: &str,
     port: u16,
 ) -> std::io::Result<()> {
@@ -730,16 +910,20 @@ fn handle_connection(
                     )
                 }
             };
-            if body.matches("\"source\"").count() > 1 {
-                return respond(
-                    &mut stream,
-                    400,
-                    "application/json",
-                    "{\"error\":\"field source dobel\"}",
-                    None,
-                );
-            }
             let source = match json_string_field(&body, "source") {
+                None if scan_object(&body, "source", |parser| {
+                    parser.skip_value(0).map(|_| true)
+                })
+                .is_some() =>
+                {
+                    return respond(
+                        &mut stream,
+                        400,
+                        "application/json",
+                        "{\"error\":\"source harus text atau voice\"}",
+                        None,
+                    )
+                }
                 None => CommandSource::Text,
                 Some(value) => match CommandSource::parse(&value) {
                     Some(source) => source,
@@ -764,12 +948,181 @@ fn handle_connection(
             );
             respond(&mut stream, 200, "application/json", &json, None)
         }
+        "/mandor" => {
+            // Tujuan bahasa bebas Bos -> rencana Mandor -> gerbang
+            // yang sama. Langkah berisiko berhenti di kotak
+            // persetujuan HUD; AI tidak menyetujui langkahnya sendiri.
+            let goal = match json_string_field(&body, "goal") {
+                Some(g) => g,
+                None => {
+                    return respond(
+                        &mut stream,
+                        400,
+                        "application/json",
+                        "{\"error\":\"field goal wajib ada\"}",
+                        None,
+                    )
+                }
+            };
+            let Some(planner) = mandor else {
+                let json = outcome_json(
+                    &goal,
+                    "BLOCK",
+                    "Ditolak: Mandor belum dipasang. Jalankan serve dengan \
+                     --mandor-url http://127.0.0.1:<port>/plan dan bridge Mandor berjalan.",
+                    None,
+                );
+                return respond(&mut stream, 400, "application/json", &json, None);
+            };
+            // Fase pratinjau: belum ada yang dijalankan. Bos melihat
+            // langkah persisnya dulu, lalu klik Jalankan rencana.
+            match preview_plan(engine, planner, &goal) {
+                Ok((plan, validated)) => {
+                    let id = random_hex(16);
+                    let display = preview_display(&plan, &validated);
+                    if engine.is_stopped() {
+                        let json =
+                            outcome_json(&goal, "BLOCK", "Ditolak: berhenti darurat aktif.", None);
+                        return respond(&mut stream, 400, "application/json", &json, None);
+                    }
+                    {
+                        let mut state = mandor_state.lock().unwrap_or_else(|e| e.into_inner());
+                        state.preview = Some(StoredPreview {
+                            id: id.clone(),
+                            plan,
+                            expiry_unix: crate::engine::now_unix() + 300,
+                        });
+                        state.continuation = None;
+                    }
+                    let base = outcome_json_speak(
+                        &goal,
+                        "BERISIKO",
+                        &display,
+                        None,
+                        Some("Rencana Mandor siap diperiksa di layar, Bos."),
+                    );
+                    let json = format!(
+                        "{},\"plan_id\":{}}}",
+                        base.trim_end_matches('}'),
+                        escape_json(&id)
+                    );
+                    respond(&mut stream, 200, "application/json", &json, None)
+                }
+                Err(reason) => {
+                    let json = outcome_json(&goal, "BLOCK", &format!("Ditolak: {reason}"), None);
+                    respond(&mut stream, 400, "application/json", &json, None)
+                }
+            }
+        }
+        "/mandor/run" => {
+            let plan_id = json_string_field(&body, "plan_id").unwrap_or_default();
+            let stored = {
+                let mut state = mandor_state.lock().unwrap_or_else(|e| e.into_inner());
+                match state.preview.as_ref() {
+                    Some(preview) if crate::engine::now_unix() > preview.expiry_unix => {
+                        state.preview = None;
+                        None
+                    }
+                    Some(preview)
+                        if constant_time_eq(preview.id.as_bytes(), plan_id.as_bytes()) =>
+                    {
+                        state.preview.take().map(|preview| preview.plan)
+                    }
+                    _ => None,
+                }
+            };
+            let Some(plan) = stored else {
+                let json = outcome_json(
+                    "",
+                    "BLOCK",
+                    "Ditolak: pratinjau rencana tidak ada/kedaluwarsa; minta Mandor lagi.",
+                    None,
+                );
+                return respond(&mut stream, 400, "application/json", &json, None);
+            };
+            match run_plan_storing(engine, mandor_state, &plan) {
+                Ok(report) => {
+                    let classification = if report.pending.is_some() {
+                        "BERISIKO"
+                    } else if report.halted_reason.is_some() {
+                        "BLOCK"
+                    } else {
+                        "SEPELE"
+                    };
+                    let json = outcome_json_speak(
+                        "",
+                        classification,
+                        &report.display(),
+                        report.pending.as_ref(),
+                        Some("Rencana Mandor selesai dijalankan, Bos. Rinciannya di layar."),
+                    );
+                    respond(&mut stream, 200, "application/json", &json, None)
+                }
+                Err(reason) => {
+                    let json = outcome_json("", "BLOCK", &format!("Ditolak: {reason}"), None);
+                    respond(&mut stream, 400, "application/json", &json, None)
+                }
+            }
+        }
         "/approve" => {
             let hash = json_string_field(&body, "hash").unwrap_or_default();
             match engine.approve(&hash) {
                 Ok(message) => {
-                    let json = outcome_json("", "BERISIKO", &message, None);
-                    respond(&mut stream, 200, "application/json", &json, None)
+                    // Sisa rencana Mandor hanya lanjut bila hash yang
+                    // disetujui persis hash titik berhentinya.
+                    let continuation = {
+                        let mut state = mandor_state.lock().unwrap_or_else(|e| e.into_inner());
+                        if state
+                            .continuation
+                            .as_ref()
+                            .map(|c| constant_time_eq(c.pending_hash.as_bytes(), hash.as_bytes()))
+                            .unwrap_or(false)
+                        {
+                            state.continuation.take()
+                        } else {
+                            None
+                        }
+                    };
+                    match continuation {
+                        Some(c) => {
+                            let plan = Plan {
+                                summary: c.summary,
+                                steps: c.remaining,
+                            };
+                            match run_plan_storing(engine, mandor_state, &plan) {
+                                Ok(report) => {
+                                    let classification = if report.pending.is_some() {
+                                        "BERISIKO"
+                                    } else if report.halted_reason.is_some() {
+                                        "BLOCK"
+                                    } else {
+                                        "SEPELE"
+                                    };
+                                    let combined = format!("{message}\n{}", report.display());
+                                    let json = outcome_json_speak(
+                                        "",
+                                        classification,
+                                        &combined,
+                                        report.pending.as_ref(),
+                                        Some(
+                                            "Rencana Mandor dilanjutkan, Bos. Rinciannya di layar.",
+                                        ),
+                                    );
+                                    respond(&mut stream, 200, "application/json", &json, None)
+                                }
+                                Err(reason) => {
+                                    let combined =
+                                        format!("{message}\nSisa rencana Mandor ditolak: {reason}");
+                                    let json = outcome_json("", "BLOCK", &combined, None);
+                                    respond(&mut stream, 200, "application/json", &json, None)
+                                }
+                            }
+                        }
+                        None => {
+                            let json = outcome_json("", "BERISIKO", &message, None);
+                            respond(&mut stream, 200, "application/json", &json, None)
+                        }
+                    }
                 }
                 Err(reason) => {
                     let json = outcome_json("", "BLOCK", &format!("Ditolak: {reason}"), None);
@@ -779,6 +1132,18 @@ fn handle_connection(
         }
         "/reject" => {
             let hash = json_string_field(&body, "hash").unwrap_or_default();
+            {
+                // Batalkan langkah = batalkan seluruh sisa rencana.
+                let mut state = mandor_state.lock().unwrap_or_else(|e| e.into_inner());
+                if state
+                    .continuation
+                    .as_ref()
+                    .map(|c| constant_time_eq(c.pending_hash.as_bytes(), hash.as_bytes()))
+                    .unwrap_or(false)
+                {
+                    state.continuation = None;
+                }
+            }
             let removed = engine.reject(&hash);
             let message = if removed {
                 "Persetujuan dibatalkan; aksi tidak dijalankan."
@@ -789,6 +1154,11 @@ fn handle_connection(
             respond(&mut stream, 200, "application/json", &json, None)
         }
         "/stop" => {
+            {
+                let mut state = mandor_state.lock().unwrap_or_else(|e| e.into_inner());
+                state.preview = None;
+                state.continuation = None;
+            }
             let revoked = engine.emergency_stop();
             let message = format!(
                 "Berhenti darurat aktif. {revoked} persetujuan menunggu dicabut. Aksi baru diblokir sampai reset."
@@ -836,7 +1206,7 @@ fn handle_connection(
             }
         },
         "/tray" => {
-            let listening = body.contains("\"listening\":true");
+            let listening = json_bool_field(&body, "listening").unwrap_or(false);
             let json = outcome_json("", "SEPELE", &engine.tray_status(listening), None);
             respond(&mut stream, 200, "application/json", &json, None)
         }
@@ -977,6 +1347,21 @@ fn hud_page(nonce: &str) -> String {
     <p class="hint" id="voice-privacy"></p>
   </section>
 
+  <section class="card">
+    <label for="goal">Tujuan untuk Mandor</label>
+    <input type="text" id="goal" autocomplete="off"
+      placeholder="contoh: siapkan catatan rapat dan buka firefox">
+    <div class="row">
+      <button id="ask-mandor" type="button">Minta rencana Mandor</button>
+      <button id="run-mandor" type="button" style="display:none">Jalankan rencana ini</button>
+    </div>
+    <p class="hint">Tujuan dikirim ke AI lewat bridge Mandor lokal di mesin
+    ini — jangan tulis kata sandi/rahasia sebagai tujuan. Mandor menyusun
+    rencana dulu untuk Bos periksa; sesudah Bos klik Jalankan, yang sepele
+    jalan dan yang berisiko berhenti satu-satu menunggu persetujuan Bos
+    atas aksi persisnya. Mandor tidak bisa menyetujui rencananya sendiri.</p>
+  </section>
+
   <section class="card" id="approval">
     <label>Persetujuan aksi berisiko</label>
     <pre id="approval-action"></pre>
@@ -1059,6 +1444,32 @@ document.getElementById('send').addEventListener('click', function () {{
 }});
 commandInput.addEventListener('keydown', function (ev) {{
   if (ev.key === 'Enter') document.getElementById('send').click();
+}});
+var goalInput = document.getElementById('goal');
+var runMandorButton = document.getElementById('run-mandor');
+var planId = null;
+document.getElementById('ask-mandor').addEventListener('click', function () {{
+  cancelDelayed();
+  planId = null;
+  runMandorButton.style.display = 'none';
+  show('Mandor menyusun rencana…');
+  post('/mandor', {{ goal: goalInput.value }}).then(function (data) {{
+    render(data);
+    if (data.plan_id) {{
+      planId = data.plan_id;
+      runMandorButton.style.display = '';
+    }}
+  }}).catch(fail);
+}});
+runMandorButton.addEventListener('click', function () {{
+  if (!planId) return;
+  var id = planId;
+  planId = null;
+  runMandorButton.style.display = 'none';
+  post('/mandor/run', {{ plan_id: id }}).then(render).catch(fail);
+}});
+goalInput.addEventListener('keydown', function (ev) {{
+  if (ev.key === 'Enter') document.getElementById('ask-mandor').click();
 }});
 document.getElementById('approve').addEventListener('click', function () {{
   if (!pendingHash) return;

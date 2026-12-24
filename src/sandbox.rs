@@ -134,12 +134,9 @@ fn validate_component(name: &str) -> Result<(), String> {
         return Err("nama tersembunyi non-ASCII ditolak".to_string());
     }
     let lower = name.to_ascii_lowercase();
-    // Termasuk hasil rotasi (.semar-audit.log.1).
-    if lower.starts_with(AUDIT_FILE_NAME) {
-        return Err("berkas audit tidak boleh diakses lewat perintah".to_string());
-    }
-    if lower.starts_with(".semar-voiceprint") {
-        return Err("berkas sidik suara tidak boleh diakses lewat perintah".to_string());
+    // Semua berkas internal SEMAR (.semar-*), sama seperti list().
+    if lower.starts_with(".semar-") {
+        return Err("berkas internal SEMAR tidak boleh diakses lewat perintah".to_string());
     }
     // Nama pendek 8.3 Windows ("SEMAR-~1.LOG") melewati cek nama audit.
     if name
@@ -188,6 +185,65 @@ fn validate_component(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Tolak berkas hardlink pada platform non-Unix (Windows NTFS):
+/// hardlink di dalam sandbox bisa menunjuk berkas di luar sandbox.
+/// Di Unix cek nlink dilakukan pemanggil lewat metadata handle.
+#[cfg(not(unix))]
+fn reject_hardlink(file: &fs::File) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        #[repr(C)]
+        struct FileTime {
+            low: u32,
+            high: u32,
+        }
+        #[repr(C)]
+        struct ByHandleFileInformation {
+            attributes: u32,
+            creation: FileTime,
+            access: FileTime,
+            write: FileTime,
+            volume_serial: u32,
+            size_high: u32,
+            size_low: u32,
+            number_of_links: u32,
+            file_index_high: u32,
+            file_index_low: u32,
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetFileInformationByHandle(
+                handle: *mut std::ffi::c_void,
+                info: *mut ByHandleFileInformation,
+            ) -> i32;
+        }
+        let mut info = ByHandleFileInformation {
+            attributes: 0,
+            creation: FileTime { low: 0, high: 0 },
+            access: FileTime { low: 0, high: 0 },
+            write: FileTime { low: 0, high: 0 },
+            volume_serial: 0,
+            size_high: 0,
+            size_low: 0,
+            number_of_links: 0,
+            file_index_high: 0,
+            file_index_low: 0,
+        };
+        #[allow(unsafe_code)]
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+        if ok == 0 {
+            return Err("tidak bisa memeriksa berkas".to_string());
+        }
+        if info.number_of_links > 1 {
+            return Err("berkas hardlink ditolak".to_string());
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = file;
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 pub struct Sandbox {
     root: PathBuf, // sudah dikanonikalisasi
@@ -196,11 +252,24 @@ pub struct Sandbox {
 impl Sandbox {
     /// Buka (buat bila belum ada) folder sandbox lalu kanonikalisasi.
     pub fn open(dir: &Path) -> Result<Self, String> {
+        // Root sandbox tidak boleh symlink: targetnya bisa folder
+        // lain yang tidak dimaksud pemilik.
+        match fs::symlink_metadata(dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err("folder sandbox tidak boleh berupa symlink".to_string());
+                }
+                if !meta.is_dir() {
+                    return Err("sandbox bukan folder".to_string());
+                }
+            }
+            Err(_) => {
+                fs::create_dir_all(dir)
+                    .map_err(|e| format!("tidak bisa membuat folder sandbox: {e}"))?;
+            }
+        }
         #[cfg(unix)]
-        let existed = dir.exists();
-        fs::create_dir_all(dir).map_err(|e| format!("tidak bisa membuat folder sandbox: {e}"))?;
-        #[cfg(unix)]
-        if !existed {
+        {
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
         }
@@ -268,9 +337,8 @@ impl Sandbox {
         for entry in entries {
             let entry = entry.map_err(|e| format!("tidak bisa membaca sandbox: {e}"))?;
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name.eq_ignore_ascii_case(AUDIT_FILE_NAME)
-                || name.eq_ignore_ascii_case(&format!("{AUDIT_FILE_NAME}.1"))
-            {
+            // Semua berkas internal SEMAR (.semar-*) tidak tampil.
+            if name.to_ascii_lowercase().starts_with(".semar-") {
                 continue;
             }
             let kind = match entry.file_type() {
@@ -279,11 +347,12 @@ impl Sandbox {
                 _ => "file",
             };
             names.push(format!("{kind} {name}"));
-            if names.len() >= MAX_LIST_ENTRIES {
+            if names.len() >= 2000 {
                 break;
             }
         }
         names.sort();
+        names.truncate(MAX_LIST_ENTRIES);
         Ok(names)
     }
 
@@ -311,13 +380,7 @@ impl Sandbox {
         if !meta.is_file() {
             return Err("bukan berkas biasa".to_string());
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if meta.nlink() > 1 {
-                return Err("berkas hardlink ditolak".to_string());
-            }
-        }
+        reject_hardlink(&file)?;
         if meta.len() > MAX_READ_BYTES {
             return Err(format!(
                 "berkas terlalu besar (batas {MAX_READ_BYTES} byte)"
@@ -338,7 +401,10 @@ impl Sandbox {
 
     /// Periksa prasyarat membuat berkas baru (tanpa menulis apa pun):
     /// folder induk ada di dalam sandbox tanpa symlink, target belum ada.
-    pub fn check_create(&self, rel: &Path) -> Result<(), String> {
+    pub fn check_create(&self, rel: &Path) -> Result<PathBuf, String> {
+        // API langsung sama ketatnya dengan parser perintah.
+        let validated = validate_relative_path(rel.to_str().ok_or("path bukan UTF-8 valid")?)?;
+        let rel = validated.as_path();
         if let Some(parent) = rel.parent() {
             if !parent.as_os_str().is_empty() {
                 let parent_path = self.resolve_existing(parent)?;
@@ -352,7 +418,7 @@ impl Sandbox {
         if fs::symlink_metadata(&target).is_ok() {
             return Err("berkas sudah ada, tidak ditimpa".to_string());
         }
-        Ok(())
+        Ok(validated)
     }
 
     /// Buat berkas baru (tidak pernah menimpa). Pemeriksaan diulang tepat
@@ -374,8 +440,8 @@ impl Sandbox {
         if content.len() > MAX_WRITE_BYTES {
             return Err(format!("isi terlalu besar (batas {MAX_WRITE_BYTES} byte)"));
         }
-        self.check_create(rel)?;
-        let target = self.root.join(rel);
+        let rel = self.check_create(rel)?;
+        let target = self.root.join(&rel);
         let mut options = fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -522,10 +588,10 @@ impl Sandbox {
         if bytes.len() > max_bytes {
             return Err(format!("isi terlalu besar (batas {max_bytes} byte)"));
         }
-        self.check_create(rel)?;
+        let rel = self.check_create(rel)?;
         #[cfg(unix)]
         {
-            let mut file = self.open_components(rel, true)?;
+            let mut file = self.open_components(&rel, true)?;
             file.write_all(bytes)
                 .map_err(|e| format!("tidak bisa menulis berkas: {e}"))?;
             file.flush()
@@ -534,7 +600,7 @@ impl Sandbox {
         }
         #[cfg(not(unix))]
         {
-            let target = self.root.join(rel);
+            let target = self.root.join(&rel);
             let mut options = fs::OpenOptions::new();
             options.write(true).create_new(true);
             let mut file = options
@@ -550,18 +616,36 @@ impl Sandbox {
 
     /// Ukuran berkas di sandbox, untuk verifikasi sesudah menulis.
     pub fn file_len(&self, rel: &Path) -> Result<u64, String> {
-        let path = self.resolve_existing(rel)?;
-        let meta = fs::metadata(&path).map_err(|e| format!("tidak bisa membaca berkas: {e}"))?;
+        let rel = validate_relative_path(rel.to_str().ok_or("path bukan UTF-8 valid")?)?;
+        #[cfg(unix)]
+        let file = self.open_components(&rel, false)?;
+        #[cfg(not(unix))]
+        let file = {
+            let path = self.resolve_existing(&rel)?;
+            fs::File::open(&path).map_err(|e| format!("tidak bisa membuka berkas: {e}"))?
+        };
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("tidak bisa membaca berkas: {e}"))?;
         if !meta.is_file() {
             return Err("bukan berkas biasa".to_string());
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.nlink() > 1 {
+                return Err("berkas hardlink ditolak".to_string());
+            }
+        }
+        #[cfg(not(unix))]
+        reject_hardlink(&file)?;
         Ok(meta.len())
     }
 
     #[cfg(unix)]
     fn create_file_unix(&self, rel: &Path, content: &str) -> Result<usize, String> {
-        self.check_create(rel)?;
-        let mut file = self.open_components(rel, true)?;
+        let rel = self.check_create(rel)?;
+        let mut file = self.open_components(&rel, true)?;
         file.write_all(content.as_bytes())
             .map_err(|e| format!("tidak bisa menulis berkas: {e}"))?;
         file.flush()

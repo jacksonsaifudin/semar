@@ -151,6 +151,15 @@ impl WakeWord {
             if rest.is_empty() {
                 return WakeDecision::WakeOnly;
             }
+            // Gema/transkrip dobel: perintah kedua dalam jeda
+            // cooldown tidak dijalankan lagi.
+            if let Some(last) = self.last_command_ms {
+                if now_ms.saturating_sub(last) < WAKE_COOLDOWN_MS {
+                    self.state = WakeState::Armed;
+                    self.window_until_ms = 0;
+                    return WakeDecision::Ignore;
+                }
+            }
             self.last_command_ms = Some(now_ms);
             // Satu perintah per panggilan: jendela langsung tutup
             // supaya ucapan orang lain/TV sesudahnya tidak ikut.

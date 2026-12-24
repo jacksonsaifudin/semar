@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 
 use semar::command::{classify_command, Classification};
 use semar::engine::{validate_allow_app, AllowApp, Engine, Launcher, SystemLauncher};
+use semar::mandor::{execute_plan, preview_display, preview_plan, HttpPlanner, MandorConfig};
 use semar::sandbox::Sandbox;
 use semar::server::Server;
 use semar::voice::{speak_system, system_tts_backend, CommandSource};
@@ -24,6 +25,9 @@ fn print_help() {
          \n\
          Pakai:\n\
          \x20 semar serve --sandbox DIR [--allow-app nama=/path/absolut]...\n\
+         \x20       [--mandor-url http://127.0.0.1:PORT/plan] [--mandor-token-file BERKAS]\n\
+         \x20 semar mandor --sandbox DIR --mandor-url http://127.0.0.1:PORT/plan\n\
+         \x20       [--allow-app nama=/path/absolut]... <tujuan...>\n\
          \x20 semar demo\n\
          \x20 semar check [--allow-app nama=/path/absolut]... <perintah...>\n\
          \x20 semar say <teks...>              (SEMAR membacakan teks)\n\
@@ -94,8 +98,38 @@ fn parse_allow_app(spec: &str, apps: &mut BTreeMap<String, AllowApp>) -> Result<
     Ok(())
 }
 
+fn read_mandor_token(path: &str) -> Result<String, String> {
+    let mut file =
+        std::fs::File::open(path).map_err(|e| format!("tidak bisa membaca token Mandor: {e}"))?;
+    let mut content = String::new();
+    Read::by_ref(&mut file)
+        .take(4096)
+        .read_to_string(&mut content)
+        .map_err(|e| format!("tidak bisa membaca token Mandor: {e}"))?;
+    Ok(content.trim().to_string())
+}
+
+fn mandor_config(
+    url: &Option<String>,
+    token_file: &Option<String>,
+) -> Result<Option<MandorConfig>, String> {
+    match (url, token_file) {
+        (None, Some(_)) => Err("--mandor-token-file butuh --mandor-url".to_string()),
+        (None, None) => Ok(None),
+        (Some(url), token_file) => {
+            let token = match token_file {
+                Some(path) => Some(read_mandor_token(path)?),
+                None => std::env::var("SEMAR_MANDOR_TOKEN").ok(),
+            };
+            Ok(Some(MandorConfig::parse(url, token)?))
+        }
+    }
+}
+
 fn cmd_serve(args: &[String]) -> Result<(), String> {
     let mut sandbox_dir: Option<PathBuf> = None;
+    let mut mandor_url: Option<String> = None;
+    let mut mandor_token_file: Option<String> = None;
     let mut apps: BTreeMap<String, AllowApp> = BTreeMap::new();
     let mut i = 0;
     while i < args.len() {
@@ -121,15 +155,43 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
                 }
                 parse_allow_app(value, &mut apps)?;
             }
+            "--mandor-url" => {
+                if mandor_url.is_some() {
+                    return Err("--mandor-url dobel".to_string());
+                }
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or("--mandor-url butuh alamat bridge lokal")?;
+                if value.starts_with("--") {
+                    return Err(format!("--mandor-url butuh alamat, bukan flag: {value}"));
+                }
+                mandor_url = Some(value.clone());
+            }
+            "--mandor-token-file" => {
+                if mandor_token_file.is_some() {
+                    return Err("--mandor-token-file dobel".to_string());
+                }
+                i += 1;
+                let value = args.get(i).ok_or("--mandor-token-file butuh path berkas")?;
+                if value.starts_with("--") {
+                    return Err(format!(
+                        "--mandor-token-file butuh path, bukan flag: {value}"
+                    ));
+                }
+                mandor_token_file = Some(value.clone());
+            }
             other => return Err(format!("argumen tidak dikenal: {other}")),
         }
         i += 1;
     }
     let sandbox_dir = sandbox_dir.ok_or("serve wajib --sandbox DIR")?;
+    let mandor = mandor_config(&mandor_url, &mandor_token_file)?;
     let sandbox = Sandbox::open(&sandbox_dir)?;
     let app_names: Vec<String> = apps.keys().cloned().collect();
     let engine = Arc::new(Engine::new(sandbox, apps, Box::new(SystemLauncher))?);
-    let server = Server::bind(engine).map_err(|e| format!("tidak bisa bind HUD: {e}"))?;
+    let server = Server::bind_with_mandor(engine, mandor)
+        .map_err(|e| format!("tidak bisa bind HUD: {e}"))?;
     println!("SEMAR berjalan. Sandbox: {}", sandbox_dir.display());
     println!(
         "Aplikasi izin: {}",
@@ -139,6 +201,10 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
             app_names.join(", ")
         }
     );
+    match server.mandor_label() {
+        Some(label) => println!("Mandor terpasang: bridge {label}"),
+        None => println!("Mandor belum dipasang (tambah --mandor-url untuk otak multi-langkah)."),
+    }
     println!("Buka HUD ini di browser (token sesi ada di tautan):");
     println!("  {}", server.hud_url());
     println!("Tekan Ctrl+C untuk berhenti.");
@@ -176,6 +242,112 @@ impl Launcher for RecordingLauncher {
             .push(format!("url {url}"));
         Ok(())
     }
+}
+
+/// Tujuan bahasa bebas -> rencana Mandor -> pratinjau -> Bos yang
+/// memutuskan menjalankan dan menyetujui tiap langkah berisiko.
+fn cmd_mandor(args: &[String]) -> Result<(), String> {
+    let mut sandbox_dir: Option<PathBuf> = None;
+    let mut mandor_url: Option<String> = None;
+    let mut mandor_token_file: Option<String> = None;
+    let mut apps: BTreeMap<String, AllowApp> = BTreeMap::new();
+    let mut words: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--sandbox" if words.is_empty() => {
+                if sandbox_dir.is_some() {
+                    return Err("--sandbox dobel".to_string());
+                }
+                i += 1;
+                let value = args.get(i).ok_or("--sandbox butuh folder")?;
+                if value.starts_with("--") {
+                    return Err(format!("--sandbox butuh folder, bukan flag: {value}"));
+                }
+                sandbox_dir = Some(PathBuf::from(value));
+            }
+            "--allow-app" if words.is_empty() => {
+                i += 1;
+                let value = args.get(i).ok_or("--allow-app butuh nama=/path/absolut")?;
+                if value.starts_with("--") {
+                    return Err(format!(
+                        "--allow-app butuh nama=/path/absolut, bukan flag: {value}"
+                    ));
+                }
+                parse_allow_app(value, &mut apps)?;
+            }
+            "--mandor-url" if words.is_empty() => {
+                if mandor_url.is_some() {
+                    return Err("--mandor-url dobel".to_string());
+                }
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or("--mandor-url butuh alamat bridge lokal")?;
+                if value.starts_with("--") {
+                    return Err(format!("--mandor-url butuh alamat, bukan flag: {value}"));
+                }
+                mandor_url = Some(value.clone());
+            }
+            "--mandor-token-file" if words.is_empty() => {
+                if mandor_token_file.is_some() {
+                    return Err("--mandor-token-file dobel".to_string());
+                }
+                i += 1;
+                let value = args.get(i).ok_or("--mandor-token-file butuh path berkas")?;
+                if value.starts_with("--") {
+                    return Err(format!(
+                        "--mandor-token-file butuh path, bukan flag: {value}"
+                    ));
+                }
+                mandor_token_file = Some(value.clone());
+            }
+            "--" => {
+                words.extend_from_slice(&args[i + 1..]);
+                break;
+            }
+            word => words.push(word.to_string()),
+        }
+        i += 1;
+    }
+    let sandbox_dir = sandbox_dir.ok_or("mandor wajib --sandbox DIR")?;
+    let config = mandor_config(&mandor_url, &mandor_token_file)?
+        .ok_or("mandor wajib --mandor-url http://127.0.0.1:PORT/plan")?;
+    if words.is_empty() {
+        return Err("mandor butuh tujuan, contoh: semar mandor --sandbox DIR --mandor-url http://127.0.0.1:8791/plan siapkan catatan rapat".to_string());
+    }
+    let goal = words.join(" ");
+    let sandbox = Sandbox::open(&sandbox_dir)?;
+    let engine = Engine::new(sandbox, apps, Box::new(SystemLauncher))?;
+    let planner = HttpPlanner::new(config);
+    let (plan, validated) = preview_plan(&engine, &planner, &goal)?;
+    println!("{}", preview_display(&plan, &validated));
+    print!("Ketik JALANKAN untuk menjalankan rencana ini, apa pun selain itu membatalkan: ");
+    std::io::stdout().flush().ok();
+    let mut answer = String::new();
+    std::io::stdin()
+        .read_line(&mut answer)
+        .map_err(|e| format!("tidak bisa membaca jawaban: {e}"))?;
+    if answer.trim() != "JALANKAN" {
+        println!("Rencana dibatalkan; tidak ada langkah yang dijalankan.");
+        return Ok(());
+    }
+    let report = execute_plan(&engine, &plan, &mut |pending, command| {
+        println!("\nLangkah berisiko: {command}");
+        println!("Aksi persisnya:\n{}", pending.action_display);
+        print!("Ketik SETUJUI untuk menjalankan sekali, apa pun selain itu berhenti: ");
+        std::io::stdout().flush().ok();
+        let mut answer = String::new();
+        if std::io::stdin().read_line(&mut answer).is_err() {
+            return false;
+        }
+        answer.trim() == "SETUJUI"
+    })?;
+    println!("{}", report.display());
+    if report.pending.is_some() {
+        println!("Langkah berisiko tidak disetujui; rencana berhenti di situ.");
+    }
+    Ok(())
 }
 
 fn cmd_demo() -> Result<(), String> {
@@ -369,8 +541,49 @@ fn run_demo(dir: &Path) -> Result<(), String> {
         !dir.join("layar.png").exists(),
     )?;
 
+    // Mandor: rencana AI divalidasi seluruhnya, langkah berisiko
+    // berhenti menunggu Bos, rencana berisi BLOCK ditolak utuh.
+    struct DemoPlanner;
+    impl semar::mandor::Planner for DemoPlanner {
+        fn plan(
+            &self,
+            _request: &semar::mandor::PlanRequest,
+        ) -> Result<semar::mandor::Plan, String> {
+            Ok(semar::mandor::Plan {
+                summary: "Siapkan catatan lalu tampilkan status.".to_string(),
+                steps: vec![
+                    "buat file rencana.txt isi dari Mandor".to_string(),
+                    "status".to_string(),
+                ],
+            })
+        }
+    }
+    let (plan, validated) = preview_plan(&engine, &DemoPlanner, "siapkan catatan")?;
+    println!("{}", preview_display(&plan, &validated));
+    check(
+        "pratinjau Mandor belum menjalankan apa pun",
+        !dir.join("rencana.txt").exists(),
+    )?;
+    let report = execute_plan(&engine, &plan, &mut |_, _| false)?;
+    println!("{}", report.display());
+    check(
+        "langkah berisiko Mandor berhenti menunggu Bos",
+        report.pending.is_some() && !dir.join("rencana.txt").exists(),
+    )?;
+    if let Some(pending) = &report.pending {
+        engine.reject(&pending.hash);
+    }
+    let jahat = semar::mandor::Plan {
+        summary: String::new(),
+        steps: vec!["status".to_string(), "hapus catatan.txt".to_string()],
+    };
+    check(
+        "rencana berisi BLOCK ditolak seluruhnya sebelum jalan",
+        execute_plan(&engine, &jahat, &mut |_, _| true).is_err(),
+    )?;
+
     println!(
-        "Demo selesai: sepele tanpa izin, teks berisiko wajib izin, suara Bos mutlak, replay ditolak."
+        "Demo selesai: sepele tanpa izin, teks berisiko wajib izin, suara Bos mutlak, replay ditolak, Mandor berhenti di persetujuan Bos."
     );
     Ok(())
 }
@@ -530,6 +743,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result: Result<ExitCode, String> = match args.first().map(|s| s.as_str()) {
         Some("serve") => cmd_serve(&args[1..]).map(|_| ExitCode::from(0)),
+        Some("mandor") => cmd_mandor(&args[1..]).map(|_| ExitCode::from(0)),
         Some("demo") => cmd_demo().map(|_| ExitCode::from(0)),
         Some("check") => cmd_check(&args[1..]),
         Some("say") => {

@@ -16,12 +16,19 @@
 //! SEMAR menjawab bersuara. Suara Bos adalah persetujuan mutlak:
 //! aksi berisiko yang diucapkan langsung jalan, kata "setujui"
 //! menyetujui aksi yang menunggu. Kategori BLOCK tetap ditolak.
+//!
+//! Mandor (Fase 4): tujuan bahasa bebas Bos diteruskan ke bridge
+//! Mandor lokal di loopback, yang mengembalikan rencana langkah
+//! perintah SEMAR. Seluruh rencana divalidasi ulang lokal; langkah
+//! berisiko berhenti menunggu persetujuan Bos, AI tidak pernah bisa
+//! menyetujui langkahnya sendiri.
 
 pub mod approval;
 pub mod command;
 pub mod desktop;
 pub mod desktop_state;
 pub mod engine;
+pub mod mandor;
 pub mod push_to_talk;
 pub mod sandbox;
 pub mod server;

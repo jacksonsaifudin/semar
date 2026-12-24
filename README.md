@@ -12,6 +12,69 @@ sekali pakai, sesudah aksi persisnya ditampilkan. Sisanya ditolak.
 SEMAR bukan autopilot. Ia tidak menebak maksud, tidak menjalankan
 perintah bebas, dan tidak mengambil keputusan sendiri.
 
+## Mandor (otak multi-langkah)
+
+Bos memberi tujuan bahasa bebas, Mandor menyusun rencana langkah,
+SEMAR yang menjaga gerbangnya:
+
+1. Jalankan bridge Mandor lokal (bridge yang memegang API key AI,
+   SEMAR tidak pernah memegangnya dan tidak bicara ke internet):
+
+   ```sh
+   MANDOR_API_KEY=... MANDOR_MODEL=... MANDOR_TOKEN=<token-bersama> python3 examples/mandor-bridge.py
+   ```
+
+2. Pasang ke SEMAR:
+
+   ```sh
+   SEMAR_MANDOR_TOKEN=<token-bersama> semar serve --sandbox ~/semar-sandbox \
+       --mandor-url http://127.0.0.1:8791/plan
+   ```
+
+   Atau sekali jalan dari terminal:
+   `semar mandor --sandbox DIR --mandor-url http://127.0.0.1:8791/plan <tujuan...>`
+
+3. Di HUD, tulis tujuan di kotak "Tujuan untuk Mandor", klik
+   "Minta rencana Mandor". Belum ada yang dijalankan: Bos memeriksa
+   langkah persisnya + klasifikasinya dulu, lalu klik "Jalankan
+   rencana ini". Langkah sepele jalan; langkah berisiko berhenti
+   satu-satu di kotak persetujuan yang sama, dan sisa rencana hanya
+   lanjut sesudah Bos menyetujui langkah itu. Membatalkan satu
+   langkah membatalkan seluruh sisa rencana.
+
+Aturan kerasnya, ditegakkan SEMAR bukan prompt AI:
+
+- Bridge hanya boleh di loopback literal (`127.0.0.1`/`::1`);
+  nama host dan alamat luar ditolak. Token bersama **wajib**
+  (`--mandor-token-file` / `SEMAR_MANDOR_TOKEN`, sama dengan
+  `MANDOR_TOKEN` di bridge) dan autentikasinya dua arah: bridge
+  membuktikan memegang token atas nonce acak sebelum tujuan
+  dikirim, respons rencana terikat nonce itu anti-replay.
+- Yang dikirim ke bridge hanya tujuan Bos + nama aplikasi izin +
+  daftar bentuk perintah. Isi berkas sandbox, audit, token HUD,
+  sidik suara, dan keadaan desktop tidak pernah dikirim. Tujuan
+  diteruskan bridge ke penyedia AI — jangan tulis kata sandi atau
+  rahasia sebagai tujuan.
+- Seluruh rencana divalidasi ulang lokal sebelum langkah pertama:
+  satu langkah terlarang (shell/hapus/sandi/uang/URL lokal)
+  menolak seluruh rencana. `berhenti`/`reset` tidak boleh datang
+  dari AI, klik koordinat, tangkap layar, dan notifikasi tidak
+  ditawarkan ke rencana; baca/daftar dari AI naik kelas berisiko
+  dan menunggu persetujuan Bos; tombol yang boleh ditekan rencana
+  hanya daftar pendek
+  (enter/tab/esc/panah/ctrl+c/ctrl+s dan sejenisnya).
+- Anggaran: maks 8 langkah, maks 2 berisiko,
+  pratinjau kedaluwarsa 5 menit dan sekali pakai.
+- AI tidak bisa menyetujui langkahnya sendiri, dan suara mutlak
+  Bos tidak diwariskan ke langkah buatan AI: langkah rencana
+  selalu masuk sebagai teks yang menunggu persetujuan Bos.
+- Audit rencana hanya hitungan langkah, tidak pernah tujuan atau
+  isi langkah. Ringkasan AI ditandai "Usulan Mandor" dan tidak
+  dibacakan keras-keras; yang mengikat adalah langkah persisnya.
+- Hasil langkah baca/daftar tidak dikembalikan ke AI dalam satu
+  rencana; rencana yang bergantung pada isi yang belum diketahui
+  harus dipecah Bos jadi dua tujuan.
+
 ## Suara
 
 Bos memberi perintah dengan suara, SEMAR menjawab bersuara — di HUD
@@ -165,6 +228,13 @@ cargo build --release
 ./target/release/semar serve --sandbox ~/semar-sandbox \
     --allow-app firefox=/usr/bin/firefox
 
+# Mandor terpasang (bridge lokal berjalan lebih dulu):
+SEMAR_MANDOR_TOKEN=<token-bersama> ./target/release/semar serve \
+    --sandbox ~/semar-sandbox --mandor-url http://127.0.0.1:8791/plan
+SEMAR_MANDOR_TOKEN=<token-bersama> ./target/release/semar mandor \
+    --sandbox ~/semar-sandbox --mandor-url http://127.0.0.1:8791/plan \
+    siapkan catatan rapat
+
 # Bukti ujung-ke-ujung tanpa membuka apa pun di mesin:
 ./target/release/semar demo
 
@@ -289,12 +359,22 @@ Berkas audit sendiri tidak bisa dibaca/ditulis lewat perintah.
   penolakan path gaya Windows sudah ada, tetapi pembuka URL,
   SendInput, dan perilaku symlink di sana belum diverifikasi di
   mesin Windows.
-- **Bukan autopilot.** SEMAR tidak memahami bahasa bebas di luar
-  bentuk perintah di atas dan tidak punya perintah shell, hapus,
-  kata sandi, atau uang. Tetapi ketik/tekan/klik yang disetujui di
-  aplikasi GUI tetap bisa berdampak seperti tangan sendiri —
-  menghapus, mengisi sandi, atau membayar — jadi persetujuan aksi
-  persis adalah gerbangnya, bukan jaminan hasil.
+- **Bukan autopilot.** Di luar Mandor, SEMAR tidak memahami bahasa
+  bebas di luar bentuk perintah di atas dan tidak punya perintah
+  shell, hapus, kata sandi, atau uang. Rencana Mandor pun hanya
+  boleh berisi bentuk perintah itu dan tetap melewati gerbang yang
+  sama. Tetapi ketik/tekan/klik yang disetujui di aplikasi GUI
+  tetap bisa berdampak seperti tangan sendiri — menghapus, mengisi
+  sandi, atau membayar — jadi persetujuan aksi persis adalah
+  gerbangnya, bukan jaminan hasil. Langkah yang sendiri-sendiri
+  aman bisa berbahaya berurutan (mis. buka browser lalu ketik URL
+  lokal lalu enter); pratinjau rencana persis + persetujuan per
+  langkah berisiko adalah pertahanan Bos di situ, baca rencananya.
+- **Mandor bergantung bridge + penyedia AI.** Tanpa bridge, SEMAR
+  deterministik tetap jalan penuh. Kualitas rencana adalah kualitas
+  model di bridge; SEMAR hanya menjamin bentuk, klasifikasi, dan
+  gerbangnya, bukan kebijaksanaan rencananya. Tujuan Bos meninggalkan
+  mesin ini lewat bridge ke penyedia AI.
 - Token sesi yang bocor ke proses lokal lain berarti proses itu
   punya kendali penuh lewat API, termasuk menyetujui aksi berisiko
   yang dimintanya sendiri. Perlakukan tautan HUD seperti kredensial.

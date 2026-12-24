@@ -122,7 +122,7 @@ pub fn random_bytes(n: usize) -> Vec<u8> {
             BCryptGenRandom(
                 std::ptr::null_mut(),
                 buf.as_mut_ptr(),
-                buf.len() as u32,
+                u32::try_from(buf.len()).expect("random_bytes melebihi batas u32"),
                 0x0000_0002,
             )
         };
@@ -158,7 +158,7 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     for i in 0..a.len() {
         diff |= a[i] ^ b[i];
     }
-    diff == 0
+    std::hint::black_box(diff) == 0
 }
 
 #[cfg(test)]

@@ -236,7 +236,20 @@ pub fn verify_typed(
     match &now.value {
         None => unverified("isi kolom tidak bisa dibaca backend"),
         Some(value) => {
-            if value == text || value.ends_with(text) || value.contains(text) {
+            // Teks harus muncul utuh di batas kata: "ya" di dalam
+            // "bayar" bukan bukti teks itu yang diketik.
+            let bounded = value.match_indices(text).any(|(start, _)| {
+                let before_ok = value[..start]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !c.is_alphanumeric());
+                let after_ok = value[start + text.len()..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !c.is_alphanumeric());
+                before_ok && after_ok
+            });
+            if bounded {
                 verified("isi kolom memuat teks yang diketik")
             } else if normalize_element_name(value).contains(&normalize_element_name(text)) {
                 unverified("isi kolom mirip tetapi tidak persis teks yang diketik")

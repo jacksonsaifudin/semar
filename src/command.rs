@@ -550,6 +550,11 @@ fn non_public_ip(ip: std::net::IpAddr) -> bool {
                     || head & 0xffc0 == 0xfe80
                     || head & 0xffc0 == 0xfec0
                     || (head == 0x64 && s[1] == 0xff9b && s[2] == 1)
+                    // Dokumentasi 2001:db8::/32, discard 100::/64,
+                    // Teredo 2001:0000::/32 (IPv4 tertanam).
+                    || (head == 0x2001 && s[1] == 0x0db8)
+                    || (head == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0)
+                    || (head == 0x2001 && s[1] == 0)
             }
         },
     }
@@ -975,13 +980,29 @@ fn parse_click(rest: &str) -> Result<Action, String> {
     // Bentuk: klik [kiri|kanan|tengah] [x y] | klik ganda [x y]
     let mut count = 1u32;
     let mut button = MouseButton::Left;
+    let mut button_seen = false;
+    let mut double_seen = false;
     let mut coords: Vec<&str> = Vec::new();
     for token in rest.split_whitespace() {
         match token.to_ascii_lowercase().as_str() {
-            "kiri" | "left" => button = MouseButton::Left,
-            "kanan" | "right" => button = MouseButton::Right,
-            "tengah" | "middle" => button = MouseButton::Middle,
-            "ganda" | "double" => count = 2,
+            "kiri" | "left" | "kanan" | "right" | "tengah" | "middle" => {
+                if button_seen {
+                    return Err("klik ambigu: tombol disebut lebih dari sekali".to_string());
+                }
+                button_seen = true;
+                button = match token.to_ascii_lowercase().as_str() {
+                    "kanan" | "right" => MouseButton::Right,
+                    "tengah" | "middle" => MouseButton::Middle,
+                    _ => MouseButton::Left,
+                };
+            }
+            "ganda" | "double" => {
+                if double_seen {
+                    return Err("klik ambigu: ganda disebut lebih dari sekali".to_string());
+                }
+                double_seen = true;
+                count = 2;
+            }
             _ => coords.push(token),
         }
     }

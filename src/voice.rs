@@ -24,6 +24,9 @@ use crate::command::{is_invisible_format, MAX_COMMAND_BYTES};
 pub enum CommandSource {
     Text,
     Voice,
+    /// Langkah rencana Mandor (AI). Internal saja: tidak bisa
+    /// dipilih dari JSON/HUD, tidak pernah persetujuan mutlak.
+    AiPlan,
 }
 
 impl CommandSource {
@@ -39,6 +42,7 @@ impl CommandSource {
         match self {
             Self::Text => "text",
             Self::Voice => "voice",
+            Self::AiPlan => "ai_plan",
         }
     }
 }

@@ -39,13 +39,53 @@ impl ApprovalStore {
         Self {
             inner: Mutex::new(HashMap::new()),
             seq: Mutex::new(0),
-            ttl_secs,
+            // TTL raksasa dijepit: Instant + Duration raksasa panic.
+            ttl_secs: ttl_secs.min(3_600),
         }
     }
 
     /// Daftarkan aksi berisiko; kembalikan (hash persetujuan, kedaluwarsa).
     pub fn request(&self, action: Action, now_unix: u64) -> Result<(String, u64), String> {
-        if classify_action(&action) != Classification::Risky {
+        self.request_inner(action, now_unix, false)
+    }
+
+    /// Seperti `request`, untuk baca/daftar asal rencana AI yang
+    /// naik kelas berisiko karena asalnya, bukan jenis aksinya.
+    pub fn request_origin_risky(
+        &self,
+        action: Action,
+        now_unix: u64,
+    ) -> Result<(String, u64), String> {
+        self.request_inner(action, now_unix, true)
+    }
+
+    fn request_inner(
+        &self,
+        action: Action,
+        now_unix: u64,
+        origin_risky: bool,
+    ) -> Result<(String, u64), String> {
+        let origin_kind = matches!(
+            action,
+            Action::Read { .. }
+                | Action::List
+                | Action::ListWindows
+                | Action::ListElements
+                | Action::ActiveWindow
+        );
+        // Pertahanan berlapis: aksi BLOCK tidak pernah boleh masuk
+        // antrian persetujuan, termasuk jalur origin_risky.
+        if matches!(classify_action(&action), Classification::Blocked(_)) {
+            return Err("aksi BLOCK tidak pernah boleh didaftarkan untuk persetujuan".to_string());
+        }
+        // Baca berkas internal/keluar sandbox tidak pernah didaftarkan,
+        // walau klasifikasi jenis aksinya sepele.
+        if let Action::Read { path } = &action {
+            if crate::sandbox::validate_relative_path(&path.to_string_lossy()).is_err() {
+                return Err("aksi baca di luar sandbox tidak boleh didaftarkan".to_string());
+            }
+        }
+        if classify_action(&action) != Classification::Risky && !(origin_risky && origin_kind) {
             return Err("hanya aksi berisiko yang bisa didaftarkan untuk persetujuan".to_string());
         }
         let expiry = now_unix.saturating_add(self.ttl_secs);
