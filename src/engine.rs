@@ -19,11 +19,13 @@ use crate::desktop_state::{
     MAX_SCREENSHOT_BYTES,
 };
 use crate::sandbox::Sandbox;
+use crate::tray::{tray_summary, TrayState};
 use crate::verify::{
     check_freshness, verify_activate, verify_close, verify_focus, verify_screenshot, verify_typed,
     verify_volume, with_freshness, Verification,
 };
 use crate::voice::{is_voice_approval, prepare_voice_command, spoken_summary, CommandSource};
+use crate::voiceprint::{VoiceDecision, VoiceGuard, VoiceProfile};
 
 /// Aplikasi yang boleh dibuka: nama -> path absolut + argumen tetap.
 /// Pengguna tidak pernah bisa menambah argumen sendiri.
@@ -392,6 +394,13 @@ pub fn sanitize_display(text: &str) -> String {
     out
 }
 
+/// Teks backend di dalam daftar satu-baris: tidak boleh membuat baris palsu.
+fn sanitize_line(text: &str) -> String {
+    sanitize_display(text)
+        .replace('\n', "\\n")
+        .replace('\t', "\\t")
+}
+
 /// Label aplikasi yang aman untuk audit. Nama aplikasi dari backend
 /// tidak dipercaya: ia bisa mengandung spasi, baris baru, teks mirip
 /// field audit lain, atau isi sensitif. Hanya bentuk aman
@@ -474,6 +483,35 @@ pub struct Engine {
     /// Pemeriksa tujuan URL; bawaan resolusi DNS nyata. Bisa diganti
     /// penanam/tes supaya tidak bergantung jaringan mesin.
     url_resolves_locally: fn(&str) -> bool,
+    /// Sidik suara Bos: bila terdaftar, perintah suara wajib cocok.
+    voice_guard: Mutex<VoiceGuard>,
+}
+
+/// Berkas profil sidik suara di sandbox (privat, bukan perintah).
+pub const VOICEPRINT_FILE: &str = ".semar-voiceprint";
+
+fn load_voice_guard(sandbox: &Sandbox) -> VoiceGuard {
+    let path = sandbox.root().join(VOICEPRINT_FILE);
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        // Hanya "tidak ada" yang berarti belum pernah mendaftar.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return VoiceGuard::new(None),
+        Err(_) => return VoiceGuard::broken(),
+    };
+    if !meta.is_file() || meta.len() > 4096 {
+        return VoiceGuard::broken();
+    }
+    std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| VoiceProfile::deserialize(&text).ok())
+        .map_or_else(VoiceGuard::broken, |p| VoiceGuard::new(Some(p)))
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 impl Engine {
@@ -514,7 +552,9 @@ impl Engine {
             .iter()
             .filter_map(|(n, a)| Some((n.clone(), std::fs::canonicalize(&a.path).ok()?)))
             .collect();
+        let voice_guard = load_voice_guard(&sandbox);
         Ok(Self {
+            voice_guard: Mutex::new(voice_guard),
             sandbox,
             apps,
             pinned,
@@ -556,6 +596,73 @@ impl Engine {
 
     pub fn is_stopped(&self) -> bool {
         *self.stopped.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn has_voice_profile(&self) -> bool {
+        self.voice_guard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .has_profile()
+    }
+
+    /// Daftarkan sidik suara Bos dari contoh ciri HUD, simpan privat
+    /// di sandbox. Mengganti profil lama hanya lewat jalur ini
+    /// (token HUD); audit tidak memuat ciri.
+    pub fn enroll_voice(&self, samples: &[Vec<f64>]) -> Result<usize, String> {
+        let profile = VoiceProfile::enroll(samples)?;
+        let path = self.sandbox.root().join(VOICEPRINT_FILE);
+        if let Ok(meta) = std::fs::symlink_metadata(&path) {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err("berkas profil suara bukan berkas biasa, ditolak".to_string());
+            }
+        }
+        let tmp = self.sandbox.root().join(".semar-voiceprint.tmp");
+        // Jangan pernah menulis MELALUI apa pun yang sudah ada di path tmp.
+        match std::fs::remove_file(&tmp) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("profil suara tidak bisa ditulis: {e}")),
+        }
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options
+            .open(&tmp)
+            .and_then(|mut file| file.write_all(profile.serialize().as_bytes()))
+            .map_err(|e| format!("profil suara tidak bisa ditulis: {e}"))?;
+        std::fs::rename(&tmp, &path)
+            .map_err(|e| format!("profil suara tidak bisa disimpan: {e}"))?;
+        let count = profile.samples();
+        self.voice_guard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_profile(Some(profile));
+        self.audit_best_effort("voiceprint_enroll", &format!("samples={count}"));
+        Ok(count)
+    }
+
+    pub fn clear_voice_profile(&self) -> Result<(), String> {
+        let path = self.sandbox.root().join(VOICEPRINT_FILE);
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("profil suara tidak bisa dihapus: {e}")),
+        }
+        self.voice_guard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_profile(None);
+        self.audit_best_effort("voiceprint_clear", "");
+        Ok(())
+    }
+
+    pub fn tray_status(&self, listening: bool) -> String {
+        let state = TrayState::derive(self.is_stopped(), self.pending_count(), listening);
+        tray_summary(state, self.pending_count(), self.has_voice_profile())
     }
 
     pub fn pending_count(&self) -> usize {
@@ -642,6 +749,18 @@ impl Engine {
     /// menunggu. Kategori BLOCK tetap ditolak dari sumber mana pun,
     /// dan transkrip asli tetap ditampilkan.
     pub fn handle_command_source(&self, input: &str, source: CommandSource) -> Outcome {
+        self.handle_command_features(input, source, None)
+    }
+
+    /// Seperti `handle_command_source`, ditambah ciri suara dari HUD.
+    /// Bila sidik suara Bos terdaftar, perintah suara yang cirinya
+    /// tidak cocok ditolak — kecuali berhenti, yang selalu lolos.
+    pub fn handle_command_features(
+        &self,
+        input: &str,
+        source: CommandSource,
+        features: Option<&[f64]>,
+    ) -> Outcome {
         // "berhenti" tidak boleh antre di belakang aksi yang sedang jalan.
         let is_stop = match source {
             CommandSource::Text => Ok(input.to_string()),
@@ -651,6 +770,31 @@ impl Engine {
             == Ok(Action::Stop);
         if is_stop {
             self.preempt();
+        }
+        if source == CommandSource::Voice && !is_stop {
+            let (decision, _score) = self
+                .voice_guard
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .check(features, now_ms());
+            if matches!(decision, VoiceDecision::Rejected | VoiceDecision::LockedOut) {
+                self.approvals.disarm_voice();
+                self.audit_best_effort(
+                    "voiceprint_rejected",
+                    if decision == VoiceDecision::LockedOut {
+                        "locked=1"
+                    } else {
+                        "locked=0"
+                    },
+                );
+                return Outcome::new(
+                    input.to_string(),
+                    "BLOCK".to_string(),
+                    "Ditolak: suara tidak cocok dengan sidik suara Bos. Perintah teks tetap bisa."
+                        .to_string(),
+                    None,
+                );
+            }
         }
         let _gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
         let transcript = input.to_string();
@@ -674,6 +818,15 @@ impl Engine {
         };
 
         if source == CommandSource::Voice && is_voice_approval(&effective) {
+            if self.approvals.latest_is_reset(now_unix()) {
+                self.audit_best_effort("voice_reset_blocked", "");
+                return Outcome::new(
+                    transcript,
+                    "BLOCK".to_string(),
+                    "Ditolak: reset tidak bisa lewat suara. Klik Reset di HUD.".to_string(),
+                    None,
+                );
+            }
             return match self.approvals.latest_hash(now_unix()) {
                 Some(hash) => {
                     self.audit_best_effort("voice_approval", "");
@@ -716,6 +869,15 @@ impl Engine {
                 );
             }
         };
+        if source == CommandSource::Voice && matches!(action, Action::Reset) {
+            self.audit_best_effort("voice_reset_blocked", "");
+            return Outcome::new(
+                transcript,
+                "BLOCK".to_string(),
+                "Ditolak: reset tidak bisa lewat suara. Klik Reset di HUD.".to_string(),
+                None,
+            );
+        }
         if source == CommandSource::Voice {
             self.audit_best_effort("voice_command", &format!("kind={}", action.kind()));
         }
@@ -1056,8 +1218,8 @@ impl Engine {
                             .map(|w| {
                                 format!(
                                     "- [{}] {} — {}{}",
-                                    sanitize_display(&w.app),
-                                    sanitize_display(&w.title),
+                                    sanitize_line(&w.app),
+                                    sanitize_line(&w.title),
                                     w.bounds
                                         .map(|b| format!(
                                             " ({}x{} di {},{})",
@@ -1081,8 +1243,8 @@ impl Engine {
                     );
                     format!(
                         "Jendela aktif: [{}] {}",
-                        sanitize_display(&window.app),
-                        sanitize_display(&window.title)
+                        sanitize_line(&window.app),
+                        sanitize_line(&window.title)
                     )
                 }
                 Ok(None) => {
@@ -1116,8 +1278,8 @@ impl Engine {
                                 format!(
                                     "- {} {} [{}]{}{}{}{}",
                                     e.role.label(),
-                                    sanitize_display(&e.name),
-                                    sanitize_display(&e.app),
+                                    sanitize_line(&e.name),
+                                    sanitize_line(&e.app),
                                     e.bounds
                                         .map(|b| format!(
                                             " ({}x{} di {},{})",

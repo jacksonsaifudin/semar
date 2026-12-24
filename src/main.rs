@@ -28,6 +28,7 @@ fn print_help() {
          \x20 semar check [--allow-app nama=/path/absolut]... <perintah...>\n\
          \x20 semar say <teks...>              (SEMAR membacakan teks)\n\
          \x20 semar voice-check                (cek kesiapan suara)\n\
+         \x20 semar tray                       (menu + keadaan tray)\n\
          \x20 semar stop --port N --token-file BERKAS\n\
          \x20 semar reset --port N --token-file BERKAS\n\
          \n\
@@ -546,6 +547,15 @@ fn main() -> ExitCode {
                 ),
             }
             println!("- Persetujuan aksi berisiko: suara Bos mutlak (langsung jalan / ucapkan setujui), atau klik di HUD.");
+            Ok(ExitCode::from(0))
+        }
+        Some("tray") => {
+            let state = semar::tray::TrayState::Idle;
+            println!("{}", semar::tray::tray_summary(state, 0, false));
+            for action in semar::tray::tray_menu(state) {
+                println!("- {}", action.label());
+            }
+            println!("Tray hidup di HUD: judul tab + gunungan menunjukkan keadaan; panggil \"Semar\" untuk memerintah.");
             Ok(ExitCode::from(0))
         }
         Some("stop") => cmd_remote("stop", &args[1..]).map(|_| ExitCode::from(0)),

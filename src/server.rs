@@ -350,6 +350,82 @@ pub fn json_string_field(body: &str, field: &str) -> Option<String> {
     found
 }
 
+/// Ambil field larik angka datar, mis. "features":[0.1,...].
+/// Ketat: hanya angka JSON sah, maks 64 nilai, kunci dobel ditolak.
+pub fn json_number_array(body: &str, field: &str) -> Option<Vec<f64>> {
+    let key = format!("\"{field}\":");
+    let mut parts = body.split(&key);
+    parts.next()?;
+    let rest = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let rest = rest.trim_start();
+    let inner = rest.strip_prefix('[')?;
+    let end = inner.find(']')?;
+    let inner = &inner[..end];
+    if inner.trim().is_empty() {
+        return Some(Vec::new());
+    }
+    let mut out = Vec::new();
+    for part in inner.split(',') {
+        if out.len() >= 64 {
+            return None;
+        }
+        let v: f64 = part.trim().parse().ok()?;
+        if !v.is_finite() {
+            return None;
+        }
+        out.push(v);
+    }
+    Some(out)
+}
+
+/// Ambil "samples":[[...],[...]] untuk pendaftaran sidik suara.
+pub fn json_samples(body: &str) -> Option<Vec<Vec<f64>>> {
+    let key = "\"samples\":";
+    let mut parts = body.split(key);
+    parts.next()?;
+    let rest = parts.next()?.trim_start();
+    if parts.next().is_some() {
+        return None;
+    }
+    let inner = rest.strip_prefix('[')?;
+    let mut samples = Vec::new();
+    let mut rest = inner.trim_start();
+    loop {
+        if let Some(after) = rest.strip_prefix(']') {
+            let _ = after;
+            break;
+        }
+        if samples.len() >= 8 {
+            return None;
+        }
+        let arr = rest.strip_prefix('[')?;
+        let end = arr.find(']')?;
+        let mut sample = Vec::new();
+        for part in arr[..end].split(',') {
+            if part.trim().is_empty() {
+                continue;
+            }
+            if sample.len() >= 64 {
+                return None;
+            }
+            let v: f64 = part.trim().parse().ok()?;
+            if !v.is_finite() {
+                return None;
+            }
+            sample.push(v);
+        }
+        samples.push(sample);
+        rest = arr[end + 1..].trim_start();
+        if let Some(after) = rest.strip_prefix(',') {
+            rest = after.trim_start();
+        }
+    }
+    Some(samples)
+}
+
 struct JsonParser<'a> {
     chars: std::iter::Peekable<std::str::Chars<'a>>,
 }
@@ -678,7 +754,8 @@ fn handle_connection(
                     }
                 },
             };
-            let outcome = engine.handle_command_source(&command, source);
+            let features = json_number_array(&body, "features");
+            let outcome = engine.handle_command_features(&command, source, features.as_deref());
             let json = outcome_json(
                 &outcome.transcript,
                 &outcome.classification,
@@ -727,6 +804,40 @@ fn handle_connection(
                 "SEMAR aktif lagi. Aksi berisiko tetap butuh persetujuan.",
                 None,
             );
+            respond(&mut stream, 200, "application/json", &json, None)
+        }
+        "/voiceprint/enroll" => {
+            let samples = json_samples(&body).unwrap_or_default();
+            match engine.enroll_voice(&samples) {
+                Ok(count) => {
+                    let json = outcome_json("", "SEPELE",
+                        &format!("Sidik suara Bos terdaftar dari {count} contoh. Perintah suara kini hanya dari suara Bos."), None);
+                    respond(&mut stream, 200, "application/json", &json, None)
+                }
+                Err(reason) => {
+                    let json = outcome_json("", "BLOCK", &format!("Ditolak: {reason}"), None);
+                    respond(&mut stream, 400, "application/json", &json, None)
+                }
+            }
+        }
+        "/voiceprint/clear" => match engine.clear_voice_profile() {
+            Ok(()) => {
+                let json = outcome_json(
+                    "",
+                    "SEPELE",
+                    "Sidik suara dihapus. Perintah suara kembali tanpa pembeda suara.",
+                    None,
+                );
+                respond(&mut stream, 200, "application/json", &json, None)
+            }
+            Err(reason) => {
+                let json = outcome_json("", "BLOCK", &format!("Ditolak: {reason}"), None);
+                respond(&mut stream, 400, "application/json", &json, None)
+            }
+        },
+        "/tray" => {
+            let listening = body.contains("\"listening\":true");
+            let json = outcome_json("", "SEPELE", &engine.tray_status(listening), None);
             respond(&mut stream, 200, "application/json", &json, None)
         }
         _ => respond(
@@ -804,6 +915,7 @@ fn hud_page(nonce: &str) -> String {
     <p class="sub">Punakawan penjaga komputer: yang sepele langsung jalan,
     yang berisiko minta izin dulu.</p>
     <p id="visual-state">Semar diam, siap mendengar.</p>
+    <p class="hint" id="tray-status"></p>
   </header>
 
   <section class="card">
@@ -844,6 +956,14 @@ fn hud_page(nonce: &str) -> String {
       <button id="ptt" type="button">Tahan untuk bicara</button>
       <button id="hush" type="button">Diamkan suara SEMAR</button>
     </div>
+    <div class="row">
+      <button id="enroll" type="button">Daftarkan suara Bos</button>
+      <button id="enroll-clear" type="button">Hapus sidik suara</button>
+    </div>
+    <p class="hint">Sidik suara: klik Daftarkan, lalu ucapkan
+    &ldquo;Semar, ini Bos&rdquo; tiga kali. Sesudah terdaftar, perintah
+    suara hanya diterima dari suara yang cocok; teks tetap jalan.
+    Panggil &ldquo;Semar&rdquo; saja untuk membuka jendela perintah 8 detik.</p>
     <label class="check"><input type="checkbox" id="speak-toggle" checked>
       SEMAR menjawab bersuara (Bahasa Indonesia)</label>
     <label class="check"><input type="checkbox" id="wake-toggle">
@@ -993,6 +1113,9 @@ var voiceWanted = false;
 // dan memucat merah saat berhenti.
 function setVisual(state) {{
   gunungan.className.baseVal = state;
+  document.title = state === 'dengar' ? 'SEMAR ● Mendengar' :
+    state === 'berhenti' ? 'SEMAR ■ Berhenti' : 'SEMAR';
+  refreshTray();
   visualState.textContent =
     state === 'dengar' ? 'Semar mendengar…' :
     state === 'berhenti' ? 'Semar berhenti darurat. Tekan Reset untuk aktif lagi.' :
@@ -1073,11 +1196,102 @@ function voiceErrorText(code) {{
   return 'Pengenalan suara gagal (' + code + '). Perintah teks tetap jalan.';
 }}
 
+// Ciri suara: pita spektral kasar dari WebAudio, hanya selama
+// mikrofon aktif. Yang dikirim vektor 16 angka, bukan audio.
+var featCtx = null, featAnalyser = null, featStream = null, featTimer = null;
+var featRing = [], featGen = 0, featPending = false;
+var enrollSamples = null;
+var wakeArmedUntil = 0;
+function startFeatures() {{
+  if (featTimer || featPending || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return;
+  featPending = true;
+  var gen = ++featGen;
+  featRing = [];
+  navigator.mediaDevices.getUserMedia({{ audio: {{
+    echoCancellation: false, noiseSuppression: false, autoGainControl: false
+  }} }}).then(function (stream) {{
+    // Stop/lepas tombol sebelum izin keluar: jangan biarkan mik terbuka.
+    if (gen !== featGen) {{ stream.getTracks().forEach(function (t) {{ t.stop(); }}); return; }}
+    featPending = false;
+    featStream = stream;
+    featCtx = new (window.AudioContext || window.webkitAudioContext)();
+    var src = featCtx.createMediaStreamSource(stream);
+    featAnalyser = featCtx.createAnalyser();
+    featAnalyser.fftSize = 2048;
+    src.connect(featAnalyser);
+    var bins = new Float32Array(featAnalyser.frequencyBinCount);
+    featTimer = setInterval(function () {{
+      if (!featAnalyser) return;
+      featAnalyser.getFloatFrequencyData(bins);
+      var sr = featCtx.sampleRate, total = 0, frame = [];
+      for (var b = 0; b < 16; b++) {{
+        var lo = 80 * Math.pow(100, b / 16), hi = 80 * Math.pow(100, (b + 1) / 16);
+        var i0 = Math.max(1, Math.floor(lo * featAnalyser.fftSize / sr));
+        var i1 = Math.min(bins.length - 1, Math.ceil(hi * featAnalyser.fftSize / sr));
+        var sum = 0, n = 0;
+        for (var i = i0; i <= i1; i++) {{ sum += Math.pow(10, bins[i] / 20); n++; }}
+        var v = n ? sum / n : 0;
+        frame.push(v); total += v;
+      }}
+      var now = Date.now();
+      if (total > 0.001) featRing.push({{ t: now, v: frame }});
+      while (featRing.length && now - featRing[0].t > 4000) featRing.shift();
+    }}, 50);
+  }}).catch(function () {{
+    /* tanpa ciri: server menolak bila profil ada */
+    if (gen === featGen) featPending = false;
+  }});
+}}
+function takeFeatures() {{
+  var ring = featRing;
+  featRing = [];
+  if (ring.length < 3 || Date.now() - ring[ring.length - 1].t > 5000) return null;
+  var sum = new Array(16).fill(0);
+  ring.forEach(function (f) {{ for (var b = 0; b < 16; b++) sum[b] += f.v[b]; }});
+  return sum.map(function (v) {{ return Math.log(1 + v / ring.length * 1000); }});
+}}
+function stopFeatures() {{
+  featGen++;
+  featPending = false;
+  if (featTimer) {{ clearInterval(featTimer); featTimer = null; }}
+  if (featStream) {{ featStream.getTracks().forEach(function (t) {{ t.stop(); }}); featStream = null; }}
+  if (featCtx) {{ featCtx.close().catch(function () {{}}); featCtx = null; }}
+  featAnalyser = null;
+}}
+function refreshTray() {{
+  var el = document.getElementById('tray-status');
+  if (!el || !tokenInput.value) return;
+  post('/tray', {{ listening: !!listening }}).then(function (d) {{
+    el.textContent = d.message || '';
+  }}).catch(function () {{}});
+}}
+// Sama dengan server: kata sopan di depan tidak menghalangi berhenti.
+function isUrgent(text) {{
+  var polite = ['tolong','ayo','cepat','eh','hei','hey','hai','woi','sudah','udah','please','semar'];
+  var words = text.toLowerCase().split(/[ ,.!?]+/).filter(function (w) {{
+    return w && polite.indexOf(w) < 0;
+  }});
+  return words[0] === 'berhenti' || words[0] === 'stop' || words[0] === 'setop';
+}}
 function sendVoiceCommand(transcript) {{
   cancelDelayed();
   commandInput.value = transcript;
+  var features = takeFeatures();
+  if (enrollSamples !== null && !isUrgent(transcript)) {{
+    if (features) enrollSamples.push(features);
+    if (enrollSamples.length >= 3) {{
+      var samples = enrollSamples; enrollSamples = null;
+      post('/voiceprint/enroll', {{ samples: samples }}).then(render).catch(fail);
+      setVoiceStatus('Contoh suara terkirim, mendaftarkan sidik suara Bos.');
+    }} else {{
+      setVoiceStatus('Contoh ' + enrollSamples.length + ' dari 3. Ucapkan lagi: "Semar, ini Bos".');
+    }}
+    return;
+  }}
   setVoiceStatus('Terdengar: "' + transcript + '" — dikirim ke SEMAR.');
-  post('/command', {{ command: transcript, source: 'voice' }}).then(render).catch(fail);
+  var payload = {{ command: transcript, source: 'voice' }};
+  if (features) payload.features = features;
+  post('/command', payload).then(render).catch(fail);
 }}
 
 function buildRecognition() {{
@@ -1090,18 +1304,32 @@ function buildRecognition() {{
   var born = stopEpoch;
   rec.onresult = function (ev) {{
     if (born !== stopEpoch) return; // hasil sesudah Stop dibuang
-    if (speaking) return; // jangan mendengar suara SEMAR sendiri
     var interim = '';
     for (var i = ev.resultIndex; i < ev.results.length; i++) {{
       var result = ev.results[i];
       var text = result[0].transcript.trim();
+      // Saat SEMAR bicara hanya "berhenti" yang lolos (bukan gemanya sendiri).
+      if (speaking && !(result.isFinal && isUrgent(text) && !/^berhenti darurat aktif/i.test(text))) {{
+        takeFeatures();
+        continue;
+      }}
       if (result.isFinal) {{
         // Berhenti darurat tidak butuh panggilan "Semar".
-        var urgent = /^((tolong|ayo|cepat|woi) )?(berhenti|stop|setop)\b/i.test(text);
-        if (wakeMode && !urgent && !/^(hei |hai |halo |hey |ok |oke )?semar\b/i.test(text)) {{
+        var urgent = isUrgent(text);
+        var wakeOnly = /^(hei |hai |halo |hey |ok |oke )?semar[.!?]?$/i.test(text);
+        if (wakeMode && wakeOnly) {{
+          wakeArmedUntil = Date.now() + 8000;
+          takeFeatures();
+          setVoiceStatus('Ya, Bos. Ucapkan perintahnya (8 detik).');
+          continue;
+        }}
+        if (wakeMode && !urgent && Date.now() > wakeArmedUntil &&
+            !/^(hei |hai |halo |hey |ok |oke )?semar\b/i.test(text)) {{
+          takeFeatures(); // ucapan diabaikan tidak boleh menempel ke berikutnya
           setVoiceStatus('Mendengarkan… panggil "Semar, …" untuk memerintah.');
           continue;
         }}
+        wakeArmedUntil = 0;
         sendVoiceCommand(text);
       }} else {{
         interim += text;
@@ -1122,6 +1350,7 @@ function buildRecognition() {{
   rec.onend = function () {{
     listening = false;
     if (!wakeMode) setVisual('idle');
+    if (!wakeMode && !pttHeld && recognition === rec) stopFeatures();
     micBtn.classList.remove('listening');
     micBtn.textContent = 'Bicara ke SEMAR';
     if (wakeMode && !speaking) {{
@@ -1141,6 +1370,7 @@ function startListening(fromWake) {{
   recognition = buildRecognition();
   try {{
     recognition.start();
+    startFeatures();
     listening = true;
     setVisual('dengar');
     micBtn.classList.add('listening');
@@ -1154,6 +1384,7 @@ function startListening(fromWake) {{
 }}
 
 function stopListening() {{
+  stopFeatures();
   voiceWanted = false;
   pttHeld = false;
   pttBtn.classList.remove('listening');
@@ -1170,11 +1401,12 @@ function stopListening() {{
 // Coba mode lokal (on-device) dulu; mode cloud tidak pernah diam-diam.
 function prepareVoice(callback) {{
   var born = stopEpoch;
+  var run = callback;
   var guarded = function () {{
     // Berhenti darurat / toggle mati selama persiapan async:
     // mikrofon tidak boleh terbuka sesudahnya.
     if (born !== stopEpoch || !voiceWanted) return;
-    callback();
+    run();
   }};
   callback = guarded;
   if (localMode || cloudConfirmed) {{ callback(); return; }}
@@ -1223,7 +1455,16 @@ if (!RecognitionCtor) {{
   wakeToggle.disabled = true;
   setVoiceStatus('Browser ini tidak mendukung pengenalan suara. Buka HUD ini di Chrome atau Edge terbaru untuk bicara ke SEMAR; perintah teks tetap jalan.');
 }} else {{
-  micBtn.addEventListener('click', function () {{
+  document.getElementById('enroll').addEventListener('click', function () {{
+  enrollSamples = [];
+  setVoiceStatus('Daftarkan suara: ucapkan "Semar, ini Bos" tiga kali.');
+  if (!listening) micBtn.click();
+}});
+document.getElementById('enroll-clear').addEventListener('click', function () {{
+  enrollSamples = null;
+  post('/voiceprint/clear', {{}}).then(render).catch(fail);
+}});
+micBtn.addEventListener('click', function () {{
     if (micBtn.onclick) return; // klik konfirmasi cloud ditangani askCloud
     if (listening) {{ stopListening(); return; }}
     voiceWanted = true;

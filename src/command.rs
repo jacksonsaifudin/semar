@@ -287,7 +287,8 @@ impl Action {
 fn sanitize_for_display(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
-        if (c.is_control() && c != '\n' && c != '\t') || is_invisible_format(c) {
+        // Nama/aplikasi/jendela satu baris: newline pun di-escape.
+        if c.is_control() || is_invisible_format(c) {
             out.push_str(&format!("\\u{{{:04x}}}", c as u32));
         } else {
             out.push(c);
@@ -524,12 +525,31 @@ fn non_public_ip(ip: std::net::IpAddr) -> bool {
         std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
             Some(v4) => non_public_ip(std::net::IpAddr::V4(v4)),
             None => {
-                let head = v6.segments()[0];
+                let s = v6.segments();
+                let head = s[0];
+                // IPv4 tertanam: NAT64 64:ff9b::/96, 6to4, IPv4-compatible.
+                let pair = if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+                    Some((s[6], s[7]))
+                } else if head == 0x2002 {
+                    Some((s[1], s[2]))
+                } else if s[..6] == [0; 6] && s[6] != 0 {
+                    Some((s[6], s[7]))
+                } else {
+                    None
+                };
+                if let Some((hi, lo)) = pair {
+                    let [a, b] = hi.to_be_bytes();
+                    let [c, d] = lo.to_be_bytes();
+                    let v4 = std::net::Ipv4Addr::new(a, b, c, d);
+                    return non_public_ip(std::net::IpAddr::V4(v4));
+                }
                 v6.is_loopback()
                     || v6.is_unspecified()
                     || v6.is_multicast()
                     || head & 0xfe00 == 0xfc00
                     || head & 0xffc0 == 0xfe80
+                    || head & 0xffc0 == 0xfec0
+                    || (head == 0x64 && s[1] == 0xff9b && s[2] == 1)
             }
         },
     }
@@ -723,6 +743,11 @@ pub fn parse_command(input: &str, allow_apps: &BTreeSet<String>) -> Result<Actio
             }
         }
         "ketik" | "type" => {
+            // Tab memindahkan fokus ke kontrol lain dan tak terlihat di
+            // layar persetujuan.
+            if rest.contains('\t') {
+                return Err("teks ketik tidak boleh memuat tab".to_string());
+            }
             if let Some(action) = parse_type_in_field(rest)? {
                 return Ok(action);
             }
@@ -1062,5 +1087,26 @@ pub fn classify_command(
             (class, Some(action))
         }
         Err(reason) => (Classification::Blocked(reason), None),
+    }
+}
+
+#[cfg(test)]
+mod phase3_regression_tests {
+    use super::non_public_ip;
+
+    #[test]
+    fn ipv4_tertanam_di_ipv6_dinilai() {
+        for ip in [
+            "64:ff9b::a9fe:a9fe",
+            "2002:7f00:1::",
+            "::7f00:1",
+            "fec0::1",
+            "64:ff9b:1::1",
+        ] {
+            assert!(non_public_ip(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["64:ff9b::808:808", "2606:4700:4700::1111"] {
+            assert!(!non_public_ip(ip.parse().unwrap()), "{ip}");
+        }
     }
 }

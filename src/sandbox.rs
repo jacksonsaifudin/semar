@@ -128,10 +128,18 @@ fn validate_component(name: &str) -> Result<(), String> {
     if name.ends_with('.') || name.ends_with(' ') {
         return Err("komponen path berakhir titik/spasi ditolak".to_string());
     }
+    // Filesystem tak peka kapital melipat huruf non-ASCII ('ſ' = 's'),
+    // jadi nama tersembunyi wajib ASCII.
+    if name.starts_with('.') && !name.is_ascii() {
+        return Err("nama tersembunyi non-ASCII ditolak".to_string());
+    }
     let lower = name.to_ascii_lowercase();
     // Termasuk hasil rotasi (.semar-audit.log.1).
     if lower.starts_with(AUDIT_FILE_NAME) {
         return Err("berkas audit tidak boleh diakses lewat perintah".to_string());
+    }
+    if lower.starts_with(".semar-voiceprint") {
+        return Err("berkas sidik suara tidak boleh diakses lewat perintah".to_string());
     }
     // Nama pendek 8.3 Windows ("SEMAR-~1.LOG") melewati cek nama audit.
     if name

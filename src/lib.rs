@@ -26,5 +26,8 @@ pub mod push_to_talk;
 pub mod sandbox;
 pub mod server;
 pub mod sha256;
+pub mod tray;
 pub mod verify;
 pub mod voice;
+pub mod voiceprint;
+pub mod wake;

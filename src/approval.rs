@@ -119,6 +119,17 @@ impl ApprovalStore {
             .map(|(hash, _)| hash.clone())
     }
 
+    /// Apakah persetujuan terbaru adalah reset. Reset tidak pernah
+    /// disetujui lewat suara: berhenti boleh siapa saja, menghidupkan
+    /// lagi hanya klik/CLI pemilik.
+    pub fn latest_is_reset(&self, now_unix: u64) -> bool {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let newest = *self.seq.lock().unwrap_or_else(|e| e.into_inner());
+        guard.iter().any(|(_, p)| {
+            p.seq == newest && p.expiry_unix >= now_unix && matches!(p.action, Action::Reset)
+        })
+    }
+
     /// Perintah baru menggantikan layar persetujuan: aksi lama tidak lagi
     /// bisa disetujui lewat suara (klik dengan hash tetap bisa).
     pub fn disarm_voice(&self) {

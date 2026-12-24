@@ -1063,9 +1063,12 @@ pub fn is_hud_title(title: &str) -> bool {
         .chars()
         .filter(|c| !crate::command::is_invisible_format(*c))
         .collect();
-    cleaned
-        .trim()
-        .to_lowercase()
+    let lower = cleaned.trim().to_lowercase();
+    // Tab HUD lama memakai awalan keadaan ("● Mendengar — SEMAR").
+    if lower.contains("mendengar — semar") || lower.contains("berhenti — semar") {
+        return true;
+    }
+    lower
         .strip_prefix("semar")
         .is_some_and(|rest| !rest.starts_with(char::is_alphanumeric))
 }

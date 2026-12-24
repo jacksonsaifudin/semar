@@ -44,11 +44,37 @@ dijalankan tanpa klik, dan kata "ya/setujui/oke jalankan" lewat
 suara menyetujui aksi berisiko terbaru yang menunggu persetujuan
 (misalnya yang diminta lewat teks). Klik di HUD tetap tersedia.
 Yang selalu ditolak tetap ditolak dari suara juga: shell bebas,
-hapus, kata sandi/login, uang, dan URL lokal/privat. Catatan jujur:
-SEMAR belum bisa membedakan suara Bos dari suara orang lain, TV,
-atau rekaman di ruangan yang sama — siapa pun yang terdengar
-mikrofon bisa memerintah. Mode "Dengar terus" karena itu mati
+hapus, kata sandi/login, uang, dan URL lokal/privat. Catatan jujur: tanpa sidik suara terdaftar, SEMAR belum bisa
+membedakan suara Bos dari suara orang lain, TV, atau rekaman di
+ruangan yang sama — siapa pun yang terdengar mikrofon bisa
+memerintah. Daftarkan sidik suara untuk mempersempitnya. Mode "Dengar terus" karena itu mati
 secara bawaan; nyalakan hanya bila ruangan terkendali.
+
+Panggilan dan sidik suara:
+
+- Mode **"Dengar terus"**: panggil "Semar" saja, SEMAR membuka
+  jendela perintah 8 detik ("Ya, Bos"); satu perintah per jendela,
+  lalu panggil lagi. "berhenti" selalu lolos tanpa panggilan.
+  Selama SEMAR bicara, ucapan diabaikan supaya ia tidak memerintah
+  dirinya sendiri.
+- **Sidik suara Bos** (opsional): klik "Daftarkan suara Bos", ucapkan
+  "Semar, ini Bos" tiga kali. HUD mengambil ciri spektral kasar
+  (16 pita frekuensi) selama mikrofon aktif — yang dikirim vektor
+  angka, bukan audio — dan profilnya disimpan privat di sandbox
+  dengan checksum. Sesudah terdaftar, perintah suara hanya diterima
+  dari suara yang cocok; lima kegagalan berturut-turut mengunci
+  suara 60 detik. "berhenti" dan perintah teks selalu jalan;
+  reset tidak pernah lewat suara (klik Reset di HUD), supaya
+  berhenti darurat tidak bisa dibatalkan orang lain di ruangan.
+  Jujur: ini penyaring kemiripan suara, bukan autentikasi —
+  rekaman suara Bos di ruangan yang sama masih bisa lolos, dan
+  mikrofon/ruangan yang sangat berbeda bisa menolak Bos sendiri
+  (daftar ulang atau hapus sidik suara di HUD).
+- **Tray**: judul tab dan gunungan HUD menunjukkan keadaan
+  (diam/mendengar/berhenti), baris status tray di HUD, dan
+  `semar tray` mencetak menu tray. Ikon tray native sistem operasi
+  belum ada; HUD yang terbuka adalah wajahnya, tab tertutup berarti
+  mikrofon mati.
 
 Privasi audio: HUD mencoba mode pengenalan suara lokal
 (on-device, paket bahasa `id-ID`) lebih dulu di browser yang

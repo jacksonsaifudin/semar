@@ -1,0 +1,275 @@
+//! Sidik suara Bos (voiceprint) lokal, tanpa dependensi.
+//!
+//! HUD mengambil ciri spektral kasar dari mikrofon (pita frekuensi
+//! logaritmik yang dirata-rata selama ucapan, dinormalisasi), lalu
+//! modul ini membandingkannya dengan profil hasil pendaftaran.
+//! Ini penyaring "suara siapa yang terdengar", BUKAN autentikasi
+//! kriptografis: rekaman suara Bos yang diputar di ruangan yang sama
+//! masih bisa lolos, dan mikrofon/ruangan yang sangat berbeda bisa
+//! menolak Bos sendiri. Karena itu profil hanya mempersempit siapa
+//! yang boleh memerintah lewat suara; kategori BLOCK tetap ditolak
+//! dan teks/HUD tetap jalan seperti biasa.
+//!
+//! Aturan keras:
+//! - Pendaftaran butuh minimal 3 contoh yang saling mirip; contoh
+//!   yang menyimpang jauh ditolak supaya profil tidak tercemar.
+//! - Verifikasi gagal berulang mengunci suara sementara (cooldown),
+//!   supaya menebak-nebak tidak gratis.
+//! - Profil disimpan di sandbox sebagai berkas privat dengan
+//!   checksum; berkas rusak/diutak-atik ditolak, bukan dipakai.
+//! - Ciri mentah tidak pernah masuk audit.
+
+use crate::sha256::sha256_hex;
+
+/// Jumlah dimensi ciri spektral dari HUD.
+pub const FEATURE_DIMS: usize = 16;
+/// Contoh minimum untuk pendaftaran.
+pub const MIN_ENROLL_SAMPLES: usize = 3;
+/// Contoh maksimum yang diterima sekali daftar.
+pub const MAX_ENROLL_SAMPLES: usize = 8;
+/// Skor kemiripan minimum agar suara diterima (kosinus 0..1).
+pub const ACCEPT_SCORE: f64 = 0.86;
+/// Kemiripan antar-contoh pendaftaran minimum.
+pub const ENROLL_SIMILARITY: f64 = 0.80;
+/// Kegagalan verifikasi berturut-turut sebelum kunci sementara.
+pub const MAX_FAILURES: u32 = 5;
+/// Lama kunci suara sesudah kegagalan beruntun.
+pub const LOCKOUT_MS: u64 = 60_000;
+
+pub type Features = [f64; FEATURE_DIMS];
+
+/// Validasi + normalisasi vektor ciri dari HUD. Menolak NaN/tak
+/// hingga, vektor nol (hening), dan nilai di luar rentang wajar.
+pub fn normalize_features(raw: &[f64]) -> Result<Features, String> {
+    if raw.len() != FEATURE_DIMS {
+        return Err(format!(
+            "ciri suara harus {FEATURE_DIMS} dimensi, dapat {}",
+            raw.len()
+        ));
+    }
+    // Pusatkan rata-rata dulu: ciri pita log semuanya positif,
+    // tanpa pemusatan semua suara terlihat mirip (kosinus ~1).
+    // Yang membedakan pembicara adalah bentuk spektrumnya.
+    let mean = raw.iter().sum::<f64>() / FEATURE_DIMS as f64;
+    let mut out = [0.0f64; FEATURE_DIMS];
+    let mut norm = 0.0f64;
+    for (i, v) in raw.iter().enumerate() {
+        if !v.is_finite() || *v < -4.0 || *v > 8.0 {
+            return Err("ciri suara di luar rentang wajar".to_string());
+        }
+        out[i] = *v - mean;
+        norm += out[i] * out[i];
+    }
+    let norm = norm.sqrt();
+    if norm < 1e-6 {
+        return Err("ciri suara kosong (hening)".to_string());
+    }
+    for v in out.iter_mut() {
+        *v /= norm;
+    }
+    Ok(out)
+}
+
+/// Kemiripan kosinus dua vektor ternormalisasi, dijepit 0..1.
+pub fn similarity(a: &Features, b: &Features) -> f64 {
+    let dot: f64 = a.iter().zip(b.iter()).map(|(x, y)| x * y).sum();
+    dot.clamp(0.0, 1.0)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct VoiceProfile {
+    centroid: Features,
+    samples: usize,
+}
+
+impl VoiceProfile {
+    /// Daftarkan profil dari contoh-contoh suara Bos. Semua contoh
+    /// harus saling mirip; satu contoh menyimpang menggagalkan
+    /// pendaftaran (kemungkinan suara orang lain ikut terekam).
+    pub fn enroll(raw_samples: &[Vec<f64>]) -> Result<Self, String> {
+        if raw_samples.len() < MIN_ENROLL_SAMPLES {
+            return Err(format!(
+                "pendaftaran suara butuh minimal {MIN_ENROLL_SAMPLES} contoh"
+            ));
+        }
+        if raw_samples.len() > MAX_ENROLL_SAMPLES {
+            return Err(format!(
+                "pendaftaran suara maksimal {MAX_ENROLL_SAMPLES} contoh"
+            ));
+        }
+        let mut samples = Vec::with_capacity(raw_samples.len());
+        for raw in raw_samples {
+            samples.push(normalize_features(raw)?);
+        }
+        for i in 0..samples.len() {
+            for j in (i + 1)..samples.len() {
+                if similarity(&samples[i], &samples[j]) < ENROLL_SIMILARITY {
+                    return Err(
+                        "contoh suara tidak saling mirip; daftar ulang di ruangan tenang"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        let mut centroid = [0.0f64; FEATURE_DIMS];
+        for s in &samples {
+            for (c, v) in centroid.iter_mut().zip(s.iter()) {
+                *c += v;
+            }
+        }
+        let centroid = normalize_features(&centroid)?;
+        Ok(Self {
+            centroid,
+            samples: samples.len(),
+        })
+    }
+
+    pub fn samples(&self) -> usize {
+        self.samples
+    }
+
+    /// Skor kemiripan ciri ini dengan profil (0..1).
+    pub fn score(&self, raw: &[f64]) -> Result<f64, String> {
+        let features = normalize_features(raw)?;
+        Ok(similarity(&features, &self.centroid))
+    }
+
+    /// Serialisasi teks dengan checksum SHA-256. Format sengaja
+    /// sederhana dan bisa diperiksa manusia.
+    pub fn serialize(&self) -> String {
+        let values: Vec<String> = self.centroid.iter().map(|v| format!("{v:.6}")).collect();
+        let body = format!(
+            "semar-voiceprint-v1\nsamples={}\ncentroid={}\n",
+            self.samples,
+            values.join(",")
+        );
+        format!("{body}sha256={}\n", sha256_hex(body.as_bytes()))
+    }
+
+    pub fn deserialize(text: &str) -> Result<Self, String> {
+        let (body, checksum) = text
+            .rsplit_once("sha256=")
+            .ok_or("profil suara rusak: tanpa checksum")?;
+        let checksum = checksum.trim();
+        if sha256_hex(body.as_bytes()) != checksum {
+            return Err("profil suara rusak: checksum tidak cocok".to_string());
+        }
+        let mut lines = body.lines();
+        if lines.next() != Some("semar-voiceprint-v1") {
+            return Err("profil suara rusak: versi tidak dikenal".to_string());
+        }
+        let samples: usize = lines
+            .next()
+            .and_then(|l| l.strip_prefix("samples="))
+            .and_then(|v| v.parse().ok())
+            .ok_or("profil suara rusak: samples")?;
+        if !(MIN_ENROLL_SAMPLES..=MAX_ENROLL_SAMPLES).contains(&samples) {
+            return Err("profil suara rusak: samples di luar rentang".to_string());
+        }
+        let values: Vec<f64> = lines
+            .next()
+            .and_then(|l| l.strip_prefix("centroid="))
+            .ok_or("profil suara rusak: centroid")?
+            .split(',')
+            .map(|v| v.parse::<f64>().map_err(|_| "profil suara rusak: angka"))
+            .collect::<Result<_, _>>()?;
+        if lines.next().is_some() {
+            return Err("profil suara rusak: baris berlebih".to_string());
+        }
+        Ok(Self {
+            centroid: normalize_features(&values)?,
+            samples,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VoiceDecision {
+    /// Belum ada profil: suara jalan seperti sebelumnya.
+    NoProfile,
+    /// Suara cocok dengan profil Bos.
+    Accepted,
+    /// Suara tidak cocok / ciri tidak ada: tolak perintah suara.
+    Rejected,
+    /// Terlalu banyak gagal: suara dikunci sementara.
+    LockedOut,
+}
+
+/// Penjaga verifikasi dengan hitungan kegagalan + kunci sementara.
+pub struct VoiceGuard {
+    profile: Option<VoiceProfile>,
+    /// Berkas profil ada tetapi tidak bisa dipercaya.
+    broken: bool,
+    failures: u32,
+    locked_until_ms: u64,
+}
+
+impl Default for VoiceGuard {
+    fn default() -> Self {
+        Self::new(None)
+    }
+}
+
+impl VoiceGuard {
+    pub fn new(profile: Option<VoiceProfile>) -> Self {
+        Self {
+            profile,
+            broken: false,
+            failures: 0,
+            locked_until_ms: 0,
+        }
+    }
+
+    /// Profil pernah didaftarkan tetapi rusak: semua suara ditolak
+    /// sampai didaftarkan ulang atau dihapus lewat HUD.
+    pub fn broken() -> Self {
+        let mut guard = Self::new(None);
+        guard.broken = true;
+        guard
+    }
+
+    pub fn has_profile(&self) -> bool {
+        self.profile.is_some() || self.broken
+    }
+
+    pub fn profile(&self) -> Option<&VoiceProfile> {
+        self.profile.as_ref()
+    }
+
+    pub fn set_profile(&mut self, profile: Option<VoiceProfile>) {
+        self.profile = profile;
+        self.broken = false;
+        self.failures = 0;
+        self.locked_until_ms = 0;
+    }
+
+    /// Nilai ciri suara satu ucapan. Tanpa profil selalu lolos
+    /// (perilaku lama); dengan profil, ciri wajib ada dan cocok.
+    pub fn check(&mut self, features: Option<&[f64]>, now_ms: u64) -> (VoiceDecision, Option<f64>) {
+        if self.broken {
+            return (VoiceDecision::Rejected, None);
+        }
+        let Some(profile) = &self.profile else {
+            return (VoiceDecision::NoProfile, None);
+        };
+        if now_ms < self.locked_until_ms {
+            return (VoiceDecision::LockedOut, None);
+        }
+        let score = features.and_then(|f| profile.score(f).ok());
+        match score {
+            Some(s) if s >= ACCEPT_SCORE => {
+                self.failures = 0;
+                (VoiceDecision::Accepted, Some(s))
+            }
+            other => {
+                self.failures += 1;
+                if self.failures >= MAX_FAILURES {
+                    self.locked_until_ms = now_ms.saturating_add(LOCKOUT_MS);
+                    self.failures = 0;
+                    return (VoiceDecision::LockedOut, other);
+                }
+                (VoiceDecision::Rejected, other)
+            }
+        }
+    }
+}
