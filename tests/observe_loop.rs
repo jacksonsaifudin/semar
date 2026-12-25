@@ -661,7 +661,13 @@ fn kandidat_tunggal_untuk_yang_tadi() {
     let mut driver = FakeDriver::new(vec![outcome]);
     let _ = h.run(&["daftar jendela"], &mut driver, &mut |_| true);
     assert_eq!(h.context.candidates, vec!["editor"]);
-    let resolved = h.context.resolve_follow_up("yang tadi", 11_000, None);
+    // Snapshot sekarang yang sama persis: kandidat tunggal sah.
+    // Tanpa snapshot sekarang keadaan tidak terverifikasi dan
+    // jawabannya klarifikasi, bukan tebakan.
+    let snapshot = h.context.snapshot_hash.clone();
+    let resolved = h
+        .context
+        .resolve_follow_up("yang tadi", 11_000, snapshot.as_deref());
     assert_eq!(
         resolved,
         Some(semar::context::FollowUp::LastCandidate("editor".into()))

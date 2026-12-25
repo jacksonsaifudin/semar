@@ -209,8 +209,13 @@ fn approve_for_plan_blocked_at(block_on: usize) {
     assert_still_waiting(&done_rx, "status di celah approve_for_plan");
 
     release.send(()).unwrap();
-    assert_eq!(recv(&done_rx, "approve selesai"), "approve");
-    assert_eq!(recv(&done_rx, "status selesai"), "status");
+    // Sesudah gerbang lepas urutan kirim kanal tidak dijamin:
+    // status bisa selesai dan terkirim sebelum thread approve
+    // sempat mengirim. Yang dijamin status menunggu selama
+    // observasi ditahan (assert_still_waiting di atas).
+    let first = recv(&done_rx, "salah satu selesai");
+    let second = recv(&done_rx, "keduanya selesai");
+    assert_ne!(first, second);
     let step = approve_thread
         .join()
         .unwrap()

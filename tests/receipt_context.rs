@@ -33,6 +33,7 @@ fn context() -> ContextState {
         last_app_window: Some("Editor Teks".to_string()),
         snapshot_hash: Some("hash-a".to_string()),
         updated_ms: 10_000,
+        ..Default::default()
     }
 }
 
@@ -387,12 +388,13 @@ fn snapshot_basi_meminta_klarifikasi() {
         ctx.resolve_follow_up("yang tadi", 11_000, Some("hash-b")),
         Some(FollowUp::Clarify(_))
     ));
-    // Tanpa snapshot sekarang kebasian tidak bisa diperiksa;
-    // follow-up diteruskan, bukan ditolak diam-diam.
-    assert_eq!(
+    // Tanpa snapshot sekarang keadaan tidak terverifikasi, dan
+    // tidak terverifikasi tidak pernah berarti sama: klarifikasi,
+    // bukan eksekusi rujukan.
+    assert!(matches!(
         ctx.resolve_follow_up("yang tadi", 11_000, None),
-        Some(FollowUp::LastCandidate("catatan.txt".to_string()))
-    );
+        Some(FollowUp::Clarify(_))
+    ));
 }
 
 #[test]

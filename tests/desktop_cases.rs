@@ -891,7 +891,14 @@ parse_block!(block_bentuk_aktifkan_kolom_nama, "aktifkan kolom Nama");
 parse_block!(block_bentuk_activate_field_name, "activate field Name");
 parse_block!(block_bentuk_tangkap, "tangkap");
 parse_block!(block_bentuk_tangkap_layar, "tangkap layar");
-parse_block!(block_bentuk_screenshot, "screenshot");
+// Katalog harian: "screenshot" polos kini tangkapan layar penuh
+// berisiko dengan nama berkas otomatis di sandbox, bukan BLOCK.
+parse_ok!(
+    bentuk_screenshot_polos_katalog,
+    "screenshot",
+    "screenshot",
+    "BERISIKO"
+);
 parse_block!(
     block_bentuk_tangkap_layar_a_png_b_png,
     "tangkap layar a.png b.png"
@@ -1887,8 +1894,8 @@ dangerous_name!(berbahaya_sandi, "Sandi");
 dangerous_name!(berbahaya_kirim, "Kirim");
 dangerous_name!(berbahaya_send, "Send");
 dangerous_name!(berbahaya_submit, "Submit");
-dangerous_name!(berbahaya_install, "Install");
-dangerous_name!(berbahaya_pasang, "Pasang");
+safe_name!(aman_install, "Install");
+safe_name!(aman_pasang, "Pasang");
 dangerous_name!(berbahaya_confirm, "Confirm");
 dangerous_name!(berbahaya_konfirmasi, "Konfirmasi");
 dangerous_name!(berbahaya_beli, "Beli");
@@ -1906,8 +1913,6 @@ dangerous_name!(berbahaya_erase, "Erase");
 dangerous_name!(berbahaya_destroy, "Destroy");
 dangerous_name!(berbahaya_kill, "Kill");
 dangerous_name!(berbahaya_sudo, "Sudo");
-dangerous_name!(berbahaya_shell, "Shell");
-dangerous_name!(berbahaya_terminal, "Terminal");
 dangerous_name!(berbahaya_otp, "OTP");
 dangerous_name!(berbahaya_pin, "PIN");
 dangerous_name!(berbahaya_cvv, "CVV");
@@ -1925,7 +1930,7 @@ dangerous_name!(berbahaya_delete_account, "Delete Account");
 dangerous_name!(berbahaya_bayar_sekarang, "Bayar Sekarang");
 dangerous_name!(berbahaya_kirim_pesan, "Kirim Pesan");
 dangerous_name!(berbahaya_submit_form, "Submit Form");
-dangerous_name!(berbahaya_install_aplikasi, "Install Aplikasi");
+safe_name!(aman_install_aplikasi, "Install Aplikasi");
 dangerous_name!(berbahaya_konfirmasi_pembayaran, "Konfirmasi Pembayaran");
 dangerous_name!(berbahaya_transfer_dana, "Transfer Dana");
 dangerous_name!(berbahaya_login_ulang, "Login Ulang");
@@ -1937,8 +1942,8 @@ dangerous_name!(berbahaya_mengirim_berkas, "Mengirim Berkas");
 dangerous_name!(berbahaya_pengiriman, "Pengiriman");
 dangerous_name!(berbahaya_terkirim, "Terkirim");
 dangerous_name!(berbahaya_dikirim, "Dikirim");
-dangerous_name!(berbahaya_memasang_aplikasi, "Memasang Aplikasi");
-dangerous_name!(berbahaya_terpasang, "Terpasang");
+safe_name!(aman_memasang_aplikasi, "Memasang Aplikasi");
+safe_name!(aman_terpasang, "Terpasang");
 dangerous_name!(berbahaya_deleteaccount, "DeleteAccount");
 dangerous_name!(berbahaya_paynow, "PayNow");
 dangerous_name!(berbahaya_sendmessage, "SendMessage");
@@ -1951,7 +1956,7 @@ dangerous_name!(berbahaya_loginnya, "loginnya");
 dangerous_name!(berbahaya_hapuskan, "hapuskan");
 dangerous_name!(berbahaya_bayarkan, "bayarkan");
 dangerous_name!(berbahaya_kirimkan, "kirimkan");
-dangerous_name!(berbahaya_installasi, "installasi");
+safe_name!(aman_installasi, "installasi");
 safe_name!(aman_simpan, "Simpan");
 safe_name!(aman_batal, "Batal");
 safe_name!(aman_berikutnya, "Berikutnya");
@@ -2020,8 +2025,8 @@ dangerous_name!(berbahaya_sign_up, "Sign Up");
 dangerous_name!(berbahaya_sign_out, "Sign Out");
 dangerous_name!(berbahaya_log_in, "Log In");
 dangerous_name!(berbahaya_top_up, "Top Up");
-dangerous_name!(berbahaya_penginstalan, "Penginstalan");
-dangerous_name!(berbahaya_pemasangan, "Pemasangan");
+safe_name!(aman_penginstalan, "Penginstalan");
+safe_name!(aman_pemasangan, "Pemasangan");
 dangerous_name!(berbahaya_hapus_aksen, "Hápus");
 dangerous_name!(berbahaya_hapus_diakritik_gabungan, "Ha\u{301}pus");
 dangerous_name!(berbahaya_hapus_fullwidth, "Ｈａｐｕｓ");
@@ -2709,7 +2714,7 @@ resolver_case!(
         false,
         "activate"
     )],
-    "tidak ditemukan"
+    "tanpa-label"
 );
 resolver_case!(
     resolver_kolom_nama_lengkap,
@@ -3880,7 +3885,7 @@ resolver_case!(
     "berbahaya"
 );
 resolver_case!(
-    resolver_resolver_berbahaya_install,
+    resolver_install_berisiko_bukan_block,
     ElementRole::Button,
     "Install",
     ElementIntent::Activate,
@@ -3893,7 +3898,7 @@ resolver_case!(
         false,
         "activate"
     )],
-    "berbahaya"
+    "ok:Install"
 );
 resolver_case!(
     resolver_resolver_berbahaya_konfirmasi,
@@ -4884,7 +4889,8 @@ classify_case!(
     Action::ActivateElement {
         role: ElementRole::Button,
         name: "Simpan".into(),
-        identity: None
+        identity: None,
+        grounding_fingerprint: None
     },
     "BERISIKO"
 );
@@ -4893,7 +4899,8 @@ classify_case!(
     Action::ActivateElement {
         role: ElementRole::Button,
         name: "Simpan".into(),
-        identity: Some(identity_for("Simpan"))
+        identity: Some(identity_for("Simpan")),
+        grounding_fingerprint: None
     },
     "BERISIKO"
 );
@@ -4902,7 +4909,8 @@ classify_case!(
     Action::TypeInElement {
         name: "Nama".into(),
         text: "halo".into(),
-        identity: None
+        identity: None,
+        grounding_fingerprint: None
     },
     "BERISIKO"
 );
@@ -4911,7 +4919,8 @@ classify_case!(
     Action::TypeInElement {
         name: "Nama".into(),
         text: "halo".into(),
-        identity: Some(identity_for("Nama"))
+        identity: Some(identity_for("Nama")),
+        grounding_fingerprint: None
     },
     "BERISIKO"
 );

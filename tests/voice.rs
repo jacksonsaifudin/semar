@@ -225,3 +225,12 @@ fn hud_memuat_mikrofon_dan_jawaban_bersuara() {
     assert!(response.contains("400"), "{response}");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn source_suara_hanya_huruf_kecil_persis() {
+    assert_eq!(CommandSource::parse("voice"), Some(CommandSource::Voice));
+    assert_eq!(CommandSource::parse("text"), Some(CommandSource::Text));
+    for variant in ["Voice", "VOICE", " voice", "voice ", ""] {
+        assert_eq!(CommandSource::parse(variant), None, "{variant:?}");
+    }
+}

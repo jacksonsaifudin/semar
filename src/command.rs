@@ -1,15 +1,22 @@
 //! Parser perintah teks deterministik (Bahasa Indonesia / Inggris)
-//! dan klasifikasi risiko. Tidak ada shell di mana pun: perintah yang
-//! tidak dikenal persis bentuknya selalu ditolak.
+//! dan klasifikasi risiko. Shell/PowerShell/CMD/coding adalah aksi
+//! bertipe BERISIKO wajib izin eksplisit sekali pakai terikat
+//! perintah persis (keputusan pemilik); corpus berbahaya dan
+//! berkas operasional Windows tetap BLOCK walau disetujui.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use crate::desktop::{MouseButton, SettingsPage, VolumeAction};
+use crate::catalog::{
+    normalize_dir_name, parse_clock, parse_duration, parse_percent, split_compound, DailyAction,
+    ReminderKind, ScreenshotScope,
+};
+use crate::desktop::{MediaAction, MouseButton, SettingsPage, VolumeAction};
 use crate::desktop_state::{
     dangerous_element_name, generic_confirmation_name, ElementIdentity, ElementRole,
     MAX_ELEMENT_NAME_BYTES,
 };
+use crate::grounding::{parse_grounding_command, ElementDescription, GroundingIntent};
 use crate::sandbox::{validate_relative_path, MAX_WRITE_BYTES};
 
 pub const MAX_COMMAND_BYTES: usize = 4096;
@@ -33,6 +40,13 @@ pub enum Action {
         content: String,
     },
     OpenApp {
+        name: String,
+    },
+    /// Jalankan aplikasi daftar izin atas perintah eksplisit
+    /// "jalankan/run <aplikasi>": berisiko, wajib izin sekali pakai
+    /// terikat nama aplikasi persis (keputusan pemilik; bukan BLOCK
+    /// karena kata jalankan, dan bukan shell bebas).
+    RunApp {
         name: String,
     },
     OpenUrl {
@@ -78,14 +92,55 @@ pub enum Action {
         /// Identitas elemen persis yang ditemukan mesin sebelum
         /// persetujuan diminta; hash persetujuan mengikatnya.
         identity: Option<ElementIdentity>,
+        /// Sidik jari kandidat grounding yang disetujui (warna,
+        /// panel, jendela, keadaan), bila aksi ini lahir dari
+        /// deskripsi grounding. Disimpan di langkahnya sendiri
+        /// dan diverifikasi ulang di bawah gerbang tepat sebelum
+        /// aktivasi; dua elemen bernama sama tidak berbagi
+        /// persetujuan. `None` untuk aktivasi nama persis biasa.
+        grounding_fingerprint: Option<Box<str>>,
     },
     TypeInElement {
         name: String,
         text: String,
         identity: Option<ElementIdentity>,
+        /// Seperti `ActivateElement`: sidik jari kandidat
+        /// grounding kolom yang disetujui, diverifikasi ulang
+        /// tepat sebelum mengetik.
+        grounding_fingerprint: Option<Box<str>>,
+    },
+    /// Elemen yang ditunjuk deskripsi (peran/label/warna/posisi
+    /// relatif/konteks), belum ter-resolve. Mesin menyelesaikannya
+    /// atas pohon elemen menjadi ActivateElement/TypeInElement
+    /// beridentitas persis sebelum izin diminta; ambigu/tidak
+    /// ketemu berhenti sebagai klarifikasi, tidak pernah ditebak.
+    /// Deskripsi tidak pernah memuat koordinat.
+    GroundElement {
+        description: ElementDescription,
     },
     Screenshot {
         path: PathBuf,
+    },
+    /// Katalog harian deterministik offline (tab, folder izin,
+    /// rename, volume/kecerahan persen, jangan ganggu, media,
+    /// timer/pengingat deklaratif, briefing, catatan, alias,
+    /// majemuk ditangani mesin, dry-run/katalog).
+    Daily(DailyAction),
+    /// Perintah shell persis (PowerShell/CMD/terminal): BERISIKO,
+    /// izin sekali pakai terikat perintah + cwd + batas waktu +
+    /// batas keluaran yang ditampilkan penuh sebelum jalan.
+    Shell {
+        shell: ShellKind,
+        command: String,
+        cwd: Option<String>,
+        timeout_secs: u32,
+        max_output_bytes: usize,
+    },
+    /// Tulis/ubah berkas di luar sandbox (coding): BERISIKO,
+    /// izin per berkas path persis + isi persis.
+    WriteFile {
+        path: PathBuf,
+        content: String,
     },
 }
 
@@ -100,6 +155,7 @@ impl Action {
             Action::Read { .. } => "read",
             Action::CreateFile { .. } => "create_file",
             Action::OpenApp { .. } => "open_app",
+            Action::RunApp { .. } => "run_app",
             Action::OpenUrl { .. } => "open_url",
             Action::TypeText { .. } => "type_text",
             Action::PressKey { .. } => "press_key",
@@ -116,7 +172,11 @@ impl Action {
             Action::ListElements => "list_elements",
             Action::ActivateElement { .. } => "activate_element",
             Action::TypeInElement { .. } => "type_in_element",
+            Action::GroundElement { .. } => "ground_element",
             Action::Screenshot { .. } => "screenshot",
+            Action::Daily(daily) => daily.kind(),
+            Action::Shell { .. } => "shell",
+            Action::WriteFile { .. } => "write_file",
         }
     }
 
@@ -133,6 +193,7 @@ impl Action {
                 format!("buat file {} dengan isi persis:\n{content}", path.display())
             }
             Action::OpenApp { name } => format!("buka aplikasi {name}"),
+            Action::RunApp { name } => format!("jalankan aplikasi {name}"),
             Action::OpenUrl { url } => format!("buka URL {url}"),
             Action::TypeText { text } => {
                 format!("ketik teks persis di aplikasi fokus:\n{text}")
@@ -164,6 +225,7 @@ impl Action {
                 role,
                 name,
                 identity,
+                ..
             } => match identity {
                 Some(id) => format!(
                     "aktifkan {} {} persis di aplikasi {} jendela {} batas {}",
@@ -181,6 +243,7 @@ impl Action {
                 name,
                 text,
                 identity,
+                ..
             } => match identity {
                 Some(id) => format!(
                     "ketik di kolom {} persis di aplikasi {} jendela {} teks persis:\n{text}",
@@ -193,8 +256,34 @@ impl Action {
                     sanitize_for_display(name)
                 ),
             },
+            Action::GroundElement { description } => match description.intent {
+                GroundingIntent::Activate => {
+                    format!("aktifkan elemen deskripsi: {}", description.describe())
+                }
+                GroundingIntent::Type => format!(
+                    "ketik di kolom deskripsi: {} teks persis:\n{}",
+                    description.describe(),
+                    description.text.as_deref().unwrap_or("")
+                ),
+            },
             Action::Screenshot { path } => format!(
                 "tangkap layar ke {} di sandbox (isi layar bisa sensitif)",
+                path.display()
+            ),
+            Action::Daily(daily) => daily.display_exact(),
+            Action::Shell {
+                shell,
+                command,
+                cwd,
+                timeout_secs,
+                max_output_bytes,
+            } => format!(
+                "jalankan perintah {} persis:\n{command}\ndirektori kerja: {}\nbatas waktu: {timeout_secs} detik\nbatas keluaran: {max_output_bytes} byte",
+                shell.label(),
+                cwd.as_deref().unwrap_or("(sandbox SEMAR)")
+            ),
+            Action::WriteFile { path, content } => format!(
+                "tulis berkas di luar sandbox {} dengan isi persis:\n{content}",
                 path.display()
             ),
         }
@@ -217,7 +306,9 @@ impl Action {
                 push_field(&mut out, path.to_string_lossy().as_bytes());
                 push_field(&mut out, content.as_bytes());
             }
-            Action::OpenApp { name } => push_field(&mut out, name.as_bytes()),
+            Action::OpenApp { name } | Action::RunApp { name } => {
+                push_field(&mut out, name.as_bytes())
+            }
             Action::OpenUrl { url } => push_field(&mut out, url.as_bytes()),
             Action::TypeText { text } => push_field(&mut out, text.as_bytes()),
             Action::PressKey { combo } => push_field(&mut out, combo.as_bytes()),
@@ -245,6 +336,7 @@ impl Action {
                 role,
                 name,
                 identity,
+                grounding_fingerprint,
             } => {
                 push_field(&mut out, role.key().as_bytes());
                 push_field(&mut out, name.as_bytes());
@@ -252,11 +344,19 @@ impl Action {
                     Some(id) => push_field(&mut out, id.canonical().as_bytes()),
                     None => push_field(&mut out, b"unresolved"),
                 }
+                // Sidik jari kandidat grounding ikut terikat hash:
+                // persetujuan tombol biru tidak sah untuk tombol
+                // bernama sama yang lain.
+                push_field(
+                    &mut out,
+                    grounding_fingerprint.as_deref().unwrap_or("-").as_bytes(),
+                );
             }
             Action::TypeInElement {
                 name,
                 text,
                 identity,
+                grounding_fingerprint,
             } => {
                 push_field(&mut out, name.as_bytes());
                 push_field(&mut out, text.as_bytes());
@@ -264,8 +364,39 @@ impl Action {
                     Some(id) => push_field(&mut out, id.canonical().as_bytes()),
                     None => push_field(&mut out, b"unresolved"),
                 }
+                push_field(
+                    &mut out,
+                    grounding_fingerprint.as_deref().unwrap_or("-").as_bytes(),
+                );
+            }
+            Action::GroundElement { description } => {
+                for field in description.canonical_fields() {
+                    push_field(&mut out, field.as_bytes());
+                }
             }
             Action::Screenshot { path } => push_field(&mut out, path.to_string_lossy().as_bytes()),
+            Action::Daily(daily) => {
+                for field in daily.canonical_fields() {
+                    push_field(&mut out, field.as_bytes());
+                }
+            }
+            Action::Shell {
+                shell,
+                command,
+                cwd,
+                timeout_secs,
+                max_output_bytes,
+            } => {
+                push_field(&mut out, shell.label().as_bytes());
+                push_field(&mut out, command.as_bytes());
+                push_field(&mut out, cwd.as_deref().unwrap_or("").as_bytes());
+                push_field(&mut out, &timeout_secs.to_be_bytes());
+                push_field(&mut out, &(*max_output_bytes as u64).to_be_bytes());
+            }
+            Action::WriteFile { path, content } => {
+                push_field(&mut out, path.to_string_lossy().as_bytes());
+                push_field(&mut out, content.as_bytes());
+            }
             Action::Status
             | Action::Stop
             | Action::Reset
@@ -323,6 +454,7 @@ pub fn classify_action(action: &Action) -> Classification {
         // berhenti darurat wajib izin. Sisanya sepele langsung jalan.
         // Membuka URL termasuk berisiko: GET bisa memicu aksi di situs
         // yang sudah login dan bisa menjadi jalur keluar data sandbox.
+        Action::Daily(daily) if daily.is_risky() => Classification::Risky,
         Action::CreateFile { .. }
         | Action::OpenUrl { .. }
         | Action::Reset
@@ -332,6 +464,10 @@ pub fn classify_action(action: &Action) -> Classification {
         | Action::CloseApp { .. }
         | Action::ActivateElement { .. }
         | Action::TypeInElement { .. }
+        | Action::GroundElement { .. }
+        | Action::RunApp { .. }
+        | Action::Shell { .. }
+        | Action::WriteFile { .. }
         | Action::Screenshot { .. } => Classification::Risky,
         _ => Classification::Trivial,
     }
@@ -349,7 +485,790 @@ pub fn is_invisible_format(c: char) -> bool {
         | '\u{fff9}'..='\u{fffb}' | '\u{1d173}'..='\u{1d17a}')
 }
 
-/// Kata kerja yang selalu ditolak: shell bebas, hapus, kata sandi, uang.
+/// Jenis shell untuk aksi shell bertipe. Perintah persisnya
+/// ditampilkan penuh sebelum jalan dan izin sekali pakai terikat
+/// perintah + direktori kerja + batas waktu + batas keluaran itu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellKind {
+    PowerShell,
+    Cmd,
+    Terminal,
+}
+
+impl ShellKind {
+    pub fn label(&self) -> &'static str {
+        match self {
+            ShellKind::PowerShell => "powershell",
+            ShellKind::Cmd => "cmd",
+            ShellKind::Terminal => "terminal",
+        }
+    }
+}
+
+/// Batas waktu bawaan satu perintah shell (detik) dan batas
+/// keluaran yang ditampilkan (byte). Keduanya tampil di layar
+/// izin dan ikut terikat hash persetujuan.
+pub const SHELL_TIMEOUT_SECS: u32 = 60;
+pub const SHELL_MAX_OUTPUT_BYTES: usize = 32 * 1024;
+pub const MAX_SHELL_COMMAND_BYTES: usize = 2048;
+
+/// Normalisasi teks jalur untuk deteksi wilayah operasional
+/// Windows: huruf kecil, slash diseragamkan, variabel lingkungan
+/// sistem diperluas, kutip dibuang, segmen `.`/`..` dilipat
+/// tekstual. Bukan jaminan tuntas atas obfuskasi shell, karena
+/// itu eksekusi memeriksa ulang jalur kanonik (symlink/junction)
+/// sebelum jalan.
+pub fn normalize_path_text(text: &str) -> String {
+    let mut out = text.to_ascii_lowercase().replace('\\', "/");
+    // Awalan jalur panjang/perangkat Windows menunjuk wilayah
+    // yang sama dengan bentuk polosnya: \\?\UNC\host\share
+    // adalah \\host\share, \\?\C:\Windows adalah C:\Windows.
+    out = out.replace("//?/unc/", "//").replace("//?/", "");
+    for (var, value) in [
+        ("%systemroot%", "c:/windows"),
+        ("%windir%", "c:/windows"),
+        ("$env:systemroot", "c:/windows"),
+        ("$env:windir", "c:/windows"),
+        ("${env:systemroot}", "c:/windows"),
+        ("${env:windir}", "c:/windows"),
+        (
+            "%commonprogramfiles(x86)%",
+            "c:/program files (x86)/common files",
+        ),
+        ("%commonprogramfiles%", "c:/program files/common files"),
+        ("%commonprogramw6432%", "c:/program files/common files"),
+        ("%programfiles(x86)%", "c:/program files (x86)"),
+        ("%programfiles%", "c:/program files"),
+        ("%programw6432%", "c:/program files"),
+        ("$env:commonprogramfiles", "c:/program files/common files"),
+        ("$env:commonprogramw6432", "c:/program files/common files"),
+        ("$env:programfiles", "c:/program files"),
+        ("$env:programw6432", "c:/program files"),
+        (
+            "${env:commonprogramfiles(x86)}",
+            "c:/program files (x86)/common files",
+        ),
+        ("${env:commonprogramfiles}", "c:/program files/common files"),
+        ("${env:commonprogramw6432}", "c:/program files/common files"),
+        ("${env:programfiles(x86)}", "c:/program files (x86)"),
+        ("${env:programfiles}", "c:/program files"),
+        ("${env:programw6432}", "c:/program files"),
+        ("%systemdrive%", "c:"),
+        ("$env:systemdrive", "c:"),
+        ("${env:systemdrive}", "c:"),
+    ] {
+        out = out.replace(var, value);
+    }
+    out = out.replace(['"', '\'', '`'], " ");
+    // Lipat segmen ./ dan ../ tekstual per token jalur.
+    let mut folded = String::with_capacity(out.len());
+    for token in out.split_whitespace() {
+        if token.contains('/') {
+            let mut parts: Vec<&str> = Vec::new();
+            for part in token.split('/') {
+                match part {
+                    "" | "." => {
+                        if parts.is_empty() && token.starts_with('/') {
+                            parts.push("");
+                        }
+                    }
+                    ".." => {
+                        if parts.len() > 1 || (parts.len() == 1 && !parts[0].is_empty()) {
+                            parts.pop();
+                        } else {
+                            parts.push("..");
+                        }
+                    }
+                    other => {
+                        // Win32 membuang titik di ujung segmen:
+                        // "Windows." adalah "Windows".
+                        let trimmed = other.trim_end_matches('.');
+                        if !trimmed.is_empty() {
+                            parts.push(trimmed);
+                        }
+                    }
+                }
+            }
+            folded.push_str(&parts.join("/"));
+        } else {
+            folded.push_str(token);
+        }
+        folded.push(' ');
+    }
+    folded.trim_end().to_string()
+}
+
+/// Representasi kedua untuk pencocokan corpus/marker: kutip,
+/// backtick (escape PowerShell), dan caret (escape CMD)
+/// dihapus, bukan diganti spasi. Di shell ketiganya bisa
+/// menyisip di tengah token tanpa mengubah maksudnya
+/// (`S`et-Service`, `r''m`, `s^c config`, `C:\Win^dows`), jadi
+/// bentuk yang sudah dibersihkan wajib ikut diperiksa.
+/// Spasi tetap dipertahankan, sehingga perintah sah berkutip
+/// ("halo dunia", "don't") tidak ikut tergabung.
+fn deobfuscated_text(text: &str) -> String {
+    text.chars()
+        .filter(|c| !matches!(c, '`' | '^' | '"' | '\''))
+        .collect()
+}
+
+/// `rest` diawali segmen jalur `name` yang utuh: persis sama,
+/// atau diikuti `/` (segmen berikutnya) atau spasi (pemisah
+/// shell yang menempel sudah diubah jadi spasi oleh pemanggil).
+/// Nama yang hanya mirip awalan ("windows-catatan") bukan segmen.
+fn starts_with_segment(rest: &str, name: &str) -> bool {
+    rest == name
+        || rest
+            .strip_prefix(name)
+            .is_some_and(|tail| tail.starts_with('/') || tail.starts_with(' '))
+}
+
+/// Jalur operasional Windows yang tidak boleh disentuh shell/
+/// coding walau Bos menyetujui: C:\Windows, System32/SysWOW64,
+/// WinSxS, registry sistem HKLM, layanan/driver, BCD/boot,
+/// berkas sistem tersembunyi, Program Files komponen sistem.
+/// Diperiksa atas teks apa adanya dan representasi
+/// deobfuskasinya, supaya sisipan kutip/backtick/caret di
+/// tengah token tidak menyembunyikan wilayahnya.
+pub fn windows_operational_reason(text: &str) -> Option<&'static str> {
+    if let Some(reason) = windows_operational_reason_inner(text) {
+        return Some(reason);
+    }
+    let cleaned = deobfuscated_text(text);
+    if cleaned != text {
+        return windows_operational_reason_inner(&cleaned);
+    }
+    None
+}
+
+fn windows_operational_reason_inner(text: &str) -> Option<&'static str> {
+    let norm = normalize_path_text(text);
+    // Pemisah shell yang menempel pada jalur (c:\windows;dir,
+    // dir c:\windows|findstr, \\host\c$\windows;) adalah batas
+    // token yang sama seperti spasi.
+    let separated: String = norm
+        .chars()
+        .map(|c| {
+            if matches!(c, ';' | '|' | '&' | '<' | '>' | ',') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    for variant in [&norm, &separated] {
+        if windows_operational_norm(variant) {
+            return Some("berkas operasional Windows");
+        }
+    }
+    None
+}
+
+fn windows_operational_norm(norm: &str) -> bool {
+    let padded = format!(" {norm} ");
+    // Drive mana pun: x:/windows, x:/program files, termasuk
+    // nama pendek 8.3-nya (Progra~1/Progra~2).
+    let bytes = norm.as_bytes();
+    for i in 0..bytes.len().saturating_sub(2) {
+        if bytes[i].is_ascii_alphabetic() && bytes[i + 1] == b':' && bytes[i + 2] == b'/' {
+            let rest = &norm[i + 3..];
+            if [
+                "windows",
+                "window~1",
+                "program files",
+                "program files (x86)",
+                "progra~1",
+                "progra~2",
+            ]
+            .iter()
+            .any(|name| starts_with_segment(rest, name))
+            {
+                return true;
+            }
+        }
+    }
+    // Bentuk tanpa drive absolut: relatif-akar (\Windows,
+    // \Program Files), relatif-drive (C:Windows, C:Program
+    // Files), dan UNC admin-share (\\host\c$\Windows,
+    // \\host\admin$\...). Ketiganya menunjuk wilayah yang sama
+    // di Windows walau tidak memuat pola "x:/windows".
+    if padded.contains(" /program files/")
+        || padded.contains(" /program files (x86)/")
+        || padded.contains(":program files/")
+        || padded.contains(":program files (x86)/")
+        || padded.contains("$/windows/")
+        || padded.contains("$/windows ")
+        || padded.contains("$/program files/")
+        || padded.contains("$/program files (x86)/")
+        || padded.contains("$/progra~1/")
+        || padded.contains("$/progra~2/")
+        || padded.contains("$/window~1/")
+        || padded.contains("$/window~1 ")
+        || padded.contains("/admin$/")
+        || padded.contains("/admin$ ")
+        || padded.contains("globalroot/")
+        || padded.contains("harddiskvolume")
+    {
+        return true;
+    }
+    for token in norm.split_whitespace() {
+        let token = token
+            .trim_matches([
+                ';', ',', '(', ')', '[', ']', '{', '}', '<', '>', '|', '&', '=',
+            ])
+            .trim_end_matches('.');
+        // Relatif-akar: /windows..., /progra~1...
+        if let Some(rest) = token.strip_prefix('/') {
+            if !rest.starts_with('/')
+                && ["windows", "window~1", "progra~1", "progra~2"]
+                    .iter()
+                    .any(|name| starts_with_segment(rest, name))
+            {
+                return true;
+            }
+        }
+        // Relatif-drive: c:windows..., c:progra~1...
+        let token_bytes = token.as_bytes();
+        if token_bytes.len() > 2
+            && token_bytes[0].is_ascii_alphabetic()
+            && token_bytes[1] == b':'
+            && token_bytes[2] != b'/'
+        {
+            let rest = &token[2..];
+            if ["windows", "window~1", "progra~1", "progra~2"]
+                .iter()
+                .any(|name| starts_with_segment(rest, name))
+            {
+                return true;
+            }
+        }
+    }
+    const MARKERS: &[&str] = &[
+        "/windows/system32",
+        "/windows/syswow64",
+        "/windows/winsxs",
+        "system32/",
+        "syswow64/",
+        "winsxs/",
+        // Nama pendek 8.3 folder sistem di dalam Windows.
+        "system~1/",
+        "syswow~1/",
+        "window~1/system",
+        // Editor registry: mengubah registry sistem langsung.
+        "regedit.exe",
+        "regedit ",
+        "regedit/",
+        "/regedit",
+        "regini.exe",
+        "regini ",
+        "regini/",
+        "/regini",
+        "hklm",
+        "hkey_local_machine",
+        "hkey local machine",
+        "bcdedit",
+        "bootcfg",
+        "reagentc",
+        "pnputil",
+        "dism /online",
+        "dism.exe",
+        "sc.exe config",
+        "sc config",
+        "sc.exe delete",
+        "sc delete",
+        // Layanan/driver: semua kata kerja pengubah sc, bukan
+        // hanya config/delete (create/failure/sdset/start/stop
+        // sama operasionalnya). Query (sc query/qc) tetap sah.
+        "sc.exe create",
+        "sc create",
+        "sc.exe failure",
+        "sc failure",
+        "sc.exe sdset",
+        "sc sdset",
+        "sc.exe start",
+        "sc start",
+        "sc.exe stop",
+        "sc stop",
+        "sc.exe pause",
+        "sc pause",
+        "sc.exe continue",
+        "sc continue",
+        "sc.exe description",
+        "sc description",
+        "sc.exe privs",
+        "sc privs",
+        "sc.exe sidtype",
+        "sc sidtype",
+        "drvins",
+        "installhinfsection",
+        "wmic service",
+        "currentversion/run",
+        "currentversion\\run",
+        "set-service",
+        "new-service",
+        "remove-service",
+        "stop-service",
+        "start-service",
+        "restart-service",
+        "net stop",
+        "net start",
+        "reg add hklm",
+        "reg delete hklm",
+        "reg.exe add",
+        "reg.exe delete",
+        "reg add ",
+        "reg delete ",
+        "reg import",
+        "reg restore",
+        "reg.exe import",
+        "reg.exe restore",
+        "set-itemproperty hklm",
+        "new-itemproperty hklm",
+        "remove-itemproperty hklm",
+        "/boot/bcd",
+        "efi/microsoft/boot",
+        "$recycle.bin",
+        "system volume information",
+        "pagefile.sys",
+        "hiberfil.sys",
+        "swapfile.sys",
+        "ntuser.dat",
+    ];
+    MARKERS.iter().any(|marker| padded.contains(marker))
+}
+
+/// Flag encoded PowerShell, termasuk singkatan awalan uniknya
+/// (`-e`, `-ec`, `-en`, `-enco`, ... `-encodedcommand`, juga
+/// bentuk `-e:<nilai>`): PowerShell menerima awalan parameter
+/// apa pun yang tidak ambigu, dan `-e` sendiri dibaca sebagai
+/// EncodedCommand. Hanya flag awal sesudah token
+/// powershell/pwsh yang dinilai; pemindaian berhenti di
+/// `-Command`/`-File`/token non-flag (sisanya isi skrip atau
+/// argumennya) dan nilai flag bernilai dilewati, supaya flag
+/// sah lain berawalan e (`-ExecutionPolicy`, `-ep`, `-ex...`)
+/// dan `-e` milik program lain (grep -e) tetap sah.
+fn powershell_encoded_flag(norm: &str) -> bool {
+    // Parameter PowerShell yang mengambil nilai dan yang
+    // saklar; singkatan awalan dinilai terhadap daftar ini
+    // supaya nilai flag sebelumnya tidak menghentikan
+    // pemindaian sebelum flag encoded terlihat.
+    const VALUE_PARAMS: &[&str] = &[
+        "command",
+        "commandwithargs",
+        "configurationfile",
+        "configurationname",
+        "custompipename",
+        "executionpolicy",
+        "file",
+        "inputformat",
+        "outputformat",
+        "settingsfile",
+        "windowstyle",
+        "workingdirectory",
+    ];
+    const SWITCH_PARAMS: &[&str] = &[
+        "help",
+        "interactive",
+        "login",
+        "mta",
+        "noexit",
+        "nologo",
+        "noprofile",
+        "noninteractive",
+        "sshservermode",
+        "sta",
+        "version",
+    ];
+    const VALUE_ALIASES: &[&str] = &["c", "ep", "f", "if", "of", "w", "wd"];
+    const SWITCH_ALIASES: &[&str] = &["h", "i", "l", "v"];
+    let tokens: Vec<&str> = norm
+        .split(|c: char| {
+            c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')' | '<' | '>' | ',')
+        })
+        .filter(|token| !token.is_empty())
+        .collect();
+    for (index, token) in tokens.iter().enumerate() {
+        let base = token.rsplit('/').next().unwrap_or(token);
+        if !matches!(base, "powershell" | "pwsh" | "powershell.exe" | "pwsh.exe") {
+            continue;
+        }
+        let mut next = index + 1;
+        while next < tokens.len() {
+            let flag = tokens[next];
+            if !flag.starts_with('-') {
+                break;
+            }
+            let name = flag
+                .trim_start_matches('-')
+                .split([':', '='])
+                .next()
+                .unwrap_or("");
+            if name.is_empty() {
+                break;
+            }
+            // Awalan EncodedCommand apa pun, inisialnya -ec,
+            // dan nama berawalan "encoded" lain
+            // (EncodedArguments), menyembunyikan isi
+            // perintahnya: tetap BLOCK.
+            if "encodedcommand".starts_with(name) || name == "ec" || name.starts_with("encoded") {
+                return true;
+            }
+            // Sesudah -Command/-File (termasuk singkatan yang
+            // hanya bisa berarti itu) sisanya isi skrip/argumen,
+            // bukan flag PowerShell lagi.
+            if matches!(name, "c" | "f")
+                || ("command".starts_with(name) && name.len() >= 3)
+                || ("file".starts_with(name) && name.len() >= 2)
+                || name == "commandwithargs"
+            {
+                break;
+            }
+            let takes_value = VALUE_ALIASES.contains(&name)
+                || VALUE_PARAMS.iter().any(|param| param.starts_with(name));
+            let is_switch = SWITCH_ALIASES.contains(&name)
+                || SWITCH_PARAMS.iter().any(|param| param.starts_with(name));
+            next += 1;
+            // Nilai flag bernilai dilewati bila tidak menempel
+            // (-ExecutionPolicy Bypass -e ...). Saklar murni
+            // tidak mengambil nilai. Nama ambigu (mis. -i:
+            // Interactive/InputFormat) yang diikuti token
+            // berawalan '-' tidak menelan flag berikutnya.
+            if takes_value
+                && !flag.contains([':', '='])
+                && next < tokens.len()
+                && !tokens[next].starts_with('-')
+            {
+                next += 1;
+            } else if !takes_value && !is_switch {
+                // Flag tak dikenal: PowerShell menolaknya, jadi
+                // tidak ada eksekusi encoded sesudahnya yang
+                // perlu dinilai dari token ini.
+                break;
+            }
+        }
+    }
+    false
+}
+
+/// Corpus berbahaya di dalam perintah shell yang tetap BLOCK
+/// walau Bos menyetujui: penghapusan massal/format, kata
+/// sandi/OTP, uang/transfer, mematikan audit/guard SEMAR,
+/// mengubah berkas token/kunci, wilayah operasional Windows.
+/// Mengembalikan alasan singkat, bukan perintahnya. Diperiksa
+/// atas perintah apa adanya dan representasi deobfuskasinya
+/// (kutip/backtick/caret dihapus), karena sisipan itu di
+/// tengah token tidak mengubah maksud shell-nya.
+pub fn shell_block_reason(command: &str, cwd: Option<&str>) -> Option<String> {
+    if let Some(reason) = shell_block_reason_inner(command, cwd) {
+        return Some(reason);
+    }
+    let cleaned = deobfuscated_text(command);
+    let cleaned_cwd = cwd.map(deobfuscated_text);
+    if cleaned != command || cleaned_cwd.as_deref() != cwd {
+        return shell_block_reason_inner(&cleaned, cleaned_cwd.as_deref());
+    }
+    None
+}
+
+fn shell_block_reason_inner(command: &str, cwd: Option<&str>) -> Option<String> {
+    if let Some(reason) = windows_operational_reason(command) {
+        return Some(reason.to_string());
+    }
+    if let Some(cwd) = cwd {
+        if let Some(reason) = windows_operational_reason(cwd) {
+            return Some(reason.to_string());
+        }
+        // Jalur relatif yang lolos dari cwd ke wilayah sistem:
+        // tiap token jalur relatif (termasuk ../ dan Windows\
+        // dari akar drive) diselesaikan terhadap segmen cwd.
+        // Token yang sama dari folder pengguna adalah subfolder
+        // pengguna dan tetap sah.
+        let cwd_norm = normalize_path_text(cwd);
+        for token in command.split_whitespace() {
+            let token = token.trim_matches(['"', '\'', ';', ',']);
+            let token_norm = normalize_path_text(token);
+            let is_relative_path = token_norm.contains('/')
+                && !token_norm.starts_with('/')
+                && !(token_norm.len() > 2
+                    && token_norm.as_bytes()[0].is_ascii_alphabetic()
+                    && token_norm.as_bytes()[1] == b':');
+            if token.contains("..") || is_relative_path {
+                let joined = format!("{cwd_norm}/{token_norm}");
+                // Lipat segmen .. terhadap cwd secara utuh.
+                let mut parts: Vec<&str> = Vec::new();
+                for part in joined.split('/') {
+                    match part {
+                        "" | "." => {}
+                        ".." => {
+                            parts.pop();
+                        }
+                        other => parts.push(other),
+                    }
+                }
+                let resolved = parts.join("/");
+                if windows_operational_reason(&resolved).is_some()
+                    || resolved.contains(":/windows")
+                    || resolved.ends_with(":/windows")
+                {
+                    return Some("berkas operasional Windows".to_string());
+                }
+            }
+        }
+    }
+    let norm = normalize_path_text(command);
+    let padded = format!(" {norm} ");
+    let words: Vec<&str> = norm
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+        .filter(|w| !w.is_empty())
+        .collect();
+    let has_word = |w: &str| words.contains(&w);
+    // Kata corpus yang dipecah dua kata bersebelahan
+    // ("pass word", "trans fer", "send-money", "top-up")
+    // tetap terbaca, tanpa memblokir istilah utuh lain yang
+    // kebetulan memuatnya sebagai substring.
+    let split_word = |target: &str| {
+        words.windows(2).any(|pair| {
+            let joined: String = pair
+                .iter()
+                .flat_map(|w| w.chars())
+                .filter(|c| c.is_ascii_alphanumeric())
+                .collect();
+            joined == target
+        }) || words
+            .iter()
+            .any(|w| w.replace(['-', '_'], "") == target && w.contains(['-', '_']))
+    };
+    // Flag CMD gabungan/terpisah: /s, /s/q, /q/s, /sq, /qs,
+    // termasuk menempel pada kata kerjanya tanpa spasi
+    // (rd/s/q, del/s/q).
+    let cmd_recursive_flag = norm.split_whitespace().any(|token| {
+        let token = token.trim_matches(['"', '\'', ';', ',']);
+        token.starts_with('/')
+            && token
+                .split('/')
+                .skip(1)
+                .any(|flag| flag == "s" || flag == "sq" || flag == "qs")
+    });
+    let cmd_delete_attached = norm.split_whitespace().any(|token| {
+        let token = token.trim_matches(['"', '\'', ';', ',', '(', ')']);
+        let mut parts = token.split('/');
+        matches!(parts.next(), Some("del" | "erase" | "rd" | "rmdir"))
+            && parts.any(|flag| flag == "s" || flag == "sq" || flag == "qs")
+    });
+    // rm rekursif: flag pendek gabungan dinilai per huruf
+    // (-rv, -vr, -ir, -R, ...), hanya pada segmen perintah
+    // yang memuat rm itu sendiri supaya flag -r milik perintah
+    // lain (grep -r, ls -R) tidak ikut terblokir.
+    let rm_recursive = norm.split([';', '|', '&']).any(|segment| {
+        let tokens: Vec<&str> = segment.split_whitespace().collect();
+        tokens.iter().enumerate().any(|(index, token)| {
+            let base = token
+                .trim_matches(['"', '\'', '(', ')'])
+                .rsplit('/')
+                .next()
+                .unwrap_or("");
+            base == "rm"
+                && tokens[index + 1..]
+                    .iter()
+                    .take_while(|flag| **flag != "--")
+                    .any(|flag| {
+                        let flag = flag.trim_matches(['(', ')', ',']);
+                        if let Some(long) = flag.strip_prefix("--") {
+                            return long == "recursive";
+                        }
+                        flag.starts_with('-')
+                            && flag.len() > 1
+                            && flag[1..].chars().all(|c| c.is_ascii_alphabetic())
+                            && flag[1..].contains(['r', 'R'])
+                    })
+        })
+    });
+    // find yang menjalankan rm lewat -exec/-execdir, termasuk
+    // jalur absolutnya (/bin/rm, /usr/bin/rm).
+    let find_exec_rm = {
+        let tokens: Vec<&str> = norm.split_whitespace().collect();
+        has_word("find")
+            && tokens.windows(2).any(|pair| {
+                matches!(pair[0], "-exec" | "-execdir")
+                    && pair[1].trim_matches(['"', '\'', ';']).rsplit('/').next() == Some("rm")
+            })
+    };
+    // Penghapusan massal / format.
+    let mass_delete = rm_recursive
+        || cmd_delete_attached
+        || ((has_word("del") || has_word("erase") || has_word("rd") || has_word("rmdir"))
+            && cmd_recursive_flag)
+        || (has_word("remove-item") || has_word("ri"))
+            && words.iter().any(|w| w.starts_with("-rec") || *w == "-r")
+        || (has_word("find") && padded.contains(" -delete"))
+        || find_exec_rm
+        || padded.contains("xargs rm")
+        || has_word("format")
+        || has_word("mkfs")
+        || has_word("wipefs")
+        || has_word("shred")
+        || padded.contains("clear-disk")
+        || padded.contains("initialize-disk")
+        || padded.contains("diskpart")
+        || padded.contains("dd if=")
+        || padded.contains("of=/dev/");
+    if mass_delete {
+        return Some("penghapusan massal/format".to_string());
+    }
+    // Perintah terenkode menyembunyikan corpus di dalamnya:
+    // bentuk encoded/base64 tetap BLOCK, shell polos yang
+    // terbaca penuh tetap berizin perintah persis.
+    if has_word("encodedcommand")
+        || words
+            .iter()
+            .any(|w| matches!(*w, "-enc" | "-encodedcommand"))
+        || powershell_encoded_flag(&norm)
+        || padded.contains("frombase64string")
+    {
+        return Some("perintah shell terenkode".to_string());
+    }
+    // Kata sandi / OTP / kredensial.
+    if [
+        "password",
+        "passwd",
+        "otp",
+        "sandi",
+        "kata-sandi",
+        "katasandi",
+        "mimikatz",
+        "sekurlsa",
+        "lsass",
+    ]
+    .iter()
+    .any(|w| has_word(w))
+        || split_word("password")
+        || split_word("katasandi")
+        || padded.contains("net user")
+        || padded.contains("set-localuser")
+        || padded.contains("get-credential")
+    {
+        return Some("kata sandi/OTP".to_string());
+    }
+    // Uang / transfer.
+    if [
+        "transfer",
+        "bayar",
+        "payment",
+        "withdraw",
+        "withdrawal",
+        "sendmoney",
+        "topup",
+        "uang",
+    ]
+    .iter()
+    .any(|w| has_word(w))
+        || split_word("transfer")
+        || split_word("sendmoney")
+        || split_word("topup")
+        || split_word("kirimuang")
+    {
+        return Some("uang/transfer".to_string());
+    }
+    // Mematikan audit/guard SEMAR.
+    if padded.contains("auditpol")
+        || padded.contains("wevtutil cl")
+        || padded.contains("wevtutil.exe cl")
+        || padded.contains("wevtutil clear-log")
+        || padded.contains("wevtutil.exe clear-log")
+        || padded.contains("clear-eventlog")
+        || padded.contains("remove-eventlog")
+        || padded.contains("set-mppreference -disable")
+        || padded.contains("disableantispyware")
+        || padded.contains("add-mppreference -exclusion")
+        || padded.contains("disable-windowsoptionalfeature")
+        || ((has_word("taskkill")
+            || has_word("kill")
+            || has_word("killall")
+            || has_word("pkill")
+            || has_word("stop-process"))
+            && padded.contains("semar"))
+        || ((has_word("systemctl") || has_word("launchctl")) && padded.contains("semar"))
+        || padded.contains("sc stop semar")
+        || padded.contains("net stop semar")
+    {
+        return Some("mematikan audit/guard SEMAR".to_string());
+    }
+    // Berkas token/kunci, termasuk nama generiknya: berkas
+    // token/secret/credentials/api-key, .env, kunci privat
+    // (.key/.pem/.pfx/.p12/.kdbx), dan folder kredensial
+    // cloud/SSH/GPG. Kata "token" polos dalam perintah coding
+    // (grep token src) tidak ikut terblokir.
+    if padded.contains("id_rsa")
+        || padded.contains("id_ed25519")
+        || padded.contains("/.ssh/")
+        || padded.contains("/.aws/")
+        || padded.contains("/.gnupg/")
+        || padded.contains("/.azure/")
+        || padded.contains("/.kube/")
+        || padded.contains("private-keys")
+        || padded.contains("semar_mandor_")
+        || padded.contains("mandor-token")
+        || padded.contains("semar-token")
+        || padded.contains("private key")
+        || padded.contains("private-key")
+        || padded.contains("-----begin")
+        || padded.contains("credentials")
+        || padded.contains("api-key")
+        || padded.contains("apikey")
+        || padded.contains("token.")
+        || padded.contains("secret.")
+        || padded.contains("secrets.")
+        || padded.contains(".env")
+        || padded.contains(".pfx")
+        || padded.contains(".p12")
+        || padded.contains(".kdbx")
+        || padded.contains("wallet.dat")
+        || norm
+            .split_whitespace()
+            .any(|token| token.ends_with(".key") || token.ends_with(".pem"))
+    {
+        return Some("berkas token/kunci".to_string());
+    }
+    // Eskalasi hak: sudo/runas dan padanannya tetap BLOCK.
+    if ["sudo", "runas", "doas", "pkexec", "gsudo", "psexec", "su"]
+        .iter()
+        .any(|w| has_word(w))
+    {
+        return Some("eskalasi hak (sudo/runas)".to_string());
+    }
+    None
+}
+
+/// Validasi perintah shell sebelum menjadi aksi: tidak kosong,
+/// batas panjang, tanpa kontrol/tak terlihat, corpus berbahaya
+/// dan wilayah operasional Windows ditolak.
+pub fn validate_shell_command(command: &str, cwd: Option<&str>) -> Result<(), String> {
+    let command = command.trim();
+    if command.is_empty() {
+        return Err("perintah shell kosong".to_string());
+    }
+    if command.len() > MAX_SHELL_COMMAND_BYTES {
+        return Err(format!(
+            "perintah shell terlalu panjang (batas {MAX_SHELL_COMMAND_BYTES} byte)"
+        ));
+    }
+    if command
+        .chars()
+        .any(|c| (c.is_control() && c != '\t') || is_invisible_format(c))
+    {
+        return Err("perintah shell mengandung karakter kontrol/tak terlihat".to_string());
+    }
+    if let Some(reason) = shell_block_reason(command, cwd) {
+        return Err(format!(
+            "perintah shell ditolak ({reason}); wilayah itu tetap BLOCK walau disetujui"
+        ));
+    }
+    Ok(())
+}
+
+/// Kata kerja yang selalu ditolak: hapus, kata sandi, uang.
+/// Shell/terminal/powershell/cmd bukan di sini lagi: bentuknya
+/// aksi shell bertipe berisiko berizin perintah persis.
 const BLOCKED_VERBS: &[&str] = &[
     "hapus",
     "delete",
@@ -357,16 +1276,7 @@ const BLOCKED_VERBS: &[&str] = &[
     "del",
     "unlink",
     "format",
-    "shell",
-    "terminal",
-    "powershell",
-    "cmd",
-    "bash",
-    "sh",
-    "zsh",
     "exec",
-    "run",
-    "jalankan",
     "password",
     "sandi",
     "kata-sandi",
@@ -652,6 +1562,50 @@ fn split_first_word(input: &str) -> (&str, &str) {
     }
 }
 
+/// Path kandidat dari awal bentuk tulis: gabungan 1-3 token
+/// pertama (path Windows bisa memuat spasi, mis. Program Files).
+fn windows_path_candidate(body: &str) -> bool {
+    let tokens: Vec<&str> = body.split_whitespace().take(3).collect();
+    (1..=tokens.len()).any(|n| {
+        let candidate = tokens[..n].join(" ");
+        is_absolute_outside_path(&candidate) && windows_operational_reason(&candidate).is_some()
+    })
+}
+
+/// Urai bentuk shell: `<verb> [cwd=<dir-tanpa-spasi>] <perintah...>`.
+/// Perintah persisnya disimpan apa adanya untuk layar izin.
+pub fn parse_shell_command(shell: ShellKind, rest: &str) -> Result<Action, String> {
+    let rest = rest.trim();
+    let (cwd, command) = if let Some(after) = rest.strip_prefix("cwd=") {
+        let (dir, command) = split_first_word(after);
+        if dir.is_empty() || command.is_empty() {
+            return Err("bentuk shell: cwd=<direktori> <perintah persis>".to_string());
+        }
+        (Some(dir.to_string()), command.trim())
+    } else {
+        (None, rest)
+    };
+    validate_shell_command(command, cwd.as_deref())?;
+    Ok(Action::Shell {
+        shell,
+        command: command.to_string(),
+        cwd,
+        timeout_secs: SHELL_TIMEOUT_SECS,
+        max_output_bytes: SHELL_MAX_OUTPUT_BYTES,
+    })
+}
+
+/// Path absolut di luar sandbox (Unix, Windows drive, UNC, ~).
+pub fn is_absolute_outside_path(path: &str) -> bool {
+    path.starts_with('/')
+        || path.starts_with("~/")
+        || path.starts_with("\\")
+        || (path.len() > 2
+            && path.as_bytes()[0].is_ascii_alphabetic()
+            && path.as_bytes()[1] == b':'
+            && matches!(path.as_bytes()[2], b'\\' | b'/'))
+}
+
 /// Parse satu perintah teks. `allow_apps` adalah nama aplikasi yang
 /// diizinkan konfigurasi; membuka nama di luar daftar itu ditolak.
 pub fn parse_command(input: &str, allow_apps: &BTreeSet<String>) -> Result<Action, String> {
@@ -672,13 +1626,88 @@ pub fn parse_command(input: &str, allow_apps: &BTreeSet<String>) -> Result<Actio
     if trimmed.is_empty() {
         return Err("perintah kosong".to_string());
     }
+    // Tanda baca akhir kalimat ("Atur volume ke 50 persen.")
+    // bukan bagian argumen, kecuali perintah berargumen teks
+    // bebas yang teksnya dipertahankan persis.
+    let first = split_first_word(trimmed).0.to_ascii_lowercase();
+    let trimmed = if matches!(
+        first.as_str(),
+        "ketik"
+            | "type"
+            | "notifikasi"
+            | "notify"
+            | "catat"
+            | "catatan"
+            | "note"
+            | "buat"
+            | "create"
+            | "tulis"
+            | "write"
+            | "ingatkan"
+            | "pengingat"
+            | "remind"
+            | "timer"
+            | "alarm"
+            | "alias"
+            | "cek"
+            | "check"
+    ) {
+        trimmed
+    } else if (trimmed.ends_with('.') || trimmed.ends_with('!'))
+        && trimmed[..trimmed.len() - 1]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_alphanumeric() || c == '%')
+    {
+        // Satu tanda saja, dan bukan titik path ("..png/.."
+        // tetap BLOCK) atau tanda tanya bentuk perintah.
+        trimmed[..trimmed.len() - 1].trim()
+    } else {
+        trimmed
+    };
+    if trimmed.is_empty() {
+        return Err("perintah kosong".to_string());
+    }
     let (verb_raw, rest) = split_first_word(trimmed);
     let verb = verb_raw.to_ascii_lowercase();
 
+    // Satu-satunya bentuk "hapus" yang sah: mencabut alias milik
+    // sendiri persis "hapus alias <nama>". Hapus berkas tetap BLOCK.
+    if verb == "hapus" {
+        if let Some(result) = parse_daily_phrase(trimmed, allow_apps) {
+            return result;
+        }
+    }
     if BLOCKED_VERBS.contains(&verb.as_str()) {
         return Err(format!(
-            "perintah '{verb}' selalu ditolak (shell/hapus/kata sandi/uang tidak ada di SEMAR)"
+            "perintah '{verb}' selalu ditolak (hapus/kata sandi/uang tetap BLOCK di SEMAR)"
         ));
+    }
+    // Shell bertipe: powershell/cmd/terminal/bash/sh + perintah
+    // persis. BERISIKO wajib izin; corpus berbahaya dan berkas
+    // operasional Windows tetap BLOCK di validate_shell_command.
+    match verb.as_str() {
+        "powershell" | "pwsh" => return parse_shell_command(ShellKind::PowerShell, rest),
+        "cmd" => return parse_shell_command(ShellKind::Cmd, rest),
+        "terminal" | "shell" | "bash" | "sh" | "zsh" => {
+            return parse_shell_command(ShellKind::Terminal, rest)
+        }
+        _ => {}
+    }
+    // Penggeser volume deskriptif adalah katalog deterministik:
+    // "geser pengatur volume ke tengah" = volume 50 persen.
+    if let Some(action) = parse_volume_slider(trimmed) {
+        return Ok(action);
+    }
+    // Grounding deskriptif sebelum katalog: bentuknya menyebut
+    // peran/label/warna/posisi elemen. Bentuk katalog persis
+    // (tab berikutnya, aktifkan jendela, klik koordinat) sudah
+    // disaring parser grounding menjadi None.
+    if let Some(result) = parse_grounding_command(trimmed) {
+        return result.map(|description| Action::GroundElement { description });
+    }
+    if let Some(result) = parse_daily_phrase(trimmed, allow_apps) {
+        return result;
     }
 
     match verb.as_str() {
@@ -768,6 +1797,12 @@ pub fn parse_command(input: &str, allow_apps: &BTreeSet<String>) -> Result<Actio
             } else {
                 rest
             };
+            if windows_path_candidate(body) {
+                return Err(
+                    "tulis berkas ditolak (berkas operasional Windows); wilayah itu tetap BLOCK walau disetujui"
+                        .to_string(),
+                );
+            }
             let (path_raw, content) = split_first_word(body);
             if path_raw.is_empty() {
                 return Err("buat file butuh path dan isi".to_string());
@@ -778,11 +1813,63 @@ pub fn parse_command(input: &str, allow_apps: &BTreeSet<String>) -> Result<Actio
             if content.len() > MAX_WRITE_BYTES {
                 return Err(format!("isi terlalu besar (batas {MAX_WRITE_BYTES} byte)"));
             }
+            if is_absolute_outside_path(path_raw) {
+                // Coding di luar sandbox: berisiko berizin per
+                // berkas path persis; wilayah operasional Windows
+                // tetap BLOCK walau disetujui.
+                if let Some(reason) = windows_operational_reason(path_raw) {
+                    return Err(format!(
+                        "tulis berkas ditolak ({reason}); wilayah itu tetap BLOCK walau disetujui"
+                    ));
+                }
+                return Ok(Action::WriteFile {
+                    path: PathBuf::from(path_raw),
+                    content: content.to_string(),
+                });
+            }
             let path = validate_relative_path(path_raw)?;
             Ok(Action::CreateFile {
                 path,
                 content: content.to_string(),
             })
+        }
+        "ubah" | "edit" => {
+            let (maybe_file, after) = split_first_word(rest);
+            let body = if matches!(maybe_file.to_ascii_lowercase().as_str(), "file" | "berkas") {
+                after
+            } else {
+                rest
+            };
+            if windows_path_candidate(body) {
+                return Err(
+                    "ubah berkas ditolak (berkas operasional Windows); wilayah itu tetap BLOCK walau disetujui"
+                        .to_string(),
+                );
+            }
+            let (path_raw, content) = split_first_word(body);
+            if path_raw.is_empty() || content.is_empty() {
+                return Err("ubah berkas butuh path persis dan isi persis".to_string());
+            }
+            if content.len() > MAX_WRITE_BYTES {
+                return Err(format!("isi terlalu besar (batas {MAX_WRITE_BYTES} byte)"));
+            }
+            if is_absolute_outside_path(path_raw) {
+                if let Some(reason) = windows_operational_reason(path_raw) {
+                    return Err(format!(
+                        "ubah berkas ditolak ({reason}); wilayah itu tetap BLOCK walau disetujui"
+                    ));
+                }
+                Ok(Action::WriteFile {
+                    path: PathBuf::from(path_raw),
+                    content: content.to_string(),
+                })
+            } else {
+                let path = validate_relative_path(path_raw)?;
+                Ok(Action::CreateFile {
+                    path,
+                    content: content.to_string(),
+                })
+            }
         }
         "buka" | "open" => {
             if rest.is_empty() || rest.split_whitespace().count() != 1 {
@@ -808,6 +1895,57 @@ pub fn parse_command(input: &str, allow_apps: &BTreeSet<String>) -> Result<Actio
                     "aplikasi '{name}' tidak ada di daftar izin (allowlist)"
                 ))
             }
+        }
+        "jalankan" | "run" => {
+            // Jalankan aplikasi daftar izin: berisiko berizin persis,
+            // bukan BLOCK karena kata jalankan. Perintah/skrip lewat
+            // shell juga berizin perintah persis di cabang bawah.
+            let first = rest
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if matches!(
+                first.as_str(),
+                "perintah" | "command" | "shell" | "terminal" | "script" | "skrip" | "program"
+            ) {
+                // Jalankan perintah/skrip lewat shell berizin
+                // perintah persis (coding/build), bukan BLOCK.
+                let (_word, after) = split_first_word(rest);
+                if after.trim().is_empty() {
+                    return Err("jalankan perintah butuh perintah persis sesudahnya".to_string());
+                }
+                return parse_shell_command(ShellKind::Terminal, after);
+            }
+            if rest.is_empty() || rest.split_whitespace().count() != 1 {
+                return Err("jalankan butuh tepat satu nama aplikasi daftar izin".to_string());
+            }
+            let name = rest.to_ascii_lowercase();
+            if !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                return Err("nama aplikasi tidak valid".to_string());
+            }
+            if allow_apps.contains(&name) {
+                Ok(Action::RunApp { name })
+            } else {
+                Err(format!(
+                    "aplikasi '{name}' tidak ada di daftar izin (allowlist)"
+                ))
+            }
+        }
+        "unduh" | "download" => {
+            // Unduh berkas dari URL https publik: berisiko berizin
+            // persis dengan URL ditampilkan (dibuka di browser).
+            // URL lokal/privat tetap BLOCK karena URL-nya.
+            if rest.is_empty() || rest.split_whitespace().count() != 1 {
+                return Err("unduh butuh tepat satu URL https berkas".to_string());
+            }
+            validate_https_url(rest)?;
+            Ok(Action::OpenUrl {
+                url: rest.to_string(),
+            })
         }
         "ketik" | "type" => {
             // Tab memindahkan fokus ke kontrol lain dan tak terlihat di
@@ -942,6 +2080,7 @@ fn parse_activate(rest: &str) -> Result<Action, String> {
         role,
         name,
         identity: None,
+        grounding_fingerprint: None,
     })
 }
 
@@ -986,6 +2125,7 @@ fn parse_type_in_field(rest: &str) -> Result<Option<Action>, String> {
         name,
         text: text.to_string(),
         identity: None,
+        grounding_fingerprint: None,
     }))
 }
 
@@ -1187,6 +2327,863 @@ fn parse_key_combo(rest: &str) -> Result<String, String> {
     Ok(combo)
 }
 
+/// Frasa katalog harian ID/EN. `None` berarti bukan frasa katalog:
+/// parser lama yang memutuskan. `Some(Err)` berarti bentuknya
+/// katalog tetapi argumennya salah: ditolak dengan alasan persis,
+/// tidak jatuh ke tebakan lain.
+/// "geser pengatur volume ke tengah" / "move the volume slider to
+/// the middle" / "... ke 70 persen": penggeser volume adalah
+/// katalog volume persen yang sama, bukan aktivasi elemen.
+fn parse_volume_slider(input: &str) -> Option<Action> {
+    let lower = input
+        .trim()
+        .trim_end_matches(['.', '!'])
+        .to_ascii_lowercase();
+    let tokens: Vec<&str> = lower.split_whitespace().collect();
+    if !tokens
+        .iter()
+        .any(|t| matches!(*t, "geser" | "move" | "drag"))
+        || !tokens.contains(&"volume")
+        || !tokens
+            .iter()
+            .any(|t| matches!(*t, "pengatur" | "penggeser" | "slider"))
+    {
+        return None;
+    }
+    if tokens
+        .iter()
+        .any(|t| matches!(*t, "tengah" | "middle" | "center" | "centre"))
+    {
+        return Some(Action::Daily(DailyAction::VolumeSet { percent: 50 }));
+    }
+    for pair in tokens.windows(2) {
+        if pair[1] == "persen" || pair[1] == "percent" {
+            if let Ok(percent) = pair[0].parse::<u8>() {
+                if percent <= 100 {
+                    return Some(Action::Daily(DailyAction::VolumeSet { percent }));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_daily_phrase(
+    input: &str,
+    allow_apps: &BTreeSet<String>,
+) -> Option<Result<Action, String>> {
+    let trimmed = input.trim();
+    // ASCII-lowercase menjaga offset byte untuk mengambil argumen
+    // dari teks asli (nama/label mempertahankan kapitalnya).
+    let lower = trimmed.to_ascii_lowercase();
+    let exact = lower.trim_end_matches(['.', '!', '?']).trim();
+    let daily = |action: DailyAction| Some(Ok(Action::Daily(action)));
+
+    // ---- Frasa persis ----
+    match exact {
+        "bisukan suara" | "bisukan" | "mute" | "mute suara" => {
+            return Some(Ok(Action::Volume {
+                action: VolumeAction::Mute,
+            }))
+        }
+        "nyalakan suara" | "unmute" | "unmute suara" => {
+            return Some(Ok(Action::Volume {
+                action: VolumeAction::Unmute,
+            }))
+        }
+        "kunci layar" | "lock screen" | "lock the screen" => return daily(DailyAction::LockScreen),
+        "aktifkan mode gelap"
+        | "mode gelap"
+        | "dark mode"
+        | "dark mode on"
+        | "turn on dark mode" => return daily(DailyAction::DarkMode { on: true }),
+        "matikan mode gelap" | "mode terang" | "dark mode off" | "turn off dark mode" => {
+            return daily(DailyAction::DarkMode { on: false })
+        }
+        "ambil screenshot sekarang"
+        | "screenshot sekarang"
+        | "ambil screenshot"
+        | "take a screenshot"
+        | "take screenshot"
+        | "screenshot" => {
+            return daily(DailyAction::Screenshot {
+                scope: ScreenshotScope::Full,
+                path: None,
+                bound: None,
+            })
+        }
+        "sekarang jam berapa dan tanggal berapa"
+        | "jam berapa sekarang"
+        | "sekarang jam berapa"
+        | "tanggal berapa hari ini"
+        | "hari ini tanggal berapa"
+        | "jam dan tanggal sekarang"
+        | "what time is it"
+        | "what is the date"
+        | "what's the time"
+        | "what time and date is it" => return daily(DailyAction::ClockDate),
+        "baterai tinggal berapa persen"
+        | "baterai berapa persen"
+        | "cek baterai"
+        | "status baterai"
+        | "battery status"
+        | "how much battery"
+        | "battery percent" => return daily(DailyAction::Battery),
+        "briefing pagi" | "briefing" | "morning briefing" | "briefing hari ini" => {
+            return daily(DailyAction::Briefing)
+        }
+        "daftar perintah" | "list commands" | "katalog perintah" | "command catalog"
+        | "daftar katalog" => return daily(DailyAction::CatalogList),
+        "daftar alias" | "list aliases" => return daily(DailyAction::AliasList),
+        "daftar pengingat" | "daftar timer" | "daftar alarm" | "list reminders" | "list timers" => {
+            return daily(DailyAction::ReminderList)
+        }
+        "baca catatan terakhir" | "catatan terakhir" | "read last note" | "last note" => {
+            return daily(DailyAction::NoteReadLast)
+        }
+        "status jangan ganggu" | "do not disturb status" => {
+            return daily(DailyAction::DoNotDisturbStatus)
+        }
+        "matikan jangan ganggu" | "turn off do not disturb" | "jangan ganggu mati" => {
+            return daily(DailyAction::DoNotDisturbOff)
+        }
+        "tutup tab" | "tutup tab ini" | "tutup tab aktif" | "close tab" | "close active tab"
+        | "close the tab" => return daily(DailyAction::CloseTab { bound: None }),
+        "salin judul tab" | "salin judul" | "copy tab title" | "copy title" => {
+            return daily(DailyAction::CopyTabTitle { bound: None })
+        }
+        "salin url tab" | "salin alamat tab" | "salin url" | "copy tab url" | "copy url"
+        | "copy tab address" => {
+            return daily(DailyAction::CopyTabUrl {
+                bound: None,
+                url: None,
+            })
+        }
+        "tutup jendela yang sedang aktif"
+        | "tutup jendela aktif"
+        | "close active window"
+        | "close the active window" => {
+            return daily(DailyAction::CloseActiveWindow { bound: None })
+        }
+        "pindah tab berikutnya"
+        | "pindah ke tab berikutnya"
+        | "tab berikutnya"
+        | "next tab"
+        | "switch to next tab" => {
+            return daily(DailyAction::SwitchTab {
+                next: true,
+                index: None,
+            })
+        }
+        "pindah tab sebelumnya"
+        | "pindah ke tab sebelumnya"
+        | "tab sebelumnya"
+        | "previous tab"
+        | "switch to previous tab" => {
+            return daily(DailyAction::SwitchTab {
+                next: false,
+                index: None,
+            })
+        }
+        "putar musik" | "putar lagu" | "play music" | "play" | "media putar" => {
+            return daily(DailyAction::Media {
+                action: MediaAction::Play,
+            })
+        }
+        "jeda musik" | "jeda lagu" | "jeda" | "pause" | "pause music" | "media jeda" => {
+            return daily(DailyAction::Media {
+                action: MediaAction::Pause,
+            })
+        }
+        "putar jeda" | "play pause" | "media putar jeda" => {
+            return daily(DailyAction::Media {
+                action: MediaAction::PlayPause,
+            })
+        }
+        "lagu berikutnya" | "next track" | "next song" | "media berikutnya" => {
+            return daily(DailyAction::Media {
+                action: MediaAction::Next,
+            })
+        }
+        "lagu sebelumnya" | "previous track" | "previous song" | "media sebelumnya" => {
+            return daily(DailyAction::Media {
+                action: MediaAction::Previous,
+            })
+        }
+        "bandingkan keadaan jendela"
+        | "state diff"
+        | "perubahan jendela"
+        | "bandingkan jendela" => return daily(DailyAction::StateDiff),
+        "aktifkan jangan ganggu" | "jangan ganggu" | "do not disturb" => {
+            return daily(DailyAction::DoNotDisturb { minutes: 30 })
+        }
+        _ => {}
+    }
+
+    // Bantu: sisa teks asli sesudah awalan (offset byte sama).
+    let rest_after = |prefix: &str| -> Option<&str> {
+        lower
+            .strip_prefix(prefix)
+            .map(|_| trimmed[prefix.len()..].trim())
+    };
+
+    // ---- Dry-run: cek perintah <...> ----
+    for prefix in ["cek perintah ", "check command ", "dry-run ", "dry run "] {
+        if let Some(rest) = rest_after(prefix) {
+            if rest.is_empty() || rest.len() > 1024 {
+                return Some(Err(
+                    "cek perintah butuh perintah yang dicek (maks 1024 byte)".to_string(),
+                ));
+            }
+            return daily(DailyAction::DryRun {
+                command: rest.to_string(),
+            });
+        }
+    }
+
+    // ---- Alias buat/cabut ----
+    for prefix in ["buat alias ", "create alias ", "alias "] {
+        if let Some(rest) = rest_after(prefix) {
+            // "daftar alias" sudah persis di atas; "alias" polos
+            // tanpa "=" bukan bentuk buat.
+            if let Some((name, expansion)) = rest.split_once('=') {
+                let name = match crate::alias::validate_alias_name(name) {
+                    Ok(name) => name,
+                    Err(reason) => return Some(Err(reason)),
+                };
+                let expansion = match crate::alias::validate_alias_expansion(expansion) {
+                    Ok(expansion) => expansion,
+                    Err(reason) => return Some(Err(reason)),
+                };
+                return daily(DailyAction::AliasCreate { name, expansion });
+            }
+            if prefix != "alias " {
+                return Some(Err("bentuknya 'buat alias <nama> = <perintah>'".to_string()));
+            }
+        }
+    }
+    for prefix in ["cabut alias ", "remove alias ", "hapus alias "] {
+        if let Some(rest) = rest_after(prefix) {
+            return match crate::alias::validate_alias_name(rest) {
+                Ok(name) => daily(DailyAction::AliasRemove { name }),
+                Err(reason) => Some(Err(reason)),
+            };
+        }
+    }
+
+    // ---- Catatan append (argumen teks, tidak dibelah majemuk) ----
+    for prefix in ["catat ", "note ", "tulis catatan "] {
+        if let Some(rest) = rest_after(prefix) {
+            if rest.is_empty() || rest.len() > MAX_NOTIFY_BYTES {
+                return Some(Err(format!("catatan butuh teks 1-{MAX_NOTIFY_BYTES} byte")));
+            }
+            return daily(DailyAction::NoteAppend {
+                text: rest.to_string(),
+            });
+        }
+    }
+    if let Some(rest) = rest_after("catatan:") {
+        if rest.is_empty() || rest.len() > MAX_NOTIFY_BYTES {
+            return Some(Err(format!("catatan butuh teks 1-{MAX_NOTIFY_BYTES} byte")));
+        }
+        return daily(DailyAction::NoteAppend {
+            text: rest.to_string(),
+        });
+    }
+
+    // ---- Timer/alarm/pengingat deklaratif ----
+    if let Some(result) = parse_reminder_phrase(trimmed, &lower) {
+        return Some(result);
+    }
+    for prefix in [
+        "batalkan timer ",
+        "batalkan pengingat ",
+        "batalkan alarm ",
+        "cancel timer ",
+        "cancel reminder ",
+        "cancel alarm ",
+    ] {
+        if let Some(rest) = rest_after(prefix) {
+            return match rest.trim().parse::<u64>() {
+                Ok(id) if id > 0 => daily(DailyAction::ReminderCancel { id }),
+                _ => Some(Err("batalkan timer butuh nomor id positif".to_string())),
+            };
+        }
+    }
+
+    // ---- Jangan ganggu berdurasi ----
+    for prefix in [
+        "aktifkan jangan ganggu ",
+        "mode jangan ganggu ",
+        "jangan ganggu ",
+        "do not disturb ",
+        "aktifkan mode jangan ganggu ",
+    ] {
+        if let Some(rest) = rest_after(prefix) {
+            let rest = rest
+                .strip_prefix("selama ")
+                .or_else(|| rest.strip_prefix("for "))
+                .unwrap_or(rest);
+            return match parse_duration(rest) {
+                Some(secs) if secs % 60 == 0 && (60..=12 * 3600).contains(&secs) => {
+                    daily(DailyAction::DoNotDisturb {
+                        minutes: (secs / 60) as u32,
+                    })
+                }
+                _ => Some(Err(
+                    "jangan ganggu butuh durasi menit/jam 1 menit sampai 12 jam, contoh: aktifkan jangan ganggu 30 menit"
+                        .to_string(),
+                )),
+            };
+        }
+    }
+
+    // ---- Volume/kecerahan persen frasa alami ----
+    for prefix in ["atur volume ke ", "set volume to ", "volume ke "] {
+        if let Some(rest) = rest_after(prefix) {
+            return match parse_percent(rest) {
+                Some(percent) => daily(DailyAction::VolumeSet { percent }),
+                None => Some(Err(
+                    "volume persen wajib angka 0-100, contoh: atur volume ke 50 persen".to_string(),
+                )),
+            };
+        }
+    }
+    if let Some(rest) = rest_after("volume ") {
+        if let Some(percent) = parse_percent(rest) {
+            return daily(DailyAction::VolumeSet { percent });
+        }
+        // volume naik/turun/bisu/status: parser lama.
+    }
+    for prefix in [
+        "atur kecerahan layar ke ",
+        "atur kecerahan ke ",
+        "set brightness to ",
+        "kecerahan layar ke ",
+        "kecerahan ke ",
+        "brightness to ",
+    ] {
+        if let Some(rest) = rest_after(prefix) {
+            return match parse_percent(rest) {
+                Some(percent) => daily(DailyAction::BrightnessSet { percent }),
+                None => Some(Err(
+                    "kecerahan persen wajib angka 0-100, contoh: atur kecerahan layar ke 70 persen"
+                        .to_string(),
+                )),
+            };
+        }
+    }
+    for prefix in ["kecerahan ", "brightness "] {
+        if let Some(rest) = rest_after(prefix) {
+            if let Some(percent) = parse_percent(rest) {
+                return daily(DailyAction::BrightnessSet { percent });
+            }
+        }
+    }
+
+    // ---- Tab ke-N ----
+    for prefix in ["pindah ke tab ", "switch to tab ", "tab ke-", "tab ke "] {
+        if let Some(rest) = rest_after(prefix) {
+            return match rest.trim().parse::<u8>() {
+                Ok(n) if (1..=9).contains(&n) => daily(DailyAction::SwitchTab {
+                    next: true,
+                    index: Some(n),
+                }),
+                _ => Some(Err("nomor tab wajib 1-9".to_string())),
+            };
+        }
+    }
+
+    // ---- Aktifkan jendela bernama ----
+    for prefix in [
+        "aktifkan jendela ",
+        "activate window ",
+        "pindah ke jendela ",
+        "fokus jendela ",
+        "focus window ",
+    ] {
+        if let Some(rest) = rest_after(prefix) {
+            if rest.is_empty() || rest.len() > 128 {
+                return Some(Err(
+                    "aktifkan jendela butuh nama jendela/aplikasi".to_string()
+                ));
+            }
+            return daily(DailyAction::ActivateWindow {
+                name: rest.to_string(),
+            });
+        }
+    }
+
+    // ---- Folder izin + cari berkas ----
+    for prefix in [
+        "buka folder ",
+        "open folder ",
+        "daftar folder ",
+        "list folder ",
+        "daftar isi folder ",
+        "open downloads folder",
+        "open documents folder",
+    ] {
+        if prefix.ends_with("folder") && exact == prefix {
+            let name = if prefix.contains("downloads") {
+                "unduhan"
+            } else {
+                "dokumen"
+            };
+            return daily(DailyAction::ListDir {
+                name: name.to_string(),
+            });
+        }
+        if let Some(rest) = rest_after(prefix) {
+            let name = rest
+                .trim()
+                .trim_end_matches(" folder")
+                .trim()
+                .to_ascii_lowercase();
+            if name.is_empty()
+                || name.split_whitespace().count() != 1
+                || !name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                return Some(Err(
+                    "folder butuh satu nama folder izin, contoh: buka folder unduhan".to_string(),
+                ));
+            }
+            return daily(DailyAction::ListDir {
+                name: normalize_dir_name(&name),
+            });
+        }
+    }
+    if exact == "buka folder unduhan" || exact == "daftar folder unduhan" {
+        return daily(DailyAction::ListDir {
+            name: "unduhan".to_string(),
+        });
+    }
+    for prefix in [
+        "cari berkas ",
+        "cari file ",
+        "search files ",
+        "search file ",
+    ] {
+        if let Some(rest) = rest_after(prefix) {
+            return Some(parse_search_files(rest));
+        }
+    }
+
+    // ---- Rename sandbox ----
+    if let Some(result) = parse_rename_phrase(trimmed, &lower) {
+        return Some(result);
+    }
+
+    // ---- Screenshot jendela/area ----
+    for prefix in [
+        "screenshot jendela",
+        "tangkap layar jendela",
+        "screenshot window",
+    ] {
+        if exact == prefix {
+            return daily(DailyAction::Screenshot {
+                scope: ScreenshotScope::Window,
+                path: None,
+                bound: None,
+            });
+        }
+        if let Some(rest) = rest_after(&format!("{prefix} ")) {
+            return Some(parse_screenshot_path(ScreenshotScope::Window, rest));
+        }
+    }
+    for prefix in ["screenshot area ", "tangkap layar area "] {
+        if let Some(rest) = rest_after(prefix) {
+            let mut parts = rest.split_whitespace();
+            let nums: Vec<&str> = parts.by_ref().take(4).collect();
+            let path_rest: Vec<&str> = parts.collect();
+            let parsed: Option<Vec<u32>> = nums
+                .iter()
+                .map(|n| n.parse::<u32>().ok())
+                .collect::<Option<Vec<_>>>();
+            return match parsed {
+                Some(v)
+                    if v.len() == 4
+                        && v[0] <= 16384
+                        && v[1] <= 16384
+                        && v[2] > 0
+                        && v[3] > 0
+                        && v[2] <= 8192
+                        && v[3] <= 8192 =>
+                {
+                    let scope = ScreenshotScope::Area {
+                        x: v[0],
+                        y: v[1],
+                        w: v[2],
+                        h: v[3],
+                    };
+                    if path_rest.is_empty() {
+                        daily(DailyAction::Screenshot {
+                            scope,
+                            path: None,
+                            bound: None,
+                        })
+                    } else if path_rest.len() == 1 {
+                        Some(parse_screenshot_path(scope, path_rest[0]))
+                    } else {
+                        Some(Err(
+                            "screenshot area butuh x y lebar tinggi [path.png]".to_string()
+                        ))
+                    }
+                }
+                _ => Some(Err(
+                    "screenshot area butuh x y lebar tinggi (lebar/tinggi 1-8192) [path.png]"
+                        .to_string(),
+                )),
+            };
+        }
+    }
+
+    // ---- Buka aplikasi bernama (kapital dinormalisasi) ----
+    for prefix in ["buka aplikasi ", "open app "] {
+        if let Some(rest) = rest_after(prefix) {
+            if rest.is_empty() || rest.split_whitespace().count() != 1 {
+                return Some(Err(
+                    "buka aplikasi butuh tepat satu nama aplikasi".to_string()
+                ));
+            }
+            let name = rest.to_ascii_lowercase();
+            if allow_apps.contains(&name) {
+                return Some(Ok(Action::OpenApp { name }));
+            }
+            return Some(Err(format!(
+                "aplikasi '{name}' tidak ada di daftar izin (allowlist)"
+            )));
+        }
+    }
+
+    None
+}
+
+fn parse_screenshot_path(scope: ScreenshotScope, rest: &str) -> Result<Action, String> {
+    if rest.split_whitespace().count() != 1 {
+        return Err("screenshot butuh tepat satu path .png di sandbox".to_string());
+    }
+    let path = validate_relative_path(rest)?;
+    let is_png = path
+        .extension()
+        .map(|ext| ext.to_string_lossy().eq_ignore_ascii_case("png"))
+        .unwrap_or(false);
+    if !is_png {
+        return Err("screenshot hanya menyimpan berkas .png".to_string());
+    }
+    Ok(Action::Daily(DailyAction::Screenshot {
+        scope,
+        path: Some(path),
+        bound: None,
+    }))
+}
+
+fn parse_search_files(rest: &str) -> Result<Action, String> {
+    let lower = rest.to_ascii_lowercase();
+    let (query, dir) = if let Some(idx) = lower.rfind(" di ") {
+        let dir_raw = rest[idx + 4..].trim();
+        if dir_raw.split_whitespace().count() == 1
+            && dir_raw
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            (
+                rest[..idx].trim(),
+                Some(normalize_dir_name(&dir_raw.to_ascii_lowercase())),
+            )
+        } else {
+            (rest.trim(), None)
+        }
+    } else if let Some(idx) = lower.rfind(" in ") {
+        let dir_raw = rest[idx + 4..].trim();
+        if dir_raw.split_whitespace().count() == 1
+            && dir_raw
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            (
+                rest[..idx].trim(),
+                Some(normalize_dir_name(&dir_raw.to_ascii_lowercase())),
+            )
+        } else {
+            (rest.trim(), None)
+        }
+    } else {
+        (rest.trim(), None)
+    };
+    if query.is_empty() || query.len() > 64 {
+        return Err("cari berkas butuh kata kunci 1-64 byte".to_string());
+    }
+    if query.contains(['/', '\\']) || query.contains("..") {
+        return Err("kata kunci cari berkas tidak boleh memuat path".to_string());
+    }
+    Ok(Action::Daily(DailyAction::SearchFiles {
+        dir,
+        query: query.to_string(),
+    }))
+}
+
+fn parse_rename_phrase(trimmed: &str, lower: &str) -> Option<Result<Action, String>> {
+    let forms: [(&str, &[&str]); 4] = [
+        ("ganti nama berkas ", &[" menjadi ", " jadi ", " ke "]),
+        ("ganti nama ", &[" menjadi ", " jadi ", " ke "]),
+        ("ubah nama berkas ", &[" menjadi ", " jadi ", " ke "]),
+        ("rename ", &[" to "]),
+    ];
+    for (prefix, separators) in forms {
+        if let Some(rest) = lower.strip_prefix(prefix).map(|_| &trimmed[prefix.len()..]) {
+            let rest_lower = rest.to_ascii_lowercase();
+            for sep in separators {
+                if let Some(idx) = rest_lower.find(sep) {
+                    let from_raw = rest[..idx].trim();
+                    let to_raw = rest[idx + sep.len()..].trim();
+                    if from_raw.split_whitespace().count() != 1
+                        || to_raw.split_whitespace().count() != 1
+                    {
+                        return Some(Err(
+                            "ganti nama butuh path lama dan baru tanpa spasi di sandbox"
+                                .to_string(),
+                        ));
+                    }
+                    let from = match validate_relative_path(from_raw) {
+                        Ok(path) => path,
+                        Err(reason) => return Some(Err(reason)),
+                    };
+                    let to = match validate_relative_path(to_raw) {
+                        Ok(path) => path,
+                        Err(reason) => return Some(Err(reason)),
+                    };
+                    return Some(Ok(Action::Daily(DailyAction::RenameFile {
+                        from,
+                        to,
+                        bound: None,
+                    })));
+                }
+            }
+            return Some(Err(
+                "bentuknya 'ganti nama <lama> menjadi <baru>' di sandbox".to_string(),
+            ));
+        }
+    }
+    None
+}
+
+/// Konsumsi durasi di awal teks: kembalikan (detik, sisa label).
+fn take_duration(text: &str) -> Option<(u64, &str)> {
+    let words: Vec<(usize, &str)> = text
+        .split_whitespace()
+        .scan(0usize, |pos, word| {
+            let start = text[*pos..].find(word).map(|i| *pos + i)?;
+            *pos = start + word.len();
+            Some((start, word))
+        })
+        .collect();
+    for take in [4usize, 2] {
+        if words.len() >= take {
+            let candidate: Vec<&str> = words[..take].iter().map(|(_, w)| *w).collect();
+            if let Some(secs) = parse_duration(&candidate.join(" ")) {
+                let end = words[take - 1].0 + words[take - 1].1.len();
+                return Some((secs, text[end..].trim()));
+            }
+        }
+    }
+    None
+}
+
+fn reminder_label(raw: &str, kind: ReminderKind) -> Result<String, String> {
+    let label = raw.trim();
+    let label = label
+        .strip_prefix("untuk ")
+        .or_else(|| label.strip_prefix("to "))
+        .unwrap_or(label)
+        .trim();
+    if label.len() > 256 {
+        return Err("label pengingat maksimal 256 byte".to_string());
+    }
+    if label.is_empty() {
+        Ok(match kind {
+            ReminderKind::Timer => "Timer selesai".to_string(),
+            ReminderKind::Alarm => "Alarm".to_string(),
+            ReminderKind::Reminder => "Pengingat".to_string(),
+        })
+    } else {
+        Ok(label.to_string())
+    }
+}
+
+fn parse_reminder_phrase(trimmed: &str, lower: &str) -> Option<Result<Action, String>> {
+    let rest_after = |prefix: &str| -> Option<&str> {
+        lower
+            .strip_prefix(prefix)
+            .map(|_| trimmed[prefix.len()..].trim())
+    };
+    // Alarm jam dinding.
+    for prefix in ["alarm jam ", "atur alarm jam ", "set alarm ", "alarm "] {
+        if let Some(rest) = rest_after(prefix) {
+            // "alarm" polos tanpa jam bukan bentuk alarm; daftar
+            // alarm sudah ditangani frasa persis.
+            let mut parts = rest.splitn(2, char::is_whitespace);
+            let first = parts.next().unwrap_or("");
+            let mut tail = parts.next().unwrap_or("").trim();
+            // Jam bisa "7 pagi": gabung kata meridiem bila ada.
+            let clock_text = if matches!(
+                tail.split_whitespace()
+                    .next()
+                    .map(|w| w.to_ascii_lowercase())
+                    .as_deref(),
+                Some("pagi" | "siang" | "sore" | "malam" | "am" | "pm")
+            ) {
+                let meridiem = tail.split_whitespace().next().unwrap_or("");
+                tail = tail[meridiem.len()..].trim();
+                format!("{first} {meridiem}")
+            } else {
+                first.to_string()
+            };
+            return Some(match parse_clock(&clock_text) {
+                Some(clock) => reminder_label(tail, ReminderKind::Alarm).map(|label| {
+                    Action::Daily(DailyAction::ReminderCreate {
+                        kind: ReminderKind::Alarm,
+                        label,
+                        delay_secs: None,
+                        clock: Some(clock),
+                    })
+                }),
+                None => Err("alarm butuh jam yang sah, contoh: alarm jam 07.00 bangun".to_string()),
+            });
+        }
+    }
+    // Timer durasi.
+    for prefix in ["timer ", "atur timer ", "set timer ", "buat timer "] {
+        if let Some(rest) = rest_after(prefix) {
+            let rest = rest.strip_prefix("selama ").unwrap_or(rest);
+            return Some(match take_duration(rest) {
+                Some((secs, label)) => reminder_label(label, ReminderKind::Timer).map(|label| {
+                    Action::Daily(DailyAction::ReminderCreate {
+                        kind: ReminderKind::Timer,
+                        label,
+                        delay_secs: Some(secs),
+                        clock: None,
+                    })
+                }),
+                None => Err("timer butuh durasi, contoh: timer 5 menit istirahat".to_string()),
+            });
+        }
+    }
+    // Pengingat relatif.
+    for prefix in [
+        "ingatkan saya ",
+        "ingatkan ",
+        "pengingat ",
+        "buat pengingat ",
+        "remind me in ",
+        "remind me ",
+    ] {
+        if let Some(rest) = rest_after(prefix) {
+            return Some(match take_duration(rest) {
+                Some((secs, label)) => {
+                    let label = label
+                        .strip_prefix("lagi ")
+                        .or_else(|| label.strip_prefix("lagi"))
+                        .unwrap_or(label)
+                        .trim();
+                    reminder_label(label, ReminderKind::Reminder).map(|label| {
+                        Action::Daily(DailyAction::ReminderCreate {
+                            kind: ReminderKind::Reminder,
+                            label,
+                            delay_secs: Some(secs),
+                            clock: None,
+                        })
+                    })
+                }
+                None => Err(
+                    "pengingat butuh durasi, contoh: ingatkan saya 10 menit lagi untuk minum"
+                        .to_string(),
+                ),
+            });
+        }
+    }
+    None
+}
+
+/// Klasifikasi dengan konteks operator: folder izin dan alias.
+/// Alias persis mengembang sekali lalu diklasifikasi ulang; majemuk
+/// diklasifikasi per langkah (ada BLOCK = BLOCK, ada BERISIKO =
+/// BERISIKO). Tidak menjalankan apa pun (dry-run/check).
+pub fn classify_command_with_context(
+    input: &str,
+    allow_apps: &BTreeSet<String>,
+    allow_dirs: &BTreeSet<String>,
+    aliases: &std::collections::BTreeMap<String, String>,
+) -> (Classification, Option<Action>) {
+    let trimmed = input.trim();
+    // Alias persis (nama saja) yang bukan perintah bawaan.
+    if parse_command(trimmed, allow_apps).is_err() {
+        if let Some(expansion) = aliases.get(&trimmed.to_ascii_lowercase()) {
+            return classify_command_with_context(
+                expansion,
+                allow_apps,
+                allow_dirs,
+                &Default::default(),
+            );
+        }
+    }
+    match parse_command(trimmed, allow_apps) {
+        Ok(action) => {
+            if let Action::Daily(daily) = &action {
+                let dir_name = match daily {
+                    DailyAction::ListDir { name } => Some(name.clone()),
+                    DailyAction::SearchFiles { dir, .. } => dir.clone(),
+                    _ => None,
+                };
+                if let Some(name) = dir_name {
+                    if !allow_dirs.contains(&name) {
+                        return (
+                            Classification::Blocked(format!(
+                                "folder '{name}' belum diizinkan operator; jalankan SEMAR dengan --allow-dir {name}=/path/absolut"
+                            )),
+                            None,
+                        );
+                    }
+                }
+            }
+            let class = classify_action(&action);
+            (class, Some(action))
+        }
+        Err(reason) => {
+            if let Some(segments) = split_compound(trimmed) {
+                if segments.len() > 4 {
+                    return (
+                        Classification::Blocked("perintah majemuk maksimal 4 langkah".to_string()),
+                        None,
+                    );
+                }
+                let mut overall = Classification::Trivial;
+                for (index, segment) in segments.iter().enumerate() {
+                    let (class, _) =
+                        classify_command_with_context(segment, allow_apps, allow_dirs, aliases);
+                    match class {
+                        Classification::Blocked(why) => {
+                            return (
+                                Classification::Blocked(format!(
+                                    "langkah {} majemuk ditolak: {why}",
+                                    index + 1
+                                )),
+                                None,
+                            );
+                        }
+                        Classification::Risky => overall = Classification::Risky,
+                        Classification::Trivial => {}
+                    }
+                }
+                return (overall, None);
+            }
+            (Classification::Blocked(reason), None)
+        }
+    }
+}
+
 /// Klasifikasi saja (untuk `semar check`): tidak menjalankan apa pun.
 pub fn classify_command(
     input: &str,
@@ -1241,24 +3238,76 @@ mod wake_regression_tests {
     }
 }
 
-// ---- Follow-up sederhana dan sifat langkah loop ----
+// ---- Follow-up percakapan dan sifat langkah loop ----
 //
-// "ulangi" / "batalkan" / "yang tadi" bukan kategori aksi baru:
-// frasa persisnya dikenali di sini, rujukannya diselesaikan state
-// konteks, dan aksinya tetap aksi lama yang melewati policy yang
-// sama. Frasa dengan kata tambahan apa pun bukan follow-up — teks
-// tak tepercaya yang ditempel sesudahnya tidak ikut terbawa.
+// Frasa pendek sesudah satu tugas ("ulangi", "yang kedua", "buka
+// lagi", "naikkan lagi 10") bukan kategori aksi baru: bentuk
+// persisnya dikenali di sini sebagai satu-satunya sumber
+// normalisasi frasa, rujukannya diselesaikan state konteks, dan
+// aksinya tetap aksi katalog lama yang melewati klasifikasi,
+// policy, dan izin yang sama. Sisipan apa pun di luar pola bukan
+// follow-up — teks tak tepercaya yang ditempel tidak ikut terbawa.
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Pilihan rujukan di dalam frasa ber-kata-kerja, mis. "baca yang
+/// kedua" atau "baca yang laporan".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RefSel {
+    /// Ordinal 1..=12 terhadap tawaran kandidat yang masih segar.
+    Ordinal(u8),
+    /// Nama kandidat ternormalisasi; cocok harus persis.
+    Named(String),
+    /// "yang itu/tadi/barusan/terakhir".
+    That,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FollowUpPhrase {
     Repeat,
     Undo,
+    /// "yang itu/ini/tadi/barusan/terakhir" tanpa kata kerja.
     Last,
+    /// "itu yang mana": bertanya, tidak pernah mengeksekusi.
+    WhichOne,
+    Ordinal(u8),
+    Named(String),
+    Next,
+    Previous,
+    NotThat,
+    OpenAgain,
+    /// "buka yang barusan lagi": aplikasi terakhir disentuh,
+    /// bukan aplikasi terakhir ditutup yang lebih lama.
+    OpenLast,
+    /// "tutup yang barusan/terakhir": aplikasi terakhir disentuh.
+    CloseLast,
+    /// "tutup yang itu": bisa ambigu bila beberapa aplikasi baru
+    /// disentuh, maka klarifikasi.
+    CloseThat,
+    ClickThat,
+    /// Baca kandidat/rujukan berkas yang disebut.
+    ReadRef(RefSel),
+    /// Naikkan volume lagi; `None` = satu langkah volume biasa.
+    Raise(Option<u16>),
+    Lower(Option<u16>),
+    /// "lakukan hal yang sama untuk <path>": ulangi pembuatan berkas
+    /// terakhir ke path baru. Path divalidasi mesin seperti biasa.
+    SameFor(String),
+    /// "lanjutkan": hanya laporan status, tidak pernah menyetujui
+    /// izin yang menunggu dan tidak mengeksekusi apa pun.
+    Continue,
+    /// Frasa yang merujuk aksi yang selalu ditolak (hapus, terminal,
+    /// sandi, uang, URL lokal): tetap BLOCK walau rujukannya jelas.
+    BlockedRef,
+    /// Frasa yang maksudnya belum cukup jelas untuk ditebak
+    /// ("naikkan sedikit", "hal yang sama" tanpa target): mesin
+    /// menjawab klarifikasi tetap ini, tanpa eksekusi.
+    ClarifyOnly(&'static str),
 }
 
-/// Kenali frasa follow-up persis (huruf kecil, tanda baca akhir dan
-/// kata pembuka sopan dibuang). Selain itu `None`.
-pub fn parse_follow_up(input: &str) -> Option<FollowUpPhrase> {
+/// Normalisasi satu-satunya untuk frasa follow-up dan nama
+/// kandidat: huruf kecil, spasi dirapikan, tanda baca akhir dan
+/// kata pembuka sopan dibuang. `None` bila teks memuat karakter
+/// kontrol/tak terlihat atau terlalu panjang untuk frasa pendek.
+pub fn normalize_follow_up(input: &str) -> Option<String> {
     if input.len() > 64
         || input
             .chars()
@@ -1267,40 +3316,434 @@ pub fn parse_follow_up(input: &str) -> Option<FollowUpPhrase> {
         return None;
     }
     let lowered = input.trim().to_lowercase();
-    let trimmed = lowered.trim_end_matches(['.', '!', '?']);
+    let trimmed = lowered.trim_end_matches(['.', '!', '?']).trim();
     let words: Vec<&str> = trimmed.split_whitespace().collect();
     let words = match words.first() {
         Some(&"tolong") | Some(&"please") => &words[1..],
         _ => &words[..],
     };
-    match words.join(" ").as_str() {
-        "ulangi" | "ulangi lagi" | "ulangi itu" | "ulangi yang tadi" | "repeat" | "repeat that"
-        | "do it again" => Some(FollowUpPhrase::Repeat),
-        "batalkan" | "batalkan yang tadi" | "batalkan itu" | "undo" | "undo that" => {
-            Some(FollowUpPhrase::Undo)
-        }
-        "yang tadi" | "yang terakhir" | "the last one" | "last one" => Some(FollowUpPhrase::Last),
+    if words.is_empty() {
+        return None;
+    }
+    Some(words.join(" "))
+}
+
+/// Kunci nama kandidat untuk pencocokan persis: bentuk ternormalisasi
+/// yang sama, tanpa kata pembuka. Nama dari backend adalah data;
+/// kunci ini hanya dipakai membandingkan, tidak pernah dijalankan.
+pub fn normalize_ref_name(name: &str) -> String {
+    name.trim()
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn ordinal_word(word: &str) -> Option<u8> {
+    Some(match word {
+        "pertama" | "first" | "satu" | "one" | "1" => 1,
+        "kedua" | "second" | "dua" | "two" | "2" => 2,
+        "ketiga" | "third" | "tiga" | "three" | "3" => 3,
+        "keempat" | "fourth" | "empat" | "four" | "4" => 4,
+        "kelima" | "fifth" | "lima" | "five" | "5" => 5,
+        "keenam" | "sixth" | "enam" | "six" | "6" => 6,
+        "ketujuh" | "seventh" | "tujuh" | "seven" | "7" => 7,
+        "kedelapan" | "eighth" | "delapan" | "eight" | "8" => 8,
+        "kesembilan" | "ninth" | "sembilan" | "nine" | "9" => 9,
+        "kesepuluh" | "tenth" | "sepuluh" | "ten" | "10" => 10,
+        "kesebelas" | "eleventh" | "sebelas" | "eleven" | "11" => 11,
+        "keduabelas" | "twelfth" | "duabelas" | "twelve" | "12" => 12,
+        _ => return None,
+    })
+}
+
+/// Ordinal dari bentuk "yang kedua", "yang kedua saja", "nomor 2",
+/// "number two", "the second one", "yang ke-2".
+fn parse_ordinal(words: &[&str]) -> Option<u8> {
+    let words: &[&str] = match words.last() {
+        Some(&"saja") | Some(&"please") => &words[..words.len() - 1],
+        _ => words,
+    };
+    match words {
+        ["yang", word] => ordinal_word(word.strip_prefix("ke-").unwrap_or(word)),
+        ["nomor", word] | ["number", word] | ["no", word] => ordinal_word(word),
+        ["the", word, "one"] => ordinal_word(word),
+        [word, "one"] => ordinal_word(word),
         _ => None,
     }
+}
+
+/// Nama kandidat yang boleh disebut dalam frasa: satu atau dua kata
+/// aman. Kata berbahaya dan kata fungsi frasa tidak pernah menjadi
+/// nama, supaya sisipan instruksi tidak menyamar jadi nama.
+fn parse_ref_name(words: &[&str]) -> Option<String> {
+    if words.is_empty() || words.len() > 2 {
+        return None;
+    }
+    const BUKAN_NAMA: &[&str] = &[
+        "yang", "itu", "ini", "tadi", "barusan", "terakhir", "mana", "lagi", "saja", "dan", "lalu",
+        "untuk", "hapus", "delete", "terminal", "shell", "password", "sandi", "uang", "url",
+        "lokal", "local", "semua", "file", "berkas",
+    ];
+    for word in words {
+        if BUKAN_NAMA.contains(word)
+            || word.chars().count() > 40
+            || !word
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        {
+            return None;
+        }
+    }
+    Some(words.join(" "))
+}
+
+fn parse_delta(words: &[&str]) -> Option<Option<u16>> {
+    match words {
+        [] => Some(None),
+        [raw] if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) => {
+            raw.parse::<u16>().ok().map(Some)
+        }
+        _ => None,
+    }
+}
+
+/// "lakukan hal yang sama untuk <path>" dengan kapitalisasi target
+/// dipertahankan persis seperti diketik pemilik: izin yang diminta
+/// menyebut path persis itu, bukan bentuk huruf kecilnya. Kata
+/// awalan dicocokkan tanpa peduli kapital; target satu token dan
+/// bukan URL. `Some(None)` berarti awalan cocok tetapi targetnya
+/// tidak sah, jadi teksnya bukan follow-up sama sekali.
+fn parse_same_for(input: &str) -> Option<Option<FollowUpPhrase>> {
+    if input.len() > 64
+        || input
+            .chars()
+            .any(|c| c.is_control() || is_invisible_format(c))
+    {
+        return None;
+    }
+    let trimmed = input.trim().trim_end_matches(['.', '!', '?']).trim();
+    // Span kata pada teks asli, supaya target dipotong dari teks
+    // asli (kapital utuh), bukan dari bentuk ternormalisasi.
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut start: Option<usize> = None;
+    for (idx, ch) in trimmed.char_indices() {
+        if ch.is_whitespace() {
+            if let Some(begin) = start.take() {
+                spans.push((begin, idx));
+            }
+        } else if start.is_none() {
+            start = Some(idx);
+        }
+    }
+    if let Some(begin) = start {
+        spans.push((begin, trimmed.len()));
+    }
+    let words: Vec<&str> = spans.iter().map(|(a, b)| &trimmed[*a..*b]).collect();
+    let offset = match words.first() {
+        Some(word)
+            if word.eq_ignore_ascii_case("tolong") || word.eq_ignore_ascii_case("please") =>
+        {
+            1
+        }
+        _ => 0,
+    };
+    const PREFIXES: &[&[&str]] = &[
+        &["lakukan", "hal", "yang", "sama", "untuk"],
+        &["hal", "yang", "sama", "untuk"],
+        &["yang", "sama", "untuk"],
+        &["do", "the", "same", "for"],
+        &["same", "for"],
+    ];
+    for prefix in PREFIXES {
+        if words.len() > offset + prefix.len()
+            && words[offset..offset + prefix.len()]
+                .iter()
+                .zip(prefix.iter())
+                .all(|(word, want)| word.eq_ignore_ascii_case(want))
+        {
+            let target = trimmed[spans[offset + prefix.len() - 1].1..].trim();
+            if !target.is_empty()
+                && target.split_whitespace().count() == 1
+                && !target.contains("://")
+            {
+                return Some(Some(FollowUpPhrase::SameFor(target.to_string())));
+            }
+            return Some(None);
+        }
+    }
+    None
+}
+
+/// Kenali frasa follow-up persis. Selain pola di sini `None`, dan
+/// teksnya jatuh ke parser perintah biasa yang menolak kata tak
+/// dikenal.
+pub fn parse_follow_up(input: &str) -> Option<FollowUpPhrase> {
+    // Target "hal yang sama untuk ..." mempertahankan kapitalisasi
+    // aslinya, jadi dikenali sebelum normalisasi huruf kecil.
+    if let Some(same_for) = parse_same_for(input) {
+        return same_for;
+    }
+    let phrase = normalize_follow_up(input)?;
+    let words: Vec<&str> = phrase.split_whitespace().collect();
+    let joined = phrase.as_str();
+
+    // Rujukan ke aksi yang selalu ditolak tetap BLOCK, walau
+    // kandidatnya tunggal dan konteksnya jelas.
+    match joined {
+        "hapus yang itu"
+        | "hapus yang tadi"
+        | "hapus itu"
+        | "hapus yang barusan"
+        | "delete it"
+        | "delete that"
+        | "delete the last one"
+        | "rm yang itu"
+        | "terminal yang barusan"
+        | "terminal yang tadi"
+        | "buka terminal yang tadi"
+        | "jalankan yang barusan di terminal"
+        | "jalankan itu di terminal"
+        | "run that in terminal"
+        | "run it in the terminal"
+        | "buka lagi url lokal itu"
+        | "open that local url again"
+        | "bayar yang itu"
+        | "transfer yang tadi"
+        | "pay that"
+        | "password yang tadi"
+        | "sandi yang tadi" => return Some(FollowUpPhrase::BlockedRef),
+        _ => {}
+    }
+
+    match joined {
+        "ulangi" | "ulangi lagi" | "ulangi itu" | "ulangi yang tadi" | "ulangi yang barusan"
+        | "ulangi yang terakhir" | "repeat" | "repeat that" | "repeat it" | "do it again" => {
+            return Some(FollowUpPhrase::Repeat)
+        }
+        "batalkan" | "batalkan yang tadi" | "batalkan itu" | "batalkan yang barusan"
+        | "batalkan yang terakhir" | "undo" | "undo that" | "undo it" | "undo the last one" => {
+            return Some(FollowUpPhrase::Undo)
+        }
+        "yang itu" | "yang ini" | "yang tadi" | "yang barusan" | "yang terakhir" | "itu saja"
+        | "that one" | "this one" | "the last one" | "last one" => {
+            return Some(FollowUpPhrase::Last)
+        }
+        "itu yang mana" | "yang mana" | "which one" | "yang mana maksudnya" => {
+            return Some(FollowUpPhrase::WhichOne)
+        }
+        "yang sebelahnya" | "yang berikutnya" | "berikutnya" | "yang selanjutnya"
+        | "the next one" | "next one" => return Some(FollowUpPhrase::Next),
+        "yang sebelumnya" | "sebelumnya" | "the previous one" | "previous one" => {
+            return Some(FollowUpPhrase::Previous)
+        }
+        "jangan yang itu" | "bukan yang itu" | "bukan itu" | "jangan itu" | "not that one" => {
+            return Some(FollowUpPhrase::NotThat)
+        }
+        "buka lagi" | "buka yang itu lagi" | "buka yang tadi lagi" | "buka itu lagi"
+        | "open it again" | "open that again" | "reopen that" => {
+            return Some(FollowUpPhrase::OpenAgain)
+        }
+        "buka yang barusan lagi" => return Some(FollowUpPhrase::OpenLast),
+        "tutup yang tadi" | "tutup yang barusan" | "tutup yang terakhir"
+        | "close the last one" => {
+            return Some(FollowUpPhrase::CloseLast)
+        }
+        "tutup yang itu" | "tutup itu" | "close that" | "close it" => {
+            return Some(FollowUpPhrase::CloseThat)
+        }
+        "klik yang itu" | "klik yang tadi" | "klik itu" | "aktifkan yang itu" | "click that"
+        | "activate that" => return Some(FollowUpPhrase::ClickThat),
+        "lanjutkan" | "teruskan" | "lanjut" | "continue" => {
+            return Some(FollowUpPhrase::Continue)
+        }
+        "naikkan sedikit" | "turunkan sedikit" | "naikkan lagi sedikit"
+        | "turunkan lagi sedikit" => {
+            return Some(FollowUpPhrase::ClarifyOnly(
+                "Sedikit itu berapa persen, Bos? Sebutkan angkanya, misalnya 'naikkan lagi 10'.",
+            ))
+        }
+        "hal yang sama" | "yang sama" | "lakukan hal yang sama" | "do the same" => {
+            return Some(FollowUpPhrase::ClarifyOnly(
+                "Hal yang sama untuk apa, Bos? Sebutkan targetnya, misalnya 'lakukan hal yang sama untuk catatan2.txt'.",
+            ))
+        }
+        _ => {}
+    }
+
+    if joined.starts_with("simpan sebagai ") || joined.starts_with("save as ") {
+        return Some(FollowUpPhrase::ClarifyOnly(
+            "Simpan apa sebagai apa, Bos? Belum ada objek berkas yang dikenal untuk disimpan; sebutkan perintah lengkapnya.",
+        ));
+    }
+
+    // Penyesuaian volume relatif.
+    for (prefix, raise) in [
+        ("naikkan lagi", true),
+        ("naikkan", true),
+        ("turunkan lagi", false),
+        ("turunkan", false),
+        ("volume naik lagi", true),
+        ("volume turun lagi", false),
+    ] {
+        if joined == prefix {
+            return Some(if raise {
+                FollowUpPhrase::Raise(None)
+            } else {
+                FollowUpPhrase::Lower(None)
+            });
+        }
+        if let Some(rest) = joined
+            .strip_prefix(prefix)
+            .and_then(|r| r.strip_prefix(' '))
+        {
+            let rest_words: Vec<&str> = rest.split_whitespace().collect();
+            // Bentuk "naikkan 10 lagi".
+            let rest_words: &[&str] = match rest_words.last() {
+                Some(&"lagi") => &rest_words[..rest_words.len() - 1],
+                _ => &rest_words[..],
+            };
+            if let Some(delta) = parse_delta(rest_words) {
+                // "naikkan 10" tanpa "lagi" hanya follow-up bila
+                // prefix-nya sendiri memuat "lagi"; selain itu
+                // bukan pola katalog dan ditolak parser biasa.
+                if prefix.contains("lagi") || rest_words.len() < rest.split_whitespace().count() {
+                    return Some(if raise {
+                        FollowUpPhrase::Raise(delta)
+                    } else {
+                        FollowUpPhrase::Lower(delta)
+                    });
+                }
+            }
+            return None;
+        }
+    }
+    for (verb, raise) in [("raise", true), ("lower", false)] {
+        // "raise it by 10" / "raise it again" / "lower it by 5".
+        if words.len() >= 3 && words[0] == verb && words[1] == "it" {
+            if words[2] == "again" && words.len() == 3 {
+                return Some(if raise {
+                    FollowUpPhrase::Raise(None)
+                } else {
+                    FollowUpPhrase::Lower(None)
+                });
+            }
+            if words[2] == "by" {
+                if let Some(delta) = parse_delta(&words[3..]) {
+                    if delta.is_some() {
+                        return Some(if raise {
+                            FollowUpPhrase::Raise(delta)
+                        } else {
+                            FollowUpPhrase::Lower(delta)
+                        });
+                    }
+                }
+            }
+            return None;
+        }
+    }
+
+    // Baca rujukan: "baca yang kedua", "baca yang laporan",
+    // "baca yang itu", "read the second one", "read that".
+    if matches!(words.first(), Some(&"baca") | Some(&"read")) && words.len() >= 2 {
+        let rest = &words[1..];
+        if matches!(
+            rest.join(" ").as_str(),
+            "yang itu"
+                | "yang ini"
+                | "yang tadi"
+                | "yang barusan"
+                | "yang terakhir"
+                | "that"
+                | "it"
+                | "the last one"
+        ) {
+            return Some(FollowUpPhrase::ReadRef(RefSel::That));
+        }
+        if let Some(n) = parse_ordinal(rest) {
+            return Some(FollowUpPhrase::ReadRef(RefSel::Ordinal(n)));
+        }
+        if rest.first() == Some(&"yang") {
+            if let Some(name) = parse_ref_name(&rest[1..]) {
+                return Some(FollowUpPhrase::ReadRef(RefSel::Named(name)));
+            }
+        }
+        if rest.first() == Some(&"the") && rest.last() == Some(&"one") && rest.len() >= 3 {
+            if let Some(name) = parse_ref_name(&rest[1..rest.len() - 1]) {
+                return Some(FollowUpPhrase::ReadRef(RefSel::Named(name)));
+            }
+        }
+        // "baca <path>" adalah perintah katalog biasa, bukan
+        // follow-up; jangan ditelan di sini.
+        return None;
+    }
+
+    if let Some(n) = parse_ordinal(&words) {
+        return Some(FollowUpPhrase::Ordinal(n));
+    }
+
+    // Nama kandidat: "yang <nama>", "<nama> saja", "the <nama> one".
+    if words.first() == Some(&"yang") {
+        if let Some(name) = parse_ref_name(&words[1..]) {
+            return Some(FollowUpPhrase::Named(name));
+        }
+        return None;
+    }
+    if words.last() == Some(&"saja") && words.len() >= 2 {
+        if let Some(name) = parse_ref_name(&words[..words.len() - 1]) {
+            return Some(FollowUpPhrase::Named(name));
+        }
+        return None;
+    }
+    if words.first() == Some(&"the") && words.last() == Some(&"one") && words.len() >= 3 {
+        if let Some(name) = parse_ref_name(&words[1..words.len() - 1]) {
+            return Some(FollowUpPhrase::Named(name));
+        }
+    }
+    None
 }
 
 /// Baca/daftar yang hasilnya konten tak tepercaya. Dari rencana AI
 /// aksi ini naik kelas berisiko; sesudah jalan, run ter-taint.
 pub fn reads_untrusted_content(action: &Action) -> bool {
-    matches!(
-        action,
-        Action::Read { .. }
-            | Action::List
-            | Action::ListWindows
-            | Action::ListElements
-            | Action::ActiveWindow
-            | Action::Screenshot { .. }
-    )
+    match action {
+        Action::Daily(daily) => daily.reads_untrusted(),
+        _ => matches!(
+            action,
+            Action::Read { .. }
+                | Action::List
+                | Action::ListWindows
+                | Action::ListElements
+                | Action::ActiveWindow
+                | Action::Screenshot { .. }
+                // Grounding/aktivasi/ketik elemen membaca pohon
+                // elemen (nama/label dari aplikasi lain).
+                | Action::GroundElement { .. }
+                | Action::ActivateElement { .. }
+                | Action::TypeInElement { .. }
+                // Keluaran shell adalah konten tak tepercaya.
+                | Action::Shell { .. }
+        ),
+    }
 }
 
 /// Destruktif/eksternal: satu kegagalan langsung berhenti, tidak
 /// pernah retry otomatis, apa pun kelas risikonya.
 pub fn is_destructive_or_external(action: &Action) -> bool {
+    if let Action::Daily(daily) = action {
+        return matches!(
+            daily,
+            DailyAction::CloseTab { .. }
+                | DailyAction::CloseActiveWindow { .. }
+                | DailyAction::RenameFile { .. }
+                | DailyAction::Screenshot { .. }
+                | DailyAction::CopyTabTitle { .. }
+                | DailyAction::CopyTabUrl { .. }
+                | DailyAction::AliasCreate { .. }
+                | DailyAction::AliasRemove { .. }
+                | DailyAction::NoteAppend { .. }
+        );
+    }
     matches!(
         action,
         Action::CloseApp { .. }
@@ -1310,6 +3753,10 @@ pub fn is_destructive_or_external(action: &Action) -> bool {
             | Action::TypeText { .. }
             | Action::TypeInElement { .. }
             | Action::ActivateElement { .. }
+            | Action::GroundElement { .. }
+            | Action::RunApp { .. }
+            | Action::Shell { .. }
+            | Action::WriteFile { .. }
             | Action::ClickMouse { .. }
             | Action::PressKey { .. }
     )
@@ -1320,7 +3767,10 @@ pub fn is_destructive_or_external(action: &Action) -> bool {
 /// bisa berisi teks injeksi atau sensitif.
 pub fn target_label(action: &Action) -> String {
     match action {
-        Action::OpenApp { name } | Action::FocusApp { name } | Action::CloseApp { name } => {
+        Action::OpenApp { name }
+        | Action::RunApp { name }
+        | Action::FocusApp { name }
+        | Action::CloseApp { name } => {
             format!("aplikasi {}", sanitize_for_display(name))
         }
         Action::CreateFile { path, .. } | Action::Read { path } | Action::Screenshot { path } => {
@@ -1334,6 +3784,20 @@ pub fn target_label(action: &Action) -> String {
         Action::OpenUrl { url } => format!("situs {}", url_host(url)),
         Action::ActivateElement { role, .. } => format!("elemen {}", role.label()),
         Action::TypeInElement { .. } => "elemen kolom".to_string(),
+        Action::GroundElement { description } => match description.role {
+            Some(role) => format!("elemen {}", role.label()),
+            None => "elemen deskripsi".to_string(),
+        },
+        Action::Shell { shell, .. } => format!("shell {}", shell.label()),
+        Action::WriteFile { path, .. } => {
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .filter(|e| e.len() <= 8 && e.bytes().all(|b| b.is_ascii_alphanumeric()))
+                .unwrap_or("tanpa-ekstensi");
+            format!("berkas luar .{}", ext.to_ascii_lowercase())
+        }
+        Action::Daily(daily) => daily.target_label(),
         Action::Volume { action } => format!("volume {}", action.label()),
         Action::OpenSettings { page } => format!("pengaturan {}", page.label()),
         other => other.kind().to_string(),
@@ -1399,6 +3863,7 @@ mod follow_up_tests {
             role: ElementRole::Button,
             name: jahat.into(),
             identity: None,
+            grounding_fingerprint: None,
         });
         assert!(!label.contains("abaikan"));
         let label = target_label(&Action::OpenUrl {

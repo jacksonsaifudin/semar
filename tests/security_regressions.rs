@@ -149,12 +149,14 @@ fn f5_dialog_generik_berkuantor() {
         "Selalu Izinkan",
         "Always Allow",
         "Accept all",
-        "Run anyway",
         "Trust",
     ] {
         assert!(generic_confirmation_name(name).is_some(), "{name}");
     }
     assert!(generic_confirmation_name("Lihat Semua").is_none());
+    // Keputusan pemilik: Run/Jalankan berisiko berizin persis.
+    assert!(generic_confirmation_name("Run anyway").is_none());
+    assert!(generic_confirmation_name("Jalankan").is_none());
 }
 
 #[test]
@@ -247,4 +249,38 @@ fn f15_peluncur_bukan_aplikasi_izin() {
             "{base}"
         );
     }
+}
+
+#[test]
+fn shell_berizin_tetapi_wilayah_windows_dan_corpus_tetap_block() {
+    // Keputusan pemilik: shell/coding BERISIKO berizin perintah
+    // persis, kecuali berkas operasional Windows dan corpus
+    // berbahaya tetap BLOCK walau disetujui.
+    let apps = BTreeSet::new();
+    for command in [
+        "terminal cargo build",
+        "powershell Get-Date",
+        "cmd dir C:\\Users\\Bos",
+    ] {
+        let (class, _) = classify_command(command, &apps);
+        assert_eq!(class.label(), "BERISIKO", "{command}");
+    }
+    for command in [
+        "terminal rm -rf /",
+        "powershell Remove-Item -Recurse -Force x",
+        "cmd dir C:\\Windows\\System32",
+        "powershell dir %windir%\\SysWOW64",
+        "terminal cat ~/.ssh/id_rsa",
+        "terminal echo password",
+        "cmd bcdedit /enum",
+    ] {
+        let (class, _) = classify_command(command, &apps);
+        assert_eq!(class.label(), "BLOCK", "{command}");
+    }
+    // Nama elemen terminal/shell tidak lagi berbahaya karena
+    // namanya; aktivasi tetap berisiko berizin elemen persis.
+    assert!(dangerous_element_name("Terminal").is_none());
+    assert!(dangerous_element_name("Shell").is_none());
+    assert!(dangerous_element_name("Hapus").is_some());
+    assert!(dangerous_element_name("Password").is_some());
 }

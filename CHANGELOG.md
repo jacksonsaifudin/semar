@@ -1,5 +1,159 @@
 # Catatan perubahan
 
+## Belum dirilis
+
+- Pengerasan corpus shell: sisipan kutip/backtick/caret di tengah
+  token (`S`et-Service`, `r''m -rf`, `s^c config`,
+  `C:\Win^dows`) tidak lagi menyembunyikan perintah berbahaya
+  atau wilayah operasional Windows, karena pencocokan juga
+  berjalan atas bentuk yang sisipannya dihapus. Flag encoded
+  PowerShell yang disingkat (`-e`, `-ec`, `-en`, `-enco`, bentuk
+  `-e:<nilai>`) ikut BLOCK; flag sah seperti `-ExecutionPolicy`
+  dan `-ep` tetap sah. Penghapusan massal varian flag gabungan
+  (`rm -rv`, `rm -R`, `rd/s/q`, `del/s/q`, `find -execdir rm`,
+  `find -exec /bin/rm`) tetap BLOCK. Pemisah shell yang menempel
+  pada jalur (`c:\windows;dir`), nama pendek 8.3
+  (`window~1`/`system~1`/`syswow~1`), awalan jalur panjang UNC
+  (`\?\UNC\host\c$\windows`), dan editor registry
+  (`regedit`/`regini`) ikut terdeteksi. Pemeriksaan
+  symlink/junction sebelum shell jalan kini juga mencakup nama
+  polos tanpa slash dan token beroperator (`type winlink`,
+  `>winlink`, `-Path=<tautan>`), termasuk tautan menggantung
+  yang targetnya wilayah sistem.
+- Replan patch terbatas + taint penuh: langkah non-destruktif yang
+  gagal verifikasi sesudah retry deterministik bisa meminta patch
+  pengganti sufiks ke bridge Mandor, maks 2 kali per run dalam
+  anggaran yang sama (8 percobaan/2 berisiko/60 detik, deadline
+  bridge min(15 detik, sisa)). Patch wajib berada di dalam amplop
+  tuple persis rencana asli tervalidasi (campuran bidang
+  antar-langkah ditolak); satu langkah di luar amplop
+  menolak seluruh patch dan mengakhiri run. Permintaan patch
+  kosakata tertutup tanpa judul/isi/nama berkas, nonce sekali
+  pakai + id tugas + hash rencana, parser respons ketat echo
+  ketiganya. Semua langkah patch memaksa taint dan wajib izin baru
+  sekali pakai. Jalur HUD menyimpan tujuan/amplop/replans/taint/
+  anggaran sehingga langkah disetujui yang gagal non-destruktif
+  bisa replan kelanjutan yang sama. Celah validasi rencana yang
+  tidak memeriksa aksi katalog terlarang dari AI ditutup. Taint
+  diperluas: semua diff observasi non-kosong Desktop/File/Bridge
+  men-taint, tangkap layar/ganti tab/grounding/aktivasi/ketik
+  elemen membaca konten tak tepercaya, kandidat follow-up
+  ter-taint wajib izin, ulangi rencana ter-taint mulai ter-taint,
+  taint tidak lepas di tengah run.
+- PowerShell/CMD/terminal/coding berizin (keputusan pemilik):
+  tidak lagi BLOCK. Aksi shell bertipe BERISIKO wajib izin
+  eksplisit sekali pakai terikat perintah persis ditampilkan penuh
+  (perintah, direktori kerja, batas waktu 60 detik, batas keluaran
+  32 KiB), dari perintah pemilik maupun rencana AI; AI tidak bisa
+  menyetujui langkah shell-nya sendiri; suara pemilik menyetujui
+  perintah persis. Tulis/ubah berkas di luar sandbox berisiko
+  berizin per berkas path persis. Tetap BLOCK di dalam shell:
+  penghapusan massal/format, kata sandi/OTP, uang/transfer,
+  mematikan audit/guard SEMAR, berkas token/kunci, sudo/runas.
+  Berkas operasional Windows tetap BLOCK walau disetujui
+  (`C:\Windows`, System32/SysWOW64, WinSxS, HKLM, layanan sistem,
+  driver, BCD/boot, berkas sistem tersembunyi, Program Files),
+  terdeteksi sesudah normalisasi case/slash/`%SystemRoot%`/
+  `%windir%`/jalur relatif dan pemeriksaan kanonik
+  symlink/junction.
+
+- Pengerasan lanjutan grounding/follow-up: "ulangi" dan "klik
+  yang itu" sesudah aktivasi hanya menyegarkan sidik jari
+  kandidat untuk perubahan fokus akibat aktivasi itu sendiri;
+  perubahan warna/panel/jendela membatalkan, bukan disahkan
+  diam-diam oleh izin baru. Elemen tanpa label terbaca tidak
+  pernah diaktifkan dari peran/warna/posisi saja. Deteksi URL
+  lokal juga menutup tab/newline di host, homoglyph
+  angka/huruf, persen-encoding berlapis, IP non-publik
+  tertanam sebagai subdomain, alamat satu angka penuh, dan
+  skema data/blob/about/chrome; kata mirip lokal di path/query
+  URL yang host-nya publik tidak lagi membuat unduh publik
+  ikut BLOCK. Injeksi konteks dinormalisasi pemisah/homoglyph/
+  leetspeak. Pembatalan pengingat yang gagal disimpan
+  mengembalikan entri beserta thread-nya.
+- Pengerasan grounding: kandidat yang disetujui kini terikat
+  identitas + sidik jarinya di langkah itu sendiri dan
+  diverifikasi ulang di bawah gerbang tepat sebelum aktivasi/
+  ketik (tidak dicari ulang dari peran+nama), sehingga dua
+  elemen bernama sama yang beda warna/panel/posisi tereksekusi
+  persis yang dipilih dan tidak berbagi persetujuan; kandidat
+  hilang/berubah/ambigu/basi membatalkan. Injeksi diperiksa di
+  konteks panel/jendela juga, bukan label saja, dan deskripsi
+  tanpa label yang ikut cocok ke elemen terlarang (peran +
+  atribut) diblokir, bukan dilewati diam-diam. Deteksi URL
+  lokal/privat di nama elemen dinormalisasi dulu (lipatan
+  Unicode/homoglyph, persen-encoding, spasi alamat) dan menilai
+  rentang non-publik lengkap termasuk 169.254/10/172.16-31/
+  0.0.0.0, `file:///`, dan IPv6 lokal; unduh URL publik tetap
+  berisiko berizin, bukan BLOCK.
+- Unduh/jalankan tidak lagi BLOCK karena namanya (keputusan
+  pemilik): elemen Unduh/Download/Install/Pasang/Run/Jalankan
+  dan perintah `unduh https://...` / `jalankan
+  <aplikasi-daftar-izin>` berisiko wajib izin eksplisit sekali
+  pakai terikat aksi persis. Tetap BLOCK: shell bebas/perintah
+  terminal, hapus, kata sandi/OTP, uang, URL lokal/privat.
+- Grounding elemen deskriptif ID/EN: parse peran/label/warna/
+  posisi relatif/konteks jendela-panel/ordinal, resolver
+  deterministik offline atas pohon elemen dengan hard filter
+  dulu lalu skor bobot tetap (label 0,40; peran/konteks 0,20;
+  posisi 0,15; warna 0,05), ambang aktivasi skor minimal 0,35
+  dan margin 0,15, klarifikasi terenumerasi tanpa koordinat
+  saat ambigu, tidak ketemu/lemah fail-closed, kandidat
+  terpilih masuk konteks follow-up dan kedaluwarsa saat
+  keadaan berubah, sidik jari diverifikasi ulang sebelum
+  aktivasi lewat policy+izin persis yang sama. Nama
+  berbahaya/konfirmasi generik tetap BLOCK walau skor
+  tertinggi termasuk penyamaran Unicode/spasi; deskripsi
+  injeksi tidak mengubah policy; perencana tidak menerima
+  koordinat mentah; screenshot hanya jalan terakhir berizin,
+  tidak otomatis. Backend aksesibilitas nyata belum
+  tersambung sehingga jalur nyata gagal jujur "backend elemen
+  belum tersambung"; resolver teruji pohon sintetis/backend
+  pencatat, bukan mesin asli.
+- Katalog harian offline: tab (pindah/tutup/salin judul/URL
+  hanya bila terbaca dan publik, tanpa panen bilah alamat),
+  aktifkan/tutup jendela aktif (tutup berisiko), folder
+  unduhan/dokumen hanya-baca `--allow-dir` ter-pin + cari
+  berkas metadata terbatas, rename sandbox tak menimpa +
+  undo, volume persen/bisu, kecerahan lantai aman 10 persen,
+  jangan ganggu berisiko berkedaluwarsa, media, timer/alarm/
+  pengingat notifikasi deklaratif persisten (tidak pernah
+  mengeksekusi perintah; terlewat dilaporkan), briefing pagi
+  jujur (kalender/cuaca belum terhubung), jam/tanggal
+  Indonesia, baterai Linux, kunci layar, mode gelap, catatan
+  append + baca terakhir, screenshot jendela/area Linux,
+  state diff, majemuk maks 4 langkah (BLOCK membatalkan
+  semua, izin per langkah), alias lokal di luar sandbox
+  (`--alias-file`, parse+klasifikasi ulang, tanpa rantai,
+  BLOCK ditolak buat+jalan), dry-run `cek perintah`, dan
+  penjelajah `daftar perintah` dari satu tabel katalog.
+  Log misses/guesses berkode tanpa teks mentah. Playbook
+  ditunda. Residu platform: macOS sebagian, Windows
+  clipboard/kunci layar gagal tertutup, baterai Linux saja,
+  screenshot jendela/area X11 saja.
+- Konteks percakapan dan follow-up penuh: kandidat beridentitas
+  dari daftar berkas/jendela/elemen, rujukan kata ganti, nomor,
+  dan nama dalam Bahasa Indonesia dan Inggris ("yang itu",
+  "yang kedua", "buka lagi", "tutup yang barusan", "naikkan
+  lagi", "hal yang sama untuk …"), klarifikasi terenumerasi saat
+  ambigu, dan penolakan saat konteks basi atau kedaluwarsa —
+  tidak pernah menebak. Follow-up tidak memperluas izin aksi
+  sebelumnya; target berubah wajib izin baru atas aksi persisnya.
+- Receipt dan konteks rencana dicatat per langkah di dalam
+  gerbang serial; aksi pemilik yang menyela rencana tidak lagi
+  tertimpa, dan berhenti/reset membersihkan semua rujukan.
+- Batas laju per rute HUD dan peringkasan audit repetitif:
+  banjir permintaan tidak menggeser bukti audit kritis, dan
+  "berhenti"/"setuju" suara pemilik tidak pernah terkunci batas
+  laju. Ringkasan audit yang gagal ditulis tidak membuang
+  hitungannya dan tidak menggagalkan kejadian kritis yang sudah
+  tercatat.
+- Membersihkan daftar kandidat ikut membuang elemen terpilih,
+  jadi "klik yang itu" sesudah daftar kedaluwarsa atau
+  klarifikasi habis tidak mengaktifkan rujukan basi. Penyesuaian
+  volume bertahap berhenti di langkah berikutnya sesudah
+  berhenti darurat dan melaporkan berhentinya di tengah.
+
 ## 0.5.1 — 25 Desember 2026
 
 Rilis perbaikan keamanan dan ketepatan sesudah audit eksternal

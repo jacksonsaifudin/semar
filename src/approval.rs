@@ -40,7 +40,7 @@ pub enum ApprovalSource {
 /// Hasil persetujuan suara atomik atas pendaftaran terbaru.
 #[derive(Debug)]
 pub enum VoiceApproval {
-    Approved(Action),
+    Approved(Box<Action>),
     /// Terbaru adalah reset: tidak disetujui, tidak hangus.
     ResetPending,
     None,
@@ -90,7 +90,7 @@ impl ApprovalStore {
                 | Action::ListWindows
                 | Action::ListElements
                 | Action::ActiveWindow
-        );
+        ) || matches!(&action, Action::Daily(daily) if daily.reads_untrusted());
         // Pertahanan berlapis: aksi BLOCK tidak pernah boleh masuk
         // antrian persetujuan, termasuk jalur origin_risky.
         if matches!(classify_action(&action), Classification::Blocked(_)) {
@@ -212,7 +212,7 @@ impl ApprovalStore {
         if !constant_time_eq(recomputed.as_bytes(), hash.as_bytes()) {
             return Err("hash persetujuan tidak cocok dengan aksi".to_string());
         }
-        Ok(VoiceApproval::Approved(pending.action))
+        Ok(VoiceApproval::Approved(Box::new(pending.action)))
     }
 
     /// Hash persetujuan menunggu yang paling baru didaftarkan dan
@@ -272,6 +272,18 @@ impl ApprovalStore {
                     | Action::ListWindows
                     | Action::ListElements
                     | Action::ActiveWindow
+            ) || matches!(
+                &p.action,
+                Action::Daily(daily)
+                    if daily.reads_untrusted()
+                        || matches!(
+                            daily,
+                            crate::catalog::DailyAction::Screenshot { .. }
+                                | crate::catalog::DailyAction::CloseTab { .. }
+                                | crate::catalog::DailyAction::CloseActiveWindow { .. }
+                                | crate::catalog::DailyAction::CopyTabTitle { .. }
+                                | crate::catalog::DailyAction::CopyTabUrl { .. }
+                        )
             )
         });
     }

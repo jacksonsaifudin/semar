@@ -30,10 +30,12 @@ fn verdict(image: &str, profile: Option<&str>, title: Option<&str>) -> Result<()
 
 #[test]
 fn g402_akar_baru_dan_frasa_uang_tertangkap() {
+    // Unduh/download bukan berbahaya lagi (keputusan pemilik):
+    // berisiko berizin persis, bukan BLOCK.
+    for name in ["Unduh berkas", "Pengunduhan", "Download file"] {
+        assert_eq!(dangerous_element_name(name), None, "{name}");
+    }
     for name in [
-        "Unduh berkas",
-        "Pengunduhan",
-        "Download file",
         "Buang ke sampah",
         "Posting sekarang",
         "Publikasikan",

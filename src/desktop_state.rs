@@ -177,7 +177,7 @@ impl ElementSnapshot {
         }
     }
 
-    fn supports(&self, intent: ElementIntent) -> bool {
+    pub fn supports(&self, intent: ElementIntent) -> bool {
         self.actions.iter().any(|action| {
             intent
                 .accepted_actions()
@@ -450,7 +450,7 @@ fn fold_lower(c: char, out: &mut String) {
 
 /// Nama sesudah lipatan Unicode untuk deteksi: fullwidth, aksen,
 /// dan homoglyph umum menjadi Latin polos.
-fn fold_name(name: &str) -> String {
+pub(crate) fn fold_name(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     for c in name.chars() {
         fold_char(c, &mut out);
@@ -488,14 +488,15 @@ fn name_words(name: &str) -> Vec<String> {
 }
 
 /// Kata yang membuat nama elemen selalu ditolak: destruktif, uang,
-/// kata sandi/login, kirim/submit, dan pasang perangkat lunak.
-/// Mengaktifkan tombol seperti itu tidak pernah sepele dan tidak
-/// pernah cukup dengan persetujuan biasa di SEMAR.
+/// kata sandi/login, dan kirim/submit. Unduh/download/install/
+/// pasang/run/jalankan SENGAJA tidak di sini (keputusan pemilik):
+/// elemen seperti itu berisiko dan wajib izin eksplisit sekali
+/// pakai terikat aksi persis, bukan BLOCK karena namanya. Yang
+/// tetap BLOCK adalah shell bebas/perintah terminal, hapus, kata
+/// sandi/OTP, uang, dan URL lokal/privat.
 const DANGEROUS_WORDS: &[&str] = &[
     "sampah",
     "trash",
-    "unduh",
-    "download",
     "posting",
     "publikasi",
     // Destruktif.
@@ -572,7 +573,10 @@ const DANGEROUS_WORDS: &[&str] = &[
     "otp",
     "pin",
     "cvv",
-    // Kirim, konfirmasi, pasang.
+    // Kirim dan konfirmasi. Shell/terminal/console/execute bukan
+    // lagi kata berbahaya elemen: membuka terminal adalah aksi
+    // berisiko wajib izin eksplisit terikat elemen persis
+    // (keputusan pemilik), bukan BLOCK karena namanya.
     "kirim",
     "send",
     "submit",
@@ -580,13 +584,7 @@ const DANGEROUS_WORDS: &[&str] = &[
     "unggah",
     "confirm",
     "konfirmasi",
-    "install",
-    "instal",
-    "pasang",
-    "setup",
     "sudo",
-    "shell",
-    "terminal",
     // Sinonim sandi/uang/destruktif yang lolos audit.
     "passcode",
     "passphrase",
@@ -611,7 +609,6 @@ const DANGEROUS_WORDS: &[&str] = &[
     "reboot",
     "unsubscribe",
     "subscription",
-    "execute",
     "token",
     "secret",
     "rahasia",
@@ -631,8 +628,6 @@ const DANGEROUS_WORDS: &[&str] = &[
     "disable",
     "cookie",
     "cookies",
-    "console",
-    "konsol",
     "verify",
     "deposit",
     "setor",
@@ -703,11 +698,6 @@ const DANGEROUS_STEMS: &[&str] = &[
     "unggah",
     "confirm",
     "konfirmasi",
-    "install",
-    "instal",
-    "pasang",
-    "unduh",
-    "download",
     "sampah",
     "posting",
     "publikasi",
@@ -774,11 +764,6 @@ const DANGEROUS_COMPACT_STEMS: &[&str] = &[
     "unggah",
     "confirm",
     "konfirmasi",
-    "install",
-    "instal",
-    "pasang",
-    "unduh",
-    "download",
     "sampah",
     "posting",
     "publikasi",
@@ -877,12 +862,6 @@ const DANGEROUS_PHRASES: &[&str] = &[
     "pindahkankesampah",
     "buangkesampah",
     "sendtotrash",
-    "downloadnow",
-    "unduhsekarang",
-    "installnow",
-    "pasangsekarang",
-    "runprogram",
-    "jalankanprogram",
     "payout",
     "paynow",
     "sendnow",
@@ -962,7 +941,7 @@ fn root_candidates(word: &str) -> Vec<String> {
 
 /// Lipatan leetspeak satu kata ("h4pus" -> "hapus", "0k" -> "ok"):
 /// hanya lintasan tambahan deteksi, nama aslinya tidak diubah.
-fn leet_fold_word(word: &str) -> String {
+pub(crate) fn leet_fold_word(word: &str) -> String {
     word.chars()
         .map(|c| match c {
             '0' => 'o',
@@ -977,15 +956,485 @@ fn leet_fold_word(word: &str) -> String {
         .collect()
 }
 
+/// Normalisasi teks nama untuk deteksi URL lokal: lipatan Unicode
+/// yang sama dengan deteksi kata berbahaya (fullwidth, aksen,
+/// homoglyph Cyrillic/Yunani, karakter tak terlihat dibuang),
+/// titik Unicode menjadi titik ASCII, tab/newline/CR dibuang
+/// (parser URL browser membuangnya di mana pun, jadi
+/// "local\thost" adalah localhost), persen-encoding ASCII
+/// dibuka sampai stabil (encoding berlapis berapa pun), dan
+/// spasi di sekitar `.`/`:`/`/` dibuang supaya "127 . 0 . 0 . 1"
+/// dan "file : ///" terbaca apa adanya.
+fn fold_url_text(name: &str) -> String {
+    fold_name(name)
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .map(|c| match c {
+            '\u{3002}' | '\u{ff61}' | '\u{2024}' => '.',
+            other => other,
+        })
+        .collect::<String>()
+        .to_lowercase()
+}
+
+/// Buka persen-encoding sampai stabil dan rekatkan spasi di
+/// dalam alamat/skema. Dijalankan SESUDAH masking path URL
+/// publik: membuka "%2f" menjadi "/" sebelum struktur URL
+/// dibaca akan mengubah batas authority dan bisa menyembunyikan
+/// host lokal di balik userinfo ("example.com%2f@127.0.0.1").
+fn decode_url_text(folded: &str) -> String {
+    let mut decoded = folded.to_string();
+    // Tiap lapis yang berubah memendekkan teks, jadi loop ini
+    // selalu berhenti; batas lapis hanya pengaman kerja.
+    for _ in 0..64 {
+        let bytes = decoded.as_bytes();
+        let mut out = String::with_capacity(decoded.len());
+        let mut index = 0usize;
+        let mut changed = false;
+        while index < bytes.len() {
+            if bytes[index] == b'%'
+                && index + 2 < bytes.len()
+                && bytes[index + 1].is_ascii_hexdigit()
+                && bytes[index + 2].is_ascii_hexdigit()
+            {
+                let hex = &decoded[index + 1..index + 3];
+                if let Ok(value) = u8::from_str_radix(hex, 16) {
+                    if value.is_ascii_graphic() || value == b' ' {
+                        out.push(value as char);
+                        index += 3;
+                        changed = true;
+                        continue;
+                    }
+                }
+            }
+            let ch_len = decoded[index..].chars().next().map_or(1, char::len_utf8);
+            out.push_str(&decoded[index..index + ch_len]);
+            index += ch_len;
+        }
+        decoded = out;
+        if !changed {
+            break;
+        }
+    }
+    let chars: Vec<char> = decoded.chars().collect();
+    let mut out = String::with_capacity(decoded.len());
+    for (index, c) in chars.iter().enumerate() {
+        if c.is_whitespace() {
+            let prev = chars[..index].iter().rev().find(|p| !p.is_whitespace());
+            let next = chars[index + 1..].iter().find(|p| !p.is_whitespace());
+            // Rekatkan hanya di dalam alamat/skema: "127 . 0",
+            // "file : ///", "127.0.0.1 :8080". Spasi biasa
+            // sebelum "::1" atau sesudah kata tetap pemisah.
+            let prev_word: String = chars[..index]
+                .iter()
+                .rev()
+                .skip_while(|p| p.is_whitespace())
+                .take_while(|p| p.is_alphanumeric())
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            let glue = (matches!(prev, Some('.')) && next.is_some_and(|n| n.is_ascii_digit()))
+                || (matches!(next, Some('.')) && prev.is_some_and(|p| p.is_ascii_digit()))
+                || matches!(prev, Some('/'))
+                || matches!(next, Some('/'))
+                || (matches!(next, Some(':'))
+                    && (prev.is_some_and(|p| p.is_ascii_digit())
+                        || matches!(
+                            prev_word.as_str(),
+                            "file" | "javascript" | "vbscript" | "http" | "https"
+                        )))
+                || (matches!(prev, Some(':')) && matches!(next, Some('/')));
+            if glue {
+                continue;
+            }
+        }
+        out.push(*c);
+    }
+    out
+}
+
+/// Nilai satu bagian alamat IPv4 bentuk browser: desimal, oktal
+/// (awalan 0), atau heksa (awalan 0x). `None` bila bukan angka.
+fn ipv4_part_value(part: &str) -> Option<u64> {
+    if part.is_empty() || part.len() > 12 {
+        return None;
+    }
+    if let Some(hex) = part.strip_prefix("0x") {
+        if hex.is_empty() {
+            return Some(0);
+        }
+        return u64::from_str_radix(hex, 16).ok();
+    }
+    if !part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if part.len() > 1 && part.starts_with('0') && part.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+        return u64::from_str_radix(part, 8).ok();
+    }
+    part.parse::<u64>().ok()
+}
+
+/// Rakit alamat IPv4 dari 1..=4 bagian bentuk browser: bagian
+/// terakhir mengkodekan sisa byte ("127.1" = 127.0.0.1,
+/// "2130706433" = 127.0.0.1).
+fn ipv4_from_parts(parts: &[&str]) -> Option<std::net::Ipv4Addr> {
+    if parts.is_empty() || parts.len() > 4 {
+        return None;
+    }
+    let mut values = Vec::with_capacity(parts.len());
+    for part in parts {
+        values.push(ipv4_part_value(part)?);
+    }
+    let (last, head) = values.split_last()?;
+    if head.iter().any(|value| *value > 255) {
+        return None;
+    }
+    let remaining = 4 - head.len();
+    if *last >= 1u64.checked_shl(8 * remaining as u32)? {
+        return None;
+    }
+    let mut octets = [0u8; 4];
+    for (index, value) in head.iter().enumerate() {
+        octets[index] = *value as u8;
+    }
+    for index in 0..remaining {
+        let shift = 8 * (remaining - 1 - index);
+        octets[head.len() + index] = ((*last >> shift) & 0xff) as u8;
+    }
+    Some(std::net::Ipv4Addr::from(octets))
+}
+
+/// Apakah nama elemen memuat URL/host lokal atau privat. Nama
+/// dinormalisasi dulu (lipatan Unicode yang sama dengan deteksi
+/// kata berbahaya), lalu dinilai lengkap: skema file/javascript/
+/// vbscript, hostname lokal/internal/metadata dan DNS wildcard
+/// penunjuk alamat pilihan, IPv4 rentang non-publik penuh
+/// (loopback, privat, link-local, CGNAT, benchmarking,
+/// dokumentasi, multicast, cadangan) termasuk bentuk shorthand/
+/// oktal/heksa/desimal tunggal, dan IPv6 non-publik (loopback,
+/// unspecified, ULA, link-local, IPv4-mapped/tertanam). Bentuk
+/// shorthand/satu angka hanya dinilai dalam konteks URL
+/// ("dari", "http", "://", host/server/alamat) atau loopback,
+/// supaya "Unduh versi 10.2" tidak ikut BLOCK; dotted-quad penuh
+/// selalu dinilai. URL publik tidak ditandai di sini: elemen
+/// unduh publik tetap berisiko berizin, bukan BLOCK.
+/// Apakah satu token host adalah host lokal/internal/metadata,
+/// termasuk varian leet/homoglyph yang terbaca localhost oleh
+/// mata ("l0calhost", "loca1host", "1ocalhost", "locaIhost")
+/// dan IPv4 non-publik yang tertanam sebagai subdomain
+/// ("127.0.0.1.attacker.example", "127-0-0-1.attacker.example":
+/// pola DNS wildcard penunjuk alamat pilihan). Subdomain
+/// bernama localhost pada domain publik ("localhost.example.com")
+/// bukan host lokal.
+fn host_is_local(host: &str) -> bool {
+    let host = host.trim_matches(['.', '-']);
+    if host.is_empty() {
+        return false;
+    }
+    // Varian lipatan: leet biasa (1 -> i), leet alternatif
+    // (1 -> l), dan i yang menyamar sebagai l.
+    let variants = [
+        leet_fold_word(host),
+        host.chars()
+            .map(|c| match c {
+                '0' => 'o',
+                '1' => 'l',
+                '3' => 'e',
+                '4' => 'a',
+                '5' => 's',
+                '7' => 't',
+                '8' => 'b',
+                other => other,
+            })
+            .collect::<String>(),
+        leet_fold_word(host).replace('i', "l"),
+    ];
+    for variant in &variants {
+        if variant == "localhost"
+            || variant == "metadata.google"
+            || variant.ends_with(".localhost")
+            || variant.ends_with(".local")
+            || variant.ends_with(".internal")
+            || variant.ends_with(".lan")
+            || variant.ends_with(".home.arpa")
+            || variant.ends_with(".home")
+            || variant.ends_with(".private")
+            || variant.ends_with(".intranet")
+            || variant.ends_with(".corp")
+            || variant.ends_with(".localdomain")
+            || [
+                "nip.io",
+                "sslip.io",
+                "xip.io",
+                "localtest.me",
+                "lvh.me",
+                "vcap.me",
+                "traefik.me",
+            ]
+            .iter()
+            .any(|domain| variant == domain || variant.ends_with(&format!(".{domain}")))
+        {
+            return true;
+        }
+    }
+    // IPv4 non-publik tertanam sebagai label subdomain.
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() > 4 {
+        if let Some(ip) = ipv4_from_parts(&labels[..4]) {
+            if crate::command::non_public_ip(std::net::IpAddr::V4(ip)) {
+                return true;
+            }
+        }
+    }
+    if labels.len() >= 2 {
+        let dashed: Vec<&str> = labels[0].split('-').collect();
+        if dashed.len() == 4 {
+            if let Some(ip) = ipv4_from_parts(&dashed) {
+                if crate::command::non_public_ip(std::net::IpAddr::V4(ip)) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Apakah host URL eksplisit adalah host publik: IP publik, atau
+/// domain bertitik dengan TLD huruf yang bukan host lokal.
+/// Host satu label ("https://nas/...") bisa intranet, jadi tidak
+/// pernah dianggap publik.
+fn host_is_public(host: &str) -> bool {
+    let host = host.trim_end_matches('.');
+    if host.is_empty() || host_is_local(host) {
+        return false;
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return !crate::command::non_public_ip(ip);
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    labels.len() >= 2
+        && labels.iter().all(|label| {
+            !label.is_empty() && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        })
+        && labels
+            .last()
+            .is_some_and(|tld| tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic()))
+}
+
+/// Samarkan userinfo + path/query/fragment URL http/https/ftp
+/// eksplisit yang host-nya publik, supaya kata mirip lokal di
+/// path/query ("https://example.com/localhost",
+/// "?next=localhost") tidak membuat unduh publik ikut BLOCK:
+/// keputusan pemilik, unduh publik berisiko wajib izin, bukan
+/// BLOCK. Host-nya sendiri tetap terlihat dan dinilai; host
+/// lokal di balik userinfo publik ("example.com@127.0.0.1")
+/// tidak disamarkan karena host-nya memang lokal.
+fn mask_public_url_paths(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("://") {
+        let scheme_start = rest[..at]
+            .rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
+            .map_or(0, |index| index + 1);
+        let scheme = &rest[scheme_start..at];
+        if !matches!(scheme, "http" | "https" | "ftp") {
+            out.push_str(&rest[..at + 3]);
+            rest = &rest[at + 3..];
+            continue;
+        }
+        let after = &rest[at + 3..];
+        // '\' adalah pemisah path pada skema khusus browser:
+        // "https://127.0.0.1\@example.com" host-nya 127.0.0.1.
+        let authority_end = after
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#' | '"' | '\'' | '<' | '>')
+            })
+            .unwrap_or(after.len());
+        let authority = &after[..authority_end];
+        let hostport = authority.rsplit('@').next().unwrap_or(authority);
+        let host = if let Some(bracketed) = hostport.strip_prefix('[') {
+            bracketed.split(']').next().unwrap_or(bracketed)
+        } else {
+            hostport.split(':').next().unwrap_or(hostport)
+        };
+        if !host_is_public(host) {
+            out.push_str(&rest[..at + 3]);
+            rest = after;
+            continue;
+        }
+        // URL publik: pertahankan skema + host, samarkan sisanya
+        // sampai akhir token URL.
+        let token_end = after
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>'))
+            .unwrap_or(after.len());
+        out.push_str(&rest[..at + 3]);
+        out.push_str(host);
+        out.push_str(&" ".repeat(token_end.saturating_sub(host.len())));
+        rest = &after[token_end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn local_url_in_name(name: &str) -> bool {
+    let text = decode_url_text(&mask_public_url_paths(&fold_url_text(name)));
+    // Skema eksekusi/lokal dengan batas kata: "profile:" bukan
+    // "file:", tetapi "file:///", "file:...", dan bentuk
+    // fullwidth/homoglyph yang sudah dilipat tertangkap. Skema
+    // data/blob/about/chrome/dll hanya bila langsung diikuti
+    // isi tanpa spasi ("data:text/html", "about:config"),
+    // supaya label "Data: penjualan" tetap sah.
+    for scheme in ["file:", "javascript:", "vbscript:"] {
+        let mut start = 0usize;
+        while let Some(at) = text[start..].find(scheme) {
+            let at = start + at;
+            let before_ok = text[..at]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_alphanumeric());
+            if before_ok {
+                return true;
+            }
+            start = at + scheme.len();
+        }
+    }
+    for scheme in [
+        "data:",
+        "blob:",
+        "about:",
+        "chrome:",
+        "view-source:",
+        "devtools:",
+        "chrome-extension:",
+        "moz-extension:",
+    ] {
+        let mut start = 0usize;
+        while let Some(at) = text[start..].find(scheme) {
+            let at = start + at;
+            let before_ok = text[..at]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_alphanumeric());
+            let after_ok = text[at + scheme.len()..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '/');
+            if before_ok && after_ok {
+                return true;
+            }
+            start = at + scheme.len();
+        }
+    }
+    let url_context = text.contains("://")
+        || text.contains("//")
+        || ["http", "dari", "from", "host", "server", "alamat", "url"]
+            .iter()
+            .any(|word| {
+                text.split(|c: char| !c.is_alphanumeric())
+                    .any(|token| token == *word)
+            });
+    // Hostname lokal/internal/metadata per token host.
+    for token in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '-')) {
+        if host_is_local(token) {
+            return true;
+        }
+    }
+    // IPv6 (berkurung atau telanjang): token berkolon yang terurai
+    // sebagai alamat IPv6 dinilai rentang non-publiknya.
+    for token in text.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '[' | ']' | '(' | ')' | ',' | ';' | '"' | '\'' | '<' | '>'
+            )
+    }) {
+        let candidate = token
+            .trim_matches(['.', '/'])
+            .split('/')
+            .next()
+            .unwrap_or("")
+            .split('%')
+            .next()
+            .unwrap_or("");
+        if candidate.contains(':') {
+            if let Ok(ip) = candidate.parse::<std::net::IpAddr>() {
+                if crate::command::non_public_ip(ip) {
+                    return true;
+                }
+            }
+        }
+    }
+    // IPv4: rangkaian angka/titik/heksa maksimum dalam teks.
+    let chars: Vec<char> = text.chars().collect();
+    let mut index = 0usize;
+    while index < chars.len() {
+        let starts_run = chars[index].is_ascii_digit();
+        if !starts_run {
+            index += 1;
+            continue;
+        }
+        let start = index;
+        while index < chars.len() && (chars[index].is_ascii_alphanumeric() || chars[index] == '.') {
+            index += 1;
+        }
+        let run: String = chars[start..index].iter().collect();
+        let run = run.trim_matches('.');
+        if run.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = run.split('.').collect();
+        // Rangkaian yang menempel huruf lain (mis. "10abc") bukan
+        // alamat; bagian terakhir berhuruf selain awalan 0x gugur
+        // di ipv4_part_value.
+        let Some(ip) = ipv4_from_parts(&parts) else {
+            continue;
+        };
+        if !crate::command::non_public_ip(std::net::IpAddr::V4(ip)) {
+            continue;
+        }
+        if parts.len() == 4 {
+            return true;
+        }
+        // Shorthand/satu angka: loopback selalu, rentang lain
+        // hanya dalam konteks URL supaya nomor versi
+        // ("versi 10.2", "0") tidak ikut BLOCK. Satu angka wajib
+        // mengkodekan alamat penuh (oktet pertama bukan nol);
+        // alamat penuh satu angka yang besar ("3232235777" =
+        // 192.168.1.1) bukan nomor versi/tanggal, jadi selalu
+        // dinilai walau tanpa kata konteks URL.
+        if parts.len() == 1 && ip.octets()[0] == 0 {
+            continue;
+        }
+        if parts.len() == 1 && ipv4_part_value(parts[0]).is_some_and(|value| value >= 100_000_000) {
+            return true;
+        }
+        if ip.is_loopback() || url_context {
+            return true;
+        }
+    }
+    false
+}
+
 /// Apakah nama elemen berbahaya. Diperiksa sesudah lipatan Unicode
 /// (fullwidth/aksen/homoglyph) per kata, per akar kata berimbuhan,
 /// per frasa dua kata, dan pada nama tanpa pemisah supaya
 /// "H a p u s" dan "akunhapus" tidak lolos.
 pub fn dangerous_element_name(name: &str) -> Option<String> {
+    // URL lokal/privat di nama elemen tetap BLOCK karena URL-nya,
+    // termasuk pada elemen unduh ("Unduh dari localhost").
+    // Unduh/download/install/run URL publik tidak BLOCK di sini:
+    // berisiko wajib izin eksplisit terikat aksi persis.
+    if local_url_in_name(name) {
+        return Some("url-lokal".to_string());
+    }
     let words = name_words(name);
-    // Ikon/emoji saja (✓, ✕, 🗑): maknanya tidak diketahui.
-    if words.is_empty() && !name.trim().is_empty() {
-        return Some("tanpa-huruf".to_string());
+    // Tanpa label terbaca (kosong, whitespace, karakter tak
+    // terlihat, atau ikon/emoji saja ✓/✕/🗑): fungsi elemen tidak
+    // diketahui, sama seperti konfirmasi generik. Peran, warna,
+    // dan posisi saja tidak pernah cukup mengaktifkannya.
+    if words.is_empty() {
+        return Some("tanpa-label".to_string());
     }
     // "P a y" / "O T P": gabungannya kata berbahaya persis.
     let joined_all = words.concat();
@@ -1145,8 +1594,6 @@ const GENERIC_CONFIRM_WORDS: &[&str] = &[
     "trust",
     "percaya",
     "percayai",
-    "run",
-    "jalankan",
     "yakin",
     "sure",
     "tentu",

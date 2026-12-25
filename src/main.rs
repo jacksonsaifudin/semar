@@ -14,9 +14,13 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 
-use semar::command::{classify_command, Classification};
+use semar::catalog::{render_catalog, split_compound, validate_allow_dir};
+use semar::command::{classify_command, classify_command_with_context, Classification};
 use semar::engine::{validate_allow_app, AllowApp, Engine, Launcher, SystemLauncher};
-use semar::mandor::{execute_plan, preview_display, preview_plan, HttpPlanner, MandorConfig};
+use semar::mandor::{
+    execute_plan, execute_plan_replan, preview_display, preview_plan, HttpPlanner, MandorConfig,
+    MandorReplanHook,
+};
 use semar::sandbox::Sandbox;
 use semar::server::Server;
 use semar::voice::{speak_system, system_tts_backend, CommandSource};
@@ -32,6 +36,9 @@ fn print_help() {
          \x20       [--mandor-token-file BERKAS] [--allow-app nama=/path/absolut]... <tujuan...>\n\
          \x20 semar demo\n\
          \x20 semar check [--allow-app nama=/path/absolut]... <perintah...>\n\
+         \x20 Flag katalog (serve/mandor/check): --allow-dir nama=/path/absolut\n\
+         \x20       (folder hanya-baca ter-pin), --alias-file BERKAS (di luar sandbox),\n\
+         \x20       --tz-offset +07:00 (offset zona jam/alarm/briefing)\n\
          \x20 semar say <teks...>              (SEMAR membacakan teks)\n\
          \x20 semar voice-check                (cek kesiapan suara)\n\
          \x20 semar tray                       (menu + keadaan tray)\n\
@@ -76,6 +83,9 @@ fn print_help() {
          Unix berizin 0600, di Windows ACL tanggung jawab pemilik.\n\
          Demo tidak butuh kunci/bridge: semar demo"
     );
+    // Daftar perintah dari satu tabel katalog yang sama dengan
+    // perintah "daftar perintah" di HUD.
+    println!("\n{}", render_catalog());
 }
 
 fn parse_allow_app(spec: &str, apps: &mut BTreeMap<String, AllowApp>) -> Result<(), String> {
@@ -115,6 +125,114 @@ fn parse_allow_app(spec: &str, apps: &mut BTreeMap<String, AllowApp>) -> Result<
     }
     apps.insert(name, app);
     Ok(())
+}
+
+/// Flag katalog harian operator: folder hanya-baca ter-pin,
+/// berkas alias di luar sandbox, offset zona tetap.
+#[derive(Default)]
+struct CatalogFlags {
+    dirs: Vec<(String, PathBuf)>,
+    alias_file: Option<PathBuf>,
+    tz_offset_minutes: Option<i32>,
+}
+
+impl CatalogFlags {
+    fn parse_dir(&mut self, spec: &str) -> Result<(), String> {
+        let (name, path) = spec
+            .split_once('=')
+            .ok_or_else(|| format!("--allow-dir harus berbentuk nama=/path/absolut: {spec}"))?;
+        if path.starts_with("--") {
+            return Err(format!("--allow-dir '{name}' path tidak valid: {path}"));
+        }
+        let dir = validate_allow_dir(name, Path::new(path))?;
+        if self.dirs.iter().any(|(existing, _)| existing == &dir.name) {
+            return Err(format!("--allow-dir '{}' dobel", dir.name));
+        }
+        self.dirs.push((dir.name, PathBuf::from(path)));
+        Ok(())
+    }
+
+    fn parse_tz(&mut self, spec: &str) -> Result<(), String> {
+        if self.tz_offset_minutes.is_some() {
+            return Err("--tz-offset dobel".to_string());
+        }
+        let (sign, rest) = match spec.strip_prefix('+') {
+            Some(rest) => (1, rest),
+            None => match spec.strip_prefix('-') {
+                Some(rest) => (-1, rest),
+                None => return Err(format!("--tz-offset harus +HH:MM/-HH:MM: {spec}")),
+            },
+        };
+        let (hours, minutes) = rest
+            .split_once(':')
+            .ok_or_else(|| format!("--tz-offset harus +HH:MM/-HH:MM: {spec}"))?;
+        let hours: i32 = hours
+            .parse()
+            .map_err(|_| format!("--tz-offset tidak valid: {spec}"))?;
+        let minutes: i32 = minutes
+            .parse()
+            .map_err(|_| format!("--tz-offset tidak valid: {spec}"))?;
+        if !(0..=14).contains(&hours) || !(0..=59).contains(&minutes) {
+            return Err(format!("--tz-offset di luar jangkauan: {spec}"));
+        }
+        self.tz_offset_minutes = Some(sign * (hours * 60 + minutes));
+        Ok(())
+    }
+
+    fn apply(&self, engine: &Engine) -> Result<(), String> {
+        for (name, path) in &self.dirs {
+            engine.add_allow_dir(name, path)?;
+        }
+        if let Some(file) = &self.alias_file {
+            engine.set_alias_file(file)?;
+        }
+        if let Some(offset) = self.tz_offset_minutes {
+            engine.set_tz_offset_minutes(offset)?;
+        }
+        Ok(())
+    }
+
+    fn dir_names(&self) -> BTreeSet<String> {
+        self.dirs.iter().map(|(name, _)| name.clone()).collect()
+    }
+
+    fn aliases(&self) -> Result<BTreeMap<String, String>, String> {
+        match &self.alias_file {
+            Some(file) => semar::alias::load_aliases(file),
+            None => Ok(BTreeMap::new()),
+        }
+    }
+}
+
+/// Ambil nilai flag katalog berikutnya; `Ok(true)` bila argumen
+/// ini flag katalog dan sudah dikonsumsi.
+fn consume_catalog_flag(
+    args: &[String],
+    i: &mut usize,
+    flags: &mut CatalogFlags,
+) -> Result<bool, String> {
+    let (kind, need) = match args[*i].as_str() {
+        "--allow-dir" => ("dir", "--allow-dir butuh nama=/path/absolut"),
+        "--alias-file" => ("alias", "--alias-file butuh path berkas"),
+        "--tz-offset" => ("tz", "--tz-offset butuh +HH:MM"),
+        _ => return Ok(false),
+    };
+    *i += 1;
+    let value = args.get(*i).ok_or(need)?;
+    if value.starts_with("--") && kind != "tz" {
+        return Err(format!("{need}, bukan flag: {value}"));
+    }
+    match kind {
+        "dir" => flags.parse_dir(value)?,
+        "alias" => {
+            if flags.alias_file.is_some() {
+                return Err("--alias-file dobel".to_string());
+            }
+            flags.alias_file = Some(PathBuf::from(value));
+        }
+        _ => flags.parse_tz(value)?,
+    }
+    Ok(true)
 }
 
 /// Flag `open()` berbeda antar arsitektur/OS (sama seperti di
@@ -663,8 +781,13 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     let mut mandor_url: Option<String> = None;
     let mut mandor_token_file: Option<String> = None;
     let mut apps: BTreeMap<String, AllowApp> = BTreeMap::new();
+    let mut catalog = CatalogFlags::default();
     let mut i = 0;
     while i < args.len() {
+        if consume_catalog_flag(args, &mut i, &mut catalog)? {
+            i += 1;
+            continue;
+        }
         match args[i].as_str() {
             "--sandbox" => {
                 if sandbox_dir.is_some() {
@@ -727,6 +850,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     let _instance_lock = acquire_instance_lock(sandbox.root())?;
     let app_names: Vec<String> = apps.keys().cloned().collect();
     let engine = Arc::new(Engine::new(sandbox, apps, Box::new(SystemLauncher))?);
+    catalog.apply(&engine)?;
     let server = Server::bind_with_mandor(engine, mandor)
         .map_err(|e| format!("tidak bisa bind HUD: {e}"))?;
     println!("SEMAR berjalan. Sandbox: {}", sandbox_dir.display());
@@ -791,9 +915,14 @@ fn cmd_mandor(args: &[String]) -> Result<(), String> {
     let mut mandor_url: Option<String> = None;
     let mut mandor_token_file: Option<String> = None;
     let mut apps: BTreeMap<String, AllowApp> = BTreeMap::new();
+    let mut catalog = CatalogFlags::default();
     let mut words: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
+        if words.is_empty() && consume_catalog_flag(args, &mut i, &mut catalog)? {
+            i += 1;
+            continue;
+        }
         match args[i].as_str() {
             "--sandbox" if words.is_empty() => {
                 if sandbox_dir.is_some() {
@@ -859,6 +988,7 @@ fn cmd_mandor(args: &[String]) -> Result<(), String> {
     let goal = words.join(" ");
     let sandbox = Sandbox::open(&sandbox_dir)?;
     let engine = Engine::new(sandbox, apps, Box::new(SystemLauncher))?;
+    catalog.apply(&engine)?;
     let planner = HttpPlanner::new(config);
     let (plan, validated) = preview_plan(&engine, &planner, &goal)?;
     println!("{}", preview_display(&plan, &validated));
@@ -872,17 +1002,26 @@ fn cmd_mandor(args: &[String]) -> Result<(), String> {
         println!("Rencana dibatalkan; tidak ada langkah yang dijalankan.");
         return Ok(());
     }
-    let report = execute_plan(&engine, &plan, &mut |pending, command| {
-        println!("\nLangkah menunggu izin: {command}");
-        println!("Aksi persisnya:\n{}", pending.action_display);
-        print!("Ketik SETUJUI untuk menjalankan sekali, apa pun selain itu berhenti: ");
-        std::io::stdout().flush().ok();
-        let mut answer = String::new();
-        if std::io::stdin().read_line(&mut answer).is_err() {
-            return false;
-        }
-        answer.trim() == "SETUJUI"
-    })?;
+    let hook = MandorReplanHook::new(&planner, engine.app_names());
+    let report = execute_plan_replan(
+        &engine,
+        &plan,
+        &mut |pending, command| {
+            println!("\nLangkah menunggu izin: {command}");
+            println!("Aksi persisnya:\n{}", pending.action_display);
+            print!("Ketik SETUJUI untuk menjalankan sekali, apa pun selain itu berhenti: ");
+            std::io::stdout().flush().ok();
+            let mut answer = String::new();
+            if std::io::stdin().read_line(&mut answer).is_err() {
+                return false;
+            }
+            answer.trim() == "SETUJUI"
+        },
+        semar::engine::LoopCarry::default(),
+        None,
+        Some(&goal),
+        Some(&hook),
+    )?;
     println!("{}", report.display());
     if report.pending.is_some() {
         println!("Langkah berisiko tidak disetujui; rencana berhenti di situ.");
@@ -1134,9 +1273,14 @@ fn run_demo(dir: &Path) -> Result<(), String> {
 
 fn cmd_check(args: &[String]) -> Result<ExitCode, String> {
     let mut apps: BTreeMap<String, AllowApp> = BTreeMap::new();
+    let mut catalog = CatalogFlags::default();
     let mut words: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
+        if words.is_empty() && consume_catalog_flag(args, &mut i, &mut catalog)? {
+            i += 1;
+            continue;
+        }
         match args[i].as_str() {
             "--allow-app" if words.is_empty() => {
                 i += 1;
@@ -1161,7 +1305,53 @@ fn cmd_check(args: &[String]) -> Result<ExitCode, String> {
     }
     let input = words.join(" ");
     let names: BTreeSet<String> = apps.keys().cloned().collect();
-    let (classification, action) = classify_command(&input, &names);
+    let aliases = catalog.aliases()?;
+    let (classification, action) =
+        classify_command_with_context(&input, &names, &catalog.dir_names(), &aliases);
+    // Majemuk: tampilkan klasifikasi per langkah juga.
+    if classification == Classification::Blocked("majemuk".to_string())
+        || (action.is_none() && split_compound(&input).is_some())
+    {
+        if let Some(segments) = split_compound(&input) {
+            println!("Perintah persis: {input}");
+            let mut worst = 0u8;
+            for (index, segment) in segments.iter().enumerate() {
+                let expanded = aliases
+                    .get(&segment.trim().to_ascii_lowercase())
+                    .cloned()
+                    .unwrap_or_else(|| segment.clone());
+                let (step_class, step_action) = classify_command_with_context(
+                    &expanded,
+                    &names,
+                    &catalog.dir_names(),
+                    &BTreeMap::new(),
+                );
+                let (label, code) = match &step_class {
+                    Classification::Trivial => ("SEPELE", 0),
+                    Classification::Risky => ("BERISIKO", 2),
+                    Classification::Blocked(_) => ("BLOCK", 3),
+                };
+                worst = worst.max(code);
+                println!(
+                    "Langkah {}/{}: {label} — {}",
+                    index + 1,
+                    segments.len(),
+                    step_action
+                        .map(|action| action.display_exact())
+                        .unwrap_or_else(|| segment.clone())
+                );
+            }
+            println!(
+                "Klasifikasi keseluruhan: {}",
+                match worst {
+                    3 => "BLOCK (satu langkah BLOCK membatalkan semuanya)",
+                    2 => "BERISIKO (izin per langkah berisiko)",
+                    _ => "SEPELE",
+                }
+            );
+            return Ok(ExitCode::from(worst));
+        }
+    }
     println!("Perintah persis: {input}");
     match &classification {
         Classification::Trivial => {

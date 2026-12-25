@@ -10,10 +10,14 @@ use std::time::{Duration, Instant};
 use crate::engine::Engine;
 use crate::engine::LoopCarry;
 use crate::mandor::{
-    execute_plan_with_carry, preview_display, preview_plan, HttpPlanner, MandorConfig, Plan,
+    execute_plan_replan, patch_plan_after_failure, preview_display, preview_plan, HttpPlanner,
+    MandorConfig, MandorReplanHook, Plan,
 };
 use crate::sha256::{constant_time_eq, random_hex};
-use crate::voice::{is_urgent_voice, spoken_summary, voice_cooldown_key, CommandSource};
+use crate::voice::{
+    is_urgent_voice, is_voice_approval, normalize_voice_transcript, spoken_summary,
+    voice_cooldown_key, CommandSource,
+};
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 16 * 1024;
@@ -23,6 +27,10 @@ struct StoredPreview {
     id: String,
     plan: Plan,
     expiry_unix: u64,
+    /// Tujuan pemilik + carry awal run (amplop rencana asli,
+    /// replans=0, taint/anggaran awal) untuk patch replan.
+    goal: String,
+    carry: LoopCarry,
 }
 
 /// Sisa rencana yang berhenti di persetujuan langkah berisiko;
@@ -31,17 +39,81 @@ struct Continuation {
     pending_hash: String,
     summary: String,
     remaining: Vec<String>,
-    /// Id tugas asal dan carry run yang sama (taint/anggaran).
+    /// Id tugas asal, tujuan pemilik, dan carry run yang sama
+    /// sebelum langkah menunggu izin dijalankan (amplop rencana
+    /// asli + replans + taint + anggaran).
     task_id: String,
-    carry: LoopCarry,
+    goal: Option<String>,
+    carry_before: LoopCarry,
     /// Langkah yang sudah terlewati sebelum segmen sisa ini dan
     /// total langkah rencana asal, untuk panel HUD.
     step_offset: usize,
     step_total: usize,
 }
 
+/// Ember token sederhana per rute untuk pemegang token sesi:
+/// banjir perintah tidak boleh membakar CPU/disk atau menggeser
+/// audit, tetapi berhenti dan persetujuan punya jalur cadangannya
+/// sendiri dan tidak ikut tercekik banjir perintah.
+struct TokenBucket {
+    tokens: f64,
+    capacity: f64,
+    refill_per_sec: f64,
+    last: Instant,
+}
+
+impl TokenBucket {
+    fn new(capacity: f64, per_minute: f64) -> Self {
+        TokenBucket {
+            tokens: capacity,
+            capacity,
+            refill_per_sec: per_minute / 60.0,
+            last: Instant::now(),
+        }
+    }
+
+    fn take(&mut self) -> bool {
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.last).as_secs_f64();
+        self.last = now;
+        self.tokens = (self.tokens + elapsed * self.refill_per_sec).min(self.capacity);
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+struct RateLimits {
+    command: TokenBucket,
+    mandor: TokenBucket,
+    approve: TokenBucket,
+    /// Ember cadangan persetujuan suara Bos: banjir perintah biasa
+    /// tidak mengunci "setujui" suara, dan banjir "setujui" sendiri
+    /// tetap terbatas di ember ini.
+    urgent_voice: TokenBucket,
+}
+
+impl Default for RateLimits {
+    fn default() -> Self {
+        RateLimits {
+            // 120/menit, burst 30.
+            command: TokenBucket::new(30.0, 120.0),
+            // Pratinjau rencana 20/menit, burst 10.
+            mandor: TokenBucket::new(10.0, 20.0),
+            // Setujui/tolak cadangan terpisah 60/menit, burst 30.
+            approve: TokenBucket::new(30.0, 60.0),
+            // Persetujuan suara cadangan 60/menit, burst 10.
+            urgent_voice: TokenBucket::new(10.0, 60.0),
+        }
+    }
+}
+
 #[derive(Default)]
 struct MandorState {
+    rate_limits: RateLimits,
     preview: Option<StoredPreview>,
     continuation: Option<Continuation>,
     /// Generasi keadaan: naik tiap stop/reset. Hasil operasi lama
@@ -1075,6 +1147,8 @@ fn run_plan_storing(
     task_id: Option<&str>,
     step_offset: usize,
     step_total: Option<usize>,
+    planner: Option<&HttpPlanner>,
+    goal: Option<&str>,
 ) -> Result<crate::mandor::PlanReport, String> {
     let (generation, seq) = {
         let mut state = mandor_state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1082,8 +1156,20 @@ fn run_plan_storing(
         (state.generation, state.seq)
     };
     // Approver HUD selalu false: langkah wajib izin berhenti dan
-    // memakai kotak persetujuan yang sama, satu-satu.
-    let report = execute_plan_with_carry(engine, plan, &mut |_, _| false, carry, task_id)?;
+    // memakai kotak persetujuan yang sama, satu-satu. Hook patch
+    // hanya bila bridge terkonfigurasi; panggilannya di luar
+    // gerbang serial mesin.
+    let hook = planner.map(|planner| MandorReplanHook::new(planner, engine.app_names()));
+    let report = execute_plan_replan(
+        engine,
+        plan,
+        &mut |_, _| false,
+        carry,
+        task_id,
+        goal,
+        hook.as_ref()
+            .map(|hook| hook as &dyn crate::engine::ReplanHook),
+    )?;
     let total = step_total.unwrap_or(report.step_total);
     let mut state = mandor_state.lock().unwrap_or_else(|e| e.into_inner());
     // Hasil basi (stop/reset di tengah, atau operasi lebih baru
@@ -1096,7 +1182,8 @@ fn run_plan_storing(
             summary: plan.summary.clone(),
             remaining: report.remaining.clone(),
             task_id: report.task_id.clone(),
-            carry: report.carry_after_pending,
+            goal: report.goal.clone(),
+            carry_before: report.carry_before_pending.clone(),
             step_offset: step_offset + report.pending_index.map(|i| i + 1).unwrap_or(0),
             step_total: total,
         });
@@ -1236,6 +1323,63 @@ fn handle_connection(
             )
         }
     };
+
+    // Batas laju per token sesi per rute. /stop dan /reset tidak
+    // pernah dibatasi; /approve dan /reject ember cadangan sendiri.
+    // Berhenti suara Bos yang persis frasa daruratnya bebas bucket
+    // perintah, dan persetujuan suara persis memakai ember
+    // cadangannya sendiri: banjir token tidak boleh mengunci
+    // berhenti/setuju Bos. Frasa lain tetap bucket biasa.
+    let urgent_voice_lane = if path_only == "/command"
+        && json_string_field(&body, "source")
+            .as_deref()
+            .and_then(CommandSource::parse)
+            == Some(CommandSource::Voice)
+    {
+        match json_string_field(&body, "command") {
+            Some(command) if is_urgent_voice(&command) => Some("stop"),
+            Some(command)
+                if normalize_voice_transcript(&command)
+                    .map(|normalized| is_voice_approval(&normalized))
+                    .unwrap_or(false) =>
+            {
+                Some("approval")
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let rate_route = match path_only {
+        "/command" if urgent_voice_lane == Some("stop") => None,
+        "/command" => Some("command"),
+        "/mandor" | "/mandor/run" => Some("mandor"),
+        "/approve" | "/reject" => Some("approve"),
+        _ => None,
+    };
+    if let Some(route) = rate_route {
+        let allowed = {
+            let mut state = mandor_state.lock().unwrap_or_else(|e| e.into_inner());
+            match route {
+                "command" if urgent_voice_lane == Some("approval") => {
+                    state.rate_limits.urgent_voice.take()
+                }
+                "command" => state.rate_limits.command.take(),
+                "mandor" => state.rate_limits.mandor.take(),
+                _ => state.rate_limits.approve.take(),
+            }
+        };
+        if !allowed {
+            engine.audit_rate_limited(route);
+            return respond(
+                &mut stream,
+                429,
+                "application/json",
+                "{\"error\":\"terlalu banyak permintaan; tunggu sebentar lalu coba lagi\"}",
+                None,
+            );
+        }
+    }
 
     match path_only {
         "/command" => {
@@ -1431,10 +1575,29 @@ fn handle_connection(
                         state.panel.status = "siap_diperiksa".to_string();
                         state.panel.verification = "belum_dijalankan".to_string();
                         state.panel.stop_reason = String::new();
+                        // Amplop rencana asli + tujuan disimpan
+                        // bersama pratinjau untuk patch replan.
+                        let envelope = {
+                            let commands: Vec<String> =
+                                validated.iter().map(|v| v.command.clone()).collect();
+                            let actions: Vec<_> = commands
+                                .iter()
+                                .filter_map(|c| {
+                                    crate::command::parse_command(c, &engine.app_names()).ok()
+                                })
+                                .collect();
+                            crate::engine::PlanEnvelope::from_plan(&commands, &actions)
+                        };
                         state.preview = Some(StoredPreview {
                             id: id.clone(),
                             plan,
                             expiry_unix: crate::engine::now_unix() + 300,
+                            goal: goal.clone(),
+                            carry: LoopCarry {
+                                envelope: Some(envelope),
+                                goal: Some(goal.clone()),
+                                ..LoopCarry::default()
+                            },
                         });
                         // Continuation yang hidup tidak dihapus
                         // pratinjau baru; keduanya terikat id/hash.
@@ -1487,12 +1650,12 @@ fn handle_connection(
                     Some(preview)
                         if constant_time_eq(preview.id.as_bytes(), plan_id.as_bytes()) =>
                     {
-                        state.preview.take().map(|preview| preview.plan)
+                        state.preview.take()
                     }
                     _ => None,
                 }
             };
-            let Some(plan) = stored else {
+            let Some(stored) = stored else {
                 let json = outcome_json(
                     "",
                     "BLOCK",
@@ -1504,11 +1667,13 @@ fn handle_connection(
             match run_plan_storing(
                 engine,
                 mandor_state,
-                &plan,
-                LoopCarry::default(),
+                &stored.plan,
+                stored.carry,
                 None,
                 0,
                 None,
+                mandor,
+                Some(&stored.goal),
             ) {
                 Ok(report) => {
                     let classification = if report.pending.is_some() {
@@ -1575,6 +1740,149 @@ fn handle_connection(
                             step.verification.describe(),
                             step.receipt_id
                         );
+                        // Carry kelanjutan persis: aksi + observasi
+                        // + durasi langkah yang disetujui mengonsumsi
+                        // taint/anggaran run yang sama.
+                        let carry_after = c.carry_before.after_approved_step(
+                            &step.action,
+                            &step.observation,
+                            step.duration_ms,
+                        );
+                        // Gagal verifikasi non-destruktif sesudah
+                        // persetujuan HUD: patch replan kelanjutan
+                        // yang sama (amplop asli, anggaran sama,
+                        // izin baru tiap langkah patch). Bridge
+                        // dipanggil di luar gerbang serial; berhenti
+                        // darurat dicek sebelum dan sesudah.
+                        if matches!(step.verification, crate::verify::Invariant::Failed(_))
+                            && !engine.is_stopped()
+                        {
+                            if let Some(planner) = mandor {
+                                let goal = c.goal.clone().unwrap_or_default();
+                                match patch_plan_after_failure(
+                                    planner,
+                                    &engine.app_names(),
+                                    &goal,
+                                    &c.task_id,
+                                    &step.action,
+                                    &step.observation,
+                                    &c.remaining,
+                                    &carry_after,
+                                ) {
+                                    Ok(Some((patch_plan, patch_carry))) => {
+                                        if engine.is_stopped() {
+                                            let json = with_panel(
+                                                outcome_json(
+                                                    "",
+                                                    "BLOCK",
+                                                    &format!(
+                                                        "{message}\nBerhenti darurat aktif; patch replan dibuang."
+                                                    ),
+                                                    None,
+                                                ),
+                                                &panel_snapshot(mandor_state),
+                                            );
+                                            return respond(
+                                                &mut stream,
+                                                200,
+                                                "application/json",
+                                                &json,
+                                                None,
+                                            );
+                                        }
+                                        match run_plan_storing(
+                                            engine,
+                                            mandor_state,
+                                            &patch_plan,
+                                            patch_carry,
+                                            Some(&c.task_id),
+                                            c.step_offset,
+                                            Some(c.step_total),
+                                            mandor,
+                                            Some(&goal),
+                                        ) {
+                                            Ok(report) => {
+                                                let classification = if report.pending.is_some() {
+                                                    "BERISIKO"
+                                                } else if report.halted_reason.is_some() {
+                                                    "BLOCK"
+                                                } else {
+                                                    "SEPELE"
+                                                };
+                                                let combined = format!(
+                                                    "{message}\nPatch replan diusulkan di dalam amplop rencana asli; tiap langkahnya menunggu izin baru.\n{}",
+                                                    report.display()
+                                                );
+                                                let json = with_panel(
+                                                    outcome_json_speak(
+                                                        "",
+                                                        classification,
+                                                        &combined,
+                                                        report.pending.as_ref(),
+                                                        Some(
+                                                            "Patch replan menunggu persetujuan di layar, Bos.",
+                                                        ),
+                                                    ),
+                                                    &panel_snapshot(mandor_state),
+                                                );
+                                                return respond(
+                                                    &mut stream,
+                                                    200,
+                                                    "application/json",
+                                                    &json,
+                                                    None,
+                                                );
+                                            }
+                                            Err(reason) => {
+                                                let json = with_panel(
+                                                    outcome_json(
+                                                        "",
+                                                        "BLOCK",
+                                                        &format!(
+                                                            "{message}\nPatch replan ditolak: {}",
+                                                            safe_bridge_reason(&reason)
+                                                        ),
+                                                        None,
+                                                    ),
+                                                    &panel_snapshot(mandor_state),
+                                                );
+                                                return respond(
+                                                    &mut stream,
+                                                    200,
+                                                    "application/json",
+                                                    &json,
+                                                    None,
+                                                );
+                                            }
+                                        }
+                                    }
+                                    Ok(None) => {}
+                                    Err(reason) => {
+                                        // Patch tidak sah/auth/timeout:
+                                        // berhenti jujur, sisa tidak jalan.
+                                        let json = with_panel(
+                                            outcome_json(
+                                                "",
+                                                "BLOCK",
+                                                &format!(
+                                                    "{message}\nRencana berhenti: {}. Sisa rencana tidak dijalankan.",
+                                                    safe_bridge_reason(&reason)
+                                                ),
+                                                None,
+                                            ),
+                                            &panel_snapshot(mandor_state),
+                                        );
+                                        return respond(
+                                            &mut stream,
+                                            200,
+                                            "application/json",
+                                            &json,
+                                            None,
+                                        );
+                                    }
+                                }
+                            }
+                        }
                         if c.remaining.is_empty() {
                             let verified = step.verification.is_verified();
                             {
@@ -1656,10 +1964,12 @@ fn handle_connection(
                             engine,
                             mandor_state,
                             &plan,
-                            c.carry,
+                            carry_after,
                             Some(&c.task_id),
                             c.step_offset,
                             Some(c.step_total),
+                            mandor,
+                            c.goal.as_deref(),
                         ) {
                             Ok(report) => {
                                 let classification = if report.pending.is_some() {
@@ -1705,10 +2015,17 @@ fn handle_connection(
                         respond(&mut stream, 403, "application/json", &json, None)
                     }
                 },
-                None => match engine.approve(&hash) {
-                    Ok(message) => {
+                None => match engine.approve_outcome(&hash) {
+                    Ok(outcome) => {
+                        // Langkah majemuk berikutnya yang berisiko
+                        // tampil di kotak persetujuan yang sama.
                         let json = with_panel(
-                            outcome_json("", "BERISIKO", &message, None),
+                            outcome_json(
+                                "",
+                                "BERISIKO",
+                                &outcome.message,
+                                outcome.pending.as_ref(),
+                            ),
                             &panel_snapshot(mandor_state),
                         );
                         respond(&mut stream, 200, "application/json", &json, None)
@@ -1719,6 +2036,14 @@ fn handle_connection(
                     }
                 },
             }
+        }
+        "/poll" => {
+            // Notifikasi jatuh tempo/terlewat untuk HUD terautentikasi.
+            // Label pemilik hanya tampil di sini, tidak masuk audit.
+            let notes = engine.drain_notifications();
+            let items: Vec<String> = notes.iter().map(|note| escape_json(note)).collect();
+            let json = format!("{{\"notifications\":[{}]}}", items.join(","));
+            respond(&mut stream, 200, "application/json", &json, None)
         }
         "/reject" => {
             let hash = json_string_field(&body, "hash").unwrap_or_default();
@@ -2087,6 +2412,17 @@ function render(data) {{
 }}
 
 function fail(err) {{ show('Gagal menghubungi SEMAR: ' + err); }}
+// Poll notifikasi timer/alarm/pengingat jatuh tempo. Teks masuk
+// lewat textContent saja.
+setInterval(function () {{
+  if (!tokenInput.value.trim()) return;
+  post('/poll', {{}}).then(function (data) {{
+    if (data.notifications && data.notifications.length) {{
+      show(data.notifications.join('\n'));
+      speakAloud('Pengingat jatuh tempo, Bos. Rinciannya di layar.');
+    }}
+  }}).catch(function () {{}});
+}}, 15000);
 
 document.getElementById('send').addEventListener('click', function () {{
   cancelDelayed();

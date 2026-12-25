@@ -192,7 +192,9 @@ fn persetujuan_bos_di_tempat_melanjutkan_rencana() {
         true
     })
     .unwrap();
-    assert_eq!(ditanya, 2);
+    // Dua langkah berisiko + status sesudah observasi berkas
+    // tercipta men-taint run (taint penuh): izin ketiga.
+    assert_eq!(ditanya, 3);
     assert!(report.pending.is_none());
     assert!(report.remaining.is_empty());
     assert!(dir.join("satu.txt").exists());

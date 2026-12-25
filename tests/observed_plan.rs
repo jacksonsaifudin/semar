@@ -297,6 +297,7 @@ fn anggaran_carry_habis_berhenti_tanpa_izin_baru() {
         attempts: 8,
         risky_executed: 0,
         elapsed_ms: 0,
+        ..LoopCarry::default()
     };
     let report = execute_plan_with_carry(
         &engine,
@@ -449,6 +450,7 @@ fn undo_kedaluwarsa_tidak_hidup_lewat_izin_menimpa() {
         last_app_window: None,
         snapshot_hash: None,
         updated_ms: RECEIPT_TTL_MS + 10_000,
+        ..Default::default()
     };
     let undo = vec![(
         1,

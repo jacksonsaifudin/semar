@@ -143,6 +143,12 @@ impl ReceiptStack {
         self.receipts.is_empty()
     }
 
+    /// Kosongkan tumpukan, misalnya saat reset: panel dan konteks
+    /// mulai bersih selaras.
+    pub fn clear(&mut self) {
+        self.receipts.clear();
+    }
+
     /// Buang receipt yang sudah kedaluwarsa pada `now_ms`;
     /// mengembalikan jumlah yang dibuang.
     pub fn prune_expired(&mut self, now_ms: u64) -> usize {

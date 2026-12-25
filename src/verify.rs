@@ -9,6 +9,7 @@
 //!
 //! Semua fungsi di sini murni: masukan snapshot, keluaran vonis.
 
+use crate::catalog::DailyAction;
 use crate::desktop::VolumeAction;
 use crate::desktop_state::{
     normalize_element_name, ElementIdentity, ElementSnapshot, PngInfo, VolumeStatus, WindowSnapshot,
@@ -592,7 +593,7 @@ pub fn verify_step_invariant(
     after: &ObservedState,
 ) -> Invariant {
     match action {
-        Action::FocusApp { name } | Action::OpenApp { name } => {
+        Action::FocusApp { name } | Action::OpenApp { name } | Action::RunApp { name } => {
             verify_expectation(&Expectation::ActiveWindowApp(name.clone()), before, after)
         }
         Action::CloseApp { name } => {
@@ -696,9 +697,104 @@ pub fn verify_step_invariant(
         | Action::ScrollMouse { .. }
         | Action::OpenUrl { .. }
         | Action::Stop
+        | Action::GroundElement { .. }
         | Action::Reset => inv_unknown(format!(
             "langkah {} tidak punya invariant lokal yang bisa dibaca",
             action.kind()
+        )),
+        Action::Shell { .. } => inv_ok(
+            "perintah shell yang disetujui selesai dijalankan; dampak di luar kode keluar tidak diverifikasi invariant desktop",
+        ),
+        Action::WriteFile { content, .. } => verify_expectation(
+            &Expectation::FileExactSize(content.len() as u64),
+            before,
+            after,
+        ),
+        Action::Daily(daily) => verify_daily_invariant(daily, before, after),
+    }
+}
+
+/// Invariant katalog harian dari snapshot yang sama: persen
+/// terbaca, jendela aktif/tertutup, berkas tangkapan tidak kosong,
+/// dan baca/laporan yang hasilnya sendiri buktinya. Sisanya jujur
+/// tidak terverifikasi, bukan diklaim.
+fn verify_daily_invariant(
+    daily: &DailyAction,
+    before: &ObservedState,
+    after: &ObservedState,
+) -> Invariant {
+    match daily {
+        DailyAction::VolumeSet { percent } => match after.volume {
+            Some(volume) if volume.percent == u16::from(*percent) => {
+                inv_ok(format!("volume terbaca {percent} persen"))
+            }
+            Some(volume) => inv_failed(format!(
+                "volume terbaca {} persen, bukan {percent} persen",
+                volume.percent
+            )),
+            None => inv_unknown("keadaan volume tidak bisa dibaca sesudah atur persen"),
+        },
+        DailyAction::BrightnessSet { percent } => {
+            let target = i64::from((*percent).max(crate::catalog::BRIGHTNESS_FLOOR));
+            match after.setting_value {
+                Some(Some(value)) if (value - target).abs() <= 2 => {
+                    inv_ok(format!("kecerahan terbaca {value} persen"))
+                }
+                Some(Some(value)) => inv_failed(format!(
+                    "kecerahan terbaca {value} persen, bukan {target} persen"
+                )),
+                _ => inv_unknown("kecerahan tidak bisa dibaca sesudah atur persen"),
+            }
+        }
+        DailyAction::ActivateWindow { name } => {
+            let lowered = name.to_ascii_lowercase();
+            match &after.windows {
+                Some(windows)
+                    if windows.iter().any(|w| {
+                        w.focused
+                            && (w.app.eq_ignore_ascii_case(&lowered)
+                                || w.title.to_ascii_lowercase().contains(&lowered))
+                    }) =>
+                {
+                    inv_ok("jendela tujuan berfokus sesudah aktivasi")
+                }
+                Some(_) => inv_failed("jendela tujuan belum berfokus sesudah aktivasi"),
+                None => inv_unknown("daftar jendela tidak bisa dibaca sesudah aktivasi"),
+            }
+        }
+        DailyAction::CloseActiveWindow { bound } => match (&before.windows, &after.windows) {
+            (Some(before_windows), Some(after_windows)) => {
+                let id = bound.as_ref().map(|b| b.window_id.as_str());
+                let was_there = id.is_some_and(|id| before_windows.iter().any(|w| w.id == id));
+                let still_there = id.is_some_and(|id| after_windows.iter().any(|w| w.id == id));
+                if was_there && !still_there {
+                    inv_ok("jendela aktif hilang dari daftar sesudah tutup")
+                } else if still_there {
+                    inv_failed("jendela masih ada sesudah permintaan tutup")
+                } else {
+                    inv_unknown("jendela target tidak terbukti ada sebelumnya")
+                }
+            }
+            _ => inv_unknown("daftar jendela tidak bisa dibaca lengkap"),
+        },
+        DailyAction::Screenshot { .. } => {
+            verify_expectation(&Expectation::FileNonEmpty, before, after)
+        }
+        DailyAction::ListDir { .. }
+        | DailyAction::SearchFiles { .. }
+        | DailyAction::Briefing
+        | DailyAction::ClockDate
+        | DailyAction::Battery
+        | DailyAction::NoteReadLast
+        | DailyAction::StateDiff
+        | DailyAction::CatalogList
+        | DailyAction::DryRun { .. }
+        | DailyAction::ReminderList
+        | DailyAction::AliasList
+        | DailyAction::DoNotDisturbStatus => inv_ok("hasil baca/laporan langkah itu sendiri"),
+        _ => inv_unknown(format!(
+            "langkah {} tidak punya invariant lokal yang bisa dibaca",
+            daily.kind()
         )),
     }
 }

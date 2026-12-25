@@ -257,19 +257,20 @@ fn conversational_words_do_not_approve_by_voice() {
 
 #[test]
 fn dangerous_element_synonyms_blocked() {
-    for name in [
-        "Beri izin",
-        "Grant access",
-        "Pesan sekarang",
-        "Sampah",
-        "Unduh",
-    ] {
+    for name in ["Beri izin", "Grant access", "Pesan sekarang", "Sampah"] {
         let cmd = format!("aktifkan tombol {name}");
         let (class, _) = semar::command::classify_command(&cmd, &Default::default());
         assert!(
             matches!(class, semar::command::Classification::Blocked(_)),
             "{cmd} harus BLOCK, dapat {class:?}"
         );
+    }
+    // Keputusan pemilik: unduh/install/jalankan bukan BLOCK karena
+    // namanya; berisiko wajib izin persis.
+    for name in ["Unduh", "Download", "Install", "Pasang", "Run", "Jalankan"] {
+        let cmd = format!("aktifkan tombol {name}");
+        let (class, _) = semar::command::classify_command(&cmd, &Default::default());
+        assert_eq!(class.label(), "BERISIKO", "{cmd}");
     }
 }
 

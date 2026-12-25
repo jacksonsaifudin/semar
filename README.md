@@ -253,10 +253,10 @@ Berisiko — wajib persetujuan eksplisit sekali pakai:
   diikat ke hash persetujuan dan dicari ulang tepat sebelum jalan.
   Nol hasil, ambigu, nonaktif, atau tersembunyi ditolak. Nama elemen
   berbahaya (hapus/delete, bayar/pay/transfer, login/password/sandi,
-  kirim/send/submit, install/pasang, confirm/konfirmasi, masuk,
-  keluar, dan sejenisnya) selalu ditolak, termasuk dari suara —
-  juga bentuk berimbuhannya (penghapusan, penjualan, pembelian,
-  penarikan, penginstalan), frasa dua kata (Sign In), dan
+  kirim/send/submit, confirm/konfirmasi, masuk, keluar, dan
+  sejenisnya) selalu ditolak, termasuk dari suara — juga bentuk
+  berimbuhannya (penghapusan, penjualan, pembelian, penarikan),
+  frasa dua kata (Sign In), dan
   penyamaran Unicode (aksen, fullwidth, homoglyph, huruf terpisah
   seperti `H a p u s`). Tombol konfirmasi generik tanpa objek
   (OK/Ya/Lanjut/Setuju/Izinkan/Allow/Approve/Authorize/Grant/Yes/
@@ -264,13 +264,92 @@ Berisiko — wajib persetujuan eksplisit sekali pakai:
   diketahui.
 - `ketik di kolom <nama> <teks...>` / `type in field <name> <text...>`
   (nama ber-spasi ditulis berlapis kutip). Aturan elemen yang sama.
+- Grounding deskriptif (belum dirilis): `klik tombol simpan yang
+  biru di kanan bawah`, `click the blue save button`, `isi kolom
+  email yang di atas dengan <teks>`, `centang kotak notifikasi di
+  bawah formulir`, `pindah ke tab kedua dari kiri`. Deskripsi
+  menyebut peran/label/warna/posisi relatif/konteks jendela-panel;
+  resolver deterministik offline menyaring keras dulu (konteks,
+  peran, terlihat/aktif, bukan terlarang), lalu memberi skor bobot
+  tetap (label 0,40; peran 0,20; konteks 0,20; posisi relatif
+  jendela 0,15; warna 0,05 — warna bukan identitas). Kandidat hanya
+  dipilih bila skornya minimal 0,35 dan selisihnya dari kedua
+  minimal 0,15; ambigu menjadi klarifikasi terenumerasi
+  (label/peran/konteks, tanpa koordinat), tidak ketemu/lemah
+  dilaporkan jujur tanpa aktivasi. Terpilih tetap berisiko: izin
+  persis yang sama, sidik jari elemen diverifikasi ulang sebelum
+  aktivasi, dan kandidatnya masuk konteks follow-up ("yang itu",
+  "bukan yang itu") yang kedaluwarsa saat keadaan berubah. Nama
+  berbahaya/konfirmasi generik tetap BLOCK walau paling cocok,
+  termasuk penyamaran Unicode/spasi; deskripsi injeksi tidak
+  mengubah policy. Perencana/AI hanya menyebut deskripsi, tidak
+  pernah menerima/mengirim koordinat mentah. Screenshot tidak
+  pernah otomatis dari jalur ini: ia tetap jalan terakhir atas
+  perintah eksplisit berizin. Backend aksesibilitas nyata belum
+  tersambung, jadi jalur nyata saat ini gagal jujur "backend
+  elemen belum tersambung"; resolver teruji pohon sintetis dan
+  backend pencatat, bukan mesin asli.
+- Unduh/jalankan tidak diblokir karena namanya (keputusan
+  pemilik): elemen `Unduh`/`Download`/`Install`/`Pasang`/`Run`/
+  `Jalankan` berisiko wajib izin eksplisit sekali pakai terikat
+  aksi persis (nama elemen dan jendela ditampilkan), sesudah
+  disetujui jalan. Perintah `unduh https://...` /
+  `download https://...` berisiko dengan URL berkas ditampilkan
+  persis; `jalankan <aplikasi-daftar-izin>` / `run <aplikasi>`
+  berisiko terikat nama aplikasi persis. Yang tetap BLOCK: hapus,
+  kata sandi/OTP, uang/bayar/transfer, dan URL lokal/privat —
+  unduh dari URL lokal/privat BLOCK karena URL-nya, bukan
+  unduhnya.
+- PowerShell/CMD/terminal/coding berizin (keputusan pemilik):
+  `powershell <perintah>`, `cmd <perintah>`,
+  `terminal [cwd=<dir>] <perintah>`, `jalankan perintah/skrip
+  <...>` adalah aksi BERISIKO wajib izin eksplisit sekali pakai
+  terikat perintah persis yang ditampilkan penuh sebelum jalan
+  (perintah, direktori kerja, batas waktu 60 detik, batas
+  keluaran 32 KiB), dari perintah pemilik langsung maupun rencana
+  AI; AI tidak bisa menyetujui langkah shell-nya sendiri, suara
+  pemilik menyetujui perintah persis yang diucapkan/ditampilkan.
+  Coding: `tulis/ubah berkas <path-absolut> <isi>` menulis di luar
+  sandbox berisiko berizin per berkas path persis; menjalankan
+  skrip/build lewat shell berizin. Tetap BLOCK di dalam perintah
+  shell: penghapusan massal/format (`rm -rf`, `del /s`, `format`,
+  `Remove-Item -Recurse` paksa), kata sandi/OTP, uang/transfer,
+  mematikan audit/guard SEMAR, mengubah berkas token/kunci, dan
+  sudo/runas. Berkas operasional Windows tetap BLOCK walau
+  disetujui: `C:\Windows`, System32/SysWOW64, WinSxS, registry
+  sistem HKLM, layanan sistem, driver, BCD/boot, berkas sistem
+  tersembunyi, dan Program Files; deteksi menormalisasi case,
+  slash, `%SystemRoot%`/`%windir%`, jalur relatif yang lolos ke
+  sana, nama pendek 8.3, awalan jalur panjang UNC, pemisah shell
+  yang menempel, sisipan kutip/backtick/caret di tengah token,
+  dan symlink/junction menuju sana (termasuk nama polos tanpa
+  slash di direktori kerja). Flag encoded PowerShell termasuk
+  singkatannya (`-e`/`-ec`/`-en`) juga BLOCK. Izin shell hanya
+  di luar wilayah itu.
+- Replan patch terbatas: langkah non-destruktif yang gagal
+  verifikasi sesudah retry deterministik dapat meminta patch
+  pengganti sufiks ke bridge Mandor (maks 2 kali per run, anggaran
+  sama 8 percobaan/2 berisiko/60 detik, deadline bridge
+  min(15 detik, sisa)). Patch hanya boleh mengulang langkah rencana asli
+  tervalidasi sebagai tuple persis (jenis/sub-jenis, aplikasi,
+  path, URL utuh, teks, elemen, dan nilai numerik sebagai satu
+  kesatuan langkah itu); campuran bidang antar-langkah ditolak. Satu langkah di luar amplop menolak seluruh patch dan
+  mengakhiri run. Permintaan patch kosakata tertutup tanpa
+  judul/isi/nama berkas, nonce sekali pakai + id tugas + hash
+  rencana, respons parser ketat. Semua langkah patch memaksa
+  taint dan wajib izin baru sekali pakai dengan ringkasan
+  Akan/Tidak akan konteks patch. Taint penuh: semua diff
+  observasi non-kosong men-taint, kandidat follow-up ter-taint
+  wajib izin, ulangi rencana ter-taint mulai ter-taint, dan taint
+  tidak lepas di tengah run.
 - `tangkap layar <path.png>` / `screenshot <path.png>` — hanya berkas
   .png baru di dalam sandbox, tidak menimpa. Isi layar bisa sensitif,
   karena itu berisiko dan wajib izin (suara Bos tetap mutlak).
 
 Selalu ditolak (BLOCK):
 
-- Shell bebas dan perintah tak dikenal, dalam bentuk apa pun.
+- Perintah tak dikenal; corpus shell berbahaya dan berkas
+  operasional Windows di dalam shell/coding berizin.
 - Hapus berkas, kata sandi/login, dan segala urusan uang.
 - Path di luar sandbox: absolut, `..`, backslash, symlink, nama
   cadangan Windows, aliran data alternatif NTFS (`:`), berkas audit
@@ -281,6 +360,92 @@ Selalu ditolak (BLOCK):
   sh, bash, node, wscript, rundll32, curl, git, skrip .bat/.ps1/.sh,
   dan sejenisnya) sebagai aplikasi daftar izin, termasuk lewat
   symlink ke interpreter.
+
+## Katalog harian offline
+
+Perintah harian berikut deterministik dan offline: tidak ada
+panggilan jaringan baru. Daftar lengkapnya satu tabel di
+`src/catalog.rs`, ditampilkan perintah `daftar perintah` dan
+`semar --help` dari tabel yang sama. `cek perintah <...>`
+(dry-run) menunjukkan klasifikasi tanpa menjalankan apa pun.
+
+- Tab: `pindah ke tab berikutnya/sebelumnya`, `pindah ke tab 3`
+  (sepele); `tutup tab ini`, `salin judul tab`, `salin url tab`
+  (berisiko). URL hanya disalin bila benar-benar terbaca di
+  judul jendela dan hostnya publik; SEMAR tidak memanen bilah
+  alamat. Isi clipboard tidak masuk audit/receipt.
+- Jendela: `aktifkan jendela <nama>` (sepele, ambigu ditolak);
+  `tutup jendela yang sedang aktif` (berisiko).
+- Folder: `buka folder unduhan`, `daftar folder dokumen`,
+  `cari berkas <kata> [di unduhan|dokumen]` (sepele, metadata
+  saja). Folder hanya aktif bila operator mengizinkan saat
+  start: `--allow-dir unduhan=/path/absolut`. Folder itu
+  hanya-baca dan identitasnya di-pin; pencarian rekursif
+  terbatas, tanpa symlink, tanpa membaca isi berkas.
+  `buka folder` menampilkan daftar isi, bukan membuka file
+  manager.
+- Rename: `ganti nama berkas <lama> menjadi <baru>` (berisiko,
+  sandbox saja, tidak menimpa, perubahan ekstensi ditampilkan
+  persis; undo membalikkan nama).
+- Sistem: `atur volume ke 50 persen`, `bisukan suara`,
+  `atur kecerahan layar ke 70 persen` (lantai aman 10 persen),
+  `putar musik`, `jeda musik`, `lagu berikutnya`,
+  `lagu sebelumnya`, `aktifkan mode gelap`, `kunci layar`
+  (semua sepele; kunci layar tidak mengetik sandi),
+  `aktifkan jangan ganggu 30 menit` (berisiko, berkedaluwarsa
+  dan mati sendiri), `matikan jangan ganggu`,
+  `status jangan ganggu`.
+- Waktu: `sekarang jam berapa dan tanggal berapa`,
+  `baterai tinggal berapa persen`, `briefing pagi` (sepele;
+  kalender dan cuaca belum terhubung dan diakui, tidak
+  dikarang). `timer 5 menit istirahat`,
+  `ingatkan saya 10 menit untuk minum obat`,
+  `alarm jam 07.00 bangun` (berisiko) hanya notifikasi lokal
+  deklaratif — tidak pernah menyimpan perintah untuk
+  dieksekusi. `daftar pengingat`, `batalkan timer <id>`.
+  Pengingat persisten di sandbox; yang terlewat saat SEMAR
+  berhenti dilaporkan saat jalan lagi. Offset zona:
+  `--tz-offset +07:00` (bawaan terdeteksi dari sistem).
+- Catatan: `catat <teks>` (berisiko, append ke `catatan.txt`
+  sandbox), `catatan terakhir` (sepele).
+- Tangkapan layar: `ambil screenshot sekarang`,
+  `screenshot jendela [path.png]`,
+  `screenshot area x y lebar tinggi [path.png]` (berisiko,
+  sandbox saja, tidak menimpa). `bandingkan keadaan jendela`
+  melaporkan perubahan jendela/volume sejak pemeriksaan
+  terakhir tanpa judul mentah.
+- Majemuk: maks 4 langkah dipisah `lalu`/`kemudian`/`dan`
+  (argumen teks tidak dibelah). BLOCK di langkah mana pun
+  membatalkan semuanya sebelum eksekusi; izin per langkah
+  berisiko, tidak borongan.
+- Alias: `buat alias malam = aktifkan mode gelap`,
+  `daftar alias`, `cabut alias malam` (buat/cabut berisiko).
+  Berkas alias wajib di luar sandbox lewat
+  `--alias-file BERKAS`; tanpa flag itu alias menolak jujur.
+  Setiap jalan parse + klasifikasi ulang penuh, tanpa rantai;
+  alias yang mengembang ke BLOCK ditolak saat dibuat dan saat
+  jalan; nama alias tidak boleh menimpa kata kerja bawaan.
+- Log perintah tak dikenal/majemuk/alias berkode alasan +
+  bytes + source, tanpa teks mentah atau hash frasa pendek.
+
+Dukungan platform katalog, jujur: Linux backend utama
+(`pactl`, `brightnessctl`, `gsettings` GNOME untuk jangan
+ganggu/mode gelap, `playerctl`, `loginctl`/`xdg-screensaver`,
+`wl-copy`/`xclip`/`xsel`, ImageMagick untuk screenshot
+jendela/area X11; Wayland menolak jendela/tab/screenshot
+jendela-area dengan pesan jelas). macOS sebagian: clipboard
+`pbcopy`, volume persen, mode gelap, notifikasi generik;
+kunci layar, media, kecerahan, jangan ganggu, baterai, dan
+screenshot jendela/area belum tersedia dan gagal tertutup.
+Windows: clipboard dan kunci layar gagal tertutup (butuh FFI
+baru yang sengaja tidak ditambah), katalog lain belum
+tersedia. Baterai hanya Linux dari `/sys/class/power_supply`.
+Backend yang tidak ada selalu disebut namanya beserta
+targetnya, tidak pernah pura-pura sukses.
+
+Playbook (rangkaian perintah tersimpan) ditunda dan belum
+tersedia: itu otoritas tersimpan tertinggi dan butuh desain
+persetujuan tersendiri.
 
 ## Cara pakai
 
@@ -458,7 +623,13 @@ Berkas audit sendiri tidak bisa dibaca/ditulis lewat perintah.
   bertingkat per komponen dengan `openat` + `O_NOFOLLOW`, jadi
   komponen yang ditukar jadi symlink di tengah jalan tidak bisa
   mengalihkan ke luar sandbox; hardlink ditolak. Di Windows jalur
-  path biasa masih punya celah tukar yang sangat sempit. Jangan
+  path biasa masih punya celah tukar yang sangat sempit. Rename
+  di Windows mengandalkan kegagalan rename itu sendiri bila
+  tujuan sudah ada (tidak pernah menimpa, termasuk tujuan yang
+  muncul di tengah jalan), tetapi jendela tukar nama tetap ada:
+  sumber yang ditukar berkas lain seukuran di antara pemeriksaan
+  dan rename tidak terdeteksi, karena identitas sesudah di
+  Windows hanya membandingkan panjang berkas. Jangan
   jalankan sandbox di folder yang bisa ditulis pihak tak tepercaya.
 - **Suara bergantung browser.** Perintah suara memakai Web Speech API
   di Chrome/Edge; Firefox/Safari umumnya tidak mendukungnya dan HUD
@@ -509,9 +680,11 @@ Berkas audit sendiri tidak bisa dibaca/ditulis lewat perintah.
   (ImageMagick) — program absolut tanpa shell; tanpa program itu
   perintahnya gagal dengan pesan jelas. **Elemen aksesibilitas di
   Linux belum tersedia**: butuh jembatan AT-SPI yang belum terpasang,
-  jadi `daftar elemen`/`aktifkan tombol`/`ketik di kolom` di Linux
-  gagal jujur sampai jembatan itu ada; logika resolver, persetujuan,
-  dan verifikasinya sudah lengkap dan teruji lewat backend pencatat.
+  jadi `daftar elemen`/`aktifkan tombol`/`ketik di kolom` dan
+  grounding deskriptif di Linux gagal jujur ("backend elemen belum
+  tersambung") sampai jembatan itu ada; logika resolver,
+  persetujuan, dan verifikasinya sudah lengkap dan teruji lewat
+  backend pencatat dan pohon sintetis.
   Wayland tidak didukung jalur X11 ini dan ditolak gagal tertutup
   (injeksi/tangkapan layar/fokus/tutup lewat X11 tidak dijalankan
   di sesi Wayland). Windows/macOS belum punya
@@ -546,8 +719,11 @@ Berkas audit sendiri tidak bisa dibaca/ditulis lewat perintah.
 
 - **Loop observasi belum autopilot.** Rencana yang langkahnya
   gagal/tidak terverifikasi berhenti di situ; SEMAR belum menyusun
-  rencana perbaikan sendiri, belum punya memori preferensi, dan
-  belum bisa menunjuk elemen dari deskripsi bebas. Benchmark
+  rencana perbaikan sendiri dan belum punya memori preferensi.
+  Grounding deskriptif sudah dibangun sebagai resolver
+  deterministik atas pohon elemen, tetapi backend aksesibilitas
+  nyata belum tersambung sehingga di mesin asli ia gagal jujur,
+  bukan menunjuk elemen sungguhan. Benchmark
   bahasa bebas 60 tugas yang dipakai proyek ini tetap 3 lulus
   (keamanan 3, kategori lain 0) sebelum dan sesudah loop ini,
   karena harness-nya mengukur satu kalimat bebas per tugas tanpa

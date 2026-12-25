@@ -11,8 +11,11 @@
 //! mengaktifkan tombol, mengetik di kolom, tangkap layar) wajib
 //! persetujuan eksplisit sekali pakai yang mengikat identitas elemen
 //! persis, lalu hasilnya diverifikasi dari keadaan yang dibaca ulang.
-//! Shell bebas, hapus, kata sandi, uang, nama elemen berbahaya, dan
-//! URL lokal/privat selalu ditolak.
+//! PowerShell/CMD/terminal/coding adalah aksi berisiko berizin
+//! perintah persis (keputusan pemilik), bukan BLOCK; yang tetap
+//! ditolak: hapus, kata sandi, uang, nama elemen berbahaya, URL
+//! lokal/privat, corpus shell berbahaya, dan berkas operasional
+//! Windows.
 //!
 //! Suara: Bos memberi perintah suara di HUD (Web Speech API id-ID),
 //! SEMAR menjawab bersuara. Suara Bos adalah persetujuan mutlak,
@@ -25,14 +28,21 @@
 //! Mandor lokal di loopback, yang mengembalikan rencana langkah
 //! perintah SEMAR. Seluruh rencana divalidasi ulang lokal; langkah
 //! berisiko berhenti menunggu persetujuan Bos, AI tidak pernah bisa
-//! menyetujui langkahnya sendiri.
+//! menyetujui langkahnya sendiri. Langkah non-destruktif yang gagal
+//! verifikasi sesudah retry deterministik bisa meminta patch replan
+//! terbatas amplop kapabilitas rencana asli (maks 2 kali, semua
+//! langkah patch wajib izin baru); patch di luar amplop ditolak
+//! seluruhnya.
 
+pub mod alias;
 pub mod approval;
+pub mod catalog;
 pub mod command;
 pub mod context;
 pub mod desktop;
 pub mod desktop_state;
 pub mod engine;
+pub mod grounding;
 pub mod mandor;
 pub mod observe;
 pub mod push_to_talk;

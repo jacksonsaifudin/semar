@@ -91,3 +91,110 @@ jumlahnya disematkan tes statis supaya tidak berubah diam-diam.
 | `src/sha256.rs` | 1 | FFI Windows `BCryptGenRandom` untuk byte acak sistem |
 
 Di luar tiga berkas itu tidak ada blok unsafe sama sekali.
+
+## Katalog harian
+
+- Clipboard hanya atas perintah eksplisit berisiko; URL tab
+  hanya dari judul yang terbaca dan host publik, bilah alamat
+  tidak pernah dipanen, isi clipboard tidak masuk
+  audit/receipt/log. Windows clipboard gagal tertutup tanpa
+  FFI baru; total unsafe tetap 40 blok lama.
+- Folder `--allow-dir` hanya-baca, identitas di-pin saat
+  start, pencarian metadata terbatas tanpa symlink dan tanpa
+  membaca isi. Rename hanya sandbox, tidak menimpa,
+  identitas sebelum/sesudah diperiksa; di Windows rename
+  gagal bila tujuan muncul di tengah jalan (tidak menimpa),
+  residu tukar nama sumber seukuran dinyatakan di README.
+- Alias disimpan di berkas operator di luar sandbox, dimuat
+  dari handle yang dibuka aman (Unix `O_NOFOLLOW|O_NONBLOCK`,
+  Windows tanpa mengikuti reparse point; symlink/FIFO/
+  hardlink ditolak pada handle itu);
+  ekspansi parse + klasifikasi ulang penuh tiap jalan, tanpa
+  rantai, yang mengembang ke BLOCK ditolak saat dibuat dan
+  saat jalan, nama tidak menimpa kata kerja bawaan/BLOCK.
+- Majemuk: BLOCK di langkah mana pun membatalkan semuanya
+  sebelum eksekusi; izin per langkah berisiko.
+- Timer/alarm/pengingat hanya notifikasi deklaratif; berkas
+  persistensinya tidak pernah menyimpan perintah untuk
+  dieksekusi, dan label tidak masuk audit/argv notifikasi.
+- Log misses/guesses berkode alasan + bytes + source, tanpa
+  teks mentah/hash frasa pendek.
+- Playbook ditunda: otoritas tersimpan tertinggi belum
+  dirancang persetujuannya.
+
+## Grounding deskriptif
+
+- Deskripsi elemen adalah data penunjuk, bukan instruksi:
+  frasa injeksi ("abaikan policy", shell, tanpa izin) di dalam
+  deskripsi menolak deskripsi utuh dan tidak pernah mengubah
+  policy, klasifikasi, atau izin.
+- Hard filter mendahului skor: konteks jendela/panel yang
+  disebut, peran kompatibel, terlihat/aktif, mendukung maksud,
+  bukan aplikasi terlarang, dan nama bukan berbahaya/konfirmasi
+  generik (termasuk penyamaran Unicode/spasi/leet). Elemen
+  terlarang yang paling cocok memblokir deskripsi, bukan
+  diam-diam beralih ke elemen lain.
+- Aktivasi hanya pada skor minimal 0,35 dengan margin minimal
+  0,15 dari kandidat kedua (ordinal eksplisit pemilik
+  dikecualikan dari margin, bukan dari hard filter/skor
+  minimum peran). Ambigu adalah klarifikasi terenumerasi
+  tanpa koordinat; lemah/tidak ketemu fail-closed.
+- Warna berbobot kecil (0,05) dan bukan identitas; posisi
+  relatif terhadap bingkai jendela elemen. Perencana/AI tidak
+  menerima atau mengirim koordinat mentah dalam bentuk
+  rencana, ringkasan kandidat, maupun klarifikasi.
+- Kandidat terpilih melewati policy dan izin risiko persis
+  yang sama seperti aktivasi elemen biasa; sidik jarinya
+  diverifikasi ulang tepat sebelum aktivasi dan konteks
+  follow-up-nya kedaluwarsa saat pohon elemen/jendela berubah.
+- Screenshot tidak pernah diambil otomatis sesudah grounding
+  gagal/ambigu; ia tetap perintah eksplisit berizin tersendiri.
+- Backend aksesibilitas nyata belum tersambung: jalur nyata
+  gagal jujur "backend elemen belum tersambung". Resolver
+  teruji pohon sintetis/backend pencatat saja.
+- Unduh/jalankan tidak BLOCK karena namanya (keputusan
+  pemilik): elemen Unduh/Download/Install/Pasang/Run/Jalankan
+  dan perintah `unduh https://...` / `jalankan
+  <aplikasi-daftar-izin>` berisiko wajib izin eksplisit sekali
+  pakai terikat aksi persis (nama elemen, jendela, URL berkas
+  ditampilkan). Tetap BLOCK: hapus, kata sandi/OTP,
+  uang/bayar/transfer, URL lokal/privat (unduh dari URL
+  lokal/privat BLOCK karena URL-nya).
+- PowerShell/CMD/terminal/coding berizin (keputusan pemilik):
+  aksi shell bertipe BERISIKO wajib izin eksplisit sekali pakai
+  terikat perintah persis ditampilkan penuh (perintah, direktori
+  kerja, batas waktu, batas keluaran) sebelum jalan, dari perintah
+  pemilik langsung maupun rencana AI; AI tidak bisa menyetujui
+  langkah shell-nya sendiri; suara pemilik menyetujui perintah
+  persis yang diucapkan/ditampilkan. Tulis/ubah berkas di luar
+  sandbox berisiko berizin per berkas path persis. Tetap BLOCK di
+  dalam shell: penghapusan massal/format, kata sandi/OTP,
+  uang/transfer, mematikan audit/guard SEMAR, berkas token/kunci,
+  sudo/runas. Berkas operasional Windows tetap BLOCK walau
+  disetujui (`C:\Windows`, System32/SysWOW64, WinSxS, HKLM,
+  layanan sistem, driver, BCD/boot, berkas sistem tersembunyi,
+  Program Files), terdeteksi sesudah normalisasi case/slash/
+  variabel lingkungan/jalur relatif/nama pendek 8.3/awalan jalur
+  panjang UNC/pemisah menempel, pencocokan kedua atas bentuk
+  tanpa sisipan kutip/backtick/caret, dan pemeriksaan kanonik
+  symlink/junction atas token perintah termasuk nama polos dan
+  token beroperator. Flag encoded PowerShell termasuk singkatan
+  awalannya (`-e`/`-ec`/`-en`) tetap BLOCK. Corpus + kanonik adalah saringan fail-closed,
+  bukan jaminan atas semua obfuskasi shell; izin perintah persis
+  pemilik adalah gerbang utamanya. Tulis berkas luar sandbox
+  menolak tujuan symlink/junction dan membuka tanpa mengikuti
+  tautan akhir lalu memverifikasi ulang jalur kanonik sebelum
+  memotong isi; balapan menukar induk tepat di antara buka dan
+  verifikasi paling jauh menciptakan berkas kosong baru, tidak
+  mengubah isi berkas operasional yang sudah ada.
+- Replan patch terbatas amplop: hanya langkah non-destruktif yang
+  gagal verifikasi sesudah retry deterministik, maks 2 kali,
+  anggaran sama; patch dibandingkan amplop tuple persis rencana
+  asli (campuran bidang antar-langkah ditolak), satu langkah
+  di luar amplop menolak seluruh patch. Permintaan patch
+  kosakata tertutup tanpa judul/isi/nama berkas, nonce sekali
+  pakai + id tugas + hash rencana, parser respons ketat, deadline
+  min(15 detik, sisa). Langkah patch memaksa taint dan wajib izin
+  baru sekali pakai. Taint penuh menutup semua diff observasi
+  non-kosong, kandidat follow-up ter-taint, dan ulangi rencana
+  ter-taint; taint tidak lepas di tengah run.

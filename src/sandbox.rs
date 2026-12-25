@@ -826,6 +826,373 @@ impl Sandbox {
         Ok(meta.len())
     }
 
+    /// Identitas berkas biasa di sandbox untuk ikatan rename:
+    /// ukuran, waktu ubah, dan dev+inode di Unix. Symlink,
+    /// hardlink, folder, dan berkas internal ditolak.
+    pub fn file_bound(&self, rel: &Path) -> Result<crate::catalog::FileBound, String> {
+        let rel = validate_relative_path(rel.to_str().ok_or("path bukan UTF-8 valid")?)?;
+        self.check_no_symlink_components(&rel, false)?;
+        let path = self.root.join(&rel);
+        let meta =
+            fs::symlink_metadata(&path).map_err(|_| "berkas sumber tidak ditemukan".to_string())?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err("berkas sumber wajib berkas biasa, bukan symlink/folder".to_string());
+        }
+        #[cfg(unix)]
+        let dev_ino = {
+            use std::os::unix::fs::MetadataExt;
+            if meta.nlink() > 1 {
+                return Err("berkas hardlink ditolak".to_string());
+            }
+            Some((meta.dev(), meta.ino()))
+        };
+        #[cfg(not(unix))]
+        let dev_ino = {
+            let file = fs::File::open(&path)
+                .map_err(|e| format!("berkas sumber tidak bisa dibuka: {e}"))?;
+            reject_hardlink(&file)?;
+            verify_handle_inside_root(&file, &self.root)?;
+            None
+        };
+        Ok(crate::catalog::FileBound {
+            len: meta.len(),
+            modified_ns: meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos()),
+            dev_ino,
+        })
+    }
+
+    /// Periksa prasyarat rename di sandbox yang sama: sumber
+    /// berkas biasa, tujuan belum ada, folder induk sama (rename,
+    /// bukan pindah pohon), tanpa symlink.
+    pub fn check_rename(
+        &self,
+        from: &Path,
+        to: &Path,
+    ) -> Result<crate::catalog::FileBound, String> {
+        let from = validate_relative_path(from.to_str().ok_or("path bukan UTF-8 valid")?)?;
+        let to = validate_relative_path(to.to_str().ok_or("path bukan UTF-8 valid")?)?;
+        if from == to {
+            return Err("nama baru sama dengan nama lama".to_string());
+        }
+        if from.parent() != to.parent() {
+            return Err(
+                "ganti nama hanya di folder yang sama di sandbox (bukan memindahkan berkas)"
+                    .to_string(),
+            );
+        }
+        let bound = self.file_bound(&from)?;
+        self.check_no_symlink_components(&to, true)?;
+        if fs::symlink_metadata(self.root.join(&to)).is_ok() {
+            return Err("berkas tujuan sudah ada, tidak ditimpa".to_string());
+        }
+        Ok(bound)
+    }
+
+    /// Rename tanpa menimpa. Di Unix: hardlink baru dibuat dengan
+    /// `link()` yang gagal atomik bila tujuan sudah ada, lalu nama
+    /// lama dicabut; kegagalan mencabut nama lama menggulung nama
+    /// baru. Di non-Unix (Windows) `fs::rename` sendiri gagal
+    /// bila tujuan sudah ada (MoveFileEx tanpa
+    /// MOVEFILE_REPLACE_EXISTING), jadi tidak ada cek-then-rename
+    /// kedua: rename langsung dan galat tujuan-ada dipetakan.
+    /// Residu non-Unix yang dinyatakan jujur: jendela TOCTOU nama
+    /// tetap ada di antara `check_rename` dan rename — tujuan
+    /// yang muncul di tengah jalan membuat rename gagal (tidak
+    /// pernah menimpa), tetapi sumber yang ditukar berkas lain
+    /// seukuran di jendela itu tidak terdeteksi, karena identitas
+    /// sesudah di non-Unix hanya membandingkan panjang
+    /// (`dev_ino` tidak tersedia). Identitas sesudah dikembalikan
+    /// untuk verifikasi.
+    pub fn rename_file(
+        &self,
+        from: &Path,
+        to: &Path,
+        bound: Option<&crate::catalog::FileBound>,
+    ) -> Result<crate::catalog::FileBound, String> {
+        let current = self.check_rename(from, to)?;
+        if let Some(expected) = bound {
+            if current != *expected {
+                return Err(
+                    "berkas sumber berubah sesudah persetujuan; rename dibatalkan".to_string(),
+                );
+            }
+        }
+        let from_abs = self.root.join(from);
+        let to_abs = self.root.join(to);
+        #[cfg(unix)]
+        {
+            fs::hard_link(&from_abs, &to_abs).map_err(|e| {
+                format!("ganti nama gagal (tujuan mungkin sudah ada, tidak ditimpa): {e}")
+            })?;
+            if let Err(e) = fs::remove_file(&from_abs) {
+                let _ = fs::remove_file(&to_abs);
+                return Err(format!("ganti nama gagal mencabut nama lama: {e}"));
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            // Windows: fs::rename (MoveFileEx tanpa
+            // REPLACE_EXISTING) gagal sendiri bila tujuan sudah
+            // ada, termasuk tujuan yang muncul sesudah
+            // check_rename di atas; cek ulang lewat path hanya
+            // menambah jendela balapan tanpa menutupnya.
+            fs::rename(&from_abs, &to_abs).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    "berkas tujuan sudah ada, tidak ditimpa".to_string()
+                } else {
+                    format!("ganti nama gagal (tujuan mungkin sudah ada, tidak ditimpa): {e}")
+                }
+            })?;
+        }
+        // Verifikasi identitas sesudah: berkas yang sama, nama baru.
+        let after = self.file_bound(to)?;
+        if after.len != current.len || after.dev_ino != current.dev_ino {
+            return Err(
+                "ganti nama terjadi tetapi identitas berkas sesudahnya tidak cocok".to_string(),
+            );
+        }
+        Ok(after)
+    }
+
+    /// Batas total berkas catatan append.
+    pub const MAX_NOTE_BYTES: u64 = 256 * 1024;
+
+    /// Periksa berkas catatan bisa ditambah: belum ada (akan
+    /// dibuat) atau berkas biasa tanpa symlink/hardlink dan di
+    /// bawah batas total.
+    pub fn check_append(&self, rel: &Path, extra: usize) -> Result<(), String> {
+        let rel = validate_relative_path(rel.to_str().ok_or("path bukan UTF-8 valid")?)?;
+        self.check_no_symlink_components(&rel, true)?;
+        let path = self.root.join(&rel);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err("berkas catatan wajib berkas biasa, bukan symlink".to_string());
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if meta.nlink() > 1 {
+                        return Err("berkas catatan hardlink ditolak".to_string());
+                    }
+                }
+                if meta.len() + extra as u64 > Self::MAX_NOTE_BYTES {
+                    return Err(format!(
+                        "berkas catatan penuh (batas {} byte)",
+                        Self::MAX_NOTE_BYTES
+                    ));
+                }
+                Ok(())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("berkas catatan tidak bisa diperiksa: {e}")),
+        }
+    }
+
+    /// Tambah satu baris teks ke berkas sandbox (buat bila belum
+    /// ada, 0600 di Unix). Tidak pernah mengikuti symlink.
+    pub fn append_line(&self, rel: &Path, line: &str) -> Result<usize, String> {
+        if line.contains(['\n', '\r']) {
+            return Err("catatan wajib satu baris".to_string());
+        }
+        self.check_append(rel, line.len() + 1)?;
+        let path = self.root.join(rel);
+        let mut options = fs::OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use crate::sandbox::oflags::NOFOLLOW;
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600).custom_flags(NOFOLLOW);
+        }
+        let mut file = options
+            .open(&path)
+            .map_err(|e| format!("berkas catatan tidak bisa dibuka: {e}"))?;
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("berkas catatan tidak bisa diperiksa: {e}"))?;
+        if !meta.is_file() {
+            return Err("berkas catatan wajib berkas biasa".to_string());
+        }
+        // Periksa ulang pada handle yang sama sebelum menulis:
+        // berkas yang ditukar jadi hardlink sesudah check_append
+        // tidak ikut tertulis.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.nlink() > 1 {
+                return Err("berkas catatan hardlink ditolak".to_string());
+            }
+            if meta.len() + line.len() as u64 + 1 > Self::MAX_NOTE_BYTES {
+                return Err("berkas catatan penuh".to_string());
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            reject_hardlink(&file)?;
+            verify_handle_inside_root(&file, &self.root)?;
+        }
+        file.write_all(line.as_bytes())
+            .and_then(|_| file.write_all(b"\n"))
+            .and_then(|_| file.flush())
+            .map_err(|e| format!("catatan tidak bisa ditulis: {e}"))?;
+        Ok(line.len() + 1)
+    }
+
+    /// Baris non-kosong terakhir berkas teks sandbox, bila ada.
+    /// Baca terbatas dari ujung berkas catatan.
+    pub fn last_line(&self, rel: &Path) -> Result<Option<String>, String> {
+        let rel = validate_relative_path(rel.to_str().ok_or("path bukan UTF-8 valid")?)?;
+        match fs::symlink_metadata(self.root.join(&rel)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            _ => {}
+        }
+        // read_file membatasi 64 KiB; catatan bisa 256 KiB, jadi
+        // baca ekornya saja lewat handle yang sama diperiksa.
+        self.check_no_symlink_components(&rel, false)?;
+        let path = self.root.join(&rel);
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use crate::sandbox::oflags::{NOFOLLOW, NONBLOCK};
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(NOFOLLOW | NONBLOCK);
+        }
+        let mut file = options
+            .open(&path)
+            .map_err(|e| format!("berkas catatan tidak bisa dibuka: {e}"))?;
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("berkas catatan tidak bisa diperiksa: {e}"))?;
+        if !meta.is_file() {
+            return Err("berkas catatan wajib berkas biasa".to_string());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.nlink() > 1 {
+                return Err("berkas catatan hardlink ditolak".to_string());
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            reject_hardlink(&file)?;
+            verify_handle_inside_root(&file, &self.root)?;
+        }
+        use std::io::{Seek, SeekFrom};
+        let tail = meta.len().min(64 * 1024);
+        file.seek(SeekFrom::Start(meta.len() - tail))
+            .map_err(|e| format!("berkas catatan tidak bisa dibaca: {e}"))?;
+        let mut buf = Vec::new();
+        Read::by_ref(&mut file)
+            .take(tail)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("berkas catatan tidak bisa dibaca: {e}"))?;
+        let text = String::from_utf8_lossy(&buf);
+        Ok(text
+            .lines()
+            .rev()
+            .map(|line| line.trim_end_matches('\r'))
+            .find(|line| !line.trim().is_empty())
+            .map(|line| line.to_string()))
+    }
+
+    /// Cabut baris terakhir persis ini (undo catatan append).
+    /// Hanya jalan bila baris terakhir masih persis sama; keadaan
+    /// yang sudah berubah ditolak, bukan ditimpa.
+    pub fn remove_last_line(&self, rel: &Path, expected: &str) -> Result<(), String> {
+        let rel = validate_relative_path(rel.to_str().ok_or("path bukan UTF-8 valid")?)?;
+        self.check_no_symlink_components(&rel, false)?;
+        let path = self.root.join(&rel);
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|_| "berkas catatan tidak ditemukan".to_string())?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err("berkas catatan wajib berkas biasa, bukan symlink".to_string());
+        }
+        if meta.len() > Self::MAX_NOTE_BYTES {
+            return Err("berkas catatan melewati batas; undo ditolak".to_string());
+        }
+        let content = {
+            let mut options = fs::OpenOptions::new();
+            options.read(true);
+            #[cfg(unix)]
+            {
+                use crate::sandbox::oflags::{NOFOLLOW, NONBLOCK};
+                use std::os::unix::fs::OpenOptionsExt;
+                options.custom_flags(NOFOLLOW | NONBLOCK);
+            }
+            let mut file = options
+                .open(&path)
+                .map_err(|e| format!("berkas catatan tidak bisa dibuka: {e}"))?;
+            let handle_meta = file
+                .metadata()
+                .map_err(|e| format!("berkas catatan tidak bisa diperiksa: {e}"))?;
+            if !handle_meta.is_file() || handle_meta.len() > Self::MAX_NOTE_BYTES {
+                return Err("berkas catatan wajib berkas biasa di bawah batas".to_string());
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if handle_meta.nlink() > 1 {
+                    return Err("berkas catatan hardlink ditolak".to_string());
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                reject_hardlink(&file)?;
+                verify_handle_inside_root(&file, &self.root)?;
+            }
+            let mut buf = String::new();
+            use std::io::Read as _;
+            file.read_to_string(&mut buf)
+                .map_err(|e| format!("berkas catatan tidak bisa dibaca: {e}"))?;
+            buf
+        };
+        let trimmed = content.strip_suffix('\n').unwrap_or(&content);
+        let (head, last) = match trimmed.rsplit_once('\n') {
+            Some((head, last)) => (head, last),
+            None => ("", trimmed),
+        };
+        if last != expected {
+            return Err(
+                "baris catatan terakhir sudah berubah; undo catatan dibatalkan".to_string(),
+            );
+        }
+        // Tulis ulang lewat berkas sementara baru lalu rename:
+        // tidak menulis melalui symlink yang ditukar di tengah.
+        let tmp = self.root.join(".semar-catatan.tmp");
+        match fs::remove_file(&tmp) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("undo catatan tidak bisa ditulis: {e}")),
+        }
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let body = if head.is_empty() {
+            String::new()
+        } else {
+            format!("{head}\n")
+        };
+        options
+            .open(&tmp)
+            .and_then(|mut file| file.write_all(body.as_bytes()))
+            .map_err(|e| format!("undo catatan tidak bisa ditulis: {e}"))?;
+        fs::rename(&tmp, &path).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            format!("undo catatan tidak bisa disimpan: {e}")
+        })
+    }
+
     #[cfg(unix)]
     fn create_file_unix(&self, rel: &Path, content: &str) -> Result<usize, String> {
         let rel = self.check_create(rel)?;

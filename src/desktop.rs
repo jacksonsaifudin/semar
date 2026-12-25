@@ -23,6 +23,7 @@
 //! elemen dibuktikan lewat backend pencatat di pengujian.
 
 use crate::desktop_state::{ElementIdentity, ElementSnapshot, VolumeStatus, WindowSnapshot};
+use crate::grounding::GroundingElement;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MouseButton {
@@ -60,6 +61,35 @@ impl VolumeAction {
             VolumeAction::MuteToggle => "bisu/nyala",
         }
     }
+}
+
+/// Aksi media pemutar aktif. Daftar tetap, bukan teks bebas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaAction {
+    Play,
+    Pause,
+    PlayPause,
+    Next,
+    Previous,
+}
+
+impl MediaAction {
+    pub fn label(&self) -> &'static str {
+        match self {
+            MediaAction::Play => "putar",
+            MediaAction::Pause => "jeda",
+            MediaAction::PlayPause => "putar/jeda",
+            MediaAction::Next => "lagu berikutnya",
+            MediaAction::Previous => "lagu sebelumnya",
+        }
+    }
+}
+
+/// Keadaan baterai terbaca dari sistem.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatteryInfo {
+    pub percent: u8,
+    pub status: String,
 }
 
 /// Halaman pengaturan yang boleh dibuka. Daftar tetap, bukan teks bebas.
@@ -156,6 +186,27 @@ pub trait Desktop: Send + Sync {
     fn elements(&self) -> Result<Vec<ElementSnapshot>, String> {
         Err("daftar elemen aksesibilitas belum tersedia di backend desktop ini".to_string())
     }
+    /// Pohon elemen untuk grounding deskriptif: elemen beserta
+    /// jendela pemiliknya. Warna/panel hanya bila backend memang
+    /// menyediakannya (bawaan: tidak ada, tidak dikarang). Backend
+    /// tanpa jembatan aksesibilitas gagal jujur dari `elements()`;
+    /// tidak ada jalan pintas screenshot otomatis dari sini.
+    fn grounding_elements(&self) -> Result<Vec<GroundingElement>, String> {
+        let elements = self.elements()?;
+        let windows = self.windows().unwrap_or_default();
+        Ok(elements
+            .into_iter()
+            .map(|element| {
+                let window = windows
+                    .iter()
+                    .find(|window| window.id == element.window_id)
+                    .cloned();
+                let mut grounding = GroundingElement::new(element);
+                grounding.window = window;
+                grounding
+            })
+            .collect())
+    }
     /// Aktifkan elemen persis beridentitas ini (sudah dicari ulang
     /// mesin tepat sebelum eksekusi).
     fn activate_element(&self, _identity: &ElementIdentity) -> Result<(), String> {
@@ -173,6 +224,80 @@ pub trait Desktop: Send + Sync {
     /// Keadaan volume keluaran saat ini.
     fn volume_status(&self) -> Result<VolumeStatus, String> {
         Err("keadaan volume belum tersedia di backend desktop ini".to_string())
+    }
+
+    // ---- Katalog harian (bawaan gagal tertutup jujur) ----
+
+    /// Pindah tab di jendela aktif (berikutnya/sebelumnya/ke-N).
+    fn switch_tab(&self, _next: bool, _index: Option<u8>) -> Result<(), String> {
+        Err("pindah tab belum tersedia di backend desktop ini".to_string())
+    }
+    /// Tutup tab aktif. Backend wajib penjaga fokus yang sama
+    /// dengan keyboard: tab terminal tidak boleh tertutup/terhapus.
+    fn close_tab(&self) -> Result<(), String> {
+        Err("tutup tab belum tersedia di backend desktop ini".to_string())
+    }
+    /// Salin teks persis ke clipboard atas permintaan eksplisit.
+    /// Isi tidak pernah masuk audit/receipt/log pemanggil.
+    fn copy_to_clipboard(&self, _text: &str) -> Result<(), String> {
+        Err("salin ke clipboard belum tersedia di backend desktop ini".to_string())
+    }
+    /// Aktifkan jendela ber-id persis ini.
+    fn activate_window(&self, _id: &str) -> Result<(), String> {
+        Err("aktifkan jendela belum tersedia di backend desktop ini".to_string())
+    }
+    /// Minta tutup jendela ber-id persis ini (bukan membunuh proses).
+    fn close_window(&self, _id: &str) -> Result<(), String> {
+        Err("tutup jendela belum tersedia di backend desktop ini".to_string())
+    }
+    fn set_volume_percent(&self, _percent: u8) -> Result<(), String> {
+        Err("atur volume persen belum tersedia di backend desktop ini".to_string())
+    }
+    fn brightness_percent(&self) -> Result<u8, String> {
+        Err("kecerahan belum bisa dibaca di backend desktop ini".to_string())
+    }
+    fn set_brightness_percent(&self, _percent: u8) -> Result<(), String> {
+        Err("atur kecerahan belum tersedia di backend desktop ini".to_string())
+    }
+    fn set_do_not_disturb(&self, _on: bool) -> Result<(), String> {
+        Err("jangan ganggu belum tersedia di backend desktop ini".to_string())
+    }
+    fn do_not_disturb_status(&self) -> Result<bool, String> {
+        Err("status jangan ganggu belum bisa dibaca di backend desktop ini".to_string())
+    }
+    fn media_control(&self, _action: MediaAction) -> Result<(), String> {
+        Err("kontrol media belum tersedia di backend desktop ini".to_string())
+    }
+    fn media_status(&self) -> Result<String, String> {
+        Err("status media belum bisa dibaca di backend desktop ini".to_string())
+    }
+    fn lock_screen(&self) -> Result<(), String> {
+        Err("kunci layar belum tersedia di backend desktop ini".to_string())
+    }
+    fn set_dark_mode(&self, _on: bool) -> Result<(), String> {
+        Err("mode gelap belum tersedia di backend desktop ini".to_string())
+    }
+    fn dark_mode_status(&self) -> Result<bool, String> {
+        Err("status mode gelap belum bisa dibaca di backend desktop ini".to_string())
+    }
+    fn battery_status(&self) -> Result<BatteryInfo, String> {
+        Err("baterai belum bisa dibaca di platform ini".to_string())
+    }
+    /// Byte PNG jendela `window_id` persis yang terikat
+    /// persetujuan. Backend tidak boleh mengambil ulang jendela
+    /// fokus sendiri: fokus bisa pindah sesudah pemeriksaan
+    /// ikatan, dan yang difoto wajib jendela yang disetujui.
+    fn screenshot_window_png(&self, _window_id: &str) -> Result<Vec<u8>, String> {
+        Err("tangkap layar jendela belum tersedia di backend desktop ini".to_string())
+    }
+    /// Byte PNG area persegi layar.
+    fn screenshot_area_png(&self, _x: u32, _y: u32, _w: u32, _h: u32) -> Result<Vec<u8>, String> {
+        Err("tangkap layar area belum tersedia di backend desktop ini".to_string())
+    }
+    /// Notifikasi sistem generik untuk timer/pengingat jatuh
+    /// tempo. Isi label pemilik tidak diteruskan ke argv proses.
+    fn notify_local(&self, _title: &str) -> Result<(), String> {
+        Err("notifikasi sistem belum tersedia di backend desktop ini".to_string())
     }
 }
 
@@ -321,6 +446,55 @@ fn run_fixed(program: &str, args: &[&str]) -> Result<(), String> {
     }
 }
 
+/// Jalankan program tetap dengan teks lewat stdin (clipboard):
+/// teks tidak masuk argv sehingga tidak terlihat di daftar proses,
+/// dan tidak pernah masuk skrip/shell.
+#[cfg(unix)]
+fn run_with_stdin(program: &str, args: &[&str], input: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::Ordering;
+    if ABORT.load(Ordering::SeqCst) {
+        return Err("dihentikan darurat".to_string());
+    }
+    let mut child = Command::new(resolve_program(program)?)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("{program} tidak tersedia di mesin ini: {e}"))?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| format!("{program} tidak menerima masukan"))?;
+    let bytes = input.as_bytes().to_vec();
+    let writer = std::thread::spawn(move || {
+        let _ = stdin.write_all(&bytes);
+        let _ = stdin.flush();
+    });
+    let started = std::time::Instant::now();
+    let result = loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break Ok(()),
+            Ok(Some(status)) => break Err(format!("{program} gagal ({status})")),
+            Ok(None) if started.elapsed() < HELPER_TIMEOUT && !ABORT.load(Ordering::SeqCst) => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(format!(
+                    "{program} dihentikan (darurat atau kehabisan waktu)"
+                ));
+            }
+            Err(e) => break Err(format!("{program} gagal: {e}")),
+        }
+    };
+    let _ = writer.join();
+    result
+}
+
 /// Aplikasi GUI berumur panjang: jalankan tanpa menunggu ditutup.
 #[cfg(target_os = "linux")]
 fn spawn_detached(program: &str, args: &[&str]) -> Result<(), String> {
@@ -341,7 +515,7 @@ fn spawn_detached(program: &str, args: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn capture(program: &str, args: &[&str]) -> Option<String> {
     capture_result(program, args).ok()
 }
@@ -351,7 +525,7 @@ fn capture(program: &str, args: &[&str]) -> Option<String> {
 /// kosong: pemanggil fail-closed wajib membedakan "alat gagal"
 /// dari "properti memang absen" (xprop mencetak `not found.` dengan
 /// kode keluar 0 untuk yang kedua).
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn capture_result(program: &str, args: &[&str]) -> Result<String, String> {
     // Lewat capture_bytes: batas waktu, berhenti darurat, dan batas
     // ukuran selalu berlaku, tanpa bergantung /usr/bin/timeout.
@@ -362,7 +536,7 @@ fn capture_result(program: &str, args: &[&str]) -> Result<String, String> {
 /// Jalankan program bantu dan tangkap stdout sebagai byte, dengan
 /// batas ukuran dan batas waktu. Dipakai tangkapan layar: keluaran
 /// yang melewati batas dibuang dan prosesnya dimatikan.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn capture_bytes(program: &str, args: &[&str], max_bytes: usize) -> Result<Vec<u8>, String> {
     use std::io::Read;
     use std::process::{Command, Stdio};
@@ -945,6 +1119,233 @@ impl Desktop for SystemDesktop {
             muted,
         })
     }
+    fn switch_tab(&self, next: bool, index: Option<u8>) -> Result<(), String> {
+        // Penjaga fokus yang sama dengan keyboard: pindah tab di
+        // terminal/HUD ditolak, bukan ditebak.
+        let expected = focused_identity()?;
+        if capture("xdotool", &["getwindowfocus"]).as_ref() != Some(&expected.0) {
+            return Err("fokus berpindah sebelum tab dipindah; dibatalkan".to_string());
+        }
+        let combo = match index {
+            Some(n) if (1..=9).contains(&n) => format!("ctrl+{n}"),
+            Some(_) => return Err("nomor tab wajib 1-9".to_string()),
+            None if next => "ctrl+Tab".to_string(),
+            None => "ctrl+shift+Tab".to_string(),
+        };
+        run_fixed("xdotool", &["key", "--clearmodifiers", &combo])
+    }
+    fn close_tab(&self) -> Result<(), String> {
+        let expected = focused_identity()?;
+        if capture("xdotool", &["getwindowfocus"]).as_ref() != Some(&expected.0)
+            || capture("xdotool", &["getwindowname", &expected.0]).as_ref() != Some(&expected.1)
+        {
+            return Err("fokus/judul berpindah sebelum tab ditutup; dibatalkan".to_string());
+        }
+        run_fixed("xdotool", &["key", "--clearmodifiers", "ctrl+w"])
+    }
+    fn copy_to_clipboard(&self, text: &str) -> Result<(), String> {
+        // Wayland: wl-copy. X11: xclip lalu xsel. Teks lewat stdin,
+        // tidak pernah argv/skrip. Tanpa alat: gagal jujur.
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            return run_with_stdin("wl-copy", &[], text)
+                .map_err(|e| format!("salin ke clipboard gagal: {e}"));
+        }
+        run_with_stdin("xclip", &["-selection", "clipboard", "-i"], text)
+            .or_else(|_| run_with_stdin("xsel", &["--clipboard", "--input"], text))
+            .map_err(|e| {
+                format!("salin ke clipboard gagal (butuh xclip/xsel di X11 atau wl-copy di Wayland): {e}")
+            })
+    }
+    fn activate_window(&self, id: &str) -> Result<(), String> {
+        reject_wayland("aktifkan jendela")?;
+        if !crate::desktop_state::is_valid_x11_window_id(id) {
+            return Err("id jendela tidak sah; aktivasi ditolak".to_string());
+        }
+        run_fixed("xdotool", &["windowactivate", "--sync", id])
+    }
+    fn close_window(&self, id: &str) -> Result<(), String> {
+        reject_wayland("tutup jendela")?;
+        if !crate::desktop_state::is_valid_x11_window_id(id) {
+            return Err("id jendela tidak sah; tutup ditolak".to_string());
+        }
+        resolve_program("wmctrl").map_err(|_| {
+            "tutup jendela butuh wmctrl; ditolak agar data tidak hilang".to_string()
+        })?;
+        let numeric: u64 = id
+            .parse()
+            .map_err(|_| "id jendela tidak sah; tutup ditolak".to_string())?;
+        // wmctrl -c hanya MEMINTA tutup: aplikasi bisa menampilkan
+        // dialog simpan, data tidak dihancurkan diam-diam.
+        run_fixed("wmctrl", &["-i", "-c", &format!("0x{numeric:08x}")])
+    }
+    fn set_volume_percent(&self, percent: u8) -> Result<(), String> {
+        run_fixed(
+            "pactl",
+            &["set-sink-volume", "@DEFAULT_SINK@", &format!("{percent}%")],
+        )
+        .map_err(|e| format!("volume {percent} persen tidak tercapai: {e}"))
+    }
+    fn brightness_percent(&self) -> Result<u8, String> {
+        let raw = capture_result("brightnessctl", &["-m"])
+            .map_err(|e| format!("kecerahan tidak bisa dibaca (butuh brightnessctl): {e}"))?;
+        // Format mesin: perangkat,kelas,saat_ini,persen,maksimum
+        let percent_field = raw
+            .split(',')
+            .nth(3)
+            .ok_or("keluaran brightnessctl tidak bisa diurai")?;
+        percent_field
+            .trim()
+            .strip_suffix('%')
+            .and_then(|n| n.parse::<u32>().ok())
+            .filter(|n| *n <= 100)
+            .map(|n| n as u8)
+            .ok_or_else(|| "keluaran brightnessctl tidak bisa diurai".to_string())
+    }
+    fn set_brightness_percent(&self, percent: u8) -> Result<(), String> {
+        run_fixed("brightnessctl", &["set", &format!("{percent}%")]).map_err(|e| {
+            format!("kecerahan {percent} persen tidak tercapai (butuh brightnessctl): {e}")
+        })
+    }
+    fn set_do_not_disturb(&self, on: bool) -> Result<(), String> {
+        // GNOME: show-banners false = jangan ganggu menyala.
+        run_fixed(
+            "gsettings",
+            &[
+                "set",
+                "org.gnome.desktop.notifications",
+                "show-banners",
+                if on { "false" } else { "true" },
+            ],
+        )
+        .map_err(|e| format!("jangan ganggu tidak tercapai (butuh gsettings GNOME): {e}"))
+    }
+    fn do_not_disturb_status(&self) -> Result<bool, String> {
+        let raw = capture_result(
+            "gsettings",
+            &["get", "org.gnome.desktop.notifications", "show-banners"],
+        )
+        .map_err(|e| {
+            format!("status jangan ganggu tidak bisa dibaca (butuh gsettings GNOME): {e}")
+        })?;
+        match raw.trim() {
+            "false" => Ok(true),
+            "true" => Ok(false),
+            _ => Err("keluaran gsettings jangan ganggu tidak bisa diurai".to_string()),
+        }
+    }
+    fn media_control(&self, action: MediaAction) -> Result<(), String> {
+        let verb = match action {
+            MediaAction::Play => "play",
+            MediaAction::Pause => "pause",
+            MediaAction::PlayPause => "play-pause",
+            MediaAction::Next => "next",
+            MediaAction::Previous => "previous",
+        };
+        run_fixed("playerctl", &[verb]).map_err(|e| {
+            format!(
+                "media {} tidak tercapai (butuh playerctl dan pemutar aktif): {e}",
+                action.label()
+            )
+        })
+    }
+    fn media_status(&self) -> Result<String, String> {
+        capture_result("playerctl", &["status"])
+            .map_err(|e| format!("status media tidak bisa dibaca (butuh playerctl): {e}"))
+    }
+    fn lock_screen(&self) -> Result<(), String> {
+        run_fixed("loginctl", &["lock-session"])
+            .or_else(|_| run_fixed("xdg-screensaver", &["lock"]))
+            .map_err(|e| {
+                format!("kunci layar tidak tercapai (butuh loginctl atau xdg-screensaver): {e}")
+            })
+    }
+    fn set_dark_mode(&self, on: bool) -> Result<(), String> {
+        run_fixed(
+            "gsettings",
+            &[
+                "set",
+                "org.gnome.desktop.interface",
+                "color-scheme",
+                if on { "prefer-dark" } else { "default" },
+            ],
+        )
+        .map_err(|e| format!("mode gelap tidak tercapai (butuh gsettings GNOME): {e}"))
+    }
+    fn dark_mode_status(&self) -> Result<bool, String> {
+        let raw = capture_result(
+            "gsettings",
+            &["get", "org.gnome.desktop.interface", "color-scheme"],
+        )
+        .map_err(|e| format!("status mode gelap tidak bisa dibaca (butuh gsettings GNOME): {e}"))?;
+        Ok(raw.contains("prefer-dark"))
+    }
+    fn battery_status(&self) -> Result<BatteryInfo, String> {
+        // /sys/class/power_supply/BAT*/capacity + status. Tanpa
+        // baterai terbaca: jujur tidak tersedia, tidak mengarang.
+        let root = std::path::Path::new("/sys/class/power_supply");
+        let entries = std::fs::read_dir(root)
+            .map_err(|_| "baterai tidak bisa dibaca di mesin ini".to_string())?;
+        let mut names: Vec<String> = entries
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("BAT"))
+            .collect();
+        names.sort();
+        for name in names {
+            let dir = root.join(&name);
+            let capacity = std::fs::read_to_string(dir.join("capacity"))
+                .ok()
+                .and_then(|raw| raw.trim().parse::<u32>().ok())
+                .filter(|n| *n <= 100);
+            if let Some(percent) = capacity {
+                let status = std::fs::read_to_string(dir.join("status"))
+                    .map(|raw| raw.trim().to_string())
+                    .unwrap_or_else(|_| "tidak diketahui".to_string());
+                return Ok(BatteryInfo {
+                    percent: percent as u8,
+                    status,
+                });
+            }
+        }
+        Err(
+            "baterai tidak ditemukan di mesin ini (tidak ada BAT* di /sys/class/power_supply)"
+                .to_string(),
+        )
+    }
+    fn screenshot_window_png(&self, window_id: &str) -> Result<Vec<u8>, String> {
+        // Id terikat persetujuan divalidasi sebelum proses apa pun
+        // dijalankan, lalu dipakai apa adanya sebagai argumen
+        // `import -window`. Tanpa getwindowfocus ulang: fokus yang
+        // pindah sesudah check_bound_window tidak mengalihkan
+        // tangkapan ke jendela lain.
+        if !crate::desktop_state::is_valid_x11_window_id(window_id) {
+            return Err(
+                "id jendela terikat tidak valid; tangkap layar jendela ditolak".to_string(),
+            );
+        }
+        reject_wayland("tangkap layar jendela")?;
+        capture_bytes(
+            "import",
+            &["-window", window_id, "png:-"],
+            crate::desktop_state::MAX_SCREENSHOT_BYTES,
+        )
+    }
+    fn screenshot_area_png(&self, x: u32, y: u32, w: u32, h: u32) -> Result<Vec<u8>, String> {
+        reject_wayland("tangkap layar area")?;
+        if w == 0 || h == 0 || w > 8192 || h > 8192 || x > 16384 || y > 16384 {
+            return Err("area tangkapan layar di luar batas".to_string());
+        }
+        let crop = format!("{w}x{h}+{x}+{y}");
+        capture_bytes(
+            "import",
+            &["-window", "root", "-crop", &crop, "+repage", "png:-"],
+            crate::desktop_state::MAX_SCREENSHOT_BYTES,
+        )
+    }
+    fn notify_local(&self, title: &str) -> Result<(), String> {
+        // Judul generik saja; label pemilik tinggal di HUD.
+        run_fixed("notify-send", &[title, "Lihat HUD SEMAR untuk rinciannya."])
+    }
     fn open_settings(&self, page: SettingsPage) -> Result<(), String> {
         let gnome = match page {
             SettingsPage::General => "info-overview",
@@ -1126,6 +1527,61 @@ impl Desktop for SystemDesktop {
             }
         };
         run_fixed("osascript", &["-e", script])
+    }
+    fn copy_to_clipboard(&self, text: &str) -> Result<(), String> {
+        run_with_stdin("pbcopy", &[], text).map_err(|e| format!("salin ke clipboard gagal: {e}"))
+    }
+    fn set_volume_percent(&self, percent: u8) -> Result<(), String> {
+        // Persen bilangan bulat tervalidasi parser; skrip tetap.
+        run_fixed(
+            "osascript",
+            &["-e", &format!("set volume output volume {percent}")],
+        )
+        .map_err(|e| format!("volume {percent} persen tidak tercapai: {e}"))
+    }
+    fn set_dark_mode(&self, on: bool) -> Result<(), String> {
+        run_fixed(
+            "osascript",
+            &[
+                "-e",
+                if on {
+                    "tell application \"System Events\" to tell appearance preferences to set dark mode to true"
+                } else {
+                    "tell application \"System Events\" to tell appearance preferences to set dark mode to false"
+                },
+            ],
+        )
+        .map_err(|e| format!("mode gelap tidak tercapai: {e}"))
+    }
+    fn dark_mode_status(&self) -> Result<bool, String> {
+        let raw = capture_result(
+            "osascript",
+            &[
+                "-e",
+                "tell application \"System Events\" to tell appearance preferences to get dark mode",
+            ],
+        )
+        .map_err(|e| format!("status mode gelap tidak bisa dibaca: {e}"))?;
+        match raw.trim() {
+            "true" => Ok(true),
+            "false" => Ok(false),
+            _ => Err("keluaran status mode gelap tidak bisa diurai".to_string()),
+        }
+    }
+    fn notify_local(&self, title: &str) -> Result<(), String> {
+        // Judul generik lewat argv, bukan masuk skrip.
+        run_fixed(
+            "osascript",
+            &[
+                "-e",
+                "on run argv",
+                "-e",
+                "display notification \"Lihat HUD SEMAR untuk rinciannya.\" with title (item 1 of argv)",
+                "-e",
+                "end run",
+                title,
+            ],
+        )
     }
     fn open_settings(&self, _page: SettingsPage) -> Result<(), String> {
         run_fixed("open", &["x-apple.systempreferences:"])
@@ -2058,5 +2514,16 @@ impl Desktop for SystemDesktop {
     }
     fn open_settings(&self, page: SettingsPage) -> Result<(), String> {
         windows_impl::open_settings(page)
+    }
+    // Tanpa FFI baru: clipboard dan kunci layar Windows gagal
+    // tertutup jujur, tidak pura-pura jalan.
+    fn copy_to_clipboard(&self, _text: &str) -> Result<(), String> {
+        Err(
+            "salin ke clipboard belum tersedia di Windows pada SEMAR ini (gagal tertutup)"
+                .to_string(),
+        )
+    }
+    fn lock_screen(&self) -> Result<(), String> {
+        Err("kunci layar belum tersedia di Windows pada SEMAR ini (gagal tertutup)".to_string())
     }
 }

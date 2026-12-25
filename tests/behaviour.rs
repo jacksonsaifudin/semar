@@ -163,7 +163,6 @@ fn traversal_dan_path_jahat_ditolak() {
         "baca ..\\rahasia.txt",
         "baca sub/../../rahasia.txt",
         "buat file ../keluar.txt isi",
-        "buat file /tmp/keluar.txt isi",
         "baca .semar-audit.log",
         "buat file .semar-audit.log palsu",
     ] {
@@ -171,6 +170,12 @@ fn traversal_dan_path_jahat_ditolak() {
         assert_eq!(out.classification, "BLOCK", "{command}: {}", out.message);
         assert!(out.pending.is_none());
     }
+    // Coding di luar sandbox kini BERISIKO berizin path persis,
+    // bukan BLOCK (keputusan pemilik); belum jalan tanpa izin.
+    let out = engine.handle_command("buat file /tmp/keluar-semar-uji.txt isi");
+    assert_eq!(out.classification, "BERISIKO", "{}", out.message);
+    assert!(out.pending.is_some());
+    assert!(!std::path::Path::new("/tmp/keluar-semar-uji.txt").exists());
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -233,8 +238,6 @@ fn injeksi_shell_dan_kata_terlarang_ditolak() {
         "daftar file | sh",
         "hapus ada.txt",
         "rm -rf /",
-        "shell ls",
-        "bash -c id",
         "password bank",
         "transfer uang 100",
         "bayar sekarang",
@@ -246,6 +249,22 @@ fn injeksi_shell_dan_kata_terlarang_ditolak() {
         assert_eq!(out.classification, "BLOCK", "{command}: {}", out.message);
     }
     assert!(launcher.calls.lock().unwrap().is_empty());
+
+    // Shell bertipe kini BERISIKO berizin perintah persis, bukan
+    // BLOCK (keputusan pemilik); belum jalan tanpa izin.
+    for command in ["shell ls", "bash -c id", "powershell Get-Date", "cmd dir"] {
+        let out = engine.handle_command(command);
+        assert_eq!(out.classification, "BERISIKO", "{command}: {}", out.message);
+        let pending = out.pending.expect("shell wajib izin");
+        assert!(
+            pending
+                .action_display
+                .contains(command.split_once(' ').unwrap().1),
+            "{}",
+            pending.action_display
+        );
+        engine.reject(&pending.hash);
+    }
 
     // Isi file yang mirip shell hanya teks harfiah, tidak pernah dieksekusi.
     let out = engine.handle_command("buat file teks.txt $(rm -rf /) ; echo halo");
