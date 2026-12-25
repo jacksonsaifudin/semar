@@ -80,13 +80,16 @@ SEMAR yang menjaga gerbangnya:
 
 Aturan kerasnya, ditegakkan SEMAR bukan prompt AI:
 
-- Bridge hanya boleh di loopback literal (`127.0.0.1`/`::1`);
-  nama host dan alamat luar ditolak. Kunci bersama **wajib**, satu
+- Bridge hanya boleh di `127.0.0.1` persis dengan port bebas
+  (bukan 0); loopback lain (`::1`, `127.0.0.2`, …), nama host,
+  dan alamat luar ditolak. Kunci bersama **wajib**, satu
   per mesin, bentuknya `semar_mandor_` diikuti 64 digit heksadesimal
   acak (token lama acak kuat 32–256 karakter grafis ASCII masih
   diterima demi kompatibilitas; kunci pola berulang, berurutan,
   kata kamus, atau semua nol ditolak). Berkas kunci
-  (`--mandor-token-file`, izin 0600) menang atas variabel lingkungan
+  (`--mandor-token-file`; di Unix izin 0600, di Windows bukan
+  symlink/hardlink dan ACL tanggung jawab pemilik) menang atas
+  variabel lingkungan
   (`SEMAR_MANDOR_TOKEN`); nilainya sama dengan `MANDOR_TOKEN` di
   bridge dan tidak pernah tampil di layar, audit, atau laporan.
   Autentikasinya dua arah dan dibandingkan dengan waktu tetap:
@@ -310,8 +313,10 @@ SEMAR_MANDOR_TOKEN=<token-bersama> ./target/release/semar mandor \
 
 # Kendali HUD yang sedang berjalan: salin token sesi dari tautan
 # HUD keluaran serve ke berkas token.txt (satu baris), lalu
-# chmod 600 token.txt — berkas token wajib berkas biasa berizin
-# 0600 (bukan symlink/FIFO, maks 4096 byte) atau ditolak. Port
+# chmod 600 token.txt — di Unix berkas token wajib berkas biasa
+# berizin 0600 (bukan symlink/hardlink/FIFO, maks 4096 byte) atau
+# ditolak; di Windows bukan symlink/hardlink dan ACL-nya tanggung
+# jawab pemilik. Port
 # dari tautan yang sama. serve tidak menulis berkas token sendiri.
 # Token tidak pernah lewat --token di baris perintah (terlihat di
 # daftar proses); flag itu ditolak, pakai --token-file/SEMAR_TOKEN.
@@ -643,13 +648,23 @@ Apache-2.0. Lihat berkas `LICENSE`.
   jalur X11 hanya melihat jendela XWayland) semuanya menolak
   ketik/tekan/klik, bukan meneruskannya. Judul kosong yang
   terbaca adalah sah. Di Windows judul yang gagal dibaca juga
-  ditolak.
+  ditolak. Klik dinilai dari jendela di bawah penunjuk, bukan
+  jendela berfokus: anak jendela di bawah kursor yang alatnya
+  gagal dibaca menolak klik (hanya properti WM_CLASS yang memang
+  absen yang bukan kegagalan; anak ber-WM_CLASS melewati
+  pemeriksaan penuh, anak toolkit tanpa kelas wajib judul dan
+  pid terbaca tidak memegang pty), dan klik berkoordinat yang
+  ditolak pemeriksa di tujuan (atau pemindahan yang gagal)
+  memulihkan posisi kursor lama.
 - Berkas token (`--token-file`, `--mandor-token-file`) wajib
-  berkas biasa berizin tidak lebih terbuka dari 0600, bukan
-  symlink/hardlink/FIFO, maksimum 4096 byte; `--token` di baris
-  perintah dihapus dan ditolak tanpa memantulkan nilainya.
-  Alternatifnya variabel lingkungan `SEMAR_TOKEN` /
-  `SEMAR_MANDOR_TOKEN`.
+  berkas biasa, bukan symlink/hardlink/FIFO, maksimum 4096 byte:
+  di Unix berizin tidak lebih terbuka dari 0600; di Windows
+  dibuka tanpa mengikuti reparse point, hardlink ditolak pada
+  handle yang terbuka, dan ACL berkas adalah tanggung jawab
+  pemilik (SEMAR tidak memeriksa/mengatur ACL Windows).
+  `--token` di baris perintah dihapus dan ditolak tanpa
+  memantulkan nilainya. Alternatifnya variabel lingkungan
+  `SEMAR_TOKEN` / `SEMAR_MANDOR_TOKEN`.
 - Residu: terminal/konsol di dalam halaman web, bilah alamat browser (ketikan
   yang disetujui bisa membuka URL lokal), DNS rebinding, terminal yang tidak
   menyatakan `_NET_WM_PID` palsu dengan kelas samaran, celah batch
@@ -677,13 +692,16 @@ Apache-2.0. Lihat berkas `LICENSE`.
   rencana (tidak bisa mengubahnya). Proses setingkat user yang sama
   pada dasarnya di luar batas perlindungan SEMAR.
 - `tutup <aplikasi>` di Linux butuh `wmctrl` (meminta tutup, bukan menghancurkan jendela).
-- `alt+f1`, `alt+space`, `ctrl+esc`, `ctrl+shift+esc` selalu ditolak.
-  Begitu juga tempel clipboard (`ctrl+v`, `ctrl+shift+v`, sama seperti
+- `alt+f1`, `alt+space`, `ctrl+esc`, `ctrl+shift+esc`, dan
+  `shift+esc` (pengelola tugas browser) selalu ditolak. Begitu
+  juga tempel clipboard (`ctrl+v`, `ctrl+shift+v`, sama seperti
   klik tengah), DevTools/konsol (`f12`, `ctrl+shift+i/j/c/k/p/e/m/s/z`,
   `shift+f5/f7/f9`), menu konteks (`f10`), dan pindah jendela
   (`alt+tab`, `alt+esc`): isinya tidak terlihat di layar persetujuan
   atau menggerus konteks aksi persis yang disetujui. Redo tetap bisa
-  lewat `ctrl+y`, yang berisiko dan wajib persetujuan seperti biasa.
+  lewat `ctrl+y`, yang berisiko dan wajib persetujuan seperti biasa;
+  begitu juga `esc` polos, pindah tab (`ctrl+tab`), dan bilah
+  alamat (`alt+d`) tidak diblokir.
 - Aplikasi daftar izin di-pin identitasnya (path kanonik, ukuran,
   waktu ubah, hash isi) saat SEMAR start. Aplikasi yang belum ada
   saat start, atau yang isinya berubah (termasuk update sah),

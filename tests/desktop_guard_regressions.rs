@@ -2,7 +2,9 @@
 //! gagal tertutup, nama elemen berbahaya/konfirmasi generik, judul HUD,
 //! aplikasi terlarang, putusan foreground Windows, dan validasi PNG.
 
-use semar::desktop::{Desktop, MouseButton, SystemDesktop};
+use semar::desktop::{
+    click_with_cursor_restore, hidden_pty_fd_suspect, Desktop, MouseButton, SystemDesktop,
+};
 use semar::desktop_state::{
     crc32, dangerous_element_name, escape_regex_literal, forbidden_element_app,
     forbidden_keyboard_class, generic_confirmation_name, is_hud_title, is_valid_x11_window_id,
@@ -415,4 +417,158 @@ fn g401_kelas_kosong_dan_anak_kosong_gagal_tertutup() {
     let mut child = fg(r"C:\Windows\System32\notepad.exe");
     child.focused_child_class = Some("  ".to_string());
     assert!(windows_keyboard_verdict_checked(&child, Some(r"C:\Users\bos"), Some("x")).is_err());
+}
+
+// ---- Klik gagal di tengah urutan: kursor tetap dipulihkan ----
+
+#[test]
+fn klik_kedua_gagal_memulihkan_kursor() {
+    // Klik pertama sukses, klik kedua gagal (berhenti darurat/alat
+    // bantu/SendInput): kursor tidak boleh tertinggal di tujuan.
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let clicks = Rc::new(Cell::new(0u32));
+    let (move_to, restore, guard, click) = (log.clone(), log.clone(), log.clone(), log.clone());
+    let click_count = clicks.clone();
+    let result = click_with_cursor_restore(
+        Some((300, 400)),
+        2,
+        || Ok((10, 20)),
+        move |x, y| {
+            move_to.borrow_mut().push(format!("MOVE {x} {y}"));
+            Ok(())
+        },
+        move |x, y| {
+            restore.borrow_mut().push(format!("MOVE {x} {y}"));
+            Ok(())
+        },
+        move || {
+            guard.borrow_mut().push("GUARD".to_string());
+            Ok(())
+        },
+        move || {
+            click.borrow_mut().push("CLICK".to_string());
+            click_count.set(click_count.get() + 1);
+            if click_count.get() == 2 {
+                Err("dihentikan darurat".to_string())
+            } else {
+                Ok(())
+            }
+        },
+    );
+    assert_eq!(result.unwrap_err(), "dihentikan darurat");
+    assert_eq!(
+        *log.borrow(),
+        vec![
+            "MOVE 300 400",
+            "GUARD",
+            "CLICK",
+            "GUARD",
+            "CLICK",
+            "MOVE 10 20"
+        ],
+        "klik kedua gagal sesudah klik pertama sukses: posisi lama dipulihkan"
+    );
+}
+
+#[test]
+fn klik_gagal_dan_pulih_gagal_menyebut_keduanya() {
+    let result = click_with_cursor_restore(
+        Some((300, 400)),
+        1,
+        || Ok((10, 20)),
+        |_, _| Ok(()),
+        |_, _| Err("xdotool tidak jalan".to_string()),
+        || Ok(()),
+        || Err("klik gagal (SendInput)".to_string()),
+    );
+    let reason = result.unwrap_err();
+    assert!(reason.contains("klik gagal (SendInput)"), "{reason}");
+    assert!(reason.contains("gagal dipulihkan"), "{reason}");
+    assert!(reason.contains("xdotool tidak jalan"), "{reason}");
+}
+
+#[test]
+fn klik_gagal_tanpa_koordinat_tidak_memulihkan() {
+    // Tanpa koordinat tidak ada posisi tersimpan: kegagalan klik
+    // tidak boleh memicu simpan/pindah/pulih apa pun.
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let (save, move_to, restore, guard) = (log.clone(), log.clone(), log.clone(), log.clone());
+    let result = click_with_cursor_restore(
+        None,
+        2,
+        move || {
+            save.borrow_mut().push("SAVE".to_string());
+            Ok((10, 20))
+        },
+        move |x, y| {
+            move_to.borrow_mut().push(format!("MOVE {x} {y}"));
+            Ok(())
+        },
+        move |x, y| {
+            restore.borrow_mut().push(format!("MOVE {x} {y}"));
+            Ok(())
+        },
+        move || {
+            guard.borrow_mut().push("GUARD".to_string());
+            Ok(())
+        },
+        || Err("klik gagal".to_string()),
+    );
+    assert_eq!(result.unwrap_err(), "klik gagal");
+    assert_eq!(*log.borrow(), vec!["GUARD"]);
+}
+
+// ---- Fd tersembunyi: curiga pty hanya se-uid ----
+
+#[test]
+fn fd_tersembunyi_curiga_pty_hanya_bila_se_uid() {
+    use std::io::ErrorKind;
+    // Pemilik maupun keturunan (putusan tidak membedakan pid): fd
+    // ditolak padahal uid nyata sama dengan SEMAR = dumpable mati
+    // (setuid/setgid/prctl), isi fd tidak terbukti bebas ptmx.
+    assert!(hidden_pty_fd_suspect(
+        ErrorKind::PermissionDenied,
+        Some(1000),
+        Some(1000)
+    ));
+    // Proses root/pengguna lain: fd ditolak karena beda uid, bukan
+    // disembunyikan; klik sah ke jendelanya tidak diblokir.
+    assert!(!hidden_pty_fd_suspect(
+        ErrorKind::PermissionDenied,
+        Some(0),
+        Some(1000)
+    ));
+    assert!(!hidden_pty_fd_suspect(
+        ErrorKind::PermissionDenied,
+        Some(1001),
+        Some(1000)
+    ));
+    // Uid tidak terbaca (proses keburu keluar) bukan kecurigaan,
+    // termasuk bila kedua uid sama-sama tidak diketahui.
+    assert!(!hidden_pty_fd_suspect(
+        ErrorKind::PermissionDenied,
+        None,
+        Some(1000)
+    ));
+    assert!(!hidden_pty_fd_suspect(
+        ErrorKind::PermissionDenied,
+        Some(1000),
+        None
+    ));
+    assert!(!hidden_pty_fd_suspect(
+        ErrorKind::PermissionDenied,
+        None,
+        None
+    ));
+    // Galat selain PermissionDenied (proses sudah mati) bukan
+    // kecurigaan walau se-uid.
+    assert!(!hidden_pty_fd_suspect(
+        ErrorKind::NotFound,
+        Some(1000),
+        Some(1000)
+    ));
 }

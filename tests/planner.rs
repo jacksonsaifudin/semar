@@ -71,15 +71,22 @@ impl Planner for FixedPlanner {
 }
 
 #[test]
-fn alamat_bridge_hanya_loopback_literal() {
+fn alamat_bridge_tepat_127_0_0_1() {
     let token = || Some("token-bridge-12345678901234567890".to_string());
     assert!(MandorConfig::parse("http://127.0.0.1:8791/plan", token()).is_ok());
     assert!(
         MandorConfig::parse("http://127.0.0.1:8791/plan", None).is_err(),
         "tanpa token bersama ditolak"
     );
-    assert!(MandorConfig::parse("http://[::1]:8791/plan", token()).is_ok());
+    // Tepat 127.0.0.1 saja: loopback lain ditolak, port bebas
+    // (bukan 0) diterima.
+    assert!(MandorConfig::parse("http://127.0.0.1:1/plan", token()).is_ok());
+    assert!(MandorConfig::parse("http://127.0.0.1:65535/plan", token()).is_ok());
     for jahat in [
+        "http://[::1]:8791/plan",
+        "http://127.0.0.2:8791/plan",
+        "http://127.1.2.3:8791/plan",
+        "http://[::ffff:127.0.0.1]:8791/plan",
         "https://127.0.0.1:8791/plan",
         "http://localhost:8791/plan",
         "http://192.168.1.10:8791/plan",

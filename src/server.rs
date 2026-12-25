@@ -13,7 +13,7 @@ use crate::mandor::{
     execute_plan_with_carry, preview_display, preview_plan, HttpPlanner, MandorConfig, Plan,
 };
 use crate::sha256::{constant_time_eq, random_hex};
-use crate::voice::{is_urgent_voice, spoken_summary, CommandSource};
+use crate::voice::{is_urgent_voice, spoken_summary, voice_cooldown_key, CommandSource};
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 16 * 1024;
@@ -1297,7 +1297,11 @@ fn handle_connection(
             }
             let mut voice_reservation: Option<u64> = None;
             if source == CommandSource::Voice && !is_urgent_voice(&command) {
-                let normalized = command.trim().to_ascii_lowercase();
+                // Kunci dari bentuk perintah ternormalisasi, bukan
+                // teks mentah: panggilan/kapital/tanda baca akhir
+                // yang berbeda tidak meloloskan ucapan dobel, dan
+                // perintah berbeda tidak saling menekan.
+                let normalized = voice_cooldown_key(&command);
                 let mut state = mandor_state.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some((last, at, _)) = &state.last_voice {
                     if *last == normalized && at.elapsed() < Duration::from_millis(600) {

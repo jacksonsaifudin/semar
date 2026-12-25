@@ -1154,6 +1154,11 @@ fn parse_key_combo(rest: &str) -> Result<String, String> {
         || (has("ctrl") && has("alt"))
         // ctrl+esc membuka Start menu; ctrl+shift+esc membuka Task Manager.
         || (has("ctrl") && key == "esc")
+        // shift+esc membuka pengelola tugas browser (Chrome Task
+        // Manager) yang bisa mengakhiri proses di luar persetujuan.
+        // Hanya combo ini: esc polos, pindah tab (ctrl+tab), dan
+        // alt+d (bilah alamat) tetap berisiko biasa, tidak diblokir.
+        || (has("shift") && key == "esc")
         // alt+f1 (menu/overview) dan alt+space (KRunner) membuka peluncur.
         || (has("alt") && matches!(key, "f1" | "f2" | "f4" | "space"))
         || (has("shift") && key == "delete")

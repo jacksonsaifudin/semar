@@ -1,5 +1,69 @@
 # Catatan perubahan
 
+## 0.5.1 — 25 Desember 2026
+
+Rilis perbaikan keamanan dan ketepatan sesudah audit eksternal
+atas v0.5.0; tidak ada fitur baru dan tidak ada aturan izin yang
+dilonggarkan.
+
+- Klik berkoordinat yang gagal di tengah jalan (berhenti darurat
+  atau alat bantu gagal sesudah klik pertama) kini memulihkan
+  posisi kursor lama, sama seperti klik yang ditolak penjaga;
+  pemulihan yang ikut gagal disebut di pesan galatnya.
+- Pemeriksaan pty keturunan proses jendela kini gagal tertutup
+  untuk proses se-pengguna yang daftar fd-nya disembunyikan
+  (termasuk anak setgid), bukan hanya pemilik jendela; proses
+  pengguna lain tetap tidak dicurigai hanya karena fd-nya
+  tertutup bagi SEMAR.
+- Pesan galat berkas token di Windows kini membedakan berkas
+  hardlink yang ditolak dari kegagalan memeriksa berkasnya;
+  keduanya tetap menolak.
+- Penjaga klik kini menilai jendela di bawah penunjuk, bukan
+  jendela berfokus: klik tanpa koordinat melewati pemeriksaan
+  pointer sebelum jalan, dan klik berkoordinat menyimpan posisi
+  kursor lalu memulihkannya bila pemeriksaan di tujuan menolak
+  atau pemindahan gagal.
+  Anak jendela di bawah kursor gagal tertutup bila alatnya gagal
+  dibaca; anak ber-WM_CLASS melewati pemeriksaan penuh dan anak
+  toolkit tanpa kelas wajib judul serta pid terbaca tidak
+  memegang pty.
+- Berkas token di Windows dibuka tanpa mengikuti reparse point
+  dan hardlink-nya ditolak pada handle yang terbuka; syarat izin
+  0600 dinyatakan sebagai syarat Unix, sedangkan ACL Windows
+  adalah tanggung jawab pemilik.
+- `shift+esc` (pengelola tugas browser) kini selalu ditolak;
+  `esc`, pindah tab, dan `alt+d` tetap berisiko biasa.
+- Inventaris unsafe dinyatakan terbuka di SECURITY.md: 40 blok
+  FFI sistem operasi terisolasi di tiga berkas, masing-masing
+  berizin per-statement dan berkomentar SAFETY, disematkan tes
+  statis; `deny(unsafe_code)` berlaku di tempat lain.
+- Gerbang serial mesin kini dipegang melintasi seluruh urutan
+  persetujuan langkah rencana (intip persetujuan, observasi
+  sebelum, eksekusi, observasi sesudah, receipt/undo/konteks)
+  dan melintasi observasi sebelum/sesudah tiap langkah loop
+  rencana, jadi perintah lain tidak bisa menyela di celahnya.
+  Berhenti darurat tetap memotong tanpa antre gerbang.
+- Sidik suara diperiksa ulang secara otoritatif sesudah gerbang
+  serial didapat, sebelum persetujuan/eksekusi: profil yang
+  diganti/dihapus atau kunci yang terpasang selama perintah
+  suara antre kini menolak perintah itu, dengan penolakan yang
+  sama persis. Pra-cek di luar gerbang dan pengecualian berhenti
+  darurat tetap seperti sebelumnya.
+- Alamat bridge Mandor dipersempit ke tepat `127.0.0.1` dengan
+  port bebas (bukan 0); loopback lain seperti `::1` dan
+  `127.0.0.2` kini ditolak dengan pesan yang menyebut alamat
+  yang benar.
+- Kunci cooldown transkrip suara kini dari bentuk perintah
+  ternormalisasi yang dilipat huruf kecil Unicode, jadi varian
+  panggilan/kapital/tanda baca akhir dari ucapan yang sama
+  ter-dobel dan perintah berbeda tidak saling menekan.
+  Transkrip yang gagal normalisasi hanya ter-dobel bila persis
+  sama.
+- Penolakan suara tanpa ciri tetap tidak mengunci sidik suara,
+  dan kini dihitung penghitung audit terpisah yang
+  di-rate-limit (audit pertama langsung, berikutnya tiap 100
+  terkumpul atau sesudah 60 detik) tanpa mengubah respons.
+
 ## 0.5.0 — 25 Desember 2026
 
 Rilis pertama SEMAR.

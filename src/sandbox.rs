@@ -199,8 +199,10 @@ fn validate_component(name: &str) -> Result<(), String> {
 /// Tolak berkas hardlink pada platform non-Unix (Windows NTFS):
 /// hardlink di dalam sandbox bisa menunjuk berkas di luar sandbox.
 /// Di Unix cek nlink dilakukan pemanggil lewat metadata handle.
+/// Publik supaya binary (pembaca berkas token di Windows) memakai
+/// pemeriksaan yang sama persis, bukan salinannya.
 #[cfg(not(unix))]
-pub(crate) fn reject_hardlink(file: &fs::File) -> Result<(), String> {
+pub fn reject_hardlink(file: &fs::File) -> Result<(), String> {
     #[cfg(windows)]
     {
         use std::os::windows::io::AsRawHandle;
@@ -222,6 +224,10 @@ pub(crate) fn reject_hardlink(file: &fs::File) -> Result<(), String> {
             file_index_high: u32,
             file_index_low: u32,
         }
+        // Ukuran persis BY_HANDLE_FILE_INFORMATION Win32; bila tata
+        // letaknya berubah, build Windows gagal di sini, bukan diam.
+        const _: () = assert!(std::mem::size_of::<FileTime>() == 8);
+        const _: () = assert!(std::mem::size_of::<ByHandleFileInformation>() == 52);
         #[link(name = "kernel32")]
         extern "system" {
             fn GetFileInformationByHandle(
@@ -241,6 +247,9 @@ pub(crate) fn reject_hardlink(file: &fs::File) -> Result<(), String> {
             file_index_high: 0,
             file_index_low: 0,
         };
+        // SAFETY: handle milik `file` yang masih hidup selama
+        // panggilan, dan `info` buffer repr(C) seukuran struktur
+        // Win32 yang hanya ditulis API ini selama panggilan.
         #[allow(unsafe_code)]
         let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
         if ok == 0 {
@@ -271,6 +280,9 @@ pub(crate) fn verify_handle_inside_root(file: &fs::File, root: &Path) -> Result<
         ) -> u32;
     }
     let mut buf = vec![0u16; 1024];
+    // SAFETY: handle milik `file` yang masih hidup, buffer u16
+    // sepanjang yang dinyatakan ke API, dan hasil tulis hanya
+    // dipercaya bila panjang kembaliannya di dalam buffer.
     #[allow(unsafe_code)]
     let written = unsafe {
         GetFinalPathNameByHandleW(file.as_raw_handle(), buf.as_mut_ptr(), buf.len() as u32, 0)
@@ -610,6 +622,10 @@ impl Sandbox {
 
         let root_c = CString::new(self.root.as_os_str().as_bytes())
             .map_err(|_| "path sandbox tidak valid".to_string())?;
+        // SAFETY: `root_c` CString ber-NUL yang hidup selama
+        // panggilan; flag open adalah konstanta terverifikasi per
+        // platform di modul oflags, tanpa argumen mode karena
+        // O_CREAT tidak dipakai di sini.
         #[allow(unsafe_code)]
         let mut dir_fd = unsafe {
             open(
@@ -624,12 +640,17 @@ impl Sandbox {
         // folder yang diganti di tengah jalan ditolak.
         {
             use std::os::unix::fs::MetadataExt;
+            // SAFETY: `dir_fd` fd sah hasil open di atas dan belum
+            // ditutup; ManuallyDrop memastikan File pinjaman ini
+            // tidak menutupnya, kepemilikan tetap di `dir_fd`.
             #[allow(unsafe_code)]
             let borrowed =
                 std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(dir_fd) });
             match borrowed.metadata() {
                 Ok(meta) if (meta.dev(), meta.ino()) == self.root_id => {}
                 _ => {
+                    // SAFETY: `dir_fd` fd sah yang belum ditutup dan
+                    // tidak dipakai lagi sesudah cabang ini kembali.
                     #[allow(unsafe_code)]
                     unsafe {
                         close(dir_fd);
@@ -658,6 +679,10 @@ impl Sandbox {
             } else {
                 O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
             };
+            // SAFETY: `dir_fd` fd direktori sah, `name_c` CString
+            // ber-NUL yang hidup selama panggilan; argumen mode
+            // 0o600 hanya diteruskan bersama O_CREAT, sesuai ABI
+            // variadik openat.
             #[allow(unsafe_code)]
             let fd = unsafe {
                 if create && last {
@@ -675,10 +700,15 @@ impl Sandbox {
                 break;
             }
             if last {
+                // SAFETY: `fd` baru hasil openat yang berhasil dan
+                // belum dimiliki siapa pun; File mengambil alih
+                // kepemilikan dan menutupnya tepat sekali.
                 #[allow(unsafe_code)]
                 let file = unsafe { std::fs::File::from_raw_fd(fd) };
                 result = Ok(file);
             } else {
+                // SAFETY: `dir_fd` fd direktori induk sah yang
+                // digantikan `fd`; tidak dipakai lagi sesudah ini.
                 #[allow(unsafe_code)]
                 unsafe {
                     close(dir_fd);
@@ -686,6 +716,9 @@ impl Sandbox {
                 dir_fd = fd;
             }
         }
+        // SAFETY: `dir_fd` fd sah terakhir yang masih dimiliki
+        // fungsi ini (fd berkas hasil sudah berpindah ke `result`
+        // bila ada); ditutup tepat sekali di sini.
         #[allow(unsafe_code)]
         unsafe {
             close(dir_fd);

@@ -1103,14 +1103,63 @@ impl Engine {
     /// aksi persisnya (identitas elemen sudah terikat) dan apakah
     /// pemilik sudah menyetujuinya di loop. Langkah berisiko tanpa
     /// persetujuan loop tidak pernah jalan lewat jalur ini.
+    /// Pemanggil (`execute_step`) sudah memegang gerbang serial
+    /// melintasi observasi sebelum/sesudah langkah ini.
     fn handle_loop_command(&self, command: &str, action: Action, approved: bool) -> Outcome {
-        self.handle_command_mode(
+        self.handle_command_locked(
             command,
             CommandSource::AiPlan,
-            None,
             Some(approved),
             Some(action),
+            None,
         )
+    }
+
+    /// Penolakan sidik suara, bila ada: disarm persetujuan suara,
+    /// audit, dan hasil BLOCK yang sama persis di mana pun ia
+    /// diputuskan. Audit penolakan tanpa ciri di-rate-limit oleh
+    /// penghitung terpisah di penjaga (respons tidak berubah dan
+    /// tidak membocorkan hitungannya); penolakan lain diaudit
+    /// setiap kali seperti sebelumnya.
+    fn voice_rejection(&self, input: &str, features: Option<&[f64]>) -> Option<Outcome> {
+        let check = self
+            .voice_guard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .check_detailed(features, now_ms());
+        if !matches!(
+            check.decision,
+            VoiceDecision::Rejected | VoiceDecision::LockedOut
+        ) {
+            return None;
+        }
+        self.approvals.disarm_voice();
+        if check.missing_features {
+            if let Some(count) = check.missing_features_audit {
+                self.audit_best_effort(
+                    "voiceprint_rejected",
+                    &format!("locked=0 missing_features={count}"),
+                );
+            }
+        } else {
+            self.audit_best_effort(
+                "voiceprint_rejected",
+                if check.decision == VoiceDecision::LockedOut {
+                    "locked=1"
+                } else {
+                    "locked=0"
+                },
+            );
+        }
+        let mut outcome = Outcome::new(
+            input.to_string(),
+            "BLOCK".to_string(),
+            "Ditolak: suara tidak cocok dengan sidik suara Bos. Perintah teks tetap bisa."
+                .to_string(),
+            None,
+        );
+        outcome.voice_rejected = true;
+        Some(outcome)
     }
 
     fn handle_command_mode(
@@ -1134,34 +1183,42 @@ impl Engine {
         if is_stop {
             self.preempt();
         }
+        // Pra-cek suara di luar gerbang: penolakan jelas tidak
+        // antre di belakang aksi yang sedang jalan. Ini bukan
+        // keputusan akhir — keadaan penjaga bisa berubah selama
+        // menunggu gerbang (profil diganti/dihapus, kunci terpasang
+        // oleh kegagalan lain), jadi pemeriksaan yang sama persis
+        // diulang otoritatif sesudah gerbang didapat, sebelum
+        // persetujuan/eksekusi apa pun. Berhenti tidak pernah
+        // diperiksa sidiknya di kedua tempat.
         if source == CommandSource::Voice && !is_stop {
-            let (decision, _score) = self
-                .voice_guard
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .check(features, now_ms());
-            if matches!(decision, VoiceDecision::Rejected | VoiceDecision::LockedOut) {
-                self.approvals.disarm_voice();
-                self.audit_best_effort(
-                    "voiceprint_rejected",
-                    if decision == VoiceDecision::LockedOut {
-                        "locked=1"
-                    } else {
-                        "locked=0"
-                    },
-                );
-                let mut outcome = Outcome::new(
-                    input.to_string(),
-                    "BLOCK".to_string(),
-                    "Ditolak: suara tidak cocok dengan sidik suara Bos. Perintah teks tetap bisa."
-                        .to_string(),
-                    None,
-                );
-                outcome.voice_rejected = true;
+            if let Some(outcome) = self.voice_rejection(input, features) {
                 return outcome;
             }
         }
-        let _gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        let gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        if source == CommandSource::Voice && !is_stop {
+            if let Some(outcome) = self.voice_rejection(input, features) {
+                return outcome;
+            }
+        }
+        self.handle_command_locked(input, source, loop_approved, pre_resolved, Some(gate))
+    }
+
+    /// Badan perintah dengan gerbang serial sudah dipegang:
+    /// `gate` adalah penjaga gerbangnya, atau `None` bila pemanggil
+    /// (`execute_step`) memegangnya sendiri melintasi langkah ini.
+    /// Satu-satunya jalan keluar yang melepas gerbang lebih awal
+    /// adalah follow-up Bos, yang tidak pernah datang dari rencana
+    /// AI (jalur `None`).
+    fn handle_command_locked(
+        &self,
+        input: &str,
+        source: CommandSource,
+        loop_approved: Option<bool>,
+        pre_resolved: Option<Action>,
+        _gate: Option<std::sync::MutexGuard<'_, ()>>,
+    ) -> Outcome {
         let transcript = input.to_string();
         let effective: String = match source {
             CommandSource::Text | CommandSource::AiPlan => input.to_string(),
@@ -1238,8 +1295,14 @@ impl Engine {
         // Follow-up sederhana Bos ("ulangi"/"batalkan"/"yang tadi")
         // diselesaikan dari state konteks, bukan parser katalog dan
         // bukan kategori aksi baru. Rencana AI tidak pernah bisa
-        // memicunya: asal AiPlan melewati jalur ini.
-        if source != CommandSource::AiPlan && parse_follow_up(&effective).is_some() {
+        // memicunya: asal AiPlan melewati jalur ini. Syarat gerbang
+        // dipegang fungsi ini sendiri menjaga jalur pemanggil yang
+        // memegang gerbang di luar (`execute_step`) tidak pernah
+        // masuk follow-up yang mengambil gerbang lagi.
+        if source != CommandSource::AiPlan
+            && _gate.is_some()
+            && parse_follow_up(&effective).is_some()
+        {
             // Lepas gerbang serial dulu: "ulangi" rencana menjalankan
             // langkah lewat handle_command lagi, yang mengambil
             // gerbang yang sama per langkah.
@@ -1932,13 +1995,15 @@ impl Engine {
         if !matches!(action, Action::CreateFile { .. } | Action::Reset) {
             self.approvals.revoke_input();
         }
+        // Klik tidak ikut penjaga keyboard: klik mendarat di jendela
+        // di bawah penunjuk, bukan di jendela berfokus. Penjaganya
+        // pointer_guard di cabang klik di bawah.
         if matches!(
             action,
             Action::TypeText { .. }
                 | Action::PressKey { .. }
                 | Action::TypeInElement { .. }
                 | Action::ActivateElement { .. }
-                | Action::ClickMouse { .. }
         ) {
             self.desktop.keyboard_guard()?;
         }
@@ -2037,7 +2102,15 @@ impl Engine {
                 if self.is_stopped() {
                     return Err("SEMAR sedang berhenti darurat; aksi dibatalkan".to_string());
                 }
-                self.desktop.keyboard_guard()?;
+                // Tanpa koordinat klik mendarat di posisi kursor
+                // sekarang: periksa jendela di bawah penunjuk dulu.
+                // Berkoordinat kursor belum di tujuan, jadi pra-cek
+                // di sini akan menilai jendela yang salah; backend
+                // memeriksa sesudah memindah kursor dan memulihkan
+                // posisi lama bila pemeriksaan menolak.
+                if at.is_none() {
+                    self.desktop.pointer_guard()?;
+                }
                 self.desktop.click_mouse(*button, *count, *at)?;
                 self.audit_best_effort("executed", "kind=click_mouse");
                 Ok("Selesai: klik dijalankan.".to_string())
@@ -2328,6 +2401,12 @@ impl Engine {
 
     pub fn reject(&self, hash: &str) -> bool {
         let _gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        self.reject_locked(hash)
+    }
+
+    /// Seperti `reject`, untuk pemanggil yang sudah memegang
+    /// gerbang serial (`execute_step`).
+    fn reject_locked(&self, hash: &str) -> bool {
         let removed = self.approvals.reject(hash);
         if removed {
             self.audit_best_effort("rejected", "");
@@ -3619,13 +3698,24 @@ impl Engine {
     /// lain. Sisa rencana hanya boleh lanjut bila vonisnya
     /// terverifikasi; pemanggil yang memutuskan itu dari hasil ini.
     pub fn approve_for_plan(&self, hash: &str, task_id: &str) -> Result<ApprovedPlanStep, String> {
+        // Gerbang serial dipegang melintasi seluruh urutan
+        // peek -> observasi sebelum -> persetujuan -> eksekusi ->
+        // observasi sesudah -> receipt/undo/konteks: perintah lain
+        // tidak bisa menyela di celah mana pun dan mengubah keadaan
+        // yang sedang diverifikasi atau menimpa receipt-nya.
+        // Berhenti darurat tetap di luar gerbang (`preempt`
+        // mencabut persetujuan dan menandai berhenti tanpa
+        // menunggu), jadi persetujuan yang antre di sini gugur
+        // sebelum jalan bila Bos berhenti. Kunci-kunci di dalam
+        // (approvals/audit/receipt/undo/konteks) diambil satu per
+        // satu di bawah gerbang, tidak pernah bersarang terbalik.
+        let _gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
         let action = self
             .approvals
             .peek_action(hash)
             .ok_or("persetujuan tidak ditemukan (sudah dipakai, dicabut, atau tidak pernah ada)")?;
         let before = self.capture_state(&action);
         let result = {
-            let _gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
             *self
                 .suppress_receipt
                 .lock()
@@ -4091,6 +4181,16 @@ impl LoopDriver for EngineLoopDriver<'_> {
         approved: bool,
         expected_target: &str,
     ) -> StepOutcome {
+        // Pola yang sama seperti `approve_for_plan`: gerbang
+        // serial dipegang melintasi observasi sebelum -> ikat
+        // target -> eksekusi -> observasi sesudah, supaya perintah
+        // lain tidak menyela di antara keadaan yang diverifikasi.
+        // Badan perintahnya jalur terkunci (`handle_loop_command`)
+        // dan penolakan sisa persetujuan `reject_locked`, jadi
+        // tidak ada pengambilan gerbang kedua. Berhenti darurat
+        // tetap preempt di luar gerbang. Receipt/konteks langkah
+        // dicatat runner loop sesudah fungsi ini kembali.
+        let _gate = self.engine.gate.lock().unwrap_or_else(|e| e.into_inner());
         let started = std::time::Instant::now();
         let before = self.engine.capture_state(action);
         // Ikat identitas elemen persisnya sebelum jalan dan cocokkan
@@ -4167,7 +4267,7 @@ impl LoopDriver for EngineLoopDriver<'_> {
         let (status, message) = if let Some(pending) = outcome.pending.clone() {
             // Jalur loop tidak pernah meninggalkan persetujuan
             // menggantung; bila sampai sini, batalkan.
-            self.engine.reject(&pending.hash);
+            self.engine.reject_locked(&pending.hash);
             (
                 StepStatus::Blocked,
                 "langkah wajib izin tetapi izin tidak diberikan".to_string(),

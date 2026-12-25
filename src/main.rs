@@ -4,7 +4,7 @@
 //! - `semar demo` — bukti ujung-ke-ujung di proses yang sama
 //! - `semar check [--allow-app nama=/path/absolut]... <perintah...>`
 //! - `semar stop|reset --port N --token-file BERKAS` — kendali HUD
-//!   (token hanya lewat berkas 0600 atau SEMAR_TOKEN; `--token`
+//!   (token hanya lewat berkas token atau SEMAR_TOKEN; `--token`
 //!   di baris perintah ditolak karena terlihat di daftar proses)
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -61,8 +61,10 @@ fn print_help() {
          uang, dan URL lokal/privat selalu ditolak.\n\
          Kode keluar check: 0 sepele, 2 berisiko, 3 BLOCK, 1 galat.\n\
          Kunci penghubung SEMAR-Mandor wajib untuk bridge: jalur utama\n\
-         --mandor-token-file BERKAS (path berkas token pilihan Bos,\n\
-         berizin 0600), alternatifnya variabel SEMAR_MANDOR_TOKEN.\n\
+         --mandor-token-file BERKAS (path berkas token pilihan Bos;\n\
+         di Unix berizin 0600, di Windows bukan symlink/hardlink dan\n\
+         ACL-nya tanggung jawab pemilik), alternatifnya variabel\n\
+         SEMAR_MANDOR_TOKEN.\n\
          Bila keduanya ada, berkas token menang dan variabel\n\
          lingkungan diabaikan; berkas yang disebut wajib sah, variabel\n\
          tidak jadi cadangan diam-diam. Nilai kunci tidak pernah\n\
@@ -70,7 +72,8 @@ fn print_help() {
          Token stop/reset wajib: --token-file BERKAS atau SEMAR_TOKEN,\n\
          berkas token menang atas variabel lingkungan;\n\
          --token di baris perintah ditolak. Berkas token wajib berkas\n\
-         biasa berizin 0600 (bukan symlink/FIFO), maksimum 4096 byte.\n\
+         biasa (bukan symlink/hardlink/FIFO), maksimum 4096 byte; di\n\
+         Unix berizin 0600, di Windows ACL tanggung jawab pemilik.\n\
          Demo tidak butuh kunci/bridge: semar demo"
     );
 }
@@ -170,18 +173,38 @@ fn scrub_bytes(bytes: &mut [u8]) {
 
 const MAX_TOKEN_FILE_BYTES: usize = 4096;
 
+/// Petakan galat pemeriksaan hardlink Windows ke pesan berkas
+/// token tanpa menyamarkan sebabnya: hardlink yang benar-benar
+/// terdeteksi disebut hardlink, sedangkan kegagalan memeriksa
+/// (mis. API GetFileInformationByHandle gagal) diteruskan apa
+/// adanya. Keduanya tetap galat (fail-closed di pemanggil) dan
+/// label berkas selalu disebut. Fungsi murni supaya pemetaan ini
+/// bisa diuji tanpa Windows; di luar Windows hanya dipakai tes.
+#[cfg(any(windows, test))]
+fn token_hardlink_check_error(label: &str, cause: String) -> String {
+    if cause == "berkas hardlink ditolak" {
+        format!("{label} adalah hardlink, ditolak")
+    } else {
+        format!("{label} ditolak karena pemeriksaan hardlink gagal: {cause}")
+    }
+}
+
 /// Baca berkas token dengan syarat ketat yang sama untuk token
 /// Mandor dan token sesi HUD: berkas biasa saja (symlink, FIFO,
 /// perangkat, direktori ditolak), di Unix tanpa mengikuti symlink
 /// dan tanpa blokir (O_NOFOLLOW|O_NONBLOCK), tepat satu hardlink,
-/// izin tidak lebih terbuka dari 0600; di Windows reparse point
-/// ditolak. Isi di atas 4096 byte ditolak tegas, tidak dipotong
+/// izin tidak lebih terbuka dari 0600. Di Windows tidak ada izin
+/// 0600: berkas dibuka dengan FILE_FLAG_OPEN_REPARSE_POINT supaya
+/// symlink/junction tidak diikuti, reparse point dan hardlink
+/// ditolak pada handle yang terbuka, dan ACL berkas adalah
+/// tanggung jawab pemilik (SEMAR tidak memeriksa/mengatur ACL).
+/// Isi di atas 4096 byte ditolak tegas, tidak dipotong
 /// diam-diam. Pesan galat tidak pernah memantulkan isi token.
 fn read_token_file(path: &Path, label: &str) -> Result<String, String> {
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
             return Err(format!(
-                "{label} adalah symlink, ditolak; pakai berkas biasa berizin 0600"
+                "{label} adalah symlink, ditolak; pakai berkas biasa (di Unix berizin 0600)"
             ));
         }
     }
@@ -192,12 +215,32 @@ fn read_token_file(path: &Path, label: &str) -> Result<String, String> {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(oflags::NOFOLLOW | oflags::NONBLOCK);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT: buka reparse point-nya
+        // sendiri, jangan ikuti ke target, supaya pemeriksaan
+        // atribut di bawah menilai berkas yang disebut, dan tukar
+        // symlink sesudah cek symlink_metadata tidak lolos.
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
     let mut file = options
         .open(path)
         .map_err(|e| format!("tidak bisa membaca {label}: {e}"))?;
     let meta = file
         .metadata()
         .map_err(|e| format!("tidak bisa memeriksa {label}: {e}"))?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(format!(
+                "{label} adalah reparse point (symlink/junction), ditolak"
+            ));
+        }
+    }
     if !meta.is_file() {
         return Err(format!(
             "{label} bukan berkas biasa, ditolak (symlink/FIFO/perangkat/direktori tidak diterima)"
@@ -218,13 +261,11 @@ fn read_token_file(path: &Path, label: &str) -> Result<String, String> {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(format!(
-                "{label} adalah reparse point (symlink/junction), ditolak"
-            ));
-        }
+        // Hardlink di Windows tidak terlihat dari metadata biasa:
+        // periksa jumlah tautan pada handle yang sama yang akan
+        // dibaca, dengan pemeriksaan sandbox yang sama.
+        semar::sandbox::reject_hardlink(&file)
+            .map_err(|cause| token_hardlink_check_error(label, cause))?;
     }
     let mut buf = Vec::new();
     if let Err(e) = Read::by_ref(&mut file)
@@ -1565,6 +1606,30 @@ mod main_regressions {
         let err = read_token_file(&over, "berkas token").unwrap_err();
         assert!(err.contains("4096"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn regresi_galat_hardlink_windows_tidak_disamarkan() {
+        // Hardlink yang benar-benar terdeteksi sandbox: disebut
+        // hardlink, label berkas ikut.
+        assert_eq!(
+            token_hardlink_check_error("berkas token", "berkas hardlink ditolak".to_string()),
+            "berkas token adalah hardlink, ditolak"
+        );
+        // Kegagalan API pemeriksaan bukan bukti hardlink: pesan
+        // asli diteruskan, tidak diklaim hardlink, tetap ditolak.
+        let err =
+            token_hardlink_check_error("token Mandor", "tidak bisa memeriksa berkas".to_string());
+        assert!(err.contains("token Mandor"), "{err}");
+        assert!(err.contains("tidak bisa memeriksa berkas"), "{err}");
+        assert!(err.contains("ditolak"), "{err}");
+        assert!(!err.contains("adalah hardlink"), "{err}");
+        // Sebab tak dikenal di masa depan juga diteruskan apa
+        // adanya, bukan disamarkan jadi hardlink.
+        let err = token_hardlink_check_error("berkas token", "sebab lain".to_string());
+        assert!(err.contains("berkas token"), "{err}");
+        assert!(err.contains("sebab lain"), "{err}");
+        assert!(!err.contains("adalah hardlink"), "{err}");
     }
 
     #[test]

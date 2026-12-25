@@ -186,6 +186,9 @@ pub fn random_bytes(n: usize) -> Vec<u8> {
             ) -> i32;
         }
         // BCRYPT_USE_SYSTEM_PREFERRED_RNG = 0x00000002, handle null.
+        // SAFETY: handle null sah bersama flag RNG sistem pilihan;
+        // buffer dan panjangnya berasal dari Vec yang hidup selama
+        // panggilan dan panjangnya sudah dipastikan muat u32.
         #[allow(unsafe_code)]
         let status = unsafe {
             BCryptGenRandom(

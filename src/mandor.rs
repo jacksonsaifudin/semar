@@ -353,9 +353,11 @@ impl Drop for MandorConfig {
 }
 
 impl MandorConfig {
-    /// Urai alamat bridge. Hanya loopback literal yang diterima:
-    /// nama host (termasuk `localhost`) ditolak supaya resolusi DNS
-    /// tidak bisa membelokkan tujuan ke mesin lain, dan skema hanya
+    /// Urai alamat bridge. Hanya `127.0.0.1` persis dengan port
+    /// bebas (bukan 0) yang diterima: loopback lain (`::1`,
+    /// `127.0.0.2`, …) dan nama host (termasuk `localhost`) ditolak
+    /// supaya tujuan tidak bisa dibelokkan ke antarmuka/mesin lain
+    /// dan permukaan yang dipercaya sekecil mungkin. Skema hanya
     /// `http` karena SEMAR nol dependensi tanpa TLS — bridge lokal
     /// yang meneruskan ke AI lewat HTTPS.
     pub fn parse(url: &str, token: Option<String>) -> Result<Self, String> {
@@ -380,12 +382,17 @@ impl MandorConfig {
         }
         let addr: SocketAddr = authority
             .parse()
-            .map_err(|_| "alamat Mandor harus IP loopback literal + port, contoh 127.0.0.1:8791")?;
-        if !addr.ip().is_loopback() {
-            return Err("Mandor hanya boleh di loopback mesin ini (127.0.0.1 atau ::1)".into());
+            .map_err(|_| "alamat Mandor harus 127.0.0.1 + port, contoh 127.0.0.1:8791")?;
+        if !is_loopback_literal(addr.ip()) {
+            return Err(
+                "Mandor hanya boleh di 127.0.0.1 persis (bukan ::1/loopback lain/alamat luar)"
+                    .into(),
+            );
         }
         if addr.port() == 0 {
-            return Err("port Mandor tidak valid: 0".into());
+            return Err(
+                "port Mandor tidak valid: 0 (pakai port bebas, contoh 127.0.0.1:8791)".into(),
+            );
         }
         // Token bersama wajib: tanpanya proses lokal lain bisa
         // merebut port bridge dan menerima tujuan Bos.
@@ -1958,7 +1965,8 @@ pub fn ask_and_execute(
     execute_plan(engine, &plan, approver)
 }
 
-/// IP loopback literal saja; dipakai validasi alamat bridge.
+/// Tepat `127.0.0.1`; satu-satunya IP alamat bridge yang diterima
+/// `MandorConfig::parse` (loopback lain seperti `::1` ditolak).
 pub fn is_loopback_literal(ip: IpAddr) -> bool {
-    ip.is_loopback()
+    ip == IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
 }

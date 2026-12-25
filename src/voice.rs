@@ -259,6 +259,23 @@ pub fn prepare_voice_command(raw: &str) -> Result<String, String> {
     normalize_voice_transcript(raw)
 }
 
+/// Kunci cooldown anti-dobel transkrip suara: bentuk perintah yang
+/// benar-benar akan dijalankan (`normalize_voice_transcript`:
+/// panggilan "Semar" dan tanda baca akhir dibuang, spasi dirapikan)
+/// dilipat huruf kecil Unicode penuh, jadi "Semar, STATUS." dan
+/// "status" adalah ucapan yang sama, sedangkan perintah yang
+/// berbeda tetap berkunci berbeda. Transkrip yang gagal normalisasi
+/// (kosong, tak terlihat, terlalu panjang) memakai hash persis teks
+/// mentahnya dengan awalan terpisah: hanya pengulangan yang persis
+/// sama yang ter-dobel, varian lain tidak pernah menekan perintah
+/// berbeda, dan teks mentah panjang tidak disimpan apa adanya.
+pub fn voice_cooldown_key(raw: &str) -> String {
+    match normalize_voice_transcript(raw) {
+        Ok(command) => format!("perintah\0{}", command.to_lowercase()),
+        Err(_) => format!("mentah\0{}", crate::sha256::sha256_hex(raw.as_bytes())),
+    }
+}
+
 const MAX_SPOKEN_CHARS: usize = 220;
 
 fn truncate_spoken(text: &str) -> String {

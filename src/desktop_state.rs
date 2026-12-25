@@ -1376,6 +1376,120 @@ pub fn forbidden_keyboard_class(wm_class: &str) -> bool {
     }
 }
 
+/// Hasil membaca satu properti xprop: ada isinya, atau propertinya
+/// memang tidak ada pada jendela itu. xprop mencetak bentuk kedua
+/// (`WM_CLASS:  not found.`) dengan kode keluar 0, jadi bentuk itu
+/// BUKAN kegagalan alat; kegagalan alat (jendela hilang, xprop tidak
+/// jalan) adalah galat di pemanggil dan selalu menolak. Keluaran
+/// yang tidak cocok kedua bentuk menghasilkan `None` (ditolak).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum XpropProperty {
+    Present(String),
+    Absent,
+}
+
+/// Uraikan keluaran `xprop -id <id> <properti>` untuk properti persis
+/// ini. Nama properti wajib di awal dan diikuti `(` (ada isi) atau
+/// `:  not found.` (absen); apa pun selain itu tidak bisa diurai.
+pub fn parse_xprop_property(raw: &str, property: &str) -> Option<XpropProperty> {
+    let raw = raw.trim();
+    let rest = raw.strip_prefix(property)?;
+    if let Some(after_colon) = rest.strip_prefix(':') {
+        if after_colon.trim() == "not found." {
+            return Some(XpropProperty::Absent);
+        }
+        return None;
+    }
+    if rest.starts_with('(') && rest.contains('=') {
+        return Some(XpropProperty::Present(raw.to_string()));
+    }
+    None
+}
+
+/// Pid dari keluaran `xprop _NET_WM_PID`: `Some(Some(pid))` terbaca,
+/// `Some(None)` properti absen, `None` keluaran tidak bisa diurai.
+pub fn parse_xprop_pid(raw: &str) -> Option<Option<u32>> {
+    match parse_xprop_property(raw, "_NET_WM_PID")? {
+        XpropProperty::Absent => Some(None),
+        XpropProperty::Present(text) => {
+            let value = text.rsplit('=').next()?.trim();
+            value.parse::<u32>().ok().map(Some)
+        }
+    }
+}
+
+/// Putusan penuh satu jendela penerima injeksi dari nilai yang sudah
+/// terbaca: judul bukan HUD, pid terbaca bukan nol, kelas bukan
+/// terminal/peluncur, dan prosesnya tidak memegang pty. Kelas jinak
+/// yang prosesnya memegang pty adalah terminal samaran: ditolak.
+pub fn window_verdict(class: &str, title: &str, pid: u32, holds_pty: bool) -> Result<(), String> {
+    if is_hud_title(title) {
+        return Err("fokus masih di HUD SEMAR; pindah dulu ke jendela tujuan".to_string());
+    }
+    if pid == 0 {
+        return Err(
+            "pemilik jendela fokus tidak bisa dikenali (_NET_WM_PID); injeksi ditolak".to_string(),
+        );
+    }
+    if forbidden_keyboard_class(class) || holds_pty {
+        return Err("fokus ada di terminal/peluncur; mengetik perintah selalu ditolak".to_string());
+    }
+    Ok(())
+}
+
+/// Putusan anak jendela toolkit tanpa WM_CLASS (sub-jendela bagian
+/// aplikasi induk): judul wajib terbaca dan bukan HUD, pid wajib
+/// terbaca bukan nol, dan prosesnya tidak boleh memegang pty.
+/// Kegagalan alat membaca judul/pid (`Err`) dan properti pid yang
+/// absen sama-sama menolak; hanya properti WM_CLASS yang absen
+/// yang boleh masuk jalur ini.
+pub fn toolkit_child_verdict(
+    title: Result<&str, &str>,
+    pid: Result<Option<u32>, &str>,
+    holds_pty: bool,
+) -> Result<(), String> {
+    let title = title.map_err(|_| {
+        "judul jendela anak di bawah kursor tidak bisa dibaca; klik ditolak".to_string()
+    })?;
+    if is_hud_title(title) {
+        return Err("klik masih mengenai HUD SEMAR; pindah dulu ke jendela tujuan".to_string());
+    }
+    let pid = pid.map_err(|_| {
+        "pemilik jendela anak di bawah kursor tidak bisa dikenali (_NET_WM_PID); klik ditolak"
+            .to_string()
+    })?;
+    match pid {
+        Some(pid) if pid != 0 => {}
+        _ => return Err(
+            "pemilik jendela anak di bawah kursor tidak bisa dikenali (_NET_WM_PID); klik ditolak"
+                .to_string(),
+        ),
+    }
+    if holds_pty {
+        return Err("jendela anak di bawah kursor memegang terminal; klik ditolak".to_string());
+    }
+    Ok(())
+}
+
+/// Posisi kursor dari keluaran `xdotool getmouselocation --shell`
+/// (`X=..`, `Y=..`, `SCREEN=..`, `WINDOW=..`). Koordinat boleh
+/// negatif (monitor di kiri/atas monitor utama); bentuk lain `None`.
+pub fn parse_mouse_location_shell(raw: &str) -> Option<(i32, i32)> {
+    let mut x = None;
+    let mut y = None;
+    for line in raw.lines() {
+        if let Some(value) = line.trim().strip_prefix("X=") {
+            x = value.trim().parse::<i32>().ok();
+        } else if let Some(value) = line.trim().strip_prefix("Y=") {
+            y = value.trim().parse::<i32>().ok();
+        }
+    }
+    match (x, y) {
+        (Some(x), Some(y)) => Some((x, y)),
+        _ => None,
+    }
+}
+
 /// Aplikasi yang elemennya tidak pernah disentuh: emulator terminal
 /// (sama dengan shell bebas) dan HUD SEMAR sendiri.
 pub fn forbidden_element_app(app: &str) -> bool {

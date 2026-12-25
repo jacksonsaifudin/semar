@@ -35,6 +35,13 @@ pub const ENROLL_SIMILARITY: f64 = 0.80;
 pub const MAX_FAILURES: u32 = 5;
 /// Lama kunci suara sesudah kegagalan beruntun.
 pub const LOCKOUT_MS: u64 = 60_000;
+/// Penolakan tanpa ciri yang terkumpul sebelum audit berikutnya
+/// wajib ditulis (audit pertama selalu langsung ditulis).
+pub const MISSING_FEATURES_AUDIT_EVERY: u64 = 100;
+/// Jeda maksimum antar-audit penolakan tanpa ciri: sesudah jeda
+/// ini, penolakan berikutnya menulis audit berisi jumlah yang
+/// terkumpul sejak audit terakhir, berapa pun sedikitnya.
+pub const MISSING_FEATURES_AUDIT_INTERVAL_MS: u64 = 60_000;
 
 pub type Features = [f64; FEATURE_DIMS];
 
@@ -258,6 +265,23 @@ pub enum VoiceDecision {
     LockedOut,
 }
 
+/// Hasil satu pemeriksaan penjaga suara, termasuk sinyal audit
+/// penolakan tanpa ciri yang sudah di-rate-limit.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VoiceCheck {
+    pub decision: VoiceDecision,
+    pub score: Option<f64>,
+    /// `Some(n)` hanya bila penolakan ini adalah penolakan tanpa
+    /// ciri dan auditnya jatuh tempo: `n` adalah jumlah penolakan
+    /// tanpa ciri sejak audit terakhir (termasuk yang ini).
+    /// `None` berarti jangan menulis audit untuk penolakan tanpa
+    /// ciri ini — jumlahnya tetap terhitung untuk audit berikutnya.
+    pub missing_features_audit: Option<u64>,
+    /// Penolakan ini karena ciri tidak dikirim sama sekali (bukan
+    /// profil rusak/terkunci/ciri salah).
+    pub missing_features: bool,
+}
+
 /// Penjaga verifikasi dengan hitungan kegagalan + kunci sementara.
 pub struct VoiceGuard {
     profile: Option<VoiceProfile>,
@@ -265,6 +289,12 @@ pub struct VoiceGuard {
     broken: bool,
     failures: u32,
     locked_until_ms: u64,
+    /// Penghitung penolakan tanpa ciri, terpisah penuh dari
+    /// `failures`/`locked_until_ms`: hanya untuk audit
+    /// rate-limited, tidak pernah mengunci atau membuka kunci.
+    missing_features_total: u64,
+    missing_features_since_audit: u64,
+    last_missing_features_audit_ms: Option<u64>,
 }
 
 impl Default for VoiceGuard {
@@ -280,6 +310,9 @@ impl VoiceGuard {
             broken: false,
             failures: 0,
             locked_until_ms: 0,
+            missing_features_total: 0,
+            missing_features_since_audit: 0,
+            last_missing_features_audit_ms: None,
         }
     }
 
@@ -304,42 +337,91 @@ impl VoiceGuard {
         self.broken = false;
         self.failures = 0;
         self.locked_until_ms = 0;
+        // Profil baru = epoch audit baru: hitungan tanpa ciri lama
+        // tidak menempel ke profil berikutnya.
+        self.missing_features_total = 0;
+        self.missing_features_since_audit = 0;
+        self.last_missing_features_audit_ms = None;
+    }
+
+    /// Total penolakan tanpa ciri sejak profil dipasang. Hanya
+    /// untuk audit/pengujian; tidak pernah ikut respons perintah.
+    pub fn missing_features_total(&self) -> u64 {
+        self.missing_features_total
     }
 
     /// Nilai ciri suara satu ucapan. Tanpa profil selalu lolos
     /// (perilaku lama); dengan profil, ciri wajib ada dan cocok.
     pub fn check(&mut self, features: Option<&[f64]>, now_ms: u64) -> (VoiceDecision, Option<f64>) {
+        let result = self.check_detailed(features, now_ms);
+        (result.decision, result.score)
+    }
+
+    /// Seperti `check`, ditambah sinyal audit rate-limited untuk
+    /// penolakan tanpa ciri. Penghitung tanpa ciri terpisah penuh:
+    /// ia tidak menaikkan, menurunkan, atau mereset `failures` dan
+    /// tidak menyentuh `locked_until_ms`, jadi banjir request
+    /// kosong tidak bisa mengunci Bos dan juga tidak bisa membuka
+    /// kunci yang sudah terpasang.
+    pub fn check_detailed(&mut self, features: Option<&[f64]>, now_ms: u64) -> VoiceCheck {
+        let plain = |decision, score| VoiceCheck {
+            decision,
+            score,
+            missing_features_audit: None,
+            missing_features: false,
+        };
         if self.broken {
-            return (VoiceDecision::Rejected, None);
+            return plain(VoiceDecision::Rejected, None);
         }
         let Some(profile) = &self.profile else {
-            return (VoiceDecision::NoProfile, None);
+            return plain(VoiceDecision::NoProfile, None);
         };
         if now_ms < self.locked_until_ms {
-            return (VoiceDecision::LockedOut, None);
+            return plain(VoiceDecision::LockedOut, None);
         }
         // Tanpa ciri sama sekali (klien/HUD yang tidak mengirim
         // features): perintah suara tetap ditolak, tetapi TIDAK
         // dihitung kegagalan. Klien tanpa ciri tidak boleh bisa
         // mengunci suara Bos hanya dengan mengulang request kosong.
         // Ciri yang ada tetapi salah/rusak tetap kegagalan penuh.
+        // Yang dicatat hanya penghitung audit terpisah di bawah.
         let Some(features) = features else {
-            return (VoiceDecision::Rejected, None);
+            self.missing_features_total = self.missing_features_total.saturating_add(1);
+            self.missing_features_since_audit = self.missing_features_since_audit.saturating_add(1);
+            let due = match self.last_missing_features_audit_ms {
+                None => true,
+                Some(last) => {
+                    self.missing_features_since_audit >= MISSING_FEATURES_AUDIT_EVERY
+                        || now_ms.saturating_sub(last) >= MISSING_FEATURES_AUDIT_INTERVAL_MS
+                }
+            };
+            let audit = if due {
+                self.last_missing_features_audit_ms = Some(now_ms);
+                Some(std::mem::take(&mut self.missing_features_since_audit))
+            } else {
+                None
+            };
+            return VoiceCheck {
+                decision: VoiceDecision::Rejected,
+                score: None,
+                missing_features_audit: audit,
+                missing_features: true,
+            };
         };
         let score = profile.score(features).ok();
         match score {
             Some(s) if s >= ACCEPT_SCORE => {
                 self.failures = 0;
-                (VoiceDecision::Accepted, Some(s))
+                plain(VoiceDecision::Accepted, Some(s))
             }
             other => {
                 self.failures += 1;
                 if self.failures >= MAX_FAILURES {
                     self.locked_until_ms = now_ms.saturating_add(LOCKOUT_MS);
                     self.failures = 0;
-                    return (VoiceDecision::LockedOut, other);
+                    return plain(VoiceDecision::LockedOut, other);
                 }
-                (VoiceDecision::Rejected, other)
+                plain(VoiceDecision::Rejected, other)
             }
         }
     }

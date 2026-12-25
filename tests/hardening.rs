@@ -62,6 +62,9 @@ impl Desktop for RecordingDesktop {
     fn keyboard_guard(&self) -> Result<(), String> {
         Ok(())
     }
+    fn pointer_guard(&self) -> Result<(), String> {
+        Ok(())
+    }
     fn type_text(&self, text: &str) -> Result<(), String> {
         self.record(format!("type {text}"));
         Ok(())
@@ -375,6 +378,29 @@ fn desktop_perintah_jahat_block() {
     ] {
         let (classification, _) = classify_command(command, &allow_names());
         assert_eq!(classification.label(), "BLOCK", "{command}");
+    }
+}
+
+#[test]
+fn shift_esc_block_esc_dan_ctrl_c_tetap_berisiko() {
+    // shift+esc membuka pengelola tugas browser: BLOCK, urutan
+    // modifier apa pun dan gabungan dengan modifier lain yang
+    // belum terblokir karena alasan lain.
+    for command in ["tekan shift+esc", "tekan alt+shift+esc"] {
+        let (classification, _) = classify_command(command, &allow_names());
+        assert_eq!(classification.label(), "BLOCK", "{command}");
+    }
+    // Tanpa over-blocking: esc polos dan ctrl+c tetap berisiko
+    // biasa, begitu juga pindah tab dan bilah alamat.
+    for command in [
+        "tekan esc",
+        "tekan ctrl+c",
+        "tekan ctrl+tab",
+        "tekan ctrl+shift+tab",
+        "tekan alt+d",
+    ] {
+        let (classification, _) = classify_command(command, &allow_names());
+        assert_eq!(classification.label(), "BERISIKO", "{command}");
     }
 }
 
