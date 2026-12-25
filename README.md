@@ -27,13 +27,15 @@ distro lebih lama bangun dari sumber):
 sha256sum -c SHA256SUMS
 ./semar --version
 ./semar demo
-./semar serve --sandbox ~/semar-sandbox --allow-app firefox=/usr/bin/firefox
+./semar serve --sandbox ~/semar-sandbox \
+  --allow-app firefox=/usr/bin/firefox \
+  --allow-app chrome=/usr/bin/google-chrome
 ```
 
 Windows (pratinjau): ekstrak `.zip`, lalu di PowerShell
 `Get-FileHash .\semar.exe -Algorithm SHA256` untuk memeriksa hash
 terhadap `SHA256SUMS`, kemudian `.\semar.exe --version` dan
-`.\semar.exe serve --sandbox $HOME\semar-sandbox`.
+`.\semar.exe serve --sandbox $HOME\semar-sandbox --allow-app chrome="C:\Program Files\Google\Chrome\Application\chrome.exe"`.
 
 Di Linux, sebagian aksi desktop butuh program bantu eksternal:
 `xdotool`, `xprop`, `xwininfo` (keyboard/mouse/klik), `wmctrl`
@@ -456,7 +458,8 @@ cargo build --release
 
 # Jalankan HUD lokal. Folder sandbox dibuat bila belum ada.
 ./target/release/semar serve --sandbox ~/semar-sandbox \
-    --allow-app firefox=/usr/bin/firefox
+    --allow-app firefox=/usr/bin/firefox \
+    --allow-app chrome=/usr/bin/google-chrome
 
 # Mandor terpasang (bridge lokal berjalan lebih dulu):
 SEMAR_MANDOR_TOKEN=<token-bersama> ./target/release/semar serve \
