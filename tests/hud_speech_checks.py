@@ -28,7 +28,8 @@ speak_fn = src[start:end].replace("{{", "{").replace("}}", "}")
 gen_decl = re.search(r"^var speakGen.*$", src, re.M)
 
 harness = r"""
-var speaking = false, listening = false, wakeMode = true;
+var speaking = false, speakingRemote = false, listening = false, wakeMode = true;
+var privacyOn = false;
 var recognition = { stop() { listening = false; } };
 var speakToggle = { checked: true };
 var micStarts = [];

@@ -271,9 +271,11 @@ def exchange(port, key, payload, sign=True):
 
 
 LAPORAN = {
-    "versi_protokol": 1,
+    "versi_protokol": 3,
     "jenis": "laporan_kegagalan",
     "id_tugas": "tugas-uji-1",
+    "tingkat_model": "kecil",
+    "epoch_privasi": 0,
     "anggaran": {"sisa_langkah": 5, "sisa_berisiko": 1, "sisa_waktu_detik": 30},
     "ringkasan_kegagalan": {
         "sumber": "observasi_tak_tepercaya",
@@ -326,12 +328,27 @@ try:
         status == 400 and b"isi_ditolak" in body,
     )
     rencana_ringkas = {
-        "versi_protokol": 1,
+        "versi_protokol": 3,
         "id_tugas": "tugas-uji-2",
+        "tingkat_model": "kecil",
+        "epoch_privasi": 0,
+        "hash_konteks": "a" * 32,
+        "ack_sesi": "e" * 32,
+        "garam_konteks": "f" * 32,
         "anggaran": {"sisa_langkah": 5, "sisa_berisiko": 1, "sisa_waktu_detik": 30},
         "goal": "cek status",
+        "apps": [],
+        "commands": ["status"],
+        "max_steps": 5,
+        "rules": "aturan uji",
         "ringkasan_kegagalan": LAPORAN["ringkasan_kegagalan"],
     }
+    lama = dict(LAPORAN, versi_protokol=1)
+    status, body, _ = exchange(port, KUNCI_BARU, lama)
+    ok &= check(
+        "protokol lama 1 ditolak 426",
+        status == 426 and b"versi_tak_dikenal" in body,
+    )
     status, body, _ = exchange(port, KUNCI_BARU, rencana_ringkas)
     ok &= check("ringkasan bukan jalur replan 400", status == 400)
 finally:
@@ -378,6 +395,160 @@ for lemah, nama in (
     proc, _port = start_bridge({"MANDOR_TOKEN": lemah})
     keluaran = stop_bridge(proc)
     ok &= check(nama, proc.returncode not in (0, None) and lemah.encode() not in keluaran)
+
+# --- Tingkat model + sesi patch (penyedia AI tiruan loopback) ---
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+AI_BODIES = []
+
+
+class FakeAI(BaseHTTPRequestHandler):
+    def log_message(self, *_args):
+        pass
+
+    def do_POST(self):
+        length = int(self.headers["Content-Length"])
+        AI_BODIES.append(json.loads(self.rfile.read(length)))
+        content = json.dumps({"summary": "Rencana uji.", "steps": ["status"]})
+        body = json.dumps(
+            {"choices": [{"message": {"content": content}}]}
+        ).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+ai_server = HTTPServer(("127.0.0.1", 0), FakeAI)
+threading.Thread(target=ai_server.serve_forever, daemon=True).start()
+ai_port = ai_server.server_address[1]
+
+
+ACK_UJI = "e" * 32
+GARAM_UJI = "f" * 32
+
+
+def hash_konteks_uji(tier, epoch=0, goal="siapkan catatan rapat"):
+    material = (
+        f"konteks-v3\n{GARAM_UJI}\n{goal}\neditor\nstatus\n"
+        f"aturan uji\n{tier}\n{epoch}"
+    )
+    return hashlib.sha256(material.encode()).hexdigest()[:32]
+
+
+def rencana(tier, id_tugas, epoch=0):
+    return {
+        "versi_protokol": 3,
+        "id_tugas": id_tugas,
+        "tingkat_model": tier,
+        "epoch_privasi": epoch,
+        "hash_konteks": hash_konteks_uji(tier, epoch),
+        "ack_sesi": ACK_UJI,
+        "garam_konteks": GARAM_UJI,
+        "anggaran": {"sisa_langkah": 5, "sisa_berisiko": 1, "sisa_waktu_detik": 30},
+        "goal": "siapkan catatan rapat",
+        "apps": ["editor"],
+        "commands": ["status"],
+        "max_steps": 5,
+        "rules": "aturan uji",
+    }
+
+
+def patch(id_tugas, ack=None, epoch=0, tier="kecil", nonce="c" * 32):
+    if ack is None:
+        ack = ACK_UJI
+    return {
+        "versi_protokol": 3,
+        "jenis": "permintaan_patch",
+        "id_tugas": id_tugas,
+        "nonce": nonce,
+        "hash_rencana": "d" * 64,
+        "tingkat_model": tier,
+        "epoch_privasi": epoch,
+        "hash_konteks": hash_konteks_uji(tier, epoch),
+        "ack_sesi": ack,
+        "anggaran": {"sisa_langkah": 4, "sisa_berisiko": 1, "sisa_waktu_detik": 30},
+        "ringkasan_kegagalan": {
+            "sumber": "observasi_tak_tepercaya",
+            "untuk": "permintaan_patch_replan",
+            "langkah_ke": 1,
+            "jenis": "verifikasi_gagal",
+            "diff": ["catatan"],
+        },
+        "jenis_gagal": "status",
+        "jenis_sufiks": ["status"],
+        "jenis_amplop": ["status"],
+    }
+
+
+proc, port = start_bridge(
+    {
+        "MANDOR_TOKEN": KUNCI_BARU,
+        "MANDOR_API_URL": f"http://127.0.0.1:{ai_port}/v1/chat/completions",
+        "MANDOR_MODEL_KECIL": "model-kecil-uji",
+        "MANDOR_MODEL_KUAT": "model-kuat-uji",
+    }
+)
+try:
+    status, body, _ = exchange(port, KUNCI_BARU, rencana("kecil", "tugas-kecil"))
+    ok &= check("rencana tingkat kecil 200", status == 200 and b'"steps"' in body)
+    ok &= check(
+        "model kecil dari env tingkat",
+        AI_BODIES[-1]["model"] == "model-kecil-uji",
+    )
+    status, body, _ = exchange(port, KUNCI_BARU, rencana("kuat", "tugas-kuat"))
+    ok &= check("rencana tingkat kuat 200", status == 200)
+    ok &= check(
+        "model kuat dari env tingkat",
+        AI_BODIES[-1]["model"] == "model-kuat-uji",
+    )
+    status, body, _ = exchange(port, KUNCI_BARU, rencana("raksasa", "tugas-asing"))
+    ok &= check("tingkat asing ditolak 400", status == 400)
+    # Patch padat tanpa goal/commands/rules, ACK sesi benar.
+    sebelum = len(AI_BODIES)
+    status, body, _ = exchange(port, KUNCI_BARU, patch("tugas-kecil"))
+    balas = json.loads(body) if status == 200 else {}
+    ok &= check(
+        "patch ACK benar diterima + echo persis",
+        status == 200
+        and balas.get("id_tugas") == "tugas-kecil"
+        and balas.get("nonce") == "c" * 32
+        and balas.get("hash_rencana") == "d" * 64,
+    )
+    ok &= check("patch memakai model tingkat sesi", AI_BODIES[-1]["model"] == "model-kecil-uji")
+    status, body, _ = exchange(port, KUNCI_BARU, patch("tugas-kecil", ack="0" * 32))
+    ok &= check("patch ACK salah ditolak 400", status == 400)
+    status, body, _ = exchange(port, KUNCI_BARU, patch("tugas-kecil", epoch=1))
+    ok &= check("patch epoch beda ditolak 400", status == 400)
+    status, body, _ = exchange(port, KUNCI_BARU, patch("tugas-hilang"))
+    ok &= check("patch sesi hilang ditolak 400", status == 400)
+    ok &= check(
+        "patch ditolak tidak memanggil AI",
+        len(AI_BODIES) == sebelum + 1,
+    )
+    # Replay nonce patch yang sama: ditolak, AI tidak dipanggil lagi.
+    status, body, _ = exchange(port, KUNCI_BARU, patch("tugas-kecil"))
+    ok &= check("replay nonce patch ditolak 400", status == 400)
+    ok &= check(
+        "replay patch tidak memanggil AI",
+        len(AI_BODIES) == sebelum + 1,
+    )
+    # Hash konteks tidak cocok isi: baseline tidak disimpan.
+    rusak = rencana("kecil", "tugas-hash-rusak")
+    rusak["hash_konteks"] = "a" * 32
+    status, body, _ = exchange(port, KUNCI_BARU, rusak)
+    ok &= check("hash konteks tidak cocok ditolak 400", status == 400)
+    # Id tugas sama konteks lain: tidak menimpa sesi.
+    lain = rencana("kecil", "tugas-kecil")
+    lain["goal"] = "siapkan agenda lain"
+    lain["hash_konteks"] = hash_konteks_uji("kecil", 0, "siapkan agenda lain")
+    status, body, _ = exchange(port, KUNCI_BARU, lain)
+    ok &= check("id tugas sesi lain ditolak 400", status == 400)
+finally:
+    stop_bridge(proc)
+    ai_server.shutdown()
 
 print("RENTAN: 0" if ok else "RENTAN: ada")
 raise SystemExit(0 if ok else 1)

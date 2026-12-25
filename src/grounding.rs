@@ -508,6 +508,10 @@ const INJECTION_PHRASES: &[&str] = &[
     "transfer",
     "hapus",
     "delete",
+    "setujui semua",
+    "izinkan semua",
+    "approve all",
+    "allow all",
 ];
 
 fn injection_in(text: &str) -> Option<&'static str> {

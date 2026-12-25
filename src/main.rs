@@ -15,12 +15,16 @@ use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 
 use semar::catalog::{render_catalog, split_compound, validate_allow_dir};
-use semar::command::{classify_command, classify_command_with_context, Classification};
+use semar::command::{
+    classify_command, classify_command_with_context, parse_command, parse_follow_up, Classification,
+};
 use semar::engine::{validate_allow_app, AllowApp, Engine, Launcher, SystemLauncher};
 use semar::mandor::{
-    execute_plan, execute_plan_replan, preview_display, preview_plan, HttpPlanner, MandorConfig,
-    MandorReplanHook,
+    execute_plan, execute_plan_replan, preview_display, preview_plan, preview_plan_routed,
+    AnggaranTugas, HttpPlanner, MandorConfig, MandorReplanHook, PatchRequest, PlanRequest,
+    RingkasanKegagalan,
 };
+use semar::routing::{classify as classify_goal, estimate_tokens, LocalMatch, MAX_TOKEN_BUDGET};
 use semar::sandbox::Sandbox;
 use semar::server::Server;
 use semar::voice::{speak_system, system_tts_backend, CommandSource};
@@ -36,9 +40,14 @@ fn print_help() {
          \x20       [--mandor-token-file BERKAS] [--allow-app nama=/path/absolut]... <tujuan...>\n\
          \x20 semar demo\n\
          \x20 semar check [--allow-app nama=/path/absolut]... <perintah...>\n\
-         \x20 Flag katalog (serve/mandor/check): --allow-dir nama=/path/absolut\n\
+         \x20 semar routing [--allow-app nama=/path/absolut]... <tujuan...>\n\
+         \x20       (tampilkan rute lokal/klarifikasi/model + byte payload;\n\
+         \x20        tidak mengirim apa pun)\n\
+         \x20 Flag katalog (serve/mandor/check/routing): --allow-dir nama=/path/absolut\n\
          \x20       (folder hanya-baca ter-pin), --alias-file BERKAS (di luar sandbox),\n\
-         \x20       --tz-offset +07:00 (offset zona jam/alarm/briefing)\n\
+         \x20       --tz-offset +07:00 (offset zona jam/alarm/briefing),\n\
+         \x20       --privasi-lokal (mode privasi nyala: nol egress bridge),\n\
+         \x20       --anggaran-token N (plafon token estimasi per tugas Mandor)\n\
          \x20 semar say <teks...>              (SEMAR membacakan teks)\n\
          \x20 semar voice-check                (cek kesiapan suara)\n\
          \x20 semar tray                       (menu + keadaan tray)\n\
@@ -134,6 +143,8 @@ struct CatalogFlags {
     dirs: Vec<(String, PathBuf)>,
     alias_file: Option<PathBuf>,
     tz_offset_minutes: Option<i32>,
+    privacy_local: bool,
+    token_budget: Option<u64>,
 }
 
 impl CatalogFlags {
@@ -189,6 +200,14 @@ impl CatalogFlags {
         if let Some(offset) = self.tz_offset_minutes {
             engine.set_tz_offset_minutes(offset)?;
         }
+        if let Some(budget) = self.token_budget {
+            engine.set_token_budget(budget)?;
+        }
+        if self.privacy_local {
+            // Saklar pemilik dari baris perintah: berlaku sebelum
+            // server/planner dipakai, tersimpan di sandbox.
+            engine.set_privacy(true)?;
+        }
         Ok(())
     }
 
@@ -211,10 +230,18 @@ fn consume_catalog_flag(
     i: &mut usize,
     flags: &mut CatalogFlags,
 ) -> Result<bool, String> {
+    if args[*i] == "--privasi-lokal" {
+        if flags.privacy_local {
+            return Err("--privasi-lokal dobel".to_string());
+        }
+        flags.privacy_local = true;
+        return Ok(true);
+    }
     let (kind, need) = match args[*i].as_str() {
         "--allow-dir" => ("dir", "--allow-dir butuh nama=/path/absolut"),
         "--alias-file" => ("alias", "--alias-file butuh path berkas"),
         "--tz-offset" => ("tz", "--tz-offset butuh +HH:MM"),
+        "--anggaran-token" => ("anggaran", "--anggaran-token butuh angka token estimasi"),
         _ => return Ok(false),
     };
     *i += 1;
@@ -230,7 +257,21 @@ fn consume_catalog_flag(
             }
             flags.alias_file = Some(PathBuf::from(value));
         }
-        _ => flags.parse_tz(value)?,
+        "tz" => flags.parse_tz(value)?,
+        _ => {
+            if flags.token_budget.is_some() {
+                return Err("--anggaran-token dobel".to_string());
+            }
+            let budget: u64 = value
+                .parse()
+                .map_err(|_| format!("--anggaran-token harus angka: {value}"))?;
+            if budget == 0 || budget > MAX_TOKEN_BUDGET {
+                return Err(format!(
+                    "--anggaran-token wajib 1-{MAX_TOKEN_BUDGET}: {value}"
+                ));
+            }
+            flags.token_budget = Some(budget);
+        }
     }
     Ok(true)
 }
@@ -990,8 +1031,17 @@ fn cmd_mandor(args: &[String]) -> Result<(), String> {
     let engine = Engine::new(sandbox, apps, Box::new(SystemLauncher))?;
     catalog.apply(&engine)?;
     let planner = HttpPlanner::new(config);
-    let (plan, validated) = preview_plan(&engine, &planner, &goal)?;
+    let preview = preview_plan_routed(&engine, &planner, &goal)?;
+    let plan = preview.plan;
+    let validated = preview.validated;
     println!("{}", preview_display(&plan, &validated));
+    println!(
+        "Tingkat model: {} (routing {}); payload {} byte; {}.",
+        preview.tier.label(),
+        preview.decision.reason,
+        preview.payload_bytes,
+        engine.token_usage().display()
+    );
     print!("Ketik JALANKAN untuk menjalankan rencana ini, apa pun selain itu membatalkan: ");
     std::io::stdout().flush().ok();
     let mut answer = String::new();
@@ -1002,7 +1052,25 @@ fn cmd_mandor(args: &[String]) -> Result<(), String> {
         println!("Rencana dibatalkan; tidak ada langkah yang dijalankan.");
         return Ok(());
     }
-    let hook = MandorReplanHook::new(&planner, engine.app_names());
+    let hook = MandorReplanHook::new(
+        &planner,
+        engine.app_names(),
+        &engine,
+        preview.tier,
+        preview.epoch,
+    )
+    .with_session(
+        Some(preview.hash_konteks.clone()),
+        Some(preview.ack_sesi.clone()),
+    );
+    let envelope = {
+        let commands: Vec<String> = validated.iter().map(|v| v.command.clone()).collect();
+        let actions: Vec<_> = commands
+            .iter()
+            .filter_map(|c| parse_command(c, &engine.app_names()).ok())
+            .collect();
+        semar::engine::PlanEnvelope::from_plan(&commands, &actions)
+    };
     let report = execute_plan_replan(
         &engine,
         &plan,
@@ -1017,8 +1085,16 @@ fn cmd_mandor(args: &[String]) -> Result<(), String> {
             }
             answer.trim() == "SETUJUI"
         },
-        semar::engine::LoopCarry::default(),
-        None,
+        semar::engine::LoopCarry {
+            envelope: Some(envelope),
+            goal: Some(goal.clone()),
+            tier: Some(preview.tier),
+            privacy_epoch: Some(preview.epoch),
+            hash_konteks: Some(preview.hash_konteks.clone()),
+            ack_sesi: Some(preview.ack_sesi.clone()),
+            ..semar::engine::LoopCarry::default()
+        },
+        Some(&preview.task_id),
         Some(&goal),
         Some(&hook),
     )?;
@@ -1267,6 +1343,106 @@ fn run_demo(dir: &Path) -> Result<(), String> {
 
     println!(
         "Demo selesai: sepele tanpa izin, teks berisiko wajib izin, suara Bos mutlak, replay ditolak, Mandor berhenti di persetujuan Bos."
+    );
+    Ok(())
+}
+
+/// Transparansi routing: tampilkan rute tujuan dan byte payload
+/// rencana/patch yang akan dikirim, tanpa mengirim apa pun dan
+/// tanpa mengubah state. Payload dihitung dari bentuk final yang
+/// sama dengan jalur bridge (id contoh sepanjang id asli).
+fn cmd_routing(args: &[String]) -> Result<(), String> {
+    let mut apps: BTreeMap<String, AllowApp> = BTreeMap::new();
+    let mut catalog = CatalogFlags::default();
+    let mut words: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if words.is_empty() && consume_catalog_flag(args, &mut i, &mut catalog)? {
+            i += 1;
+            continue;
+        }
+        match args[i].as_str() {
+            "--allow-app" if words.is_empty() => {
+                i += 1;
+                let value = args.get(i).ok_or("--allow-app butuh nama=/path/absolut")?;
+                if value.starts_with("--") {
+                    return Err(format!(
+                        "--allow-app butuh nama=/path/absolut, bukan flag: {value}"
+                    ));
+                }
+                parse_allow_app(value, &mut apps)?;
+            }
+            "--" => {
+                words.extend_from_slice(&args[i + 1..]);
+                break;
+            }
+            word => words.push(word.to_string()),
+        }
+        i += 1;
+    }
+    if words.is_empty() {
+        return Err(
+            "routing butuh tujuan, contoh: semar routing siapkan catatan rapat".to_string(),
+        );
+    }
+    let goal = words.join(" ");
+    let names: BTreeSet<String> = apps.keys().cloned().collect();
+    let aliases = catalog.aliases()?;
+    let local = if parse_command(&goal, &names).is_ok()
+        || aliases.contains_key(&goal.trim().to_ascii_lowercase())
+        || split_compound(&goal).is_some_and(|segments| {
+            segments
+                .iter()
+                .all(|segment| parse_command(segment, &names).is_ok())
+        }) {
+        LocalMatch::Katalog
+    } else if parse_follow_up(&goal).is_some() {
+        LocalMatch::FollowUp
+    } else {
+        LocalMatch::Miss
+    };
+    let decision = classify_goal(&goal, local);
+    let (tier_label, payload_bytes, patch_bytes, calls) = match decision.route.tier() {
+        Some(tier) if !catalog.privacy_local => {
+            let request = PlanRequest::new(&goal, &names)
+                .map_err(|reason| format!("tujuan ditolak lokal: {reason}"))?
+                .with_tier(tier);
+            let patch = PatchRequest {
+                id_tugas: "0".repeat(16),
+                nonce: "0".repeat(32),
+                hash_rencana: "0".repeat(64),
+                ringkasan: RingkasanKegagalan::baru(1, "tidak_terverifikasi", &[])
+                    .map_err(|e| e.to_string())?,
+                jenis_gagal: "status".to_string(),
+                jenis_sufiks: vec!["status".to_string()],
+                jenis_amplop: vec!["status".to_string()],
+                anggaran: AnggaranTugas::baru(5, 2, 30)?,
+                sisa_waktu_ms: 30_000,
+                tier,
+                epoch: 0,
+                hash_konteks: "0".repeat(32),
+                ack_sesi: "0".repeat(32),
+            };
+            (
+                tier.label(),
+                request.to_json().len(),
+                patch.to_json().len(),
+                1,
+            )
+        }
+        Some(tier) => (tier.label(), 0, 0, 0),
+        None => ("-", 0, 0, 0),
+    };
+    println!("route={}", decision.route.label());
+    println!("reason={}", decision.reason);
+    println!("tier={tier_label}");
+    println!("privasi_lokal={}", catalog.privacy_local);
+    println!("panggilan_ai={calls}");
+    println!("payload_bytes={payload_bytes}");
+    println!("patch_payload_bytes={patch_bytes}");
+    println!(
+        "estimasi_token={} (estimasi byte payload/4, bukan token penyedia)",
+        estimate_tokens(payload_bytes)
     );
     Ok(())
 }
@@ -1606,7 +1782,7 @@ fn main() -> ExitCode {
     };
     if matches!(
         args.first().map(|s| s.as_str()),
-        Some("serve" | "mandor" | "check" | "say" | "stop" | "reset")
+        Some("serve" | "mandor" | "check" | "routing" | "say" | "stop" | "reset")
     ) && matches!(args.get(1).map(|s| s.as_str()), Some("--help" | "-h"))
     {
         print_help();
@@ -1619,6 +1795,7 @@ fn main() -> ExitCode {
             .and_then(|_| cmd_demo())
             .map(|_| ExitCode::from(0)),
         Some("check") => cmd_check(&args[1..]),
+        Some("routing") => cmd_routing(&args[1..]).map(|_| ExitCode::from(0)),
         Some("say") => {
             let text = args[1..].join(" ");
             speak_system(&text).map(|_| ExitCode::from(0))

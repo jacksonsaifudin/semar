@@ -24,6 +24,7 @@ const INVENTORY: &[(&str, &str, usize, usize)] = &[
     ("lib.rs", include_str!("../src/lib.rs"), 0, 0),
     ("main.rs", include_str!("../src/main.rs"), 0, 0),
     ("mandor.rs", include_str!("../src/mandor.rs"), 0, 0),
+    ("memory.rs", include_str!("../src/memory.rs"), 0, 0),
     ("observe.rs", include_str!("../src/observe.rs"), 0, 0),
     (
         "push_to_talk.rs",

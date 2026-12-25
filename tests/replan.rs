@@ -27,6 +27,7 @@ use semar::mandor::{
 };
 use semar::observe::{Observation, Origin, StateDiff};
 use semar::receipt::ReceiptStack;
+use semar::routing::ModelTier;
 use semar::sandbox::Sandbox;
 use semar::verify::{Invariant, ObservedState};
 
@@ -823,8 +824,6 @@ fn parser_patch_field_asing_dobel_sisa_ditolak() {
 #[test]
 fn permintaan_patch_json_kosakata_tertutup() {
     let request = PatchRequest {
-        goal: "fokus editor".into(),
-        apps: vec!["editor".into()],
         id_tugas: "t1".into(),
         nonce: "n1".into(),
         hash_rencana: "h1".into(),
@@ -834,12 +833,20 @@ fn permintaan_patch_json_kosakata_tertutup() {
         jenis_amplop: vec!["focus_app".into(), "status".into()],
         anggaran: semar::mandor::AnggaranTugas::baru(2, 0, 30).unwrap(),
         sisa_waktu_ms: 30_000,
+        tier: ModelTier::Kecil,
+        epoch: 0,
+        hash_konteks: "abc123".into(),
+        ack_sesi: "def456".into(),
     };
     let json = request.to_json();
     assert!(json.contains("\"jenis\":\"permintaan_patch\""), "{json}");
     assert!(json.contains("permintaan_patch_replan"), "{json}");
     assert!(!json.contains("judul"), "{json}");
     assert!(!json.contains("catatan.txt"), "{json}");
+    assert!(!json.contains("\"goal\""), "{json}");
+    assert!(!json.contains("\"commands\""), "{json}");
+    assert!(!json.contains("\"rules\""), "{json}");
+    assert!(json.contains("\"ack_sesi\":\"def456\""), "{json}");
 }
 
 struct RecordingPlanner {
@@ -883,7 +890,8 @@ fn hook_mandor_nonce_sekali_pakai_beda_tiap_permintaan() {
         requests: Mutex::new(Vec::new()),
         steps: vec!["status".into()],
     };
-    let hook = MandorReplanHook::new(&planner, apps());
+    let (engine, _dir) = temp_engine("hook-nonce");
+    let hook = MandorReplanHook::new(&planner, apps(), &engine, ModelTier::Kecil, 0);
     hook.request_patch(&replan_request()).unwrap();
     hook.request_patch(&replan_request()).unwrap();
     let requests = planner.requests.lock().unwrap();
@@ -898,7 +906,8 @@ fn hook_mandor_patch_tidak_sah_ditolak_validasi_rencana() {
         requests: Mutex::new(Vec::new()),
         steps: vec!["hapus berkas".into()],
     };
-    let hook = MandorReplanHook::new(&planner, apps());
+    let (engine, _dir) = temp_engine("hook-invalid");
+    let hook = MandorReplanHook::new(&planner, apps(), &engine, ModelTier::Kecil, 0);
     assert!(hook.request_patch(&replan_request()).is_err());
 }
 
@@ -1336,7 +1345,9 @@ fn patch_plan_after_failure_kelanjutan_hud() {
         ..LoopCarry::default()
     };
     let failed = parse_command("fokus editor", &apps()).unwrap();
+    let (engine, _dir) = temp_engine("patch-kelanjutan");
     let (plan, next_carry) = semar::mandor::patch_plan_after_failure(
+        &engine,
         &planner,
         &apps(),
         "fokus editor",
@@ -1365,7 +1376,9 @@ fn patch_plan_after_failure_destruktif_none() {
         ..LoopCarry::default()
     };
     let failed = parse_command("buat file a.txt halo", &apps()).unwrap();
+    let (engine, _dir) = temp_engine("patch-destruktif");
     let result = semar::mandor::patch_plan_after_failure(
+        &engine,
         &planner,
         &apps(),
         "buat berkas",

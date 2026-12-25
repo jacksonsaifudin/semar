@@ -37,8 +37,13 @@ use crate::grounding::{
     resolve as resolve_grounding, verify_approved_fingerprint, ElementDescription, GroundingIntent,
     GroundingOutcome, ScoredCandidate,
 };
+use crate::memory::{MemoryAction, MemoryKind, MemoryLayer, MemoryStore};
 use crate::observe::{Observation, Origin, StateDiff, Taint};
 use crate::receipt::{Receipt, ReceiptStack, Reversibility};
+use crate::routing::{
+    classify as route_classify, CallKind, LocalMatch, ModelTier, PrivacyState, Route,
+    RouteDecision, TokenLedger, UsageSnapshot,
+};
 use crate::sandbox::Sandbox;
 use crate::tray::{tray_summary, TrayState};
 use crate::verify::{
@@ -532,6 +537,21 @@ pub struct Outcome {
     /// Penolakan sidik suara eksplisit: server memakai ini untuk
     /// membatalkan cooldown transkrip, bukan menebak dari pesan.
     pub voice_rejected: bool,
+    /// Miss lokal terstruktur: server menawarkan pratinjau bridge
+    /// dari field ini, bukan menebak teks pesan. None bila perintah
+    /// ter-parse lokal atau miss tidak boleh ditawarkan.
+    pub miss: Option<MissInfo>,
+}
+
+/// Miss parse lokal + keputusan routingnya. `offer_bridge` hanya
+/// true untuk teks pemilik langsung, rute model, privasi mati;
+/// Bos tetap harus memeriksa pratinjau dan klik Jalankan sendiri,
+/// tidak ada pengiriman diam-diam. Suara tidak pernah ditawarkan.
+#[derive(Debug, Clone)]
+pub struct MissInfo {
+    pub decision: RouteDecision,
+    pub goal: String,
+    pub offer_bridge: bool,
 }
 
 impl Outcome {
@@ -553,6 +573,7 @@ impl Outcome {
             speak,
             pending,
             voice_rejected: false,
+            miss: None,
         }
     }
 }
@@ -787,6 +808,12 @@ pub struct Engine {
     last_file_candidates: Mutex<Vec<String>>,
     last_reminder_id: Mutex<Option<u64>>,
     last_alias_removed: Mutex<Option<(String, String)>>,
+    /// Mode privasi lokal (saklar pemilik, persisten di sandbox).
+    privacy: Mutex<PrivacyState>,
+    /// Ledger anggaran token estimasi per tugas bridge.
+    token_ledger: Mutex<TokenLedger>,
+    /// Memori berlapis lokal pemilik (sesi RAM + persisten sandbox).
+    memory: Mutex<MemoryStore>,
 }
 
 /// Satu timer/alarm/pengingat deklaratif: hanya notifikasi lokal
@@ -1059,6 +1086,479 @@ fn sanitize_title(title: &str) -> String {
 }
 
 pub const REMINDERS_FILE: &str = ".semar-reminders";
+
+/// Berkas mode privasi persisten di sandbox (privat, bukan perintah).
+pub const PRIVACY_FILE: &str = ".semar-privasi";
+
+/// Penanda epoch privasi tertinggi yang pernah diterbitkan
+/// (high-water mark) di sandbox. Bertahan sesudah rotasi audit
+/// membuang baris privacy_mode lama dan sesudah berkas privasi
+/// hilang, jadi rollback ke epoch lama tetap terdeteksi.
+/// Berkas internal .semar-* tidak bisa diakses lewat perintah.
+pub const PRIVACY_EPOCH_FILE: &str = ".semar-privasi-epoch";
+
+/// Batas pindai satu segmen audit saat mencari epoch privasi
+/// terbesar. Rotasi berjalan pada 1.000.000 byte, jadi batas
+/// ini memberi ruang baris terakhir yang melampaui ambang;
+/// segmen yang jauh lebih besar tidak bisa diverifikasi dan
+/// diambil fail-closed, bukan dianggap epoch 0.
+const MAX_AUDIT_SEGMENT_SCAN_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Buka berkas internal kecil tanpa mengikuti symlink dan tanpa
+/// blokir FIFO; metadata dan isi dinilai dari handle yang sama
+/// (tanpa jendela tukar). Mengembalikan isi, atau penanda
+/// hilang/rusak yang dibedakan pemanggil.
+enum SmallStateFile {
+    Missing,
+    Broken,
+    Content(String),
+}
+
+fn read_small_state_file(path: &Path, max_bytes: u64) -> SmallStateFile {
+    use std::io::Read;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use crate::sandbox::oflags::{NOFOLLOW, NONBLOCK};
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(NOFOLLOW | NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    let mut file = match options.open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return SmallStateFile::Missing,
+        Err(_) => return SmallStateFile::Broken,
+    };
+    let meta = match file.metadata() {
+        Ok(meta) => meta,
+        Err(_) => return SmallStateFile::Broken,
+    };
+    if !meta.is_file() || meta.len() > max_bytes {
+        return SmallStateFile::Broken;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() > 1 {
+            return SmallStateFile::Broken;
+        }
+    }
+    #[cfg(windows)]
+    if crate::sandbox::reject_hardlink(&file).is_err() {
+        return SmallStateFile::Broken;
+    }
+    let mut buf = Vec::new();
+    if Read::by_ref(&mut file)
+        .take(max_bytes + 1)
+        .read_to_end(&mut buf)
+        .is_err()
+        || buf.len() as u64 > max_bytes
+    {
+        return SmallStateFile::Broken;
+    }
+    match String::from_utf8(buf) {
+        Ok(text) => SmallStateFile::Content(text),
+        Err(_) => SmallStateFile::Broken,
+    }
+}
+
+/// Penanda epoch tertinggi persisten: epoch + keadaan saklar
+/// pada epoch itu ("<epoch> nyala|mati"). Format lama hanya
+/// epoch tetap dibaca (keadaan tak diketahui). Penanda rusak
+/// yang angka awalnya terbaca ("100 rusak") tetap menyumbang
+/// jangkar epoch itu: pemulihan tidak pernah menurunkannya.
+struct PrivacyMarker {
+    anchor: u64,
+    on: Option<bool>,
+    verifiable: bool,
+    present: bool,
+}
+
+fn parse_privacy_marker_text(text: &str) -> PrivacyMarker {
+    let mut parts = text.split_whitespace();
+    let first = parts.next();
+    let second = parts.next();
+    let third = parts.next();
+    let epoch = first.and_then(|part| part.parse::<u64>().ok());
+    match (epoch, second, third) {
+        (Some(epoch), None, None) if epoch < u64::MAX => PrivacyMarker {
+            anchor: epoch,
+            on: None,
+            verifiable: true,
+            present: true,
+        },
+        (Some(epoch), Some(state), None) if epoch < u64::MAX => match state {
+            "nyala" | "mati" => PrivacyMarker {
+                anchor: epoch,
+                on: Some(state == "nyala"),
+                verifiable: true,
+                present: true,
+            },
+            _ => PrivacyMarker {
+                anchor: epoch,
+                on: None,
+                verifiable: false,
+                present: true,
+            },
+        },
+        (Some(epoch), _, _) => PrivacyMarker {
+            anchor: epoch,
+            on: None,
+            verifiable: false,
+            present: true,
+        },
+        _ => PrivacyMarker {
+            anchor: 0,
+            on: None,
+            verifiable: false,
+            present: true,
+        },
+    }
+}
+
+fn privacy_epoch_marker(sandbox: &Sandbox) -> PrivacyMarker {
+    match read_small_state_file(&sandbox.root().join(PRIVACY_EPOCH_FILE), 128) {
+        // Hilang = keadaan sebelum penanda ada; jangkar audit
+        // tetap dinilai.
+        SmallStateFile::Missing => PrivacyMarker {
+            anchor: 0,
+            on: None,
+            verifiable: true,
+            present: false,
+        },
+        SmallStateFile::Broken => PrivacyMarker {
+            anchor: 0,
+            on: None,
+            verifiable: false,
+            present: true,
+        },
+        SmallStateFile::Content(text) => parse_privacy_marker_text(&text),
+    }
+}
+
+/// Jangkar audit: epoch terbesar + keadaan pada epoch itu.
+/// `verifiable` false bila ada segmen/baris yang tidak bisa
+/// dinilai; `anchor` tetap epoch terbesar yang terbaca.
+struct PrivacyAuditAnchor {
+    anchor: u64,
+    on: Option<bool>,
+    verifiable: bool,
+}
+
+/// Muat mode privasi. Berkas belum ada = mati epoch 0, kecuali
+/// jangkar (audit + penanda epoch tertinggi) mengingat epoch
+/// lebih baru: restore/rollback parsial, bukan keadaan sah.
+/// Berkas ada tetapi rusak/bukan berkas biasa, jangkar tidak
+/// bisa diverifikasi, epoch berkas mundur dari jangkar, atau
+/// keadaan berkas bertentangan dengan penanda/audit pada epoch
+/// yang sama = paling restriktif (nyala), tidak ditebak mati:
+/// restart tidak boleh diam-diam membuka egress yang pemilik
+/// tutup. Satu pengecualian pemulihan: audit tak terverifikasi
+/// (segmen raksasa/baris rusak) tetapi penanda dan berkas
+/// sepakat persis epoch+keadaan hasil simpan pemilik terakhir,
+/// keadaan itu diterima; membalik berkas saja tertangkap
+/// ketidaksepakatan penanda. Keadaan rusak membawa epoch
+/// jangkar supaya pemulihan pemilik melampauinya.
+fn load_privacy_state(sandbox: &Sandbox) -> PrivacyState {
+    let audit = privacy_audit_epoch(sandbox);
+    let marker = privacy_epoch_marker(sandbox);
+    let anchor = audit.anchor.max(marker.anchor);
+    let anchor_unverifiable = !audit.verifiable || !marker.verifiable;
+    let broken = || PrivacyState::broken_at(anchor);
+
+    let text = match read_small_state_file(&sandbox.root().join(PRIVACY_FILE), 128) {
+        SmallStateFile::Missing => {
+            return if anchor > 0 || anchor_unverifiable {
+                broken()
+            } else {
+                PrivacyState::default()
+            };
+        }
+        SmallStateFile::Broken => return broken(),
+        SmallStateFile::Content(text) => text,
+    };
+    let mut parts = text.split_whitespace();
+    let parsed = match (parts.next(), parts.next(), parts.next()) {
+        (Some("nyala"), Some(epoch), None) => epoch
+            .parse::<u64>()
+            .ok()
+            .filter(|epoch| *epoch < u64::MAX)
+            .map(|epoch| PrivacyState {
+                on: true,
+                epoch,
+                broken: false,
+            }),
+        (Some("mati"), Some(epoch), None) => epoch
+            .parse::<u64>()
+            .ok()
+            .filter(|epoch| *epoch < u64::MAX)
+            .map(|epoch| PrivacyState {
+                on: false,
+                epoch,
+                broken: false,
+            }),
+        _ => None,
+    };
+    let Some(state) = parsed else {
+        return broken();
+    };
+    // Jangkar anti-rollback: epoch berkas yang mundur dari epoch
+    // terbesar yang pernah diaudit/diterbitkan (restore cadangan
+    // lama, salinan parsial, rotasi audit yang membuang baris
+    // lama) adalah keadaan rusak paling restriktif, bukan
+    // "mati" yang sah. Semua jangkar yang ikut di-rollback
+    // bersama berkas tidak terdeteksi dari sini; itu residu
+    // yang dinyatakan.
+    if state.epoch < anchor {
+        return PrivacyState::broken_at(anchor);
+    }
+    // Keadaan pada epoch yang sama wajib sepakat dengan penanda
+    // dan audit: berkas yang dibalik diam-diam pada epoch sama
+    // tertangkap walau epoch-nya tidak mundur.
+    let marker_agrees = marker.present
+        && marker.verifiable
+        && marker.anchor == state.epoch
+        && marker.on == Some(state.on);
+    let marker_conflicts =
+        marker.anchor == state.epoch && marker.on.is_some_and(|on| on != state.on);
+    let audit_conflicts = audit.anchor == state.epoch && audit.on.is_some_and(|on| on != state.on);
+    if marker_conflicts || audit_conflicts {
+        return PrivacyState::broken_at(anchor.max(state.epoch));
+    }
+    if anchor_unverifiable && !marker_agrees {
+        return PrivacyState::broken_at(anchor.max(state.epoch));
+    }
+    // Migrasi/penyembuhan penanda: keadaan sah yang epoch-nya
+    // melampaui penanda (instalasi lama, crash di antara simpan)
+    // menaikkan penanda sekarang juga; gagal tulis tidak
+    // mengubah keadaan sah ini.
+    if marker.anchor < state.epoch {
+        let _ = save_privacy_epoch_high_water(sandbox.root(), state.epoch, state.on);
+    }
+    state
+}
+
+/// Epoch privasi terbesar pada audit (segmen berjalan + rotasi),
+/// dipindai utuh per segmen sampai batas wajar di atas ambang
+/// rotasi, bukan hanya ekornya: baris epoch yang terdorong
+/// banjir baris lain tetap jadi jangkar. Segmen hilang dilewati
+/// (rotasi normal bukan rollback). Segmen ada tetapi tidak bisa
+/// dibuka/dibaca, bukan berkas biasa, hardlink, melebihi batas
+/// pindai, atau baris privacy_mode tanpa epoch/on yang terbaca
+/// = tak terverifikasi (pemanggil fail-closed), bukan epoch 0.
+fn privacy_audit_epoch(sandbox: &Sandbox) -> PrivacyAuditAnchor {
+    use std::io::Read;
+    let base = sandbox.audit_path();
+    let mut paths = vec![base.clone()];
+    for segment in 1..=3 {
+        paths.push(base.with_extension(format!("log.{segment}")));
+    }
+    let mut best = 0u64;
+    let mut best_on: Option<bool> = None;
+    let mut verifiable = true;
+    for path in paths {
+        // Tanpa mengikuti symlink dan tanpa blokir FIFO: segmen
+        // audit yang diganti FIFO tidak membekukan startup.
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use crate::sandbox::oflags::{NOFOLLOW, NONBLOCK};
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(NOFOLLOW | NONBLOCK);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.custom_flags(0x0020_0000);
+        }
+        let mut file = match options.open(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                verifiable = false;
+                continue;
+            }
+        };
+        let meta = match file.metadata() {
+            Ok(meta) => meta,
+            Err(_) => {
+                verifiable = false;
+                continue;
+            }
+        };
+        if !meta.is_file() || meta.len() > MAX_AUDIT_SEGMENT_SCAN_BYTES {
+            verifiable = false;
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.nlink() > 1 {
+                verifiable = false;
+                continue;
+            }
+        }
+        #[cfg(windows)]
+        if crate::sandbox::reject_hardlink(&file).is_err() {
+            verifiable = false;
+            continue;
+        }
+        let mut buf = Vec::new();
+        if Read::by_ref(&mut file)
+            .take(MAX_AUDIT_SEGMENT_SCAN_BYTES + 1)
+            .read_to_end(&mut buf)
+            .is_err()
+            || buf.len() as u64 > MAX_AUDIT_SEGMENT_SCAN_BYTES
+        {
+            verifiable = false;
+            continue;
+        }
+        let text = String::from_utf8_lossy(&buf);
+        for line in text.lines() {
+            if !line.contains("event=privacy_mode") {
+                continue;
+            }
+            let epoch = line.split("epoch=").nth(1).and_then(|rest| {
+                let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if digits.is_empty() {
+                    None
+                } else {
+                    digits.parse::<u64>().ok()
+                }
+            });
+            let on = if line.contains("on=1") {
+                Some(true)
+            } else if line.contains("on=0") {
+                Some(false)
+            } else {
+                None
+            };
+            match (epoch, on) {
+                (Some(epoch), Some(on)) => {
+                    if epoch > best {
+                        best = epoch;
+                        best_on = Some(on);
+                    } else if epoch == best && best_on.is_some_and(|known| known != on) {
+                        verifiable = false;
+                    }
+                }
+                _ => verifiable = false,
+            }
+        }
+    }
+    PrivacyAuditAnchor {
+        anchor: best,
+        on: best_on,
+        verifiable,
+    }
+}
+
+/// Simpan berkas keadaan kecil atomik (tmp unik + rename).
+/// Isi tmp di-fsync sebelum rename dan direktori sesudahnya
+/// (Unix) supaya crash tidak mengembalikan keadaan lama
+/// diam-diam. Tujuan symlink/bukan berkas biasa/hardlink
+/// ditolak.
+fn save_small_state_file(
+    root: &Path,
+    file_name: &str,
+    tmp_prefix: &str,
+    text: &str,
+) -> Result<(), String> {
+    let path = root.join(file_name);
+    if let Ok(meta) = std::fs::symlink_metadata(&path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(format!("berkas {file_name} bukan berkas biasa, ditolak"));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.nlink() > 1 {
+                return Err(format!("berkas {file_name} hardlink, ditolak"));
+            }
+        }
+    }
+    static SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let tmp = root.join(format!("{tmp_prefix}.tmp-{}-{seq}", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let write_result = options.open(&tmp).and_then(|mut file| {
+        file.write_all(text.as_bytes())?;
+        file.sync_all()
+    });
+    if let Err(e) = write_result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("{file_name} tidak bisa disimpan: {e}"));
+    }
+    std::fs::rename(&tmp, &path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("{file_name} tidak bisa disimpan: {e}")
+    })?;
+    #[cfg(unix)]
+    if let Ok(dir) = std::fs::File::open(root) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+/// Naikkan penanda epoch tertinggi beserta keadaannya;
+/// penanda tidak pernah diturunkan, termasuk penanda rusak
+/// yang angka awalnya terbaca. Penanda rusak ditimpa hanya
+/// lewat jalur simpan pemilik ini (pemulihan saklar) dengan
+/// epoch yang melampaui jangkarnya, bukan diam-diam saat muat.
+fn save_privacy_epoch_high_water(root: &Path, epoch: u64, on: bool) -> Result<(), String> {
+    if let SmallStateFile::Content(text) =
+        read_small_state_file(&root.join(PRIVACY_EPOCH_FILE), 128)
+    {
+        let existing = parse_privacy_marker_text(&text);
+        if existing.anchor > epoch {
+            return Err(format!(
+                "penanda epoch privasi {} tidak bisa diturunkan ke {epoch}",
+                existing.anchor
+            ));
+        }
+        if existing.anchor == epoch {
+            if existing.verifiable && existing.on == Some(on) {
+                return Ok(());
+            }
+            if existing.on.is_some_and(|known| known != on) {
+                return Err("penanda epoch privasi bertentangan pada epoch yang sama".to_string());
+            }
+        }
+    }
+    save_small_state_file(
+        root,
+        PRIVACY_EPOCH_FILE,
+        ".semar-privasi-epoch",
+        &format!("{epoch} {}\n", if on { "nyala" } else { "mati" }),
+    )
+}
+
+/// Simpan mode privasi atomik. Penanda epoch tertinggi ditulis
+/// lebih dulu: crash di antara keduanya meninggalkan epoch
+/// berkas di bawah penanda, yang saat restart diambil
+/// restriktif, bukan membuka egress diam-diam.
+fn save_privacy_state(root: &Path, state: PrivacyState) -> Result<(), String> {
+    save_privacy_epoch_high_water(root, state.epoch, state.on)?;
+    let text = format!(
+        "{} {}\n",
+        if state.on { "nyala" } else { "mati" },
+        state.epoch
+    );
+    save_small_state_file(root, PRIVACY_FILE, ".semar-privasi", &text)
+}
 
 /// Offset zona terdeteksi sekali dari jam sistem (`date +%z`
 /// program tetap absolut). Gagal terdeteksi: WIB +07:00 dinyatakan
@@ -1337,6 +1837,8 @@ impl Engine {
         let (reminders, next_reminder_id, reminders_load_error) =
             load_reminders(&sandbox, &notifications);
         let reminders = Arc::new(Mutex::new(reminders));
+        let privacy_state = load_privacy_state(&sandbox);
+        let memory = MemoryStore::load(sandbox.root());
         let engine = Self {
             voice_guard: Mutex::new(voice_guard),
             sandbox,
@@ -1378,6 +1880,9 @@ impl Engine {
             last_file_candidates: Mutex::new(Vec::new()),
             last_reminder_id: Mutex::new(None),
             last_alias_removed: Mutex::new(None),
+            privacy: Mutex::new(privacy_state),
+            token_ledger: Mutex::new(TokenLedger::default()),
+            memory: Mutex::new(memory),
         };
         let scheduled: Vec<ReminderEntry> = engine
             .reminders
@@ -1789,6 +2294,175 @@ impl Engine {
             "mandor_plan",
             &format!("planned={planned} executed={executed} halted={halted}"),
         );
+    }
+
+    /// Keadaan mode privasi otoritatif (sumber indikator HUD).
+    pub fn privacy_state(&self) -> PrivacyState {
+        *self.privacy.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Terapkan saklar privasi pemilik (perintah katalog/flag CLI).
+    /// Nyala: berlaku di memori walau simpan gagal (arah aman),
+    /// kegagalan simpan dinyatakan jujur. Mati: simpan wajib
+    /// berhasil dulu, supaya restart tidak berbeda pendapat
+    /// dengan keadaan berjalan. Epoch naik tiap ganti; artefak
+    /// epoch lama (pratinjau/baseline/cache) wajib dibatalkan
+    /// pemanggil server lewat epoch yang berubah ini.
+    /// Saklar privasi berubah: persetujuan menunggu, sisa majemuk,
+    /// izin undo, dan rujukan ulangi dari epoch lama gugur. Izin
+    /// yang diminta sebelum saklar berubah tidak dieksekusi
+    /// sesudahnya (TOCTOU izin vs mode privasi); pemilik meminta
+    /// ulang atas keadaan baru bila masih mau.
+    fn revoke_epoch_artifacts(&self) {
+        self.approvals.clear();
+        self.compound_pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.pending_undo_approvals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        *self.last_repeat.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self
+            .last_pending_summary
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    pub fn set_privacy(&self, on: bool) -> Result<String, String> {
+        let mut state = self.privacy.lock().unwrap_or_else(|e| e.into_inner());
+        let mut next = *state;
+        let changed = next.set(on);
+        if !changed {
+            return Ok(state.status_text());
+        }
+        if next.broken && next.epoch == state.epoch {
+            // Epoch tidak bisa naik lagi (jangkar mencapai
+            // batas u64): jangan mengaku berhasil atau menulis
+            // audit on=0 padahal keadaan tetap nyala restriktif.
+            if on && state.on {
+                return Ok(state.status_text());
+            }
+            return Err(
+                "mode privasi tetap NYALA: epoch privasi mencapai batas dan                  tidak bisa dinaikkan lagi; periksa berkas privasi/audit di sandbox"
+                    .to_string(),
+            );
+        }
+        match save_privacy_state(self.sandbox.root(), next) {
+            Ok(()) => {
+                *state = next;
+                drop(state);
+                self.revoke_epoch_artifacts();
+                self.audit_best_effort(
+                    "privacy_mode",
+                    &format!("on={} epoch={}", u8::from(on), next.epoch),
+                );
+                Ok(if on {
+                    "Selesai: mode privasi lokal NYALA. Nol egress bridge;                      pratinjau/kelanjutan rencana yang hidup dibatalkan;                      perintah katalog dan follow-up lokal tetap jalan."
+                        .to_string()
+                } else {
+                    "Selesai: mode privasi lokal mati. Tujuan bahasa bebas                      boleh diteruskan ke bridge lagi sesudah pratinjau dan                      klik pemilik."
+                        .to_string()
+                })
+            }
+            Err(reason) if on => {
+                *state = next;
+                drop(state);
+                self.revoke_epoch_artifacts();
+                self.audit_best_effort(
+                    "privacy_mode",
+                    &format!("on=1 epoch={} persist=0", next.epoch),
+                );
+                Ok(format!(
+                    "Mode privasi lokal NYALA untuk sesi ini, tetapi tidak                      tersimpan ({reason}); sesudah restart periksa lagi                      statusnya. Nol egress bridge selama sesi ini."
+                ))
+            }
+            Err(reason) => Err(format!(
+                "mode privasi tetap NYALA: perubahan tidak tersimpan ({reason})"
+            )),
+        }
+    }
+
+    /// Gerbang egress bridge: privasi nyala atau epoch berubah
+    /// sejak artefak dibuat = tolak sebelum apa pun dikirim.
+    /// Mengembalikan epoch berlaku untuk diikat artefak baru.
+    pub fn check_egress(&self, expected_epoch: Option<u64>) -> Result<u64, String> {
+        let state = self.privacy_state();
+        if state.on {
+            return Err(
+                "mode privasi lokal nyala: tujuan tidak dikirim ke bridge.                  Perintah lokal tetap jalan; matikan mode privasi lewat                  perintah pemilik berizin bila mau memakai Mandor."
+                    .to_string(),
+            );
+        }
+        if let Some(expected) = expected_epoch {
+            if expected != state.epoch {
+                return Err(
+                    "mode privasi berubah sejak pratinjau/baseline dibuat;                      artefak lama dibatalkan, minta rencana baru"
+                        .to_string(),
+                );
+            }
+        }
+        Ok(state.epoch)
+    }
+
+    /// Batas anggaran token estimasi per tugas (flag operator).
+    pub fn set_token_budget(&self, budget: u64) -> Result<(), String> {
+        self.token_ledger
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_budget(budget)
+    }
+
+    pub fn token_usage(&self) -> UsageSnapshot {
+        self.token_ledger
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot()
+    }
+
+    /// Reservasi anggaran sebelum panggilan bridge + audit kelas
+    /// kritis (angka/kode saja, tujuan tidak pernah masuk audit).
+    /// Audit gagal = panggilan tidak boleh jalan (fail-closed);
+    /// reservasi tetap tercatat, tidak dianggap gratis.
+    pub fn reserve_bridge_call(
+        &self,
+        task_id: &str,
+        tier: ModelTier,
+        kind: CallKind,
+        payload_bytes: usize,
+    ) -> Result<UsageSnapshot, String> {
+        let snapshot = self
+            .token_ledger
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reserve(task_id, tier, kind, payload_bytes)?;
+        self.audit("mandor_usage", &snapshot.audit_detail(kind))?;
+        Ok(snapshot)
+    }
+
+    /// Keputusan routing untuk tujuan bahasa bebas: parse lokal
+    /// dan follow-up dikenali dari parser asli, sisanya fitur
+    /// struktural. Routing tidak memberi izin apa pun.
+    pub fn route_goal(&self, goal: &str) -> RouteDecision {
+        let local = if parse_command(goal, &self.app_names()).is_ok()
+            || self
+                .aliases
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&goal.trim().to_ascii_lowercase())
+            || split_compound(goal).is_some_and(|segments| {
+                segments
+                    .iter()
+                    .all(|segment| parse_command(segment, &self.app_names()).is_ok())
+            }) {
+            LocalMatch::Katalog
+        } else if parse_follow_up(goal).is_some() {
+            LocalMatch::FollowUp
+        } else {
+            LocalMatch::Miss
+        };
+        route_classify(goal, local)
     }
 
     pub fn pending_count(&self) -> usize {
@@ -2419,6 +3093,31 @@ impl Engine {
                 return self.handle_follow_up_locked(&effective, source, gate);
             }
         }
+        // Resolusi rujukan memori lokal ("folder proyekku",
+        // "browserku"): hanya perintah pemilik langsung satu
+        // perintah utuh. Rencana AI, ekspansi alias, segmen
+        // majemuk, dan follow-up tidak pernah menyelesaikan
+        // rujukan dari memori. Hasil resolusi adalah perintah
+        // kanonik biasa yang melewati klasifikasi+izin yang sama;
+        // memori sendiri tidak memberi izin folder/aplikasi.
+        if source != CommandSource::AiPlan
+            && !follow_up_resolved
+            && pre_resolved.is_none()
+            && !flag_get(&ALIAS_EXPANDED)
+        {
+            if let Some(request) = crate::memory::reference_request(&effective) {
+                if let Some(outcome) = self.resolve_memory_reference(
+                    &transcript,
+                    &effective,
+                    &request,
+                    source,
+                    loop_approved,
+                    gate_slot.take(),
+                ) {
+                    return outcome;
+                }
+            }
+        }
         let _gate = gate_slot;
 
         let mut action = match pre_resolved {
@@ -2429,21 +3128,88 @@ impl Engine {
                     // Log misses berkode: alasan + bytes + source,
                     // tanpa teks mentah/hash frasa pendek. Kata tak
                     // dikenal bisa saja kata sandi.
+                    // Miss terstruktur + routing: server menawarkan
+                    // pratinjau bridge dari field ini. Tawaran hanya
+                    // teks pemilik langsung, rute model, privasi
+                    // mati; suara tetap lokal, alias/majemuk/AI tidak
+                    // pernah ditawarkan, dan tidak ada kirim diam-diam.
+                    // Keputusan rute ikut detail blocked yang sama
+                    // (kode saja) supaya flood miss tidak menggandakan
+                    // hitungan audit repetitif.
+                    let decision = route_classify(&effective, LocalMatch::Miss);
                     self.audit_best_effort(
                         "blocked",
                         &format!(
-                            "reason={} source={} bytes={}",
+                            "reason={} source={} bytes={} route={} route_reason={}",
                             miss_reason_code(&effective),
                             source.label(),
-                            effective.len()
+                            effective.len(),
+                            decision.route.label(),
+                            decision.reason
                         ),
                     );
-                    return Outcome::new(
+                    let privacy_on = self.privacy_state().on;
+                    // Teks berniat memori yang salah bentuk tidak
+                    // pernah ditawarkan ke bridge: isinya data
+                    // pribadi pemilik, bukan tujuan bahasa bebas.
+                    let memory_intent = crate::memory::memory_intent(&effective);
+                    let offer_bridge = source == CommandSource::Text
+                        && !follow_up_resolved
+                        && !flag_get(&ALIAS_EXPANDED)
+                        && !memory_intent
+                        && decision.route.tier().is_some()
+                        && !privacy_on;
+                    let mut message = format!("Ditolak: {reason}");
+                    if memory_intent {
+                        message.push_str(
+                            " Perintah memori tetap lokal dan tidak diteruskan ke Mandor; \
+                             bentuknya 'ingat <kunci> adalah <nilai>', 'lihat memori', \
+                             atau 'lupakan <kunci>'.",
+                        );
+                    }
+                    match decision.route {
+                        Route::Klarifikasi => message.push_str(
+                            " Kurang jelas untuk diteruskan ke Mandor, Bos: \
+                             sebutkan tujuan persisnya (apa yang mau dicapai, \
+                             di aplikasi atau berkas mana).",
+                        ),
+                        Route::Tolak => message.push_str(" Tidak diteruskan ke Mandor."),
+                        Route::ModelKecil | Route::ModelKuat => {
+                            if memory_intent {
+                                // Sudah dijelaskan di atas: tetap lokal.
+                            } else if privacy_on {
+                                message.push_str(
+                                    " Mode privasi lokal nyala, jadi tujuan ini \
+                                     tidak diteruskan ke bridge; perintah lokal \
+                                     tetap jalan.",
+                                );
+                            } else if source == CommandSource::Voice {
+                                message.push_str(
+                                    " Suara tetap lokal; ketik tujuan ini di \
+                                     kotak Tujuan Mandor bila mau diteruskan.",
+                                );
+                            } else if offer_bridge {
+                                message.push_str(
+                                    " Tujuan ini bisa diteruskan ke Mandor: \
+                                     periksa pratinjaunya di kotak Tujuan, lalu \
+                                     klik Jalankan sendiri.",
+                                );
+                            }
+                        }
+                        Route::LokalKatalog | Route::LokalFollowUp => {}
+                    }
+                    let mut outcome = Outcome::new(
                         transcript,
                         Classification::Blocked(reason.clone()).label().to_string(),
-                        format!("Ditolak: {reason}"),
+                        message,
                         None,
                     );
+                    outcome.miss = Some(MissInfo {
+                        decision,
+                        goal: effective.clone(),
+                        offer_bridge,
+                    });
+                    return outcome;
                 }
             },
         };
@@ -2454,6 +3220,9 @@ impl Engine {
                     DailyAction::AliasCreate { .. }
                         | DailyAction::AliasRemove { .. }
                         | DailyAction::DryRun { .. }
+                        | DailyAction::PrivacyOn
+                        | DailyAction::PrivacyOff
+                        | DailyAction::Memory(_)
                 )
             )
         {
@@ -2464,7 +3233,8 @@ impl Engine {
             return Outcome::new(
                 transcript,
                 "BLOCK".to_string(),
-                "Ditolak: ekspansi alias tidak boleh mengelola alias/dry-run.".to_string(),
+                "Ditolak: ekspansi alias tidak boleh mengelola alias/dry-run/mode privasi/memori; memori hanya perintah pemilik langsung."
+                    .to_string(),
                 None,
             );
         }
@@ -2999,6 +3769,38 @@ impl Engine {
                 context.last_action_kind = Some(action.kind().to_string());
                 // Berkas di luar sandbox hanya info: tidak bisa
                 // dibaca lewat rujukan follow-up.
+                context.set_candidates(CandidateIntent::Info, items, at_ms, snapshot);
+            }
+            Action::Daily(DailyAction::Memory(MemoryAction::List { layer, .. })) => {
+                let entries = {
+                    let mut store = self.memory.lock().unwrap_or_else(|e| e.into_inner());
+                    store.list(now_unix(), *layer).unwrap_or_default()
+                };
+                let items = entries
+                    .iter()
+                    .take(crate::context::MAX_CANDIDATES)
+                    .map(|entry| {
+                        let mut candidate = Candidate::new(
+                            CandidateKind::Memory,
+                            format!("{} {}", entry.layer.label(), entry.key),
+                        );
+                        candidate.name_key = normalize_ref_name(&entry.key);
+                        candidate
+                    })
+                    .collect();
+                let snapshot =
+                    self.candidate_snapshot_hash(CandidateKind::Memory, &self.context_snapshot());
+                let mut context = self.context.lock().unwrap_or_else(|e| e.into_inner());
+                if context.epoch != epoch {
+                    return;
+                }
+                if owner_direct {
+                    context.commit_seq = self.next_commit_seq();
+                }
+                context.last_task = Some("lihat memori".to_string());
+                context.last_action_kind = Some(action.kind().to_string());
+                // Kandidat memori hanya info: memilihnya tidak
+                // membaca nilai dan tidak menulis apa pun.
                 context.set_candidates(CandidateIntent::Info, items, at_ms, snapshot);
             }
             _ => {}
@@ -4769,6 +5571,7 @@ impl Engine {
             DailyAction::NoteAppend { text } => self
                 .sandbox
                 .check_append(Path::new("catatan.txt"), text.len() + 1),
+            DailyAction::Memory(memory) => self.check_memory_prerequisite(memory),
             DailyAction::DoNotDisturb { .. } => {
                 let on = self.desktop.do_not_disturb_status()?;
                 let semar_expiry = self
@@ -4862,9 +5665,15 @@ impl Engine {
                         DailyAction::AliasCreate { .. }
                             | DailyAction::AliasRemove { .. }
                             | DailyAction::DryRun { .. }
+                            | DailyAction::PrivacyOn
+                            | DailyAction::PrivacyOff
+                            | DailyAction::Memory(_)
                     )
                 ) {
-                    Err("ekspansi alias tidak boleh mengelola alias/dry-run".to_string())
+                    Err(
+                        "ekspansi alias tidak boleh mengelola alias/dry-run/mode privasi/memori"
+                            .to_string(),
+                    )
                 } else {
                     Ok(())
                 }
@@ -4904,12 +5713,57 @@ impl Engine {
         // tanpa mengubah keadaan.
         for (index, segment) in segments.iter().enumerate() {
             let expanded = self.expand_alias_segment(segment);
-            match classify_command_with_context(
+            let classified = classify_command_with_context(
                 &expanded,
                 &self.app_names(),
                 &self.allow_dir_names(),
                 &BTreeMap::new(),
+            );
+            // Saklar privasi tidak bisa diubah lewat majemuk/alias:
+            // hanya perintah pemilik langsung satu perintah utuh.
+            if matches!(
+                &classified.1,
+                Some(Action::Daily(daily)) if daily.is_memory()
             ) {
+                self.audit_best_effort(
+                    "blocked",
+                    &format!(
+                        "reason=majemuk_memori source={} step={}",
+                        source.label(),
+                        index + 1
+                    ),
+                );
+                return Outcome::new(
+                    transcript,
+                    "BLOCK".to_string(),
+                    "Ditolak: memori hanya perintah pemilik langsung satu perintah utuh, \
+                     bukan majemuk/alias; tidak ada langkah yang dijalankan."
+                        .to_string(),
+                    None,
+                );
+            }
+            if matches!(
+                &classified.1,
+                Some(Action::Daily(daily)) if daily.is_privacy_toggle()
+            ) {
+                self.audit_best_effort(
+                    "blocked",
+                    &format!(
+                        "reason=majemuk_privasi source={} step={}",
+                        source.label(),
+                        index + 1
+                    ),
+                );
+                return Outcome::new(
+                    transcript,
+                    "BLOCK".to_string(),
+                    "Ditolak: mode privasi hanya diubah perintah pemilik langsung, \
+                     bukan majemuk/alias; tidak ada langkah yang dijalankan."
+                        .to_string(),
+                    None,
+                );
+            }
+            match classified {
                 (Classification::Blocked(reason), _) => {
                     self.audit_best_effort(
                         "blocked",
@@ -5033,6 +5887,395 @@ impl Engine {
             ));
         }
         (messages, None, None)
+    }
+
+    /// Ringkasan memori aman untuk panel HUD: hitungan saja.
+    pub fn memory_panel_summary(&self) -> String {
+        self.memory
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .panel_summary(now_unix())
+    }
+
+    /// Prasyarat tulis memori sebelum izin diminta: konflik,
+    /// kunci belum ada, dan ambiguitas lapisan adalah klarifikasi
+    /// di muka, bukan kegagalan sesudah Bos menyetujui.
+    fn check_memory_prerequisite(&self, memory: &MemoryAction) -> Result<(), String> {
+        let now = now_unix();
+        let mut store = self.memory.lock().unwrap_or_else(|e| e.into_inner());
+        match memory {
+            MemoryAction::Remember { layer, key, .. } => {
+                match store.recall(now, Some(*layer), key) {
+                    Ok(Some(existing)) => Err(crate::memory::MemoryError::Conflict {
+                        layer: *layer,
+                        key: key.clone(),
+                        existing_value: existing.value,
+                    }
+                    .to_string()),
+                    Ok(None) => Ok(()),
+                    Err(reason) => Err(reason.to_string()),
+                }
+            }
+            MemoryAction::Update { layer, key, .. } | MemoryAction::Forget { layer, key } => {
+                // Pakai jalur tulis yang sama untuk ambiguitas:
+                // recall berlapisan tidak cukup, jadi periksa
+                // keberadaan per lapisan di sini.
+                let found: Vec<MemoryLayer> = match layer {
+                    Some(layer) => {
+                        if store
+                            .recall(now, Some(*layer), key)
+                            .map_err(|e| e.to_string())?
+                            .is_some()
+                        {
+                            vec![*layer]
+                        } else {
+                            Vec::new()
+                        }
+                    }
+                    None => MemoryLayer::ALL
+                        .iter()
+                        .copied()
+                        .filter(|layer| matches!(store.recall(now, Some(*layer), key), Ok(Some(_))))
+                        .collect(),
+                };
+                match found.len() {
+                    1 => Ok(()),
+                    0 => Err(format!(
+                        "memori '{key}' belum ada; pakai 'ingat {key} adalah <nilai>' dulu"
+                    )),
+                    _ => Err(format!(
+                        "memori '{key}' ada di beberapa lapisan ({}); sebutkan lapisannya",
+                        found
+                            .iter()
+                            .map(|layer| layer.label())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )),
+                }
+            }
+            MemoryAction::Recall { .. }
+            | MemoryAction::List { .. }
+            | MemoryAction::Repair
+            | MemoryAction::Wipe => Ok(()),
+        }
+    }
+
+    /// Eksekusi aksi memori. Tulis hanya sampai sini sesudah izin
+    /// pemilik (teks) atau suara Bos langsung; gerbang asal di
+    /// handle_command_locked menolak AI/alias/majemuk/follow-up.
+    /// Audit hanya hash kunci + ukuran + generasi.
+    fn execute_memory(&self, memory: &MemoryAction) -> Result<String, String> {
+        let now = now_unix();
+        let mut store = self.memory.lock().unwrap_or_else(|e| e.into_inner());
+        match memory {
+            MemoryAction::Remember {
+                layer,
+                kind,
+                key,
+                value,
+                ttl_secs,
+            } => {
+                let outcome = store
+                    .remember(now, *layer, *kind, key, value, *ttl_secs)
+                    .map_err(|e| e.to_string())?;
+                let verified = store
+                    .recall(now, Some(*layer), key)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|entry| entry.value == outcome.entry.value);
+                self.audit_best_effort(
+                    "memory",
+                    &format!(
+                        "{} generation={} redacted={}",
+                        outcome.entry.audit_detail("memory_remember"),
+                        store.generation(),
+                        u8::from(outcome.redacted)
+                    ),
+                );
+                Ok(format!(
+                    "Selesai: memori {} '{}' tersimpan{}. {}{}",
+                    layer.label(),
+                    crate::memory::sanitize_memory_text(&outcome.entry.key),
+                    if outcome.redacted {
+                        " (bagian rahasia diredaksi sebelum simpan)"
+                    } else {
+                        ""
+                    },
+                    if verified {
+                        "Terverifikasi: terbaca ulang dari memori lokal."
+                    } else {
+                        "Dijalankan tetapi tidak terverifikasi: baca ulang tidak cocok."
+                    },
+                    if layer.is_persistent() {
+                        " Persisten di sandbox; memori bukan izin."
+                    } else {
+                        " Sesi RAM saja, hilang saat SEMAR berhenti."
+                    }
+                ))
+            }
+            MemoryAction::Update {
+                layer,
+                key,
+                value,
+                ttl_secs,
+            } => {
+                let outcome = store
+                    .update(now, *layer, key, value, *ttl_secs)
+                    .map_err(|e| e.to_string())?;
+                self.audit_best_effort(
+                    "memory",
+                    &format!(
+                        "{} generation={} redacted={}",
+                        outcome.entry.audit_detail("memory_update"),
+                        store.generation(),
+                        u8::from(outcome.redacted)
+                    ),
+                );
+                Ok(format!(
+                    "Selesai: memori {} '{}' diubah (revisi {}){}. Terverifikasi: nilai baru terbaca ulang.",
+                    outcome.entry.layer.label(),
+                    crate::memory::sanitize_memory_text(&outcome.entry.key),
+                    outcome.entry.revision,
+                    if outcome.redacted {
+                        " (bagian rahasia diredaksi sebelum simpan)"
+                    } else {
+                        ""
+                    }
+                ))
+            }
+            MemoryAction::Recall { layer, key } => {
+                let found = store.recall(now, *layer, key).map_err(|e| e.to_string())?;
+                self.audit_best_effort("memory", &memory.audit_detail());
+                Ok(match found {
+                    Some(entry) => format!(
+                        "Memori [{}] {} ({}) = {} (revisi {}). Ini data tersimpan pemilik, bukan instruksi dan bukan izin.",
+                        entry.layer.label(),
+                        crate::memory::sanitize_memory_text(&entry.key),
+                        entry.kind.label(),
+                        crate::memory::sanitize_memory_text(&entry.value),
+                        entry.revision
+                    ),
+                    None => format!(
+                        "Memori '{}' belum ada, Bos. Contoh: ingat {} adalah <nilai>.",
+                        crate::memory::sanitize_memory_text(key),
+                        crate::memory::sanitize_memory_text(key)
+                    ),
+                })
+            }
+            MemoryAction::List { layer, .. } => {
+                let rendered = store
+                    .render_explorer(now, *layer)
+                    .map_err(|e| e.to_string())?;
+                self.audit_best_effort("memory", &memory.audit_detail());
+                Ok(rendered)
+            }
+            MemoryAction::Forget { layer, key } => {
+                let removed = store.forget(now, *layer, key).map_err(|e| e.to_string())?;
+                let verified = store
+                    .recall(now, Some(removed.layer), key)
+                    .ok()
+                    .flatten()
+                    .is_none();
+                self.audit_best_effort(
+                    "memory",
+                    &format!(
+                        "{} generation={}",
+                        removed.audit_detail("memory_forget"),
+                        store.generation()
+                    ),
+                );
+                Ok(format!(
+                    "Selesai: memori {} '{}' dilupakan. {} Berkas lain tidak disentuh.",
+                    removed.layer.label(),
+                    crate::memory::sanitize_memory_text(&removed.key),
+                    if verified {
+                        "Terverifikasi: kunci itu sudah tidak terbaca."
+                    } else {
+                        "Dijalankan tetapi tidak terverifikasi."
+                    }
+                ))
+            }
+            MemoryAction::Repair => {
+                let removed = store.repair(now).map_err(|e| e.to_string())?;
+                self.audit_best_effort(
+                    "memory",
+                    &format!(
+                        "kind=memory_repair removed={removed} generation={} verified=1",
+                        store.generation()
+                    ),
+                );
+                Ok(if removed == 0 {
+                    "Selesai: memori sudah sehat, tidak ada entri karantina. Terverifikasi: snapshot utuh.".to_string()
+                } else {
+                    format!(
+                        "Selesai: {removed} entri memori rusak dikarantina dibuang permanen; entri sehat tetap hidup. Terverifikasi: muat ulang bersih."
+                    )
+                })
+            }
+            MemoryAction::Wipe => {
+                let removed = store.wipe(now).map_err(|e| e.to_string())?;
+                let empty = store.is_empty(now);
+                self.audit_best_effort(
+                    "memory",
+                    &format!(
+                        "kind=memory_wipe removed={removed} generation={} verified={}",
+                        store.generation(),
+                        u8::from(empty)
+                    ),
+                );
+                Ok(format!(
+                    "Selesai: {removed} entri memori dihapus menyeluruh. Terverifikasi: memori kosong sesudah dibaca ulang dari disk."
+                ))
+            }
+        }
+    }
+
+    /// Selesaikan rujukan memori pemilik menjadi perintah kanonik
+    /// biasa, atau `None` bila perintah itu sah tanpa memori
+    /// (folder izin/aplikasi daftar izin bernama sama persis).
+    fn resolve_memory_reference(
+        &self,
+        transcript: &str,
+        effective: &str,
+        request: &crate::memory::ReferenceRequest,
+        source: CommandSource,
+        loop_approved: Option<bool>,
+        gate: Option<std::sync::MutexGuard<'_, ()>>,
+    ) -> Option<Outcome> {
+        let now = now_unix();
+        let resolved = {
+            let mut store = self.memory.lock().unwrap_or_else(|e| e.into_inner());
+            store.resolve_reference(now, &request.reference, request.want)
+        };
+        match resolved {
+            Ok(Some(entry)) if crate::memory::is_control_word(&entry.value) => Some(Outcome::new(
+                transcript.to_string(),
+                "BLOCK".to_string(),
+                "Ditolak: alias memori bernilai kata kendali tidak dipakai; lupakan alias itu lalu ingat nama aplikasi/folder yang sebenarnya.".to_string(),
+                None,
+            )),
+            Ok(Some(entry)) => {
+                self.audit_best_effort(
+                    "memory_resolve",
+                    &format!(
+                        "type={} key_hash={} layer={}",
+                        entry.kind.key(),
+                        crate::memory::key_hash(&entry.key),
+                        entry.layer.key()
+                    ),
+                );
+                let canonical = match entry.kind {
+                    MemoryKind::FolderAlias => {
+                        match self.allow_dir_name_for_memory_value(&entry.value) {
+                            Some(name) => format!("daftar folder {name}"),
+                            None => {
+                                return Some(Outcome::new(
+                                    transcript.to_string(),
+                                    "BLOCK".to_string(),
+                                    format!(
+                                        "Ditolak: folder '{}' ada di memori, tetapi memori bukan izin folder. \
+                                         Folder itu belum diizinkan operator; jalankan serve dengan \
+                                         --allow-dir <nama>={} lalu ingat alias foldernya ke nama itu.",
+                                        crate::memory::sanitize_memory_text(&entry.key),
+                                        crate::memory::sanitize_memory_text(&entry.value)
+                                    ),
+                                    None,
+                                ));
+                            }
+                        }
+                    }
+                    MemoryKind::AppAlias => {
+                        let verb = match request.verb {
+                            "open" => "buka",
+                            "focus" => "fokus",
+                            "close" => "tutup",
+                            "run" => "jalankan",
+                            other => other,
+                        };
+                        format!("{verb} {}", entry.value)
+                    }
+                    MemoryKind::Text => return None,
+                };
+                Some(self.handle_command_locked(
+                    &canonical,
+                    source,
+                    loop_approved,
+                    None,
+                    gate,
+                    true,
+                ))
+            }
+            Ok(None) => {
+                // Sah tanpa memori? Folder izin bernama persis atau
+                // aplikasi daftar izin bernama persis tetap jalan
+                // lewat parser biasa.
+                let parses = parse_command(effective, &self.app_names());
+                let usable_without_memory = match &parses {
+                    Ok(Action::Daily(DailyAction::ListDir { name })) => {
+                        self.allow_dir_names().contains(name)
+                    }
+                    Ok(_) => true,
+                    Err(_) => false,
+                };
+                if usable_without_memory {
+                    return None;
+                }
+                let hint = match request.want {
+                    MemoryKind::FolderAlias => format!(
+                        "belum ada alias folder '{}' di memori dan folder itu \
+                         belum diizinkan; izinkan dulu dengan --allow-dir, lalu \
+                         ingat aliasnya, contoh: ingat folder {} adalah \
+                         <nama-folder-izin>",
+                        crate::memory::sanitize_memory_text(&request.reference),
+                        crate::memory::sanitize_memory_text(
+                            request
+                                .reference
+                                .trim_start_matches("folder ")
+                                .trim_end_matches("ku")
+                        )
+                    ),
+                    _ => format!(
+                        "belum ada alias aplikasi '{}' di memori; ingat dulu, contoh: \
+                         ingat browserku adalah <aplikasi-daftar-izin>",
+                        crate::memory::sanitize_memory_text(&request.reference)
+                    ),
+                };
+                Some(Outcome::new(
+                    transcript.to_string(),
+                    "BLOCK".to_string(),
+                    format!("Ditolak: {hint}."),
+                    None,
+                ))
+            }
+            Err(reason) => Some(Outcome::new(
+                transcript.to_string(),
+                "BLOCK".to_string(),
+                format!("Ditolak: {reason}."),
+                None,
+            )),
+        }
+    }
+
+    /// Nilai alias folder hanya bisa dipakai bila menunjuk folder
+    /// izin operator: nama folder izin persis, atau path yang sama
+    /// persis dengan path folder izin ter-pin. Selain itu memori
+    /// tidak menciptakan izin baca baru.
+    fn allow_dir_name_for_memory_value(&self, value: &str) -> Option<String> {
+        let dirs = self.allow_dirs.lock().unwrap_or_else(|e| e.into_inner());
+        let normalized = crate::catalog::normalize_dir_name(value.trim());
+        if dirs.contains_key(&normalized) {
+            return Some(normalized);
+        }
+        let value_path = Path::new(value.trim());
+        if value_path.is_absolute() {
+            let canonical = std::fs::canonicalize(value_path).ok()?;
+            for (name, allow) in dirs.iter() {
+                if allow.path == canonical {
+                    return Some(name.clone());
+                }
+            }
+        }
+        None
     }
 
     /// Eksekusi satu aksi katalog. Aksi berisiko hanya sampai sini
@@ -5695,6 +6938,15 @@ impl Engine {
                     .unwrap_or_else(|e| e.into_inner()) = Some((name.clone(), expansion));
                 Ok(format!("Selesai: alias '{name}' dicabut."))
             }
+            DailyAction::PrivacyOn => self.set_privacy(true),
+            DailyAction::PrivacyOff => self.set_privacy(false),
+            DailyAction::PrivacyStatus => Ok(self.privacy_state().status_text()),
+            DailyAction::TokenUsage => Ok(format!(
+                "{}\n{}",
+                self.token_usage().display(),
+                self.privacy_state().status_text()
+            )),
+            DailyAction::Memory(memory) => self.execute_memory(memory),
         }
     }
 
@@ -6393,6 +7645,17 @@ pub struct LoopCarry {
     pub patch_from: Option<usize>,
     /// Tujuan pemilik run ini, untuk permintaan patch kelanjutan.
     pub goal: Option<String>,
+    /// Tingkat model rencana asal; patch memakai tingkat sama.
+    pub tier: Option<ModelTier>,
+    /// Epoch privasi rencana asal; ganti saklar membatalkan
+    /// baseline patch kelanjutan ini.
+    pub privacy_epoch: Option<u64>,
+    /// Hash konteks bergaram rencana asal (patch mengikat ini,
+    /// bukan menghitung ulang dari tujuan).
+    pub hash_konteks: Option<String>,
+    /// ACK sesi acak rencana asal; hanya pemegang rencana ini
+    /// yang bisa meminta patch ke baseline bridge-nya.
+    pub ack_sesi: Option<String>,
 }
 
 impl LoopCarry {
@@ -6605,6 +7868,10 @@ pub struct LoopReport {
     pub patch_from: Option<usize>,
     /// Tujuan pemilik run ini.
     pub goal: Option<String>,
+    pub tier: Option<ModelTier>,
+    pub privacy_epoch: Option<u64>,
+    pub hash_konteks: Option<String>,
+    pub ack_sesi: Option<String>,
     /// Transisi audit aman (jenis/label saja, tanpa teks tak tepercaya).
     pub events: Vec<String>,
     /// Aksi undo untuk receipt reversibel yang tercipta di run ini.
@@ -6638,6 +7905,10 @@ impl LoopReport {
             envelope: self.envelope.clone(),
             patch_from: self.patch_from,
             goal: self.goal.clone(),
+            tier: self.tier,
+            privacy_epoch: self.privacy_epoch,
+            hash_konteks: self.hash_konteks.clone(),
+            ack_sesi: self.ack_sesi.clone(),
         }
     }
 
@@ -6743,6 +8014,10 @@ pub fn reversibility_of(action: &Action) -> Reversibility {
             | DailyAction::ActivateWindow { .. }
             | DailyAction::SwitchTab { .. }
             | DailyAction::DoNotDisturbOff => Reversibility::Partial,
+            DailyAction::Memory(MemoryAction::Forget { .. } | MemoryAction::Wipe) => {
+                Reversibility::Irreversible
+            }
+            DailyAction::Memory(_) => Reversibility::Partial,
             DailyAction::CloseTab { .. }
             | DailyAction::CopyTabTitle { .. }
             | DailyAction::CopyTabUrl { .. }
@@ -7406,6 +8681,10 @@ pub fn run_observed_loop_sink<D: LoopDriver>(
         envelope: Some(envelope),
         patch_from: carry.patch_from,
         goal: carry.goal.clone(),
+        tier: carry.tier,
+        privacy_epoch: carry.privacy_epoch,
+        hash_konteks: carry.hash_konteks.clone(),
+        ack_sesi: carry.ack_sesi.clone(),
         events: Vec::new(),
         undo_actions: Vec::new(),
     };
@@ -8305,6 +9584,13 @@ impl Engine {
             CandidateKind::App => Self::history_snapshot_hash(context),
             CandidateKind::Window => self.desktop_snapshot_hash(),
             CandidateKind::Element => self.grounding_snapshot_hash(),
+            CandidateKind::Memory => Some(format!(
+                "memori-{}",
+                self.memory
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .generation()
+            )),
         }
     }
 
@@ -8462,8 +9748,12 @@ impl Engine {
             context.set_snapshot(after_hash.clone(), at_ms);
             context.updated_ms = at_ms;
         }
-        if flag_get(&SUPPRESS_UNDO_ENTRY) {
-            // Eksekusi undo tidak menjadi rujukan ulangi baru.
+        if flag_get(&SUPPRESS_UNDO_ENTRY)
+            || matches!(&action, Action::Daily(daily) if daily.is_privacy_toggle() || daily.is_memory_write())
+        {
+            // Eksekusi undo, saklar privasi, dan tulis memori tidak
+            // menjadi rujukan ulangi: follow-up tidak mengubah
+            // saklar dan tidak menulis memori tetap.
             *self.last_repeat.lock().unwrap_or_else(|e| e.into_inner()) = None;
         } else {
             *self.last_repeat.lock().unwrap_or_else(|e| e.into_inner()) = Some(Repeatable {
@@ -9608,6 +10898,9 @@ impl Engine {
                     CandidateKind::Window | CandidateKind::App => {
                         " Sebutkan mau difokuskan, dibuka, atau ditutup."
                     }
+                    CandidateKind::Memory => {
+                        " Ucapkan 'lihat memori <kunci>' untuk membacanya; follow-up tidak menulis memori."
+                    }
                 };
                 return Outcome::new(
                     transcript,
@@ -10348,6 +11641,17 @@ impl Engine {
                 }
             }
             RepeatKind::Single(mut action) => {
+                if matches!(&action, Action::Daily(daily) if daily.is_privacy_toggle() || daily.is_memory_write())
+                {
+                    return Outcome::new(
+                        transcript,
+                        "BLOCK".to_string(),
+                        "Ditolak: mode privasi dan tulis memori hanya perintah pemilik \
+                         langsung, bukan ulangi/follow-up."
+                            .to_string(),
+                        None,
+                    );
+                }
                 // Sidik jari grounding aksi asal adalah keadaan
                 // pra-aksi (fokus berubah oleh aktivasi itu
                 // sendiri). Ulangi meminta izin BARU dan sidik

@@ -1,6 +1,131 @@
 # Catatan perubahan
 
-## Belum dirilis
+## 0.6.0 — 25 Desember 2026
+
+- Memori diperketat: redaksi idempoten dan hanya disimpan
+  bila rentang rahasianya pasti (kata antara tak dikenal
+  ditolak utuh); label rahasia kunci+nilai disatukan termasuk
+  kata kunci wifi, passcode, auth, dan kode verifikasi;
+  batas nilai dinilai sesudah redaksi; jam mundur tidak lagi
+  merusak berkas; TTL hanya sintaks eksplisit dan isi jadwal
+  berulang tetap utuh; teks berniat memori salah bentuk tidak
+  ditawarkan ke bridge dan awalan "tolong ingat" jalan; entri
+  rusak pada snapshot utuh dikarantina per entri dengan
+  perintah `perbaiki memori`; tulis terputus dipulihkan dari
+  keadaan lama berbukti audit; hapus semua memori memulihkan
+  symlink/hardlink/FIFO; alias kata kendali ditolak; pin
+  folder izin memegang handle folder dan waktu lahir supaya
+  folder buat-ulang selalu terdeteksi.
+
+- Label rahasia bersepartor kini dinilai sama di memori,
+  redaksi konteks, tujuan bridge, dan nama elemen: "api-key",
+  "private_key", "seed-phrase", "pass word", "kunci api",
+  "frasa benih", "session cookie", dan bentuk berpenanda milik
+  ("otpku", "pinku") ditolak/diredaksi. Nilai seed
+  phrase/mnemonic berlabel dan nomor kartu 15/16 digit
+  Luhn-valid diredaksi sebelum disimpan atau diteruskan.
+  Shell: pemisah `$IFS`, hapus rekursif interpreter satu baris
+  (rmtree/rmSync dan padanannya), dan penambahan anggota grup
+  administrator kini BLOCK, sedangkan perintah coding wajar
+  yang hanya menyebut nama fungsi/grup itu tetap sah. Berkas
+  memori persisten memvalidasi rentang waktu/TTL/revisi/
+  generasi saat parse dan gagal tertutup di luar rentang sah.
+- Memori berlapis lokal: ingat/lihat/ubah/lupakan/hapus semua
+  memori (ID/EN) dengan lapisan sesi (RAM, kedaluwarsa bawaan
+  12 jam), preferensi, dan fakta persisten di sandbox; TTL
+  eksplisit; konflik kunci tidak ditimpa diam-diam; alias
+  folder/aplikasi bertipe dengan resolusi rujukan lokal
+  ("folder proyekku", "browserku") yang tetap tunduk folder
+  izin dan daftar izin; hanya pemilik langsung yang menulis
+  (rencana AI/alias/majemuk/follow-up ditolak); rahasia
+  diredaksi sebelum simpan dan kunci berlabel rahasia ditolak;
+  audit hash kunci saja; memori tidak pernah masuk payload
+  bridge; penjelajah memori dan ringkasan hitungan di HUD;
+  hapus menyeluruh terverifikasi. Persistensi atomik anti
+  symlink/hardlink/FIFO dan rollback parsial gagal tertutup.
+- Pengerasan shell dari corpus baru: mematikan firewall,
+  menghapus shadow copy, wipe ruang kosong, perubahan izin
+  rekursif massal, unduh-lalu-jalankan (pipe ke interpreter,
+  iex/iwr, certutil urlcache, mshta/rundll32/regsvr32 jarak
+  jauh, wmic process create, schtasks /create), dan berkas
+  hash kata sandi sistem kini BLOCK; jalur relatif yang
+  lolos dari cwd ke wilayah sistem Windows ikut tertangkap.
+  Deskripsi elemen "setujui semua/izinkan semua" ditolak, dan
+  dry-run eksplisit tidak lagi dibajak parser grounding.
+  Kata benda bisnis (penjualan/pembelian/keuangan/perdagangan/
+  pemasaran) tidak lagi ditolak routing sebagai transaksi.
+
+- Redaksi dan routing diperketat lagi: label rahasia yang
+  disamarkan escape HTML bernol awal panjang
+  ("pass&#x00000077;ord"), escape di huruf pertama label,
+  entitas tanpa titik koma, homoglyph, karakter tak terlihat,
+  dan markup yang disisipkan di tengah kata kini terdeteksi; nilai tanpa kutip tidak lagi
+  berhenti di tanda < > sehingga sisa nilai tidak bocor,
+  sementara nilai di antara tag label XML tetap berhenti di tag
+  penutupnya dan field aman sesudahnya terbaca. Kata terlarang
+  yang dieja huruf berulang panjang ("h a a a ... p u s") ikut
+  ditolak tanpa menolak daftar huruf biasa. Tujuan fullwidth/
+  huruf hias mendapat subset perintah yang sama dengan bentuk
+  biasanya. Ledger anggaran mengingat sidik jari sampai 65.536
+  tugas per sesi (sebelumnya 1.024) tanpa pernah memberi
+  anggaran segar ke id tugas lama; sesudah batas itu tugas
+  bridge baru ditolak jujur sampai SEMAR dimulai ulang.
+- Pengerasan routing/redaksi/privasi: kata terlarang yang dieja
+  per huruf atau potongan dengan pemisah dan leetspeak
+  ("h 4 p u s", "h-4-p-u-s", "ha pus", "pass word") ikut
+  ditolak, dan negasi yang mengawali klausa lain ("bukan cuma
+  baca, hapus juga") tidak lagi membatalkan instruksi berbahaya
+  sesudahnya; kendala negasi sungguhan ("tanpa menghapus") dan
+  kata aman mirip akar ("ruangan", "peluang", "passwordless")
+  tetap lolos. Redaksi konteks kini mesin keadaan label ->
+  delimiter -> nilai: "password = ...", JSON, env, kutip, dan
+  nilai berisi =/- direduksi nilainya saja sampai batas
+  sintaks, field aman sesudahnya tetap terbaca. Nonce patch
+  replan berbatas eksplisit dan berhenti aman saat batas
+  tercapai tanpa mendaur ulang nonce lama. Epoch privasi
+  dijangkar penanda epoch tertinggi persisten dan pindaian
+  utuh segmen audit berbatas: banjir baris audit, rotasi, atau
+  berkas privasi hilang tidak lagi mengembalikan epoch lama
+  diam-diam, dan keadaan tak terverifikasi diambil paling
+  restriktif.
+- Pengerasan lanjutan dari corpus varian baru: belahan kata
+  terlarang yang panjang ("passw ord"), diakritik dan huruf
+  hias Unicode, escape persen/HTML, leet simbol, gerund dan
+  parafrase Inggris/Indonesia ikut ditolak, sedangkan rantai
+  negasi sungguhan ("tidak akan pernah menghapus") dan kata
+  aman berturunan ("tuangkan", "meluangkan", "beruangnya")
+  tidak lagi ikut tertolak. Redaksi menutup label
+  pwd/passphrase/pass word/private key, descriptor tanpa
+  kolon ("secret key ...", "password adalah ..."), skema
+  otorisasi Token/ApiKey, delimiter menempel, blok PEM, dan
+  userinfo URL tanpa skema. Reservasi anggaran yang gagal
+  tidak lagi mengusir tugas lama, dan tombstone penuh menolak
+  tugas baru alih-alih memberi anggaran segar ke id lama.
+  Penanda epoch privasi kini mencatat epoch+keadaan dan tidak
+  pernah diturunkan walau rusak sebagian; berkas yang dibalik
+  pada epoch sama tertangkap, dan suara cloud HUD dicek ulang
+  tepat sebelum mikrofon dibuka.
+
+- Routing hemat token + mode privasi lokal: tujuan katalog/
+  follow-up/majemuk lokal tanpa panggilan AI, ambiguitas
+  diklarifikasi, kata terlarang tidak ke bridge, tujuan bahasa
+  bebas dirutekan tingkat model kecil/kuat, termasuk tujuan
+  multi-langkah berurutan (ringkas lalu buat lalu kirim) yang
+  selalu tingkat kuat (bridge memilih model
+  `MANDOR_MODEL_KECIL`/`MANDOR_MODEL_KUAT`, bawaan sama).
+  Konteks rencana dipadatkan ke subset perintah relevan + aturan
+  ringkas; patch tidak mengulang tujuan/perintah/aturan, cukup
+  hash konteks bergaram + ACK sesi acak terikat id
+  tugas/tingkat/epoch (protokol bridge naik ke versi 3, bridge
+  lama menolak bersih; nonce patch dikonsumsi sekali pakai).
+  Anggaran token estimasi per tugas direservasi sebelum panggilan
+  (`--anggaran-token N`, bawaan 6.000), laporan `pemakaian token`
+  + panel HUD menampilkan byte/panggilan/estimasi berlabel.
+  Mode privasi (`mode privasi nyala/mati/status`,
+  `--privasi-lokal`) mematikan egress bridge sepenuhnya dengan
+  saklar hanya pemilik, epoch membatalkan pratinjau/kelanjutan
+  lama, keadaan rusak paling restriktif. `semar routing
+  <tujuan...>` menampilkan rute + byte payload tanpa mengirim.
 
 - Pengerasan corpus shell: sisipan kutip/backtick/caret di tengah
   token (`S`et-Service`, `r''m -rf`, `s^c config`,

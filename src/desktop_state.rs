@@ -1502,6 +1502,15 @@ pub fn dangerous_element_name(name: &str) -> Option<String> {
         if DANGEROUS_WORDS.contains(&word.as_str()) {
             return Some(word.clone());
         }
+        // Penanda milik menempel ("OTPku", "tokenku",
+        // "sandinya") tidak menyamarkan kata berbahayanya;
+        // batangnya dinilai utuh, jadi "pintu"/"bukuku" aman.
+        if ["ku", "mu", "nya"].iter().any(|suffix| {
+            word.strip_suffix(suffix)
+                .is_some_and(|stem| DANGEROUS_WORDS.contains(&stem))
+        }) {
+            return Some(word.clone());
+        }
         for candidate in root_candidates(word) {
             if DANGEROUS_STEMS
                 .iter()

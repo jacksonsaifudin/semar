@@ -126,6 +126,67 @@ Aturan kerasnya, ditegakkan SEMAR bukan prompt AI:
   ke bridge hanya kosakata tertutup (jenis kegagalan, nomor
   langkah, label perubahan keadaan) — bukan isi layar/berkas, dan
   laporan kegagalan bukan permintaan rencana baru.
+- Routing hemat token: tujuan yang sebenarnya perintah katalog,
+  follow-up, atau majemuk lokal dijalankan lokal tanpa panggilan
+  AI; tujuan ambigu ("bantu saya", "kerjakan itu", pilihan "atau"
+  yang belum diputuskan) diminta klarifikasi, bukan ditebak AI;
+  tujuan memuat kata terlarang (hapus/sandi/uang dan sejenisnya)
+  tidak diteruskan ke bridge. Tujuan bahasa bebas sederhana
+  dirutekan ke tingkat model kecil, yang struktural kompleks
+  (banyak tujuan/kendala/ketergantungan/kata perencanaan) atau
+  multi-langkah berurutan (mis. ringkas dokumen lalu buat
+  laporan dan kirim) ke tingkat kuat; bridge memilih model lewat `MANDOR_MODEL_KECIL` /
+  `MANDOR_MODEL_KUAT` (bawaan keduanya `MANDOR_MODEL` yang sama).
+  Routing hanya optimasi biaya, bukan otoritas: semua jalur tetap
+  melewati policy izin yang sama. Perintah teks yang meleset dari
+  katalog dan layak Mandor mengisi kotak Tujuan di HUD; Bos tetap
+  klik "Minta rencana" dan "Jalankan" sendiri, tidak ada
+  pengiriman diam-diam, dan suara tetap lokal. `semar routing
+  <tujuan...>` menampilkan rute dan byte payload tanpa mengirim
+  apa pun.
+- Konteks padat: permintaan rencana hanya membawa subset bentuk
+  perintah yang relevan dengan tujuan (shell/coding hanya bila
+  tujuan menyinggung berkas/kode/perintah, unduh hanya bila ada
+  tautan, dan seterusnya) plus aturan ringkas. Permintaan patch
+  tidak mengulang tujuan/perintah/aturan: cukup hash konteks +
+  ACK sesi acak yang mengikat id tugas, tingkat, dan epoch
+  privasi (hash konteks bergaram acak per tugas);
+  bridge memakai sesi rencana yang cocok persis atau menolak
+  bersih (bridge mulai ulang/sesi hilang membuat patch berhenti
+  jujur, konteks penuh tidak dikirim ulang diam-diam). Payload
+  patch SEMAR ke bridge memang padat dan terukur; token penyedia
+  nyata tetap bergantung cache/sesi penyedia karena bridge contoh
+  menyusun ulang prompt dari sesi tersimpan.
+- Anggaran token per tugas: setiap panggilan rencana/patch/laporan
+  direservasi sebelum dikirim dari byte payload final (estimasi
+  byte/4 + plafon keluaran tingkat), satu ledger per tugas yang
+  tidak direset retry/replan/eskalasi, dan kegagalan/timeout
+  tidak gratis. Plafon bawaan 6.000 token estimasi per tugas,
+  diatur `--anggaran-token N`; anggaran habis menghentikan jalur
+  Mandor dengan jujur sementara perintah lokal aman tetap jalan.
+  Perintah `pemakaian token` dan panel HUD menampilkan byte
+  payload, jumlah panggilan, tingkat, dan estimasi berlabel
+  estimasi — bukan token penyedia. Audit pemakaian hanya
+  angka/kode; tujuan tidak pernah masuk audit. Ledger sesi
+  mengingat sidik jari tugas yang sudah selesai (maks 65.536
+  tugas bridge per sesi) supaya id tugas lama tidak pernah
+  mendapat anggaran segar lagi; sesudah batas itu tugas bridge
+  baru ditolak jujur dan jalan keluarnya mulai ulang SEMAR,
+  sementara perintah lokal tetap jalan.
+- Mode privasi lokal: `mode privasi nyala` (atau flag
+  `--privasi-lokal` saat serve/mandor) mematikan seluruh egress
+  bridge — rencana, patch, dan laporan kegagalan nol panggilan —
+  sementara perintah katalog/follow-up lokal dan HUD tetap jalan.
+  Menyalakan di tengah run membatalkan pratinjau/kelanjutan dan
+  persetujuan menunggu dari epoch lama, patch berikutnya berhenti
+  jujur, dan suara cloud HUD dimatikan (suara lokal saja). `mode privasi mati`
+  membuka egress lagi sehingga berisiko dan wajib izin pemilik
+  (suara pemilik tetap mutlak); rencana AI, alias, perintah
+  majemuk, dan follow-up tidak bisa mengubah saklar ini, dan
+  saklar tidak ditawarkan ke AI. Keadaan saklar tersimpan di
+  sandbox; berkas keadaan yang rusak diperlakukan paling
+  restriktif (privasi nyala), jadi mulai ulang tidak membuka
+  egress diam-diam. `mode privasi status` menampilkan keadaan.
 - AI tidak bisa menyetujui langkahnya sendiri, dan suara mutlak
   Bos tidak diwariskan ke langkah buatan AI: langkah rencana
   selalu masuk sebagai teks yang menunggu persetujuan Bos.
@@ -448,6 +509,64 @@ targetnya, tidak pernah pura-pura sukses.
 Playbook (rangkaian perintah tersimpan) ditunda dan belum
 tersedia: itu otoritas tersimpan tertinggi dan butuh desain
 persetujuan tersendiri.
+
+## Memori berlapis lokal
+
+SEMAR bisa mengingat hal kecil atas perintah pemilik langsung
+(teks berizin sekali pakai, atau suara pemilik): `ingat warna
+favorit adalah biru`, `lihat memori warna favorit`,
+`ubah memori warna favorit menjadi hijau`, `lupakan warna
+favorit`, `lihat memori` / `jelajahi memori` (penjelajah per
+lapisan), `perbaiki memori` (buang entri rusak yang
+dikarantina, entri sehat tetap hidup), dan `hapus semua
+memori` (terverifikasi kosong sesudah dibaca ulang).
+Awalan sopan juga jalan: `tolong ingat alergi saya adalah
+udang`. Bentuk Inggrisnya juga jalan:
+`remember ... is ...`, `list memories`, `forget ...`.
+
+Tiga lapisan: sesi (RAM saja, kedaluwarsa bawaan 12 jam),
+preferensi, dan fakta (keduanya persisten di sandbox).
+`ingat sementara fokus adalah rapat` masuk sesi;
+`ingat preferensi tema adalah gelap` dan kunci berisi
+"favorit" masuk preferensi; sisanya fakta. TTL hanya dari
+sintaks eksplisit: `ingat fokus adalah rapat selama 30 menit`
+atau `... kedaluwarsa dalam 2 jam` (maks 365 hari). Isi
+jadwal berulang tidak dijadikan TTL: `ingat jadwal obat
+adalah tiap pagi selama 2 jam` menyimpan nilai itu utuh.
+Kunci yang sama tidak pernah ditimpa diam-diam: perintah ingat
+kedua ditolak dengan klarifikasi, perubahan hanya lewat
+`ubah memori ... menjadi ...`. Kunci sama boleh hidup di
+lapisan berbeda; bacaan tanpa lapisan memakai sesi di atas
+preferensi di atas fakta, sedangkan ubah/lupakan yang ambigu
+antar-lapisan meminta lapisan disebut.
+
+Alias bertipe: `ingat folder proyekku adalah proyek` dan
+`ingat browserku adalah firefox`, lalu `buka folder proyekku`
+dan `buka browserku` menyelesaikan rujukan itu secara lokal.
+Memori bukan izin: alias folder hanya jalan bila foldernya
+memang folder izin operator (`--allow-dir`) yang sama, alias
+aplikasi hanya ke aplikasi daftar izin, dan mengingat sesuatu
+tidak pernah mengizinkan hapus, shell, atau unduh. Isi memori
+adalah data tersimpan, bukan instruksi: nilai yang berbunyi
+seperti perintah tidak mengubah policy apa pun.
+
+Hanya pemilik langsung yang menulis memori. Rencana AI, alias,
+perintah majemuk, dan follow-up tidak bisa membaca atau
+menulis memori, dan teks berniat memori yang salah bentuk
+tidak ditawarkan ke bridge. Rahasia diredaksi sebelum
+disimpan hanya bila rentangnya pasti; nilai berlabel rahasia
+yang tidak pasti ditolak utuh, bukan diklaim diredaksi.
+Kunci berlabel rahasia (password/token/sandi, kata kunci
+wifi, passcode, auth, kode verifikasi, dan varian
+leet/typo-nya) ditolak, alias tidak boleh bernilai kata
+kendali (setujui/batalkan/berhenti), audit hanya mencatat
+hash kunci, dan memori tidak
+pernah masuk payload bridge — mode privasi nyala maupun mati,
+byte memori ke bridge selalu nol. Batas: kunci maks 64 byte,
+nilai maks 512 byte, maks 256 entri dan 64 KiB total.
+Penjelajah HUD hanya menampilkan hitungan per lapisan, tanpa
+kunci atau nilai.
+
 
 ## Cara pakai
 

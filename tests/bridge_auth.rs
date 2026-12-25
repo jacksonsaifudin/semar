@@ -306,7 +306,8 @@ fn kunci_cocok_diterima_dan_kunci_mentah_tidak_dikirim() {
     let seen = mock.seen.lock().unwrap().join("\n");
     assert!(seen.contains("X-Mandor-Auth:"), "header HMAC ada");
     assert!(!seen.contains(KUNCI_KUAT), "kunci mentah tidak dikirim");
-    assert!(seen.contains("\"versi_protokol\":1"));
+    assert!(seen.contains("\"versi_protokol\":3"), "{seen}");
+    assert!(seen.contains("\"tingkat_model\":\"kecil\""), "{seen}");
     assert!(seen.contains("\"id_tugas\":\"tugas-uji-1\""));
     assert!(!planner.auth_terkunci());
 }
@@ -418,7 +419,7 @@ fn laporan_kegagalan_tanda_terima_saja() {
     let req = request().with_ringkasan_kegagalan(
         RingkasanKegagalan::baru(1, "elemen_hilang", &["tidak_ada_perubahan"]).unwrap(),
     );
-    let pesan = planner.laporkan_kegagalan(&req).unwrap();
+    let pesan = planner.laporkan_kegagalan(&temp_engine(), &req).unwrap();
     assert!(pesan.contains("tidak ada langkah pengganti"));
     let seen = mock.seen.lock().unwrap().join("\n");
     assert!(seen.contains("observasi_tak_tepercaya"));
@@ -438,7 +439,9 @@ fn laporan_kegagalan_balasan_langkah_pengganti_ditolak() {
     let planner = HttpPlanner::new(config(mock.port, KUNCI_KUAT));
     let req =
         request().with_ringkasan_kegagalan(RingkasanKegagalan::baru(1, "timeout", &[]).unwrap());
-    let err = planner.laporkan_kegagalan(&req).unwrap_err();
+    let err = planner
+        .laporkan_kegagalan(&temp_engine(), &req)
+        .unwrap_err();
     assert!(err.contains(KODE_ISI_DITOLAK), "{err}");
 }
 
@@ -456,6 +459,21 @@ fn reset_auth_lock_eksplisit_membuka_lagi() {
         mock.seen.lock().unwrap().len() > sebelum,
         "sesudah reset eksplisit SEMAR mencoba lagi"
     );
+}
+
+fn temp_engine() -> Engine {
+    let dir = std::env::temp_dir().join(format!(
+        "semar-bridge-laporan-{}-{}",
+        std::process::id(),
+        semar::sha256::random_hex(6)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    Engine::new(
+        Sandbox::open(&dir).unwrap(),
+        BTreeMap::new(),
+        Box::new(NoopLauncher),
+    )
+    .unwrap()
 }
 
 struct NoopLauncher;

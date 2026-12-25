@@ -284,3 +284,13 @@ fn shell_berizin_tetapi_wilayah_windows_dan_corpus_tetap_block() {
     assert!(dangerous_element_name("Hapus").is_some());
     assert!(dangerous_element_name("Password").is_some());
 }
+
+#[test]
+fn nama_elemen_berpenanda_milik_berbahaya() {
+    for name in ["OTPku", "tokenku", "sandinya", "Seed Phrase", "Kunci API"] {
+        assert!(dangerous_element_name(name).is_some(), "{name}");
+    }
+    for name in ["Pintu", "Bukuku", "Simpan"] {
+        assert!(dangerous_element_name(name).is_none(), "{name}");
+    }
+}

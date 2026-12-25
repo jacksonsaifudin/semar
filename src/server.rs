@@ -10,9 +10,10 @@ use std::time::{Duration, Instant};
 use crate::engine::Engine;
 use crate::engine::LoopCarry;
 use crate::mandor::{
-    execute_plan_replan, patch_plan_after_failure, preview_display, preview_plan, HttpPlanner,
-    MandorConfig, MandorReplanHook, Plan,
+    execute_plan_replan, patch_plan_after_failure, preview_display, preview_plan_routed,
+    HttpPlanner, MandorConfig, MandorReplanHook, Plan,
 };
+use crate::routing::ModelTier;
 use crate::sha256::{constant_time_eq, random_hex};
 use crate::voice::{
     is_urgent_voice, is_voice_approval, normalize_voice_transcript, spoken_summary,
@@ -31,6 +32,8 @@ struct StoredPreview {
     /// replans=0, taint/anggaran awal) untuk patch replan.
     goal: String,
     carry: LoopCarry,
+    task_id: String,
+    epoch: u64,
 }
 
 /// Sisa rencana yang berhenti di persetujuan langkah berisiko;
@@ -154,21 +157,38 @@ struct LoopPanel {
     receipt: String,
     /// Bridge menolak kunci penghubung pada percobaan terakhir.
     bridge_auth_rejected: bool,
+    /// Mode privasi otoritatif dari engine saat snapshot diambil.
+    privacy_on: bool,
+    privacy_epoch: u64,
+    /// Laporan pemakaian token estimasi terakhir.
+    token_usage: String,
+    /// Ringkasan memori lokal: hitungan per lapisan saja, tanpa
+    /// kunci atau nilai apa pun.
+    memory_summary: String,
 }
 
-fn panel_snapshot(mandor_state: &Mutex<MandorState>) -> LoopPanel {
-    mandor_state
+fn panel_snapshot(engine: &Engine, mandor_state: &Mutex<MandorState>) -> LoopPanel {
+    let mut panel = mandor_state
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .panel
-        .clone()
+        .clone();
+    // Privasi dan pemakaian selalu dari state otoritatif engine,
+    // bukan salinan panel yang bisa basi.
+    let privacy = engine.privacy_state();
+    panel.privacy_on = privacy.on;
+    panel.privacy_epoch = privacy.epoch;
+    panel.token_usage = engine.token_usage().display();
+    panel.memory_summary = engine.memory_panel_summary();
+    panel
 }
 
 fn panel_json(panel: &LoopPanel) -> String {
     format!(
         "\"loop_status\":{{\"step_current\":{},\"step_total\":{},\"status\":{},\
          \"verification\":{},\"stop_reason\":{}}},\"receipt\":{},\
-         \"bridge_auth\":{{\"rejected\":{},\"message\":{}}}",
+         \"bridge_auth\":{{\"rejected\":{},\"message\":{}}},\
+         \"privacy\":{{\"on\":{},\"epoch\":{}}},\"token_usage\":{},\"memory\":{}",
         panel.step_current,
         panel.step_total,
         escape_json(if panel.status.is_empty() {
@@ -189,6 +209,10 @@ fn panel_json(panel: &LoopPanel) -> String {
         } else {
             ""
         }),
+        panel.privacy_on,
+        panel.privacy_epoch,
+        escape_json(&panel.token_usage),
+        escape_json(&panel.memory_summary),
     )
 }
 
@@ -313,6 +337,10 @@ fn panel_from_report(
         stop_reason: report.halted_reason.clone().unwrap_or_default(),
         receipt: receipt_panel_text(engine, previous),
         bridge_auth_rejected: previous.bridge_auth_rejected,
+        privacy_on: previous.privacy_on,
+        privacy_epoch: previous.privacy_epoch,
+        token_usage: previous.token_usage.clone(),
+        memory_summary: previous.memory_summary.clone(),
     }
 }
 
@@ -320,6 +348,25 @@ fn bump_generation(state: &mut MandorState) {
     state.generation = state.generation.wrapping_add(1);
     state.preview = None;
     state.continuation = None;
+}
+
+/// Artefak epoch privasi lama (pratinjau/kelanjutan dari sebelum
+/// saklar berubah) dibatalkan, tidak dihidupkan lagi.
+fn cancel_stale_privacy_artifacts(engine: &Engine, mandor_state: &Mutex<MandorState>) {
+    let epoch = engine.privacy_state().epoch;
+    let mut state = mandor_state.lock().unwrap_or_else(|e| e.into_inner());
+    let stale_preview = state
+        .preview
+        .as_ref()
+        .is_some_and(|preview| preview.epoch != epoch);
+    let stale_continuation = state.continuation.as_ref().is_some_and(|c| {
+        c.carry_before
+            .privacy_epoch
+            .is_some_and(|carry_epoch| carry_epoch != epoch)
+    });
+    if stale_preview || stale_continuation {
+        bump_generation(&mut state);
+    }
 }
 
 /// Respons lalu buang sisa permintaan supaya penutupan soket tidak
@@ -1159,7 +1206,16 @@ fn run_plan_storing(
     // memakai kotak persetujuan yang sama, satu-satu. Hook patch
     // hanya bila bridge terkonfigurasi; panggilannya di luar
     // gerbang serial mesin.
-    let hook = planner.map(|planner| MandorReplanHook::new(planner, engine.app_names()));
+    let hook = planner.map(|planner| {
+        MandorReplanHook::new(
+            planner,
+            engine.app_names(),
+            engine,
+            carry.tier.unwrap_or(ModelTier::Kecil),
+            carry.privacy_epoch.unwrap_or(0),
+        )
+        .with_session(carry.hash_konteks.clone(), carry.ack_sesi.clone())
+    });
     let report = execute_plan_replan(
         engine,
         plan,
@@ -1479,19 +1535,35 @@ fn handle_connection(
                 let mut state = mandor_state.lock().unwrap_or_else(|e| e.into_inner());
                 bump_generation(&mut state);
             }
+            // Saklar privasi yang baru berubah membatalkan
+            // pratinjau/kelanjutan epoch lama seketika.
+            cancel_stale_privacy_artifacts(engine, mandor_state);
             // Perintah teks biasa, termasuk follow-up "ulangi" /
             // "batalkan" / "yang tadi" dari tombol HUD: diteruskan
             // apa adanya ke gerbang engine yang sama, panel loop
             // ikut supaya HUD tetap menunjukkan status terakhir.
-            let json = with_panel(
-                outcome_json(
-                    &outcome.transcript,
-                    &outcome.classification,
-                    &outcome.message,
-                    outcome.pending.as_ref(),
-                ),
-                &panel_snapshot(mandor_state),
+            let base = outcome_json(
+                &outcome.transcript,
+                &outcome.classification,
+                &outcome.message,
+                outcome.pending.as_ref(),
             );
+            // Miss terstruktur: HUD mengisi kotak Tujuan dari field
+            // ini dan Bos tetap klik Minta rencana + Jalankan
+            // sendiri; tidak ada pengiriman diam-diam.
+            let base = match &outcome.miss {
+                Some(miss) => format!(
+                    "{},\"routing\":{{\"route\":{},\"reason\":{},\
+                     \"offer_bridge\":{},\"goal\":{}}}}}",
+                    base.trim_end_matches('}'),
+                    escape_json(miss.decision.route.label()),
+                    escape_json(miss.decision.reason),
+                    miss.offer_bridge,
+                    escape_json(&miss.goal),
+                ),
+                None => base,
+            };
+            let json = with_panel(base, &panel_snapshot(engine, mandor_state));
             respond(&mut stream, 200, "application/json", &json, None)
         }
         "/mandor" => {
@@ -1546,15 +1618,24 @@ fn handle_connection(
             };
             // Fase pratinjau: belum ada yang dijalankan. Bos melihat
             // langkah persisnya dulu, lalu klik Jalankan rencana.
-            match preview_plan(engine, planner, &goal) {
-                Ok((plan, validated)) => {
+            match preview_plan_routed(engine, planner, &goal) {
+                Ok(preview) => {
+                    let plan = preview.plan;
+                    let validated = preview.validated;
                     let id = random_hex(16);
-                    let display = preview_display(&plan, &validated);
+                    let display = format!(
+                        "{}\nTingkat model: {} (routing {}); payload {} byte.",
+                        preview_display(&plan, &validated),
+                        preview.tier.label(),
+                        preview.decision.reason,
+                        preview.payload_bytes
+                    );
                     {
                         let mut state = mandor_state.lock().unwrap_or_else(|e| e.into_inner());
                         if engine.is_stopped()
                             || state.generation != generation
                             || seq < state.preview_seq
+                            || engine.privacy_state().epoch != preview.epoch
                         {
                             drop(state);
                             let json = outcome_json(
@@ -1596,8 +1677,14 @@ fn handle_connection(
                             carry: LoopCarry {
                                 envelope: Some(envelope),
                                 goal: Some(goal.clone()),
+                                tier: Some(preview.tier),
+                                privacy_epoch: Some(preview.epoch),
+                                hash_konteks: Some(preview.hash_konteks.clone()),
+                                ack_sesi: Some(preview.ack_sesi.clone()),
                                 ..LoopCarry::default()
                             },
+                            task_id: preview.task_id.clone(),
+                            epoch: preview.epoch,
                         });
                         // Continuation yang hidup tidak dihapus
                         // pratinjau baru; keduanya terikat id/hash.
@@ -1615,7 +1702,7 @@ fn handle_connection(
                             base.trim_end_matches('}'),
                             escape_json(&id)
                         ),
-                        &panel_snapshot(mandor_state),
+                        &panel_snapshot(engine, mandor_state),
                     );
                     respond(&mut stream, 200, "application/json", &json, None)
                 }
@@ -1632,13 +1719,14 @@ fn handle_connection(
                             &format!("Ditolak: {}", safe_bridge_reason(&reason)),
                             None,
                         ),
-                        &panel_snapshot(mandor_state),
+                        &panel_snapshot(engine, mandor_state),
                     );
                     respond(&mut stream, 400, "application/json", &json, None)
                 }
             }
         }
         "/mandor/run" => {
+            cancel_stale_privacy_artifacts(engine, mandor_state);
             let plan_id = json_string_field(&body, "plan_id").unwrap_or_default();
             let stored = {
                 let mut state = mandor_state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1664,12 +1752,22 @@ fn handle_connection(
                 );
                 return respond(&mut stream, 400, "application/json", &json, None);
             };
+            if engine.check_egress(Some(stored.epoch)).is_err() {
+                let json = outcome_json(
+                    "",
+                    "BLOCK",
+                    "Ditolak: mode privasi berubah sejak pratinjau dibuat; \
+                     pratinjau dibatalkan, minta rencana baru.",
+                    None,
+                );
+                return respond(&mut stream, 400, "application/json", &json, None);
+            }
             match run_plan_storing(
                 engine,
                 mandor_state,
                 &stored.plan,
                 stored.carry,
-                None,
+                Some(&stored.task_id),
                 0,
                 None,
                 mandor,
@@ -1691,7 +1789,7 @@ fn handle_connection(
                             report.pending.as_ref(),
                             Some("Rencana Mandor selesai dijalankan, Bos. Rinciannya di layar."),
                         ),
-                        &panel_snapshot(mandor_state),
+                        &panel_snapshot(engine, mandor_state),
                     );
                     respond(&mut stream, 200, "application/json", &json, None)
                 }
@@ -1706,13 +1804,17 @@ fn handle_connection(
                             &format!("Ditolak: {}", safe_bridge_reason(&reason)),
                             None,
                         ),
-                        &panel_snapshot(mandor_state),
+                        &panel_snapshot(engine, mandor_state),
                     );
                     respond(&mut stream, 400, "application/json", &json, None)
                 }
             }
         }
         "/approve" => {
+            // Kelanjutan epoch privasi lama gugur sebelum diambil;
+            // langkah lokal yang menunggu izin tetap dinilai
+            // gerbang engine seperti biasa.
+            cancel_stale_privacy_artifacts(engine, mandor_state);
             let hash = json_string_field(&body, "hash").unwrap_or_default();
             // Sisa rencana hanya terikat hash titik berhentinya.
             // Ambil kelanjutannya lebih dulu supaya langkah yang
@@ -1760,6 +1862,7 @@ fn handle_connection(
                             if let Some(planner) = mandor {
                                 let goal = c.goal.clone().unwrap_or_default();
                                 match patch_plan_after_failure(
+                                    engine,
                                     planner,
                                     &engine.app_names(),
                                     &goal,
@@ -1780,7 +1883,7 @@ fn handle_connection(
                                                     ),
                                                     None,
                                                 ),
-                                                &panel_snapshot(mandor_state),
+                                                &panel_snapshot(engine, mandor_state),
                                             );
                                             return respond(
                                                 &mut stream,
@@ -1823,7 +1926,7 @@ fn handle_connection(
                                                             "Patch replan menunggu persetujuan di layar, Bos.",
                                                         ),
                                                     ),
-                                                    &panel_snapshot(mandor_state),
+                                                    &panel_snapshot(engine, mandor_state),
                                                 );
                                                 return respond(
                                                     &mut stream,
@@ -1844,7 +1947,7 @@ fn handle_connection(
                                                         ),
                                                         None,
                                                     ),
-                                                    &panel_snapshot(mandor_state),
+                                                    &panel_snapshot(engine, mandor_state),
                                                 );
                                                 return respond(
                                                     &mut stream,
@@ -1870,7 +1973,7 @@ fn handle_connection(
                                                 ),
                                                 None,
                                             ),
-                                            &panel_snapshot(mandor_state),
+                                            &panel_snapshot(engine, mandor_state),
                                         );
                                         return respond(
                                             &mut stream,
@@ -1909,6 +2012,10 @@ fn handle_connection(
                                     },
                                     receipt: receipt_panel_text(engine, &previous),
                                     bridge_auth_rejected: previous.bridge_auth_rejected,
+                                    privacy_on: previous.privacy_on,
+                                    privacy_epoch: previous.privacy_epoch,
+                                    token_usage: previous.token_usage.clone(),
+                                    memory_summary: previous.memory_summary.clone(),
                                 };
                             }
                             let json = with_panel(
@@ -1918,7 +2025,7 @@ fn handle_connection(
                                     &message,
                                     None,
                                 ),
-                                &panel_snapshot(mandor_state),
+                                &panel_snapshot(engine, mandor_state),
                             );
                             return respond(&mut stream, 200, "application/json", &json, None);
                         }
@@ -1944,6 +2051,10 @@ fn handle_connection(
                                     stop_reason: reason.clone(),
                                     receipt: receipt_panel_text(engine, &previous),
                                     bridge_auth_rejected: previous.bridge_auth_rejected,
+                                    privacy_on: previous.privacy_on,
+                                    privacy_epoch: previous.privacy_epoch,
+                                    token_usage: previous.token_usage.clone(),
+                                    memory_summary: previous.memory_summary.clone(),
                                 };
                             }
                             let combined = format!(
@@ -1952,7 +2063,7 @@ fn handle_connection(
                             );
                             let json = with_panel(
                                 outcome_json("", "BLOCK", &combined, None),
-                                &panel_snapshot(mandor_state),
+                                &panel_snapshot(engine, mandor_state),
                             );
                             return respond(&mut stream, 200, "application/json", &json, None);
                         }
@@ -1990,7 +2101,7 @@ fn handle_connection(
                                             "Rencana Mandor dilanjutkan, Bos. Rinciannya di layar.",
                                         ),
                                     ),
-                                    &panel_snapshot(mandor_state),
+                                    &panel_snapshot(engine, mandor_state),
                                 );
                                 respond(&mut stream, 200, "application/json", &json, None)
                             }
@@ -2004,7 +2115,7 @@ fn handle_connection(
                                 );
                                 let json = with_panel(
                                     outcome_json("", "BLOCK", &combined, None),
-                                    &panel_snapshot(mandor_state),
+                                    &panel_snapshot(engine, mandor_state),
                                 );
                                 respond(&mut stream, 200, "application/json", &json, None)
                             }
@@ -2026,7 +2137,7 @@ fn handle_connection(
                                 &outcome.message,
                                 outcome.pending.as_ref(),
                             ),
-                            &panel_snapshot(mandor_state),
+                            &panel_snapshot(engine, mandor_state),
                         );
                         respond(&mut stream, 200, "application/json", &json, None)
                     }
@@ -2040,9 +2151,16 @@ fn handle_connection(
         "/poll" => {
             // Notifikasi jatuh tempo/terlewat untuk HUD terautentikasi.
             // Label pemilik hanya tampil di sini, tidak masuk audit.
+            cancel_stale_privacy_artifacts(engine, mandor_state);
             let notes = engine.drain_notifications();
             let items: Vec<String> = notes.iter().map(|note| escape_json(note)).collect();
-            let json = format!("{{\"notifications\":[{}]}}", items.join(","));
+            // Panel ikut poll: indikator privasi HUD selalu dari
+            // state otoritatif engine, tidak basi sesudah saklar
+            // diubah dari jalur lain.
+            let json = with_panel(
+                format!("{{\"notifications\":[{}]}}", items.join(",")),
+                &panel_snapshot(engine, mandor_state),
+            );
             respond(&mut stream, 200, "application/json", &json, None)
         }
         "/reject" => {
@@ -2081,7 +2199,7 @@ fn handle_connection(
             );
             let json = with_panel(
                 outcome_json("berhenti", "SEPELE", &message, None),
-                &panel_snapshot(mandor_state),
+                &panel_snapshot(engine, mandor_state),
             );
             respond(&mut stream, 200, "application/json", &json, None)
         }
@@ -2101,7 +2219,7 @@ fn handle_connection(
                     "SEMAR aktif lagi. Aksi berisiko tetap butuh persetujuan.",
                     None,
                 ),
-                &panel_snapshot(mandor_state),
+                &panel_snapshot(engine, mandor_state),
             );
             respond(&mut stream, 200, "application/json", &json, None)
         }
@@ -2314,6 +2432,8 @@ fn hud_page(nonce: &str) -> String {
   <section class="card" id="loop-panel">
     <label>Status loop &amp; receipt terakhir</label>
     <pre id="loop-status">Belum ada rencana yang dijalankan.</pre>
+    <pre id="privacy-status">Mode privasi: memuat status…</pre>
+    <pre id="memory-status">Memori lokal: memuat…</pre>
     <pre id="receipt-last">Belum ada receipt.</pre>
     <p class="hint" id="bridge-auth" role="alert"></p>
     <div class="row">
@@ -2407,22 +2527,32 @@ function render(data) {{
   }}
   // Respons lain (mis. status) tidak menyembunyikan kotak
   // persetujuan yang masih hidup.
+  if (data.routing && data.routing.offer_bridge && data.routing.goal) {{
+    // Miss teks yang layak Mandor: isi kotak Tujuan saja.
+    // Bos tetap klik Minta rencana lalu Jalankan sendiri.
+    goalInput.value = data.routing.goal;
+  }}
   renderLoopPanel(data);
   if (typeof refreshTray === 'function') refreshTray();
 }}
 
 function fail(err) {{ show('Gagal menghubungi SEMAR: ' + err); }}
 // Poll notifikasi timer/alarm/pengingat jatuh tempo. Teks masuk
-// lewat textContent saja.
-setInterval(function () {{
+// lewat textContent saja. Poll pertama langsung saat HUD dibuka
+// supaya panel otoritatif (termasuk keadaan privasi) tiba
+// sebelum Bos menekan mikrofon, bukan menunggu interval.
+function pollPanel() {{
   if (!tokenInput.value.trim()) return;
   post('/poll', {{}}).then(function (data) {{
+    renderLoopPanel(data);
     if (data.notifications && data.notifications.length) {{
       show(data.notifications.join('\n'));
       speakAloud('Pengingat jatuh tempo, Bos. Rinciannya di layar.');
     }}
   }}).catch(function () {{}});
-}}, 15000);
+}}
+setInterval(pollPanel, 15000);
+pollPanel();
 
 document.getElementById('send').addEventListener('click', function () {{
   cancelDelayed();
@@ -2462,7 +2592,10 @@ goalInput.addEventListener('keydown', function (ev) {{
 // lewat textContent, tidak pernah sebagai HTML, jadi judul
 // jendela/nama elemen berisi markup tampil sebagai teks biasa.
 var loopStatusEl = document.getElementById('loop-status');
+var privacyStatusEl = document.getElementById('privacy-status');
+var privacyOn = true; // restriktif sampai panel otoritatif tiba
 var receiptEl = document.getElementById('receipt-last');
+var memoryStatusEl = document.getElementById('memory-status');
 var bridgeAuthEl = document.getElementById('bridge-auth');
 function renderLoopPanel(data) {{
   if (!data || !data.loop_status) return;
@@ -2477,6 +2610,27 @@ function renderLoopPanel(data) {{
   lines.push('Verifikasi: ' + loop.verification);
   if (loop.stop_reason) lines.push('Berhenti: ' + loop.stop_reason);
   loopStatusEl.textContent = lines.join('\n');
+  if (data.privacy) {{
+    privacyOn = !!data.privacy.on;
+    // Mode privasi nyala: suara cloud yang sedang jalan berhenti,
+    // audio tidak terus dikirim ke layanan browser. Konfirmasi
+    // cloud yang sedang tampil gugur dan TTS jarak jauh yang
+    // sedang bicara dibatalkan (teksnya tidak terus terkirim).
+    if (privacyOn) {{
+      micBtn.onclick = null;
+      if (speakingRemote && 'speechSynthesis' in window) {{
+        window.speechSynthesis.cancel(); speakGen++; speaking = false; speakingRemote = false;
+      }}
+      if (!localMode && listening) stopListening();
+    }}
+    privacyStatusEl.textContent = data.privacy.on
+      ? 'Mode privasi: NYALA — nol egress bridge; perintah lokal tetap jalan.'
+      : 'Mode privasi: mati.';
+    if (data.token_usage) {{
+      privacyStatusEl.textContent += '\n' + data.token_usage;
+    }}
+  }}
+  if (data.memory) {{ memoryStatusEl.textContent = data.memory; }}
   receiptEl.textContent = data.receipt ? data.receipt : 'Belum ada receipt.';
   if (data.bridge_auth && data.bridge_auth.rejected) {{
     bridgeAuthEl.textContent = 'Bridge Mandor menolak kunci penghubung: ' +
@@ -2593,6 +2747,7 @@ var wakeMode = false;
 var cloudConfirmed = false;
 var localMode = false;
 var speaking = false;
+var speakingRemote = false;
 var speakGen = 0;
 var listenTimer = null;
 
@@ -2607,6 +2762,9 @@ function pickIndonesianVoice() {{
   for (var i = 0; i < idVoices.length; i++) {{
     if (idVoices[i].localService) return idVoices[i];
   }}
+  // Mode privasi nyala: hanya suara lokal; suara jarak jauh
+  // browser bisa mengirim teks ke layanan vendor.
+  if (privacyOn) return null;
   return idVoices[0] || null;
 }}
 
@@ -2625,6 +2783,10 @@ function speakAloud(text) {{
     return;
   }}
   var voice = pickIndonesianVoice();
+  // Privasi nyala tanpa suara lokal: jangan bicara dengan
+  // suara bawaan browser yang bisa jadi layanan jarak jauh.
+  if (privacyOn && !voice) return;
+  speakingRemote = !voice || !voice.localService;
   speaking = true;
   if (recognition && listening) {{ try {{ recognition.stop(); }} catch (e) {{}} }}
   var done = 0;
@@ -2848,6 +3010,16 @@ function buildRecognition() {{
 
 function startListening(fromWake) {{
   if (micLocked) {{ setVoiceStatus('Berhenti darurat aktif. Tekan Reset dulu.'); return; }}
+  // Cek ulang tepat sebelum mikrofon dibuka: jalur restart
+  // wake/TTS tidak boleh membuka suara cloud sesudah privasi
+  // menyala, walau prepareVoice tadi lolos.
+  if (privacyOn && !localMode) {{
+    wakeMode = false;
+    wakeToggle.checked = false;
+    voiceWanted = false;
+    setVoiceStatus('Mode privasi nyala dan suara lokal tidak tersedia. Pakai perintah teks, Bos.');
+    return;
+  }}
   if (!RecognitionCtor) return;
   if (listening) return;
   // Jalur dengar-terus tidak pernah membuka mikrofon saat SEMAR
@@ -2925,7 +3097,7 @@ function prepareVoice(callback) {{
     run();
   }};
   callback = guarded;
-  if (localMode || cloudConfirmed) {{ callback(); return; }}
+  if (localMode || (cloudConfirmed && !privacyOn)) {{ callback(); return; }}
   var standard = window.SpeechRecognition;
   if (standard && standard.available) {{
     standard.available({{ langs: ['id-ID'], processLocally: true }}).then(function (state) {{
@@ -2955,12 +3127,29 @@ function prepareVoice(callback) {{
 
 function askCloud(callback) {{
   if (micLocked) return;
+  if (privacyOn) {{
+    // Mode privasi lokal nyala: nol egress, termasuk audio ke
+    // layanan pengenalan suara browser. Suara lokal saja.
+    voicePrivacy.textContent = 'Mode privasi lokal NYALA: suara cloud dimatikan; hanya pengenalan suara lokal di perangkat ini.';
+    setVoiceStatus('Mode privasi nyala dan suara lokal tidak tersedia. Pakai perintah teks, Bos.');
+    voiceWanted = false;
+    return;
+  }}
   if (cloudConfirmed) {{ callback(); return; }}
   var born = stopEpoch;
   voicePrivacy.textContent = 'Mode lokal tidak tersedia di browser ini. Mode cloud mengirim audio ke layanan browser (Google di Chrome, Microsoft di Edge). Klik tombol bicara sekali lagi bila setuju.';
   setVoiceStatus('Klik "Bicara ke SEMAR" sekali lagi untuk memakai mode cloud, atau tetap pakai perintah teks.');
   micBtn.onclick = function () {{
     if (born !== stopEpoch || micLocked || !voiceWanted) {{ micBtn.onclick = null; return; }}
+    // Privasi bisa menyala sesudah tombol konfirmasi tampil:
+    // klik konfirmasi lama tidak membuka suara cloud.
+    if (privacyOn) {{
+      micBtn.onclick = null;
+      voiceWanted = false;
+      voicePrivacy.textContent = 'Mode privasi lokal NYALA: suara cloud dimatikan; hanya pengenalan suara lokal di perangkat ini.';
+      setVoiceStatus('Mode privasi nyala dan suara lokal tidak tersedia. Pakai perintah teks, Bos.');
+      return;
+    }}
     cloudConfirmed = true;
     micBtn.onclick = null;
     voicePrivacy.textContent = 'Mode cloud aktif: audio dikirim ke layanan pengenalan suara browser.';
@@ -3075,6 +3264,10 @@ mod loop_panel_tests {
             stop_reason: "dialog \"aneh\" muncul".to_string(),
             receipt: "Receipt terakhir — langkah 2 dari 3".to_string(),
             bridge_auth_rejected: true,
+            privacy_on: true,
+            privacy_epoch: 3,
+            token_usage: "Pemakaian token (estimasi): 10".to_string(),
+            memory_summary: "Memori lokal: 0 entri.".to_string(),
         };
         let json = with_panel("{\"message\":\"x\"}".to_string(), &panel);
         assert!(json.contains("\"loop_status\""), "{json}");
@@ -3084,6 +3277,11 @@ mod loop_panel_tests {
             "{json}"
         );
         assert!(json.contains("kunci tidak cocok"), "{json}");
+        assert!(
+            json.contains("\"privacy\":{\"on\":true,\"epoch\":3}"),
+            "{json}"
+        );
+        assert!(json.contains("\"token_usage\""), "{json}");
         assert!(json.ends_with('}'), "{json}");
     }
 }

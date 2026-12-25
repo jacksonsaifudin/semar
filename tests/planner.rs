@@ -372,7 +372,8 @@ fn bridge_mati_gagal_jelas_tanpa_menjalankan() {
     .with_timeout(Duration::from_secs(2));
     let planner = HttpPlanner::new(config);
     let (engine, _dir, _launcher) = engine();
-    let err = ask_and_execute(&engine, &planner, "apa saja", &mut |_, _| true).unwrap_err();
+    let err =
+        ask_and_execute(&engine, &planner, "siapkan catatan rapat", &mut |_, _| true).unwrap_err();
     assert!(err.contains("bridge Mandor"), "pesan jelas: {err}");
     assert_eq!(engine.pending_count(), 0);
 }

@@ -3,8 +3,10 @@ from playwright.async_api import async_playwright
 MOCK="""
 window.__log=[]; window.__rec=[];
 window.fetch=(p,o)=>{const b=JSON.parse(o.body); __log.push([p,b]);
- let r={classification:'SEPELE',message:'x',pending:null};
- if(p==='/command'&&b.command==='ketik halo') r={classification:'BERISIKO',message:'m',pending:{hash:'H1',expiry_unix:1,action:'ketik teks persis di aplikasi fokus:\\nhalo'}};
+ let r={classification:'SEPELE',message:'x',pending:null,
+   loop_status:{step_current:0,step_total:0,status:'x',verification:'x'},
+   privacy:{on:false}};
+ if(p==='/command'&&b.command==='ketik halo') r={...r,classification:'BERISIKO',message:'m',pending:{hash:'H1',expiry_unix:1,action:'ketik teks persis di aplikasi fokus:\\nhalo'}};
  return Promise.resolve({json:()=>Promise.resolve(r)});};
 class R{constructor(){__rec.push(this);this.calls=[]} start(){this.calls.push('start')} stop(){this.calls.push('stop')} abort(){this.calls.push('abort')}}
 window.SpeechRecognition=undefined; window.webkitSpeechRecognition=R;
@@ -21,7 +23,7 @@ async def main():
       pg=await br.new_page(); errs=[]; pg.on('pageerror',lambda e:errs.append(str(e)))
       await pg.clock.install(); await pg.add_init_script(MOCK)
       await pg.route('http://hud.test/*',lambda r:r.fulfill(body=html,content_type='text/html'))
-      await pg.goto('http://hud.test/'); return pg,errs
+      await pg.goto('http://hud.test/#token=uji'); return pg,errs
     def res(n,ok,info=''): print(('AMAN  ' if ok else 'RENTAN'),n,info)
     async def pend(pg):
       await pg.fill('#command','ketik halo'); await pg.click('#send'); await pg.click('#approve')

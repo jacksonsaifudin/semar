@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use crate::command::is_invisible_format;
 use crate::desktop::MediaAction;
+use crate::memory::MemoryAction;
 
 /// Identitas jendela aktif yang diikat sebelum persetujuan diminta:
 /// aplikasi, id jendela, dan hash judul persis. Judul mentah hanya
@@ -176,6 +177,20 @@ pub enum DailyAction {
     AliasRemove {
         name: String,
     },
+    /// Saklar pemilik mode privasi lokal: nyala menutup seluruh
+    /// egress bridge. Sepele (arah aman), hanya perintah pemilik
+    /// langsung; AI/alias/majemuk/follow-up tidak bisa mengubahnya.
+    PrivacyOn,
+    /// Mematikan mode privasi membuka egress lagi: berisiko,
+    /// wajib izin pemilik (suara Bos mutlak tetap berlaku).
+    PrivacyOff,
+    PrivacyStatus,
+    /// Laporan pemakaian token estimasi + byte + panggilan.
+    TokenUsage,
+    /// Memori berlapis lokal pemilik (sesi/preferensi/fakta).
+    /// Tulis berisiko berizin; baca sepele tetapi hanya pemilik
+    /// langsung, tidak pernah dari rencana AI/alias/majemuk.
+    Memory(MemoryAction),
 }
 
 fn clean(text: &str) -> String {
@@ -232,6 +247,11 @@ impl DailyAction {
             DailyAction::AliasCreate { .. } => "alias_create",
             DailyAction::AliasList => "alias_list",
             DailyAction::AliasRemove { .. } => "alias_remove",
+            DailyAction::PrivacyOn => "privacy_on",
+            DailyAction::PrivacyOff => "privacy_off",
+            DailyAction::PrivacyStatus => "privacy_status",
+            DailyAction::TokenUsage => "token_usage",
+            DailyAction::Memory(memory) => memory.kind_str(),
         }
     }
 
@@ -254,7 +274,8 @@ impl DailyAction {
                 | DailyAction::Screenshot { .. }
                 | DailyAction::AliasCreate { .. }
                 | DailyAction::AliasRemove { .. }
-        )
+                | DailyAction::PrivacyOff
+        ) || matches!(self, DailyAction::Memory(memory) if memory.is_risky())
     }
 
     /// Baca konten yang tidak dipercaya / data pemilik: dari rencana
@@ -273,6 +294,7 @@ impl DailyAction {
                 // layar/tab lain: hasilnya konten tak tepercaya.
                 | DailyAction::Screenshot { .. }
                 | DailyAction::SwitchTab { .. }
+                | DailyAction::Memory(_)
         )
     }
 
@@ -296,11 +318,42 @@ impl DailyAction {
                 | DailyAction::ReminderCancel { .. }
                 | DailyAction::DoNotDisturbOff
                 | DailyAction::AliasList
+                // Saklar privasi dan laporan pemakaian milik
+                // pemilik: rencana AI tidak menyentuhnya sama sekali.
+                | DailyAction::PrivacyOn
+                | DailyAction::PrivacyOff
+                | DailyAction::PrivacyStatus
+                | DailyAction::TokenUsage
+                // Memori pemilik utuh terlarang dari rencana AI:
+                // tidak membaca, tidak menulis, tidak melupakan.
+                | DailyAction::Memory(_)
         )
+    }
+
+    /// Saklar mode privasi: hanya perintah pemilik langsung.
+    pub fn is_privacy_toggle(&self) -> bool {
+        matches!(self, DailyAction::PrivacyOn | DailyAction::PrivacyOff)
+    }
+
+    /// Tulis memori: hanya perintah pemilik langsung satu
+    /// perintah utuh, seperti saklar privasi.
+    pub fn is_memory_write(&self) -> bool {
+        matches!(self, DailyAction::Memory(memory) if memory.is_write())
+    }
+
+    /// Aksi memori apa pun (baca maupun tulis).
+    pub fn is_memory(&self) -> bool {
+        matches!(self, DailyAction::Memory(_))
     }
 
     /// Mengubah keadaan: meninggalkan receipt.
     pub fn changes_state(&self) -> bool {
+        if matches!(
+            self,
+            DailyAction::Memory(MemoryAction::Recall { .. } | MemoryAction::List { .. })
+        ) {
+            return false;
+        }
         !matches!(
             self,
             DailyAction::ListDir { .. }
@@ -315,6 +368,8 @@ impl DailyAction {
                 | DailyAction::CatalogList
                 | DailyAction::DryRun { .. }
                 | DailyAction::AliasList
+                | DailyAction::PrivacyStatus
+                | DailyAction::TokenUsage
         )
     }
 
@@ -479,6 +534,17 @@ impl DailyAction {
             ),
             DailyAction::AliasList => "daftar alias".to_string(),
             DailyAction::AliasRemove { name } => format!("cabut alias {}", clean(name)),
+            DailyAction::PrivacyOn => {
+                "nyalakan mode privasi lokal (nol egress bridge; perintah lokal tetap jalan)"
+                    .to_string()
+            }
+            DailyAction::PrivacyOff => {
+                "matikan mode privasi lokal (tujuan bahasa bebas boleh diteruskan ke bridge lagi)"
+                    .to_string()
+            }
+            DailyAction::PrivacyStatus => "status mode privasi lokal".to_string(),
+            DailyAction::TokenUsage => "laporan pemakaian token estimasi Mandor".to_string(),
+            DailyAction::Memory(memory) => memory.display_exact(),
         }
     }
 
@@ -559,6 +625,7 @@ impl DailyAction {
                 vec![name.clone(), expansion.clone()]
             }
             DailyAction::AliasRemove { name } => vec![name.clone()],
+            DailyAction::Memory(memory) => memory.canonical_fields(),
             DailyAction::DoNotDisturbOff
             | DailyAction::DoNotDisturbStatus
             | DailyAction::ReminderList
@@ -569,7 +636,11 @@ impl DailyAction {
             | DailyAction::NoteReadLast
             | DailyAction::StateDiff
             | DailyAction::CatalogList
-            | DailyAction::AliasList => Vec::new(),
+            | DailyAction::AliasList
+            | DailyAction::PrivacyOn
+            | DailyAction::PrivacyOff
+            | DailyAction::PrivacyStatus
+            | DailyAction::TokenUsage => Vec::new(),
         }
     }
 
@@ -609,6 +680,7 @@ impl DailyAction {
             DailyAction::DryRun { command } => {
                 format!("kind=dry_run bytes={}", command.len())
             }
+            DailyAction::Memory(memory) => memory.audit_detail(),
             other => format!("kind={}", other.kind()),
         }
     }
@@ -633,6 +705,7 @@ impl DailyAction {
             DailyAction::AliasCreate { name, .. } | DailyAction::AliasRemove { name } => {
                 format!("alias {}", clean(name))
             }
+            DailyAction::Memory(memory) => memory.target_label(),
             other => other.kind().to_string(),
         }
     }
@@ -919,6 +992,10 @@ fn segment_is_text_arg(segment: &str) -> bool {
             | "check"
             | "cari"
             | "search"
+            | "ingat"
+            | "remember"
+            | "lupakan"
+            | "forget"
     ) || lower.starts_with("aktifkan jendela ")
         || lower.starts_with("activate window ")
         || lower.starts_with("fokus jendela ")
@@ -953,6 +1030,10 @@ pub fn split_compound(input: &str) -> Option<Vec<String>> {
             | "alias"
             | "cek"
             | "check"
+            | "ingat"
+            | "remember"
+            | "lupakan"
+            | "forget"
     ) {
         return None;
     }
@@ -1572,6 +1653,96 @@ pub const CATALOG: &[CatalogEntry] = &[
         "batalkan (izin)",
         &["cabut", "remove", "hapus"],
     ),
+    // Privasi + pemakaian
+    entry(
+        "privacy_on",
+        "Privasi",
+        "mode privasi nyala / privacy mode on (nol egress bridge)",
+        "SEPELE",
+        "mode privasi mati (izin)",
+        &["mode", "privasi", "privacy"],
+    ),
+    entry(
+        "privacy_off",
+        "Privasi",
+        "mode privasi mati / privacy mode off",
+        "BERISIKO",
+        "-",
+        &["mode", "privasi", "privacy"],
+    ),
+    entry(
+        "privacy_status",
+        "Privasi",
+        "mode privasi status / status mode privasi",
+        "SEPELE",
+        "-",
+        &["mode", "privasi", "status"],
+    ),
+    entry(
+        "token_usage",
+        "Privasi",
+        "pemakaian token / token usage (estimasi, byte, panggilan)",
+        "SEPELE",
+        "-",
+        &["pemakaian", "token"],
+    ),
+    // Memori berlapis lokal
+    entry(
+        "memory_remember",
+        "Memori",
+        "ingat <kunci> adalah <nilai> [selama 7 hari] / remember <key> is <value> (sesi/preferensi/fakta; konflik tidak ditimpa diam-diam)",
+        "BERISIKO",
+        "lupakan <kunci>",
+        &["ingat", "remember", "simpan"],
+    ),
+    entry(
+        "memory_update",
+        "Memori",
+        "ubah memori <kunci> menjadi <nilai baru> / update memory <key> to <value>",
+        "BERISIKO",
+        "-",
+        &["ubah", "ganti", "perbarui", "update"],
+    ),
+    entry(
+        "memory_recall",
+        "Memori",
+        "lihat memori <kunci> / apa yang kamu ingat tentang <kunci> / recall <key>",
+        "SEPELE",
+        "-",
+        &["lihat", "recall", "memori"],
+    ),
+    entry(
+        "memory_list",
+        "Memori",
+        "lihat memori / jelajahi memori / list memories (penjelajah per lapisan)",
+        "SEPELE",
+        "-",
+        &["lihat", "daftar", "jelajahi", "memori", "list"],
+    ),
+    entry(
+        "memory_forget",
+        "Memori",
+        "lupakan <kunci> / forget <key> (hanya entri memori, bukan berkas)",
+        "BERISIKO",
+        "-",
+        &["lupakan", "forget", "hapus"],
+    ),
+    entry(
+        "memory_wipe",
+        "Memori",
+        "hapus semua memori / forget all memories (terverifikasi kosong)",
+        "BERISIKO",
+        "-",
+        &["hapus", "lupakan", "forget"],
+    ),
+    entry(
+        "memory_repair",
+        "Memori",
+        "perbaiki memori / repair memory (buang entri karantina rusak, entri sehat tetap hidup)",
+        "BERISIKO",
+        "-",
+        &["perbaiki", "memori", "repair"],
+    ),
 ];
 
 /// Render penjelajah katalog dari tabel yang sama.
@@ -1600,11 +1771,35 @@ pub fn render_catalog() -> String {
 
 /// Folder hanya-baca yang diizinkan operator (--allow-dir), ter-pin
 /// identitasnya saat start pola --allow-app.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct AllowDir {
     pub name: String,
     pub path: PathBuf,
     pub dev_ino: Option<(u64, u64)>,
+    /// Waktu lahir folder (btime) bila filesystem menyediakannya:
+    /// identitas tambahan yang tidak berubah saat isi folder
+    /// berubah, berbeda pada folder hasil buat-ulang.
+    pub birth: Option<std::time::SystemTime>,
+    /// Handle folder terbuka yang dipegang selama pin hidup.
+    /// Selama handle ini terbuka inode folder lama tidak bisa
+    /// dipakai ulang folder baru di path yang sama, jadi
+    /// hapus+buat-ulang selalu terdeteksi dari dev+inode.
+    pub pin_handle: Option<std::fs::File>,
+}
+
+impl Clone for AllowDir {
+    fn clone(&self) -> Self {
+        AllowDir {
+            name: self.name.clone(),
+            path: self.path.clone(),
+            dev_ino: self.dev_ino,
+            birth: self.birth,
+            pin_handle: self
+                .pin_handle
+                .as_ref()
+                .and_then(|file| file.try_clone().ok()),
+        }
+    }
 }
 
 pub fn normalize_dir_name(name: &str) -> String {
@@ -1663,14 +1858,55 @@ pub fn validate_allow_dir(name: &str, path: &Path) -> Result<AllowDir, String> {
     };
     #[cfg(not(unix))]
     let dev_ino = None;
+    let birth = std::fs::metadata(&canonical)
+        .ok()
+        .and_then(|meta| meta.created().ok());
+    // Pegang handle folder: inode tidak bisa dipakai ulang
+    // selama handle hidup (Unix). Di Windows handle folder
+    // tidak dibuka; waktu lahir + path kanonik yang menjaga.
+    #[cfg(unix)]
+    let pin_handle = {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Gagal membuka handle = pin tidak bisa dijamin:
+        // tolak konfigurasi, jangan diam-diam tanpa pin.
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(crate::sandbox::oflags::NOFOLLOW)
+            .open(&canonical)
+            .map_err(|e| format!("folder izin '{name}' tidak bisa di-pin: {e}"))?;
+        if !file.metadata().is_ok_and(|meta| meta.is_dir()) {
+            return Err(format!("folder izin '{name}' bukan folder"));
+        }
+        Some(file)
+    };
+    #[cfg(not(unix))]
+    let pin_handle = None;
     Ok(AllowDir {
         name,
         path: canonical,
         dev_ino,
+        birth,
+        pin_handle,
     })
 }
 
 impl AllowDir {
+    /// Akar baca yang terikat handle ter-pin (Linux
+    /// /proc/self/fd): daftar/cari membaca folder yang di-pin
+    /// walau path-nya diganti sesudah pemeriksaan, bukan pohon
+    /// penggantinya. Platform lain memakai path terverifikasi.
+    pub fn pinned_root(&self) -> PathBuf {
+        #[cfg(target_os = "linux")]
+        if let Some(handle) = &self.pin_handle {
+            use std::os::unix::io::AsRawFd;
+            let fd_path = PathBuf::from(format!("/proc/self/fd/{}", handle.as_raw_fd()));
+            if fd_path.exists() {
+                return fd_path;
+            }
+        }
+        self.path.clone()
+    }
+
     /// Periksa pin tepat sebelum membaca: folder yang diganti sejak
     /// start ditolak, bukan diam-diam membaca pohon lain.
     pub fn check_pin(&self) -> Result<(), String> {
@@ -1705,6 +1941,33 @@ impl AllowDir {
                     self.name
                 ));
             }
+            // Handle ter-pin wajib menunjuk inode yang sama:
+            // folder yang diganti tidak lolos walau inode-nya
+            // kebetulan sama, karena inode lama tertahan handle.
+            if let Some(handle) = &self.pin_handle {
+                let pinned = handle
+                    .metadata()
+                    .map_err(|_| format!("folder izin '{}' tidak terbaca; ditolak", self.name))?;
+                if (pinned.dev(), pinned.ino()) != expected {
+                    return Err(format!(
+                        "identitas folder izin '{}' berubah sejak SEMAR start; ditolak",
+                        self.name
+                    ));
+                }
+            }
+        }
+        if let Some(expected_birth) = self.birth {
+            let current_birth = std::fs::metadata(&canonical)
+                .ok()
+                .and_then(|meta| meta.created().ok());
+            if let Some(current_birth) = current_birth {
+                if current_birth != expected_birth {
+                    return Err(format!(
+                        "identitas folder izin '{}' berubah sejak SEMAR start; ditolak",
+                        self.name
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -1728,7 +1991,7 @@ pub const LIST_DIR_MAX: usize = 100;
 /// diikuti dan ditandai, berkas internal SEMAR disembunyikan.
 pub fn list_dir_meta(dir: &AllowDir) -> Result<(Vec<FileMeta>, usize), String> {
     dir.check_pin()?;
-    list_dir_meta_root(&dir.path)
+    list_dir_meta_root(&dir.pinned_root())
 }
 
 pub fn list_dir_meta_root(root: &Path) -> Result<(Vec<FileMeta>, usize), String> {
@@ -1791,7 +2054,7 @@ pub fn search_files_meta(
     query: &str,
 ) -> Result<(Vec<FileMeta>, usize, bool), String> {
     dir.check_pin()?;
-    search_files_root(&dir.path, query)
+    search_files_root(&dir.pinned_root(), query)
 }
 
 pub fn search_files_root(root: &Path, query: &str) -> Result<(Vec<FileMeta>, usize, bool), String> {

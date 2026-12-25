@@ -8,7 +8,9 @@ from playwright.async_api import async_playwright
 MOCK = """
 window.__log=[]; window.__rec=[]; window.__voice='bos'; window.__tracks=[]; window.__gum='now';
 window.fetch=(p,o)=>{__log.push([p,JSON.parse(o.body)]);
-  return Promise.resolve({json:()=>Promise.resolve({classification:'SEPELE',message:'x',pending:null})});};
+  return Promise.resolve({json:()=>Promise.resolve({classification:'SEPELE',message:'x',pending:null,
+    loop_status:{step_current:0,step_total:0,status:'x',verification:'x'},
+    privacy:{on:false}})});};
 class R{start(){} stop(){} abort(){} constructor(){__rec.push(this)}}
 window.SpeechRecognition=undefined; window.webkitSpeechRecognition=R;
 const stream=()=>{const t={live:true,stop(){this.live=false}}; __tracks.push(t); return {getTracks:()=>[t]};};
@@ -48,7 +50,7 @@ async def main():
             await pg.clock.install()
             await pg.add_init_script(MOCK)
             await pg.route("http://hud.test/*", lambda r: r.fulfill(body=page_src, content_type="text/html"))
-            await pg.goto("http://hud.test/")
+            await pg.goto("http://hud.test/#token=uji")
             if wake:
                 await pg.check("#wake-toggle")
                 await pg.click("#mic")  # konfirmasi mode cloud

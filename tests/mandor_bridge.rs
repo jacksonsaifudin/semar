@@ -361,3 +361,23 @@ fn kata_biasa_mirip_skema_tidak_false_positive() {
     assert!(PlanRequest::new("catat hf_abcdef dan npm_abcdef", &apps).is_ok());
     assert!(PlanRequest::new("pakai hf_12345678901234567890", &apps).is_err());
 }
+
+#[test]
+fn tujuan_bridge_kartu_dan_label_bersepartor_ditolak() {
+    let apps = BTreeSet::new();
+    for goal in [
+        "catat nomor kartu 4111 1111 1111 1111",
+        "catat frasa benih alpha bravo",
+        "catat kunci api abcdef",
+        "catat session cookie abcdef",
+        "catat cookie sesi abcdef",
+        "catat otpku 123456",
+        "catat pinku 1234",
+    ] {
+        assert!(PlanRequest::new(goal, &apps).is_err(), "goal lolos: {goal}");
+    }
+    // Tujuan wajar yang mirip tetap diteruskan.
+    for goal in ["buatkan catatan belanja", "buka pengaturan cookie browser"] {
+        assert!(PlanRequest::new(goal, &apps).is_ok(), "goal sah: {goal}");
+    }
+}

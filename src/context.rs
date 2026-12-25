@@ -64,6 +64,9 @@ pub enum CandidateKind {
     Window,
     Element,
     File,
+    /// Entri memori lokal pemilik: label hanya kunci+lapisan,
+    /// nilai tidak pernah menjadi kandidat/instruksi.
+    Memory,
 }
 
 impl CandidateKind {
@@ -73,6 +76,7 @@ impl CandidateKind {
             CandidateKind::Window => "jendela",
             CandidateKind::Element => "elemen",
             CandidateKind::File => "berkas",
+            CandidateKind::Memory => "memori",
         }
     }
 }

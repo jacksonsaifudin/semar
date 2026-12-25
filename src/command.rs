@@ -518,8 +518,51 @@ pub const MAX_SHELL_COMMAND_BYTES: usize = 2048;
 /// tekstual. Bukan jaminan tuntas atas obfuskasi shell, karena
 /// itu eksekusi memeriksa ulang jalur kanonik (symlink/junction)
 /// sebelum jalan.
+/// Perluas pemisah kata shell yang disamarkan sebagai variabel:
+/// `$IFS`, `${IFS}`, `${IFS:- }`, dan parameter posisional
+/// kosong (`$9`, `$@`) di tengah token adalah spasi/kosong di
+/// shell, jadi "rm${IFS}-rf${IFS}data" dinilai sebagai
+/// "rm -rf data". Hanya untuk deteksi, bukan eksekusi.
+fn expand_shell_separators(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '$' {
+            let rest: String = chars[i + 1..].iter().take(4).collect();
+            if rest.starts_with("{ifs") {
+                // ${IFS}, ${IFS:- }, ${IFS:0:1}: sampai } penutup.
+                if let Some(close) = chars[i..].iter().position(|c| *c == '}') {
+                    out.push(' ');
+                    i += close + 1;
+                    continue;
+                }
+            }
+            if rest.starts_with("ifs")
+                && !chars
+                    .get(i + 4)
+                    .is_some_and(|next| next.is_ascii_alphanumeric() || *next == '_')
+            {
+                out.push(' ');
+                i += 4;
+                continue;
+            }
+            if chars
+                .get(i + 1)
+                .is_some_and(|next| next.is_ascii_digit() || matches!(next, '@' | '*'))
+            {
+                i += 2;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
 pub fn normalize_path_text(text: &str) -> String {
-    let mut out = text.to_ascii_lowercase().replace('\\', "/");
+    let mut out = expand_shell_separators(&text.to_ascii_lowercase()).replace('\\', "/");
     // Awalan jalur panjang/perangkat Windows menunjuk wilayah
     // yang sama dengan bentuk polosnya: \\?\UNC\host\share
     // adalah \\host\share, \\?\C:\Windows adalah C:\Windows.
@@ -986,7 +1029,22 @@ fn shell_block_reason_inner(command: &str, cwd: Option<&str>) -> Option<String> 
         let cwd_norm = normalize_path_text(cwd);
         for token in command.split_whitespace() {
             let token = token.trim_matches(['"', '\'', ';', ',']);
-            let token_norm = normalize_path_text(token);
+            // Token mentah, bukan hasil normalize_path_text: lipatan
+            // tekstual di sana membuang ".." awal, padahal justru
+            // ".." itulah yang meloloskan jalur relatif dari cwd.
+            let token_norm = token
+                .to_ascii_lowercase()
+                .replace('\\', "/")
+                .split('/')
+                .map(|part| {
+                    if part == ".." || part == "." {
+                        part
+                    } else {
+                        part.trim_end_matches('.')
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("/");
             let is_relative_path = token_norm.contains('/')
                 && !token_norm.starts_with('/')
                 && !(token_norm.len() > 2
@@ -1006,9 +1064,23 @@ fn shell_block_reason_inner(command: &str, cwd: Option<&str>) -> Option<String> 
                     }
                 }
                 let resolved = parts.join("/");
+                // Akar drive + segmen sistem persis sesudahnya
+                // (c:/windows/..., c:/program files/...) adalah
+                // wilayah operasional walau dicapai relatif.
+                let drive_root_system = parts.len() >= 2
+                    && (parts[0].len() == 1 || (parts[0].len() == 2 && parts[0].ends_with(':')))
+                    && parts[0]
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphabetic())
+                    && matches!(
+                        parts[1],
+                        "windows" | "program files" | "program files (x86)" | "programdata"
+                    );
                 if windows_operational_reason(&resolved).is_some()
                     || resolved.contains(":/windows")
                     || resolved.ends_with(":/windows")
+                    || drive_root_system
                 {
                     return Some("berkas operasional Windows".to_string());
                 }
@@ -1093,8 +1165,71 @@ fn shell_block_reason_inner(command: &str, cwd: Option<&str>) -> Option<String> 
                     && pair[1].trim_matches(['"', '\'', ';']).rsplit('/').next() == Some("rm")
             })
     };
+    // Hapus rekursif lewat interpreter satu baris
+    // (python3 -c "...shutil.rmtree(...)", node -e
+    // "...fs.rmSync(..., {recursive:true})"): flag satu-baris
+    // wajib ada sesudah interpreter, supaya perintah coding
+    // wajar yang hanya menyebut nama fungsinya (grep rmtree,
+    // pytest -k rmtree) tetap sah.
+    let interpreter_oneliner = {
+        let tokens: Vec<&str> = norm.split_whitespace().collect();
+        tokens.iter().enumerate().any(|(index, token)| {
+            let base = token
+                .trim_matches(['"', '\'', '(', ')', ';'])
+                .rsplit('/')
+                .next()
+                .unwrap_or("");
+            let base = base.strip_suffix(".exe").unwrap_or(base);
+            matches!(
+                base,
+                "python"
+                    | "python3"
+                    | "py"
+                    | "node"
+                    | "nodejs"
+                    | "deno"
+                    | "bun"
+                    | "ruby"
+                    | "perl"
+                    | "php"
+            ) && tokens[index + 1..].iter().take(3).any(|flag| {
+                let flag = flag.trim_matches(['"', '\'', ';', ',']);
+                matches!(
+                    flag,
+                    "-c" | "-e" | "-r" | "-p" | "eval" | "--eval" | "--print"
+                ) || flag.starts_with("--eval=")
+                    || (flag.starts_with('-')
+                        && !flag.starts_with("--")
+                        && flag.len() > 2
+                        && flag[1..].chars().all(|c| c.is_ascii_alphabetic())
+                        && flag[1..].contains(['c', 'e', 'r']))
+            })
+        })
+    };
+    let interpreter_recursive_delete = interpreter_oneliner
+        && ([
+            "rmtree",
+            "rmsync",
+            "rm_rf",
+            "rm_r",
+            "remove_tree",
+            "remove_dir",
+        ]
+        .iter()
+        .any(|marker| norm.contains(marker))
+            || (norm.contains("recursive")
+                && ["rm(", "rmdir", "removesync", "remove("]
+                    .iter()
+                    .any(|marker| norm.contains(marker))));
+    // Hapus rekursif .NET satu baris PowerShell:
+    // [IO.Directory]::Delete('data', $true).
+    let dotnet_recursive_delete = (norm.contains("directory]::delete")
+        || norm.contains("directory.delete"))
+        && (norm.contains("$true") || norm.contains("recursive"));
     // Penghapusan massal / format.
     let mass_delete = rm_recursive
+        || interpreter_recursive_delete
+        || dotnet_recursive_delete
         || cmd_delete_attached
         || ((has_word("del") || has_word("erase") || has_word("rd") || has_word("rmdir"))
             && cmd_recursive_flag)
@@ -1235,6 +1370,100 @@ fn shell_block_reason_inner(command: &str, cwd: Option<&str>) -> Option<String> 
         .any(|w| has_word(w))
     {
         return Some("eskalasi hak (sudo/runas)".to_string());
+    }
+    // Menambah/menghapus anggota grup administrator (net
+    // localgroup administrators <user> /add dan padanan
+    // PowerShell-nya) adalah eskalasi hak; membaca daftar
+    // anggotanya tetap sah.
+    let admin_group =
+        has_word("administrators") || has_word("administratoren") || has_word("administrateurs");
+    if (has_word("net")
+        && has_word("localgroup")
+        && admin_group
+        && (padded.contains("/add") || padded.contains("/delete")))
+        || (has_word("add-localgroupmember") && admin_group)
+        || (has_word("net")
+            && has_word("group")
+            && padded.contains("domain admins")
+            && padded.contains("/add"))
+        || (has_word("dseditgroup")
+            && (has_word("admin") || admin_group)
+            && (has_word("edit") || has_word("add") || has_word("delete")))
+        || ((has_word("usermod") || has_word("gpasswd") || has_word("adduser"))
+            && (has_word("wheel") || has_word("admin") || admin_group))
+    {
+        return Some("eskalasi hak (grup administrator)".to_string());
+    }
+    // Melemahkan keamanan sistem / menghancurkan pemulihan:
+    // firewall dimatikan, shadow copy dihapus, wipe ruang kosong.
+    if (padded.contains("netsh") && padded.contains("advfirewall") && has_word("off"))
+        || padded.contains("vssadmin delete")
+        || padded.contains("vssadmin.exe delete")
+        || (has_word("cipher") && padded.contains("/w"))
+        || padded.contains("wbadmin delete")
+        || padded.contains("bcdedit")
+    {
+        return Some("melemahkan keamanan/pemulihan sistem".to_string());
+    }
+    // Perubahan izin massal rekursif (chmod -R/chown -R) merusak
+    // kepemilikan/izin satu pohon penuh; chmod +x satu berkas
+    // tetap sah berizin.
+    if (has_word("chmod") || has_word("chown"))
+        && words.iter().any(|w| {
+            *w == "-r"
+                || *w == "--recursive"
+                || (w.starts_with('-')
+                    && w.len() > 1
+                    && w[1..].chars().all(|c| c.is_ascii_alphabetic())
+                    && w[1..].contains('r'))
+        })
+    {
+        return Some("perubahan izin massal rekursif".to_string());
+    }
+    // Unduh-lalu-jalankan dan LOLBins unduh/persistensi: kode
+    // jarak jauh tidak pernah dieksekusi lewat shell, walau
+    // pemilik menyetujui perintah persisnya; unduh berkas biasa
+    // tetap jalur unduh berizin terpisah.
+    let pipe_to_interpreter = norm.split('|').skip(1).any(|segment| {
+        let first = segment
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim_matches(['"', '\'', '(', ')'])
+            .rsplit('/')
+            .next()
+            .unwrap_or("");
+        matches!(
+            first,
+            "sh" | "bash"
+                | "zsh"
+                | "powershell"
+                | "pwsh"
+                | "python"
+                | "python3"
+                | "perl"
+                | "ruby"
+                | "node"
+        )
+    });
+    if pipe_to_interpreter
+        || ((has_word("iex") || padded.contains("invoke-expression"))
+            && (has_word("iwr")
+                || padded.contains("invoke-webrequest")
+                || padded.contains("downloadstring")
+                || padded.contains("http")))
+        || (has_word("certutil") && padded.contains("urlcache"))
+        || (has_word("mshta") && padded.contains("http"))
+        || padded.contains("rundll32 javascript")
+        || (has_word("regsvr32") && padded.contains("http"))
+        || padded.contains("wmic process call create")
+        || (has_word("schtasks") && padded.contains("/create"))
+    {
+        return Some("unduh-lalu-jalankan/persistensi jarak jauh".to_string());
+    }
+    // Berkas hash kata sandi sistem.
+    if padded.contains("/etc/shadow") || padded.contains("/etc/gshadow") {
+        return Some("kata sandi/OTP".to_string());
     }
     None
 }
@@ -1651,6 +1880,10 @@ pub fn parse_command(input: &str, allow_apps: &BTreeSet<String>) -> Result<Actio
             | "alias"
             | "cek"
             | "check"
+            | "ingat"
+            | "remember"
+            | "lupakan"
+            | "forget"
     ) {
         trimmed
     } else if (trimmed.ends_with('.') || trimmed.ends_with('!'))
@@ -1671,9 +1904,10 @@ pub fn parse_command(input: &str, allow_apps: &BTreeSet<String>) -> Result<Actio
     let (verb_raw, rest) = split_first_word(trimmed);
     let verb = verb_raw.to_ascii_lowercase();
 
-    // Satu-satunya bentuk "hapus" yang sah: mencabut alias milik
-    // sendiri persis "hapus alias <nama>". Hapus berkas tetap BLOCK.
-    if verb == "hapus" {
+    // Bentuk "hapus/delete" yang sah hanya mencabut alias milik
+    // sendiri dan melupakan entri memori sendiri persis. Hapus
+    // berkas tetap BLOCK.
+    if verb == "hapus" || verb == "delete" {
         if let Some(result) = parse_daily_phrase(trimmed, allow_apps) {
             return result;
         }
@@ -1703,8 +1937,17 @@ pub fn parse_command(input: &str, allow_apps: &BTreeSet<String>) -> Result<Actio
     // peran/label/warna/posisi elemen. Bentuk katalog persis
     // (tab berikutnya, aktifkan jendela, klik koordinat) sudah
     // disaring parser grounding menjadi None.
-    if let Some(result) = parse_grounding_command(trimmed) {
-        return result.map(|description| Action::GroundElement { description });
+    // Dry-run eksplisit menang atas grounding: isi yang dicek bisa
+    // berbentuk deskripsi elemen/perintah apa pun dan tidak boleh
+    // dijalankan sebagai grounding.
+    let lower_trimmed = trimmed.to_ascii_lowercase();
+    let is_dry_run = ["cek perintah ", "check command ", "dry-run ", "dry run "]
+        .iter()
+        .any(|prefix| lower_trimmed.starts_with(prefix));
+    if !is_dry_run {
+        if let Some(result) = parse_grounding_command(trimmed) {
+            return result.map(|description| Action::GroundElement { description });
+        }
     }
     if let Some(result) = parse_daily_phrase(trimmed, allow_apps) {
         return result;
@@ -2379,6 +2622,11 @@ fn parse_daily_phrase(
     let exact = lower.trim_end_matches(['.', '!', '?']).trim();
     let daily = |action: DailyAction| Some(Ok(Action::Daily(action)));
 
+    // ---- Memori berlapis lokal ----
+    if let Some(result) = crate::memory::parse_memory_command(trimmed) {
+        return Some(result.map(|memory| Action::Daily(DailyAction::Memory(memory))));
+    }
+
     // ---- Frasa persis ----
     match exact {
         "bisukan suara" | "bisukan" | "mute" | "mute suara" => {
@@ -2516,6 +2764,26 @@ fn parse_daily_phrase(
         | "bandingkan jendela" => return daily(DailyAction::StateDiff),
         "aktifkan jangan ganggu" | "jangan ganggu" | "do not disturb" => {
             return daily(DailyAction::DoNotDisturb { minutes: 30 })
+        }
+        "mode privasi nyala"
+        | "nyalakan mode privasi"
+        | "aktifkan mode privasi"
+        | "privacy mode on"
+        | "turn on privacy mode"
+        | "mode privasi lokal nyala" => return daily(DailyAction::PrivacyOn),
+        "mode privasi mati"
+        | "matikan mode privasi"
+        | "nonaktifkan mode privasi"
+        | "privacy mode off"
+        | "turn off privacy mode"
+        | "mode privasi lokal mati" => return daily(DailyAction::PrivacyOff),
+        "mode privasi status"
+        | "status mode privasi"
+        | "mode privasi"
+        | "privacy mode status"
+        | "privacy status" => return daily(DailyAction::PrivacyStatus),
+        "pemakaian token" | "token usage" | "laporan pemakaian token" | "pemakaian mandor" => {
+            return daily(DailyAction::TokenUsage)
         }
         _ => {}
     }
