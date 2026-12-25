@@ -8,7 +8,7 @@ from playwright.async_api import async_playwright
 MOCK = """
 window.__log=[]; window.__rec=[]; window.__voice='bos'; window.__tracks=[]; window.__gum='now';
 window.fetch=(p,o)=>{__log.push([p,JSON.parse(o.body)]);
-  return Promise.resolve({json:()=>Promise.resolve({classification:'SEPELE',message:'x',pending:null,
+  return Promise.resolve({json:()=>Promise.resolve({classification:'SEPELE',message:'x',
     loop_status:{step_current:0,step_total:0,status:'x',verification:'x'},
     privacy:{on:false}})});};
 class R{start(){} stop(){} abort(){} constructor(){__rec.push(this)}}

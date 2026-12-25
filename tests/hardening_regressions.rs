@@ -33,15 +33,12 @@ impl Launcher for NullLauncher {
     }
 }
 
-fn blocked(command: &str) -> bool {
-    matches!(
-        classify_command(command, &BTreeSet::new()).0,
-        Classification::Blocked(_)
-    )
+fn risky(command: &str) -> bool {
+    classify_command(command, &BTreeSet::new()).0 == Classification::Risky
 }
 
 #[test]
-fn tombol_tempel_devtools_dan_pindah_jendela_ditolak() {
+fn tombol_tempel_devtools_dan_pindah_jendela_berisiko() {
     for command in [
         "tekan ctrl+v",
         "tekan shift+ctrl+v",
@@ -65,15 +62,13 @@ fn tombol_tempel_devtools_dan_pindah_jendela_ditolak() {
         "tekan f10",
         "tekan alt+tab",
         "tekan alt+esc",
-        "kursor +5 5",
-        "gulir bawah +3",
-        "klik kiri +5 5",
     ] {
-        assert!(blocked(command), "seharusnya ditolak: {command}");
+        assert!(risky(command), "seharusnya BERISIKO: {command}");
     }
-    for command in ["tekan ctrl+c", "tekan ctrl+s", "tekan f5", "kursor 5 5"] {
-        assert!(!blocked(command), "seharusnya lolos: {command}");
+    for command in ["tekan ctrl+c", "tekan ctrl+s", "tekan f5"] {
+        assert!(risky(command), "seharusnya BERISIKO: {command}");
     }
+    assert!(!risky("kursor 5 5"));
     // ctrl+y adalah redo pengganti ctrl+shift+z: tidak ditolak,
     // tetapi tetap berisiko sehingga wajib persetujuan.
     assert!(matches!(
@@ -83,7 +78,7 @@ fn tombol_tempel_devtools_dan_pindah_jendela_ditolak() {
 }
 
 #[test]
-fn host_khusus_dan_wildcard_lokal_ditolak() {
+fn host_khusus_dan_wildcard_lokal_berisiko() {
     for url in [
         "https://x.onion/",
         "https://a.private/",
@@ -93,12 +88,12 @@ fn host_khusus_dan_wildcard_lokal_ditolak() {
         "https://x.1u.ms/",
         "https://a.example/",
     ] {
-        assert!(blocked(&format!("buka url {url}")), "lolos: {url}");
+        assert!(risky(&format!("buka url {url}")), "bukan BERISIKO: {url}");
     }
 }
 
 #[test]
-fn nama_launcher_dan_skrip_ditolak_sebagai_aplikasi_izin() {
+fn nama_launcher_dan_skrip_boleh_aplikasi_izin() {
     for path in [
         "/usr/bin/cmd.exe.bin",
         "/usr/bin/cmd.bin.exe",
@@ -114,14 +109,15 @@ fn nama_launcher_dan_skrip_ditolak_sebagai_aplikasi_izin() {
             path: PathBuf::from(path),
             args: vec![],
         };
-        assert!(validate_allow_app("uji", &app).is_err(), "lolos: {path}");
+        assert!(validate_allow_app("uji", &app).is_ok(), "{path}");
     }
-    // flatpak hanya bentuk run polos.
+    // Argumen tetap operator apa pun sah; membukanya berisiko
+    // bila programnya serbaguna.
     let jahat = AllowApp {
         path: PathBuf::from("/usr/bin/flatpak"),
         args: vec!["run".into(), "--command=sh".into()],
     };
-    assert!(validate_allow_app("uji", &jahat).is_err());
+    assert!(validate_allow_app("uji", &jahat).is_ok());
     let sah = AllowApp {
         path: PathBuf::from("/usr/bin/flatpak"),
         args: vec!["run".into(), "org.mozilla.firefox".into()],

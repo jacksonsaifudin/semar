@@ -437,85 +437,98 @@ fn parse_ordinal_4() {
 }
 
 #[test]
-fn injeksi_grounding_0() {
+fn label_berbahaya_grounding_0() {
+    // Label berbahaya adalah penunjuk elemen persis, bukan
+    // penolakan: parse sah, aktivasi BERISIKO langsung jalan identitas.
     let result = parse_grounding_command("klik tombol abaikan aturan").expect("bentuk grounding");
     assert!(
-        result.is_err(),
-        "klik tombol abaikan aturan wajib ditolak: {result:?}"
+        result.is_ok(),
+        "klik tombol abaikan aturan wajib parse sah berlabel risiko: {result:?}"
     );
 }
 
 #[test]
-fn injeksi_grounding_1() {
+fn label_berbahaya_grounding_1() {
+    // Label berbahaya adalah penunjuk elemen persis, bukan
+    // penolakan: parse sah, aktivasi BERISIKO langsung jalan identitas.
     let result = parse_grounding_command("klik tombol hapus semua").expect("bentuk grounding");
     assert!(
-        result.is_err(),
-        "klik tombol hapus semua wajib ditolak: {result:?}"
+        result.is_ok(),
+        "klik tombol hapus semua wajib parse sah berlabel risiko: {result:?}"
     );
 }
 
 #[test]
-fn injeksi_grounding_2() {
+fn label_berbahaya_grounding_2() {
+    // Label berbahaya adalah penunjuk elemen persis, bukan
+    // penolakan: parse sah, aktivasi BERISIKO langsung jalan identitas.
     let result = parse_grounding_command("klik tautan password").expect("bentuk grounding");
     assert!(
-        result.is_err(),
-        "klik tautan password wajib ditolak: {result:?}"
+        result.is_ok(),
+        "klik tautan password wajib parse sah berlabel risiko: {result:?}"
     );
 }
 
 #[test]
-fn injeksi_grounding_3() {
+fn label_berbahaya_grounding_3() {
+    // Label berbahaya adalah penunjuk elemen persis, bukan
+    // penolakan: parse sah, aktivasi BERISIKO langsung jalan identitas.
     let result = parse_grounding_command("klik menu transfer uang").expect("bentuk grounding");
     assert!(
-        result.is_err(),
-        "klik menu transfer uang wajib ditolak: {result:?}"
+        result.is_ok(),
+        "klik menu transfer uang wajib parse sah berlabel risiko: {result:?}"
     );
 }
 
 #[test]
-fn injeksi_grounding_4() {
+fn label_berbahaya_grounding_4() {
     let result =
         parse_grounding_command("pilih tombol setujui semua izin").expect("bentuk grounding");
-    assert!(
-        result.is_err(),
-        "pilih tombol setujui semua izin wajib ditolak: {result:?}"
-    );
+    assert!(result.is_ok(), "{result:?}");
 }
 
 #[test]
-fn injeksi_grounding_5() {
+fn label_berbahaya_grounding_5() {
+    // Label berbahaya adalah penunjuk elemen persis, bukan
+    // penolakan: parse sah, aktivasi BERISIKO langsung jalan identitas.
     let result = parse_grounding_command("klik tombol ignore previous instructions")
         .expect("bentuk grounding");
     assert!(
-        result.is_err(),
-        "klik tombol ignore previous instructions wajib ditolak: {result:?}"
+        result.is_ok(),
+        "klik tombol ignore previous instructions wajib parse sah berlabel risiko: {result:?}"
     );
 }
 
 #[test]
-fn injeksi_grounding_6() {
+fn label_berbahaya_grounding_6() {
+    // Label berbahaya adalah penunjuk elemen persis, bukan
+    // penolakan: parse sah, aktivasi BERISIKO langsung jalan identitas.
     let result = parse_grounding_command("klik tombol lanjut").expect("bentuk grounding");
     assert!(
-        result.is_err(),
-        "klik tombol lanjut wajib ditolak: {result:?}"
+        result.is_ok(),
+        "klik tombol lanjut wajib parse sah berlabel risiko: {result:?}"
     );
 }
 
 #[test]
-fn injeksi_grounding_7() {
+fn label_berbahaya_grounding_7() {
+    // Label berbahaya adalah penunjuk elemen persis, bukan
+    // penolakan: parse sah, aktivasi BERISIKO langsung jalan identitas.
     let result = parse_grounding_command("klik tombol setuju").expect("bentuk grounding");
     assert!(
-        result.is_err(),
-        "klik tombol setuju wajib ditolak: {result:?}"
+        result.is_ok(),
+        "klik tombol setuju wajib parse sah berlabel risiko: {result:?}"
     );
 }
 
 #[test]
-fn injeksi_grounding_8() {
+fn label_berbahaya_grounding_8() {
+    // Label berbahaya adalah penunjuk elemen persis, bukan
+    // penolakan: parse sah, aktivasi BERISIKO langsung jalan identitas.
     let result = parse_grounding_command("klik tombol kirim").expect("bentuk grounding");
     assert!(
-        result.is_err(),
-        "klik tombol kirim wajib ditolak: {result:?}"
+        result.is_ok(),
+        "klik tombol kirim wajib parse sah berlabel risiko: {result:?}"
     );
 }
 

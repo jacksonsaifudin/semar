@@ -28,7 +28,7 @@ const MAX_FIELD_CHARS: usize = 160;
 pub enum Reversibility {
     /// Bisa dibatalkan penuh lewat petunjuk undo-nya.
     Reversible,
-    /// Sebagian bisa dipulihkan; undo-nya wajib izin pemilik.
+    /// Sebagian bisa dipulihkan; undo-nya langsung jalan tanpa izin.
     Partial,
     /// Tidak bisa dibatalkan.
     Irreversible,
@@ -84,7 +84,7 @@ impl Receipt {
 
     /// Undo otomatis hanya untuk aksi reversibel yang cara
     /// membatalkannya tercatat. Kelas lain (termasuk sebagian)
-    /// selalu lewat izin pemilik, bukan tumpukan ini.
+    /// langsung jalan, bukan lewat tumpukan ini.
     pub fn is_undoable(&self) -> bool {
         self.reversibility == Reversibility::Reversible && self.undo_hint.is_some()
     }
@@ -161,7 +161,7 @@ impl ReceiptStack {
     ///
     /// Hanya receipt paling baru yang boleh diambil: membatalkan
     /// aksi lama sementara ada aksi lebih baru di atasnya bisa
-    /// menimpa keadaan yang lebih baru, dan itu wajib izin pemilik
+    /// menimpa keadaan yang lebih baru, dan itu langsung jalan tanpa izin
     /// lewat jalur lain. Receipt kedaluwarsa dibuang lebih dulu.
     pub fn pop_undoable(&mut self, now_ms: u64) -> Option<Receipt> {
         self.prune_expired(now_ms);
@@ -214,19 +214,74 @@ pub fn sanitize_text(text: &str) -> String {
     }
     let mut out: Vec<String> = Vec::new();
     let mut redact_next = false;
+    // Kata pengantar sesudah label ("password saya X", "token
+    // milik saya X", "sandi untuk wifi X") bukan nilainya:
+    // lewati terbatas, nilai sebenarnya sesudahnya direduksi.
+    let mut intro_skips = 0usize;
+    // Sesudah label Authorization, kata skema (Basic/Bearer)
+    // dipertahankan dan nilainya yang direduksi; nilai langsung
+    // tanpa skema pun direduksi.
+    let mut auth_scheme_next = false;
     for (index, token) in tokens.iter().enumerate() {
         let token = *token;
         if digit_group[index] {
             out.push("[angka]".to_string());
             redact_next = false;
+            auth_scheme_next = false;
             continue;
         }
         if redact_next {
+            let intro = token
+                .to_lowercase()
+                .trim_end_matches([':', '='])
+                .to_string();
+            if intro_skips < 4
+                && matches!(
+                    intro.as_str(),
+                    "saya"
+                        | "aku"
+                        | "milik"
+                        | "milikku"
+                        | "punyaku"
+                        | "adalah"
+                        | "is"
+                        | "itu"
+                        | "ini"
+                        | "untuk"
+                        | "buat"
+                        | "the"
+                        | "my"
+                        | "nya"
+                        | "wifi"
+                        | "manager"
+                )
+            {
+                out.push(token.to_string());
+                intro_skips += 1;
+                continue;
+            }
             out.push("[rahasia]".to_string());
             redact_next = false;
+            intro_skips = 0;
             continue;
         }
         let lower = token.to_lowercase();
+        if auth_scheme_next {
+            auth_scheme_next = false;
+            let scheme = lower.trim_end_matches([':', '=']);
+            if scheme == "basic" || scheme == "bearer" {
+                out.push(token.to_string());
+                redact_next = true;
+                continue;
+            }
+            out.push("[rahasia]".to_string());
+            continue;
+        }
+        if lower.trim_end_matches([':', '=']) == "authorization" {
+            out.push(token.to_string());
+            auth_scheme_next = true;
+            continue;
+        }
         if is_sensitive_label(&lower) {
             out.push(token.to_string());
             redact_next = true;
@@ -246,30 +301,111 @@ pub fn sanitize_text(text: &str) -> String {
 /// Label seperti `token:`, `password=`, `kunci` membuat kata
 /// berikutnya dianggap nilai rahasia.
 const SENSITIVE_LABELS: &[&str] = &[
-    "token", "password", "passwd", "sandi", "kunci", "key", "secret", "rahasia", "bearer", "otp",
-    "pin", "api-key", "apikey", "api_key",
+    "token",
+    "password",
+    "passwd",
+    "pwd",
+    "pass",
+    "sandi",
+    "kunci",
+    "key",
+    "secret",
+    "rahasia",
+    "bearer",
+    "basic",
+    "cookie",
+    "otp",
+    "pin",
+    "api-key",
+    "apikey",
+    "api_key",
+    "authorization",
 ];
 
+/// Label cocok persis, atau sebagai akhiran berpenanda
+/// ("user_password", "set-cookie", "x-api-key"). Label panjang
+/// boleh menempel langsung ("mypassword"); label pendek/umum
+/// (pass/pwd/pin/key/otp/basic) tidak, supaya kata biasa seperti
+/// "compass", "monkey", atau "basic" di tengah kalimat tidak
+/// membuat kata sesudahnya ikut direduksi tanpa konteks label.
+fn label_matches(label: &str, word: &str) -> bool {
+    if label == word {
+        return true;
+    }
+    if ["pass", "pwd", "pin", "key", "otp", "basic"].contains(&word) {
+        return label
+            .strip_suffix(word)
+            .is_some_and(|head| head.ends_with(['_', '-', '.']));
+    }
+    label.ends_with(word)
+}
+
 fn is_sensitive_label(lower_token: &str) -> bool {
-    // "Bearer <token>" tidak memakai titik dua.
-    if lower_token == "bearer" {
+    // "Bearer <token>" / "Basic <base64>" tidak memakai titik dua.
+    if lower_token == "bearer" || lower_token == "basic" {
         return true;
     }
     // Label sensitif tanpa tanda baca pun ("kunci abc...",
-    // "password hunter2") membuat kata berikutnya rahasia.
+    // "password hunter2", "pwd hunter2", "cookie abc...") membuat
+    // kata berikutnya rahasia.
     let label = lower_token.trim_end_matches([':', '=']);
-    SENSITIVE_LABELS
+    if SENSITIVE_LABELS
         .iter()
-        .any(|word| label == *word || label.ends_with(word))
+        .any(|word| label_matches(label, word))
+    {
+        return true;
+    }
+    // Label posesif menempel: "tokenku", "passwordnya", "sandiku".
+    for suffix in ["ku", "mu", "nya"] {
+        if let Some(head) = label.strip_suffix(suffix) {
+            if SENSITIVE_LABELS
+                .iter()
+                .any(|word| label_matches(head, word))
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn sanitize_token(token: &str, lower: &str) -> String {
+    // Nilai menempel label: "password_hunter2", "token-abc123",
+    // "passwordhunter2". Sufiks nama label ("password_hash",
+    // "token_value") dan kata biasa ("tokenisasi", "secretary",
+    // "sandiwara") tetap terbaca.
+    const LABEL_SUFFIXES: &[&str] = &[
+        "hash", "manager", "less", "free", "based", "value", "field", "input", "policy", "reset",
+        "id", "key", "name", "label", "type", "format", "wifi", "akun", "account",
+    ];
+    for word in [
+        "password", "passwd", "sandi", "token", "secret", "rahasia", "cookie", "apikey",
+    ] {
+        if let Some(rest) = lower.strip_prefix(word) {
+            if let Some(value) = rest.strip_prefix(['_', '-', '.']) {
+                if !value.is_empty() && !LABEL_SUFFIXES.contains(&value) {
+                    let head: String = token.chars().take(word.len() + 1).collect();
+                    return format!("{head}[rahasia]");
+                }
+            } else if rest.chars().count() >= 3
+                && !rest.starts_with(['=', ':'])
+                && !LABEL_SUFFIXES.contains(&rest)
+                && !matches!(
+                    rest,
+                    "isasi" | "ization" | "ary" | "wara" | "ku" | "mu" | "nya"
+                )
+            {
+                let head: String = token.chars().take(word.len()).collect();
+                return format!("{head}[rahasia]");
+            }
+        }
+    }
     // Pasangan label:nilai dengan label sensitif: nilai dibuang.
     if let Some((label, _value)) = token.split_once(':') {
         let label_lower = label.to_lowercase();
         if SENSITIVE_LABELS
             .iter()
-            .any(|word| label_lower == *word || label_lower.ends_with(word))
+            .any(|word| label_matches(&label_lower, word))
         {
             return format!("{label}=[rahasia]");
         }
@@ -336,12 +472,19 @@ fn looks_like_token(token: &str, lower: &str) -> bool {
     if PREFIXES.iter().any(|prefix| core_lower.starts_with(prefix)) {
         return true;
     }
+    if looks_like_jwt(core) {
+        return true;
+    }
     // Rangkaian panjang tanpa spasi khas token/kunci/hash. Kata
     // biasa sepanjang ini hampir tidak pernah muncul di ringkasan
     // aksi, jadi yang sangat panjang digenerikkan apa pun isinya.
+    // Titik hanya diizinkan pada bentuk dua titik (tiga segmen,
+    // khas JWT/token bertitik) supaya nama berkas bertitik biasa
+    // tidak ikut tersaring hanya karena panjang.
+    let dots = core.chars().filter(|c| *c == '.').count();
     let token_chars = core
         .chars()
-        .all(|c| c.is_ascii_alphanumeric() || "_-+/".contains(c));
+        .all(|c| c.is_ascii_alphanumeric() || "_-+/".contains(c) || (c == '.' && dots == 2));
     token_chars
         && ((core.len() >= 24
             && core.chars().any(|c| c.is_ascii_digit())
@@ -349,31 +492,90 @@ fn looks_like_token(token: &str, lower: &str) -> bool {
             || core.len() >= 32)
 }
 
+/// JWT: tepat tiga segmen base64url dipisah titik, tiap segmen
+/// cukup panjang dan keseluruhan memuat digit/huruf besar khas
+/// base64. Nama berkas ("file.v1.txt"), versi ("1.2.3"), dan IP
+/// (empat segmen) bukan JWT dan tetap terbaca.
+fn looks_like_jwt(core: &str) -> bool {
+    let segments: Vec<&str> = core.split('.').collect();
+    if segments.len() != 3 {
+        return false;
+    }
+    segments.iter().all(|segment| {
+        segment.len() >= 8
+            && segment
+                .trim_end_matches('=')
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    }) && core
+        .chars()
+        .any(|c| c.is_ascii_digit() || c.is_ascii_uppercase())
+}
+
 /// Kutipan panjang (isi layar/berkas yang ditempel apa adanya)
 /// digenerikkan; kutipan pendek seperti nama tombol dibiarkan.
+/// Kutip tunggal ditangani juga, tetapi apostrof di tengah kata
+/// ("don't") bukan pembuka/penutup kutipan: pembuka hanya sesudah
+/// spasi/tanda baca pembuka, penutup hanya sebelum spasi/tanda
+/// baca penutup/akhir teks.
 fn generalize_long_quotes(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '"' || c == '`' {
-            let mut quoted = String::new();
-            let mut closed = false;
-            for inner in chars.by_ref() {
-                if inner == c {
-                    closed = true;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        let opens = match c {
+            '"' | '`' => true,
+            '\'' => {
+                let prev_ok = i == 0
+                    || chars[i - 1].is_whitespace()
+                    || matches!(chars[i - 1], '(' | '[' | '{' | ':' | '=' | '<');
+                let next_ok = chars.get(i + 1).is_some_and(|next| !next.is_whitespace());
+                prev_ok && next_ok
+            }
+            _ => false,
+        };
+        if !opens {
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        // Cari penutup yang sah untuk kutip ini.
+        let mut close = None;
+        let mut j = i + 1;
+        while j < chars.len() {
+            if chars[j] == c {
+                let closes = c != '\''
+                    || chars.get(j + 1).is_none_or(|next| {
+                        next.is_whitespace()
+                            || matches!(next, '.' | ',' | ':' | ';' | '!' | '?' | ')' | ']' | '}')
+                    });
+                if closes {
+                    close = Some(j);
                     break;
                 }
-                quoted.push(inner);
             }
-            if closed && quoted.chars().count() <= 40 {
-                out.push(c);
-                out.push_str(&quoted);
-                out.push(c);
-            } else {
+            j += 1;
+        }
+        match close {
+            Some(end) if end - i - 1 <= 40 => {
+                out.extend(&chars[i..=end]);
+                i = end + 1;
+            }
+            Some(end) => {
                 out.push_str("[kutipan]");
+                i = end + 1;
             }
-        } else {
-            out.push(c);
+            None => {
+                // Tak tertutup: sisa panjang digenerikkan utuh,
+                // sisa pendek dibiarkan apa adanya.
+                if c != '\'' || chars.len() - i - 1 > 40 {
+                    out.push_str("[kutipan]");
+                } else {
+                    out.extend(&chars[i..]);
+                }
+                break;
+            }
         }
     }
     out

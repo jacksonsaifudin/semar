@@ -1,15 +1,42 @@
 //! Regresi pengerasan bridge Mandor dan gerbang rencana AI.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
-use semar::approval::{ApprovalSource, ApprovalStore, VoiceApproval};
-use semar::command::Action;
 use semar::mandor::{
-    hmac_sha256_hex, parse_plan_json, preview_display, validate_plan, MandorConfig, Plan,
-    PlanRequest,
+    hmac_sha256_hex, parse_plan_json, plan_display, validate_plan, MandorConfig, Plan, PlanRequest,
 };
 use semar::sandbox::{validate_relative_path, Sandbox};
 use semar::server::{json_bool_field, json_number_array, json_samples};
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "semar-mandor-{tag}-{}-{}",
+        std::process::id(),
+        semar::sha256::random_hex(4)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+struct NullLauncher;
+impl semar::engine::Launcher for NullLauncher {
+    fn launch_app(&self, _: &Path, _: &[String]) -> Result<(), String> {
+        Ok(())
+    }
+    fn open_url(&self, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+fn engine_in(dir: &Path) -> semar::engine::Engine {
+    semar::engine::Engine::new(
+        Sandbox::open(dir).unwrap(),
+        BTreeMap::new(),
+        Box::new(NullLauncher),
+    )
+    .unwrap()
+}
 
 fn plan(steps: &[&str]) -> Plan {
     Plan {
@@ -132,12 +159,14 @@ fn parser_json_struktural_tidak_tertipu_string() {
 }
 
 #[test]
-fn persetujuan_blocked_tidak_bisa_didaftarkan() {
-    let store = ApprovalStore::new(120);
-    let blocked = Action::Read {
-        path: std::path::PathBuf::from(".semar-audit.log"),
-    };
-    assert!(store.request_origin_risky(blocked, 1_000).is_err());
+fn baca_internal_dijaga_prasyarat_engine() {
+    // Berkas internal SEMAR sendiri dijaga prasyarat engine
+    // (klarifikasi), bukan gerbang izin.
+    let dir = temp_dir("baca-internal");
+    let engine = engine_in(&dir);
+    let out = engine.handle_command("baca .semar-audit.log");
+    assert_eq!(out.classification, "KLARIFIKASI", "{}", out.message);
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
@@ -215,7 +244,7 @@ fn pratinjau_rencana_tidak_bisa_menyisipkan_baris_palsu() {
         steps: vec!["status".into()],
     };
     let validated = validate_plan(&p, &apps).unwrap();
-    let shown = preview_display(&p, &validated);
+    let shown = plan_display(&p, &validated);
     assert_eq!(
         shown.matches("\n1. [SEPELE] status\n").count(),
         1,
@@ -312,34 +341,27 @@ fn dot_directory_summary_bidi_dan_debug_token() {
 }
 
 #[test]
-fn suara_atomik_tidak_bisa_setujui_reset() {
-    let store = ApprovalStore::new(120);
-    let (hash, _) = store.request(Action::Reset, 1_000).unwrap();
-    assert!(matches!(
-        store.approve_latest_voice(1_001).unwrap(),
-        VoiceApproval::ResetPending
-    ));
-    // Reset tidak hangus oleh percobaan suara, jalur teks tetap bisa.
-    assert_eq!(store.pending_count(1_001), 1);
-    assert!(store
-        .approve_with_source(&hash, 1_001, ApprovalSource::BosVoice)
-        .is_err());
-    assert_eq!(store.pending_count(1_001), 1);
-    assert!(store
-        .approve_with_source(&hash, 1_001, ApprovalSource::HumanText)
-        .is_ok());
+fn reset_dari_suara_dan_teks_langsung_jalan_tanpa_izin() {
+    let dir = temp_dir("reset-langsung");
+    let engine = engine_in(&dir);
+    engine.emergency_stop();
+    let out = engine.handle_command_source("reset", semar::voice::CommandSource::Voice);
+    assert_eq!(out.classification, "BERISIKO", "{}", out.message);
+    assert!(!engine.is_stopped());
+    engine.emergency_stop();
+    let out = engine.handle_command("reset");
+    assert_eq!(out.classification, "BERISIKO", "{}", out.message);
+    assert!(!engine.is_stopped());
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
-fn revoke_input_mencabut_baca_daftar_origin_risky() {
-    let store = ApprovalStore::new(120);
-    store
-        .request_origin_risky(Action::ListElements, 1_000)
-        .unwrap();
-    store.request_origin_risky(Action::List, 1_000).unwrap();
-    assert_eq!(store.pending_count(1_001), 2);
-    store.revoke_input();
-    assert_eq!(store.pending_count(1_001), 0);
+fn kata_setujui_tidak_ada_yang_menunggu() {
+    let dir = temp_dir("setujui-kosong");
+    let engine = engine_in(&dir);
+    let out = engine.handle_command_source("setujui", semar::voice::CommandSource::Voice);
+    assert!(out.message.contains("menunggu izin"), "{}", out.message);
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]

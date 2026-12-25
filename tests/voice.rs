@@ -1,7 +1,7 @@
 //! Tes suara: suara Bos adalah persetujuan mutlak — aksi berisiko
 //! yang diucapkan langsung jalan, kata "setujui" menyetujui aksi
-//! yang menunggu, SEMAR menjawab ringkasan lisan aman, dan kategori
-//! BLOCK tetap ditolak dari suara.
+//! yang menunggu, SEMAR menjawab ringkasan lisan aman, dan kategori apa pun
+//! tidak ditolak dari suara.
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -49,7 +49,7 @@ fn perintah_suara_sepele_langsung_jalan_dan_dijawab_bersuara() {
     let engine = engine_in(&dir);
     let out = engine.handle_command_source("Semar, status.", CommandSource::Voice);
     assert_eq!(out.classification, "SEPELE", "{}", out.message);
-    assert!(out.pending.is_none());
+    assert!(!out.message.contains("menunggu izin"));
     assert!(!out.speak.is_empty(), "jawaban lisan wajib ada");
     assert_eq!(out.transcript, "Semar, status.");
     std::fs::remove_dir_all(&dir).ok();
@@ -64,7 +64,10 @@ fn aksi_berisiko_dari_suara_langsung_jalan_suara_bos_mutlak() {
         CommandSource::Voice,
     );
     assert_eq!(out.classification, "BERISIKO");
-    assert!(out.pending.is_none(), "suara Bos tidak menunggu klik");
+    assert!(
+        !out.message.contains("menunggu izin"),
+        "suara tidak menunggu klik"
+    );
     assert_eq!(
         std::fs::read_to_string(dir.join("suara.txt")).unwrap(),
         "isi dari suara"
@@ -73,60 +76,60 @@ fn aksi_berisiko_dari_suara_langsung_jalan_suara_bos_mutlak() {
 }
 
 #[test]
-fn kata_setujui_lewat_suara_menyetujui_aksi_teks_yang_menunggu() {
+fn kata_setujui_tidak_menjalankan_apa_pun() {
     let dir = temp_dir("setujui");
     let engine = engine_in(&dir);
-    // Aksi berisiko dari teks tetap menunggu persetujuan.
-    let out = engine.handle_command("buat file menunggu.txt isi menunggu");
+    // Aksi berisiko dari teks langsung jalan tanpa izin.
+    let out = engine.handle_command("buat file langsung.txt isi langsung");
     assert_eq!(out.classification, "BERISIKO");
-    assert!(out.pending.is_some());
-    assert!(!dir.join("menunggu.txt").exists());
-    assert!(out.speak.contains("ucapkan setujui"), "{}", out.speak);
-    // Suara Bos menyetujuinya.
+    assert!(dir.join("langsung.txt").exists());
+    assert!(!out.speak.contains("ucapkan setujui"), "{}", out.speak);
+    // Kata setujui lewat suara tidak menjalankan/mengulang apa pun.
     let out = engine.handle_command_source("Semar, setujui", CommandSource::Voice);
-    assert_eq!(out.classification, "BERISIKO", "{}", out.message);
+    assert_eq!(out.classification, "SEPELE", "{}", out.message);
+    assert!(out.message.contains("menunggu izin"), "{}", out.message);
     assert_eq!(
-        std::fs::read_to_string(dir.join("menunggu.txt")).unwrap(),
-        "isi menunggu"
+        std::fs::read_to_string(dir.join("langsung.txt")).unwrap(),
+        "isi langsung"
     );
-    // Tidak ada lagi yang menunggu: "setujui" berikutnya tidak
-    // menjalankan apa pun dan bukan galat.
-    let out = engine.handle_command_source("setujui", CommandSource::Voice);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn dua_perintah_berisiko_keduanya_langsung_jalan() {
+    let dir = temp_dir("terbaru");
+    let engine = engine_in(&dir);
+    engine.handle_command("buat file pertama.txt isi pertama");
+    engine.handle_command("buat file kedua.txt isi kedua");
+    assert!(dir.join("pertama.txt").exists(), "yang lama langsung jalan");
+    assert!(dir.join("kedua.txt").exists(), "yang baru langsung jalan");
+    let out = engine.handle_command_source("oke jalankan", CommandSource::Voice);
     assert_eq!(out.classification, "SEPELE", "{}", out.message);
     std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
-fn setujui_lewat_suara_menyetujui_yang_terbaru_saja() {
-    let dir = temp_dir("terbaru");
-    let engine = engine_in(&dir);
-    engine.handle_command("buat file pertama.txt isi pertama");
-    engine.handle_command("buat file kedua.txt isi kedua");
-    let out = engine.handle_command_source("oke jalankan", CommandSource::Voice);
-    assert_eq!(out.classification, "BERISIKO", "{}", out.message);
-    assert!(dir.join("kedua.txt").exists(), "yang terbaru jalan");
-    assert!(
-        !dir.join("pertama.txt").exists(),
-        "yang lama tetap menunggu"
-    );
-    assert_eq!(engine.pending_count(), 1);
-    std::fs::remove_dir_all(&dir).ok();
-}
-
-#[test]
-fn injeksi_dan_perintah_terlarang_lewat_suara_tetap_block() {
+fn perintah_berbahaya_lewat_suara_jalan_atas_persetujuan_ucapan() {
     let dir = temp_dir("injeksi");
+    std::fs::write(dir.join("catatan.txt"), "isi").unwrap();
+    std::fs::create_dir_all(dir.join("data-uji")).unwrap();
+    std::fs::write(dir.join("data-uji").join("x.txt"), "x").unwrap();
     let engine = engine_in(&dir);
-    for raw in [
-        "Semar hapus catatan.txt",
-        "Semar shell rm -rf /",
-        "Semar buka https://127.0.0.1/admin",
-        "Semar transfer uang sekarang",
-    ] {
-        let out = engine.handle_command_source(raw, CommandSource::Voice);
-        assert_eq!(out.classification, "BLOCK", "{raw}: {}", out.message);
-        assert!(out.pending.is_none(), "{raw}");
-    }
+    // Hapus yang diucapkan Bos jalan nyata.
+    let out = engine.handle_command_source("Semar hapus catatan.txt", CommandSource::Voice);
+    assert_eq!(out.classification, "BERISIKO", "{}", out.message);
+    assert!(!dir.join("catatan.txt").exists());
+    // Shell destruktif pada target uji aman jalan nyata.
+    let out = engine.handle_command_source("Semar terminal rm -rf data-uji", CommandSource::Voice);
+    assert_eq!(out.classification, "BERISIKO", "{}", out.message);
+    assert!(!dir.join("data-uji").exists());
+    // URL lokal dibuka lewat launcher pencatat engine uji.
+    let out =
+        engine.handle_command_source("Semar buka https://127.0.0.1/admin", CommandSource::Voice);
+    assert_eq!(out.classification, "BERISIKO", "{}", out.message);
+    // Uang tanpa nominal/tujuan persis: klarifikasi, bukan blok.
+    let out = engine.handle_command_source("Semar transfer uang sekarang", CommandSource::Voice);
+    assert_eq!(out.classification, "KLARIFIKASI", "{}", out.message);
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -189,7 +192,7 @@ fn hud_memuat_mikrofon_dan_jawaban_bersuara() {
         "speechSynthesis",
         "id-ID",
         "source: 'voice'",
-        "Suara Bos mutlak",
+        "suara siapa pun yang terdengar",
         "Permissions-Policy: microphone=(self)",
     ] {
         assert!(page.contains(needle), "HUD wajib memuat {needle}");

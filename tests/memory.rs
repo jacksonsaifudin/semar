@@ -72,13 +72,15 @@ fn engine_in(dir: &Path) -> (Engine, RecordingLauncher) {
     (engine, launcher)
 }
 
-/// Perintah teks berisiko: wajib pending dulu, lalu setujui.
-fn approve_command(engine: &Engine, command: &str) -> String {
+/// Perintah teks berisiko langsung jalan tanpa izin.
+fn run_risky_command(engine: &Engine, command: &str) -> String {
     let outcome = engine.handle_command(command);
-    let pending = outcome
-        .pending
-        .unwrap_or_else(|| panic!("{command} wajib pending: {}", outcome.message));
-    engine.approve(&pending.hash).unwrap()
+    assert_eq!(
+        outcome.classification, "BERISIKO",
+        "{command}: {}",
+        outcome.message
+    );
+    outcome.message
 }
 
 fn remember_voice(engine: &Engine, command: &str) -> String {
@@ -88,7 +90,7 @@ fn remember_voice(engine: &Engine, command: &str) -> String {
         "{command}: {}",
         outcome.message
     );
-    assert!(outcome.pending.is_none(), "suara Bos mutlak: {command}");
+    assert!(!outcome.message.contains("menunggu izin"), "{command}");
     outcome.message
 }
 
@@ -4147,17 +4149,13 @@ fn mesin_buka_browserku_1() {
 }
 
 #[test]
-fn mesin_jalankan_browserku_berizin() {
+fn mesin_jalankan_browserku_langsung_jalan() {
     let dir = temp_dir("jalankan-browserku");
     let (engine, launcher) = engine_in(&dir);
     remember_voice(&engine, "ingat browserku adalah firefox");
     let outcome = engine.handle_command("jalankan browserku");
-    assert_ne!(
-        outcome.classification, "SEPELE",
-        "unduh tidak pernah sepele: {}",
-        outcome.message
-    );
-    assert!(launcher.calls.lock().unwrap().is_empty());
+    assert_eq!(outcome.classification, "BERISIKO", "{}", outcome.message);
+    assert!(!launcher.calls.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -4165,7 +4163,7 @@ fn mesin_browserku_belum_diingat() {
     let dir = temp_dir("browserku-kosong");
     let (engine, _launcher) = engine_in(&dir);
     let outcome = engine.handle_command("buka browserku");
-    assert_eq!(outcome.classification, "BLOCK");
+    assert_eq!(outcome.classification, "KLARIFIKASI");
     assert!(
         outcome.message.contains("belum ada alias aplikasi"),
         "{}",
@@ -4174,7 +4172,7 @@ fn mesin_browserku_belum_diingat() {
 }
 
 #[test]
-fn mesin_folder_proyekku_folder_izin() {
+fn mesin_folder_proyekku_folder_terdaftar() {
     let dir = temp_dir("folder-proyekku");
     let proyek = dir.join("proyek");
     std::fs::create_dir_all(&proyek).unwrap();
@@ -4192,7 +4190,7 @@ fn mesin_folder_proyekku_folder_izin() {
 }
 
 #[test]
-fn mesin_folder_proyekku_path_sama_folder_izin() {
+fn mesin_folder_proyekku_path_sama_folder_terdaftar() {
     let dir = temp_dir("folder-path-izin");
     let proyek = dir.join("proyek");
     std::fs::create_dir_all(&proyek).unwrap();
@@ -4212,9 +4210,9 @@ fn mesin_folder_memori_bukan_izin_0() {
     let (engine, _launcher) = engine_in(&dir);
     remember_voice(&engine, "ingat folder proyekku adalah /etc");
     let outcome = engine.handle_command("buka folder proyekku");
-    assert_eq!(outcome.classification, "BLOCK", "{}", outcome.message);
+    assert_eq!(outcome.classification, "KLARIFIKASI", "{}", outcome.message);
     assert!(
-        outcome.message.contains("memori bukan izin"),
+        outcome.message.contains("belum dikonfigurasi operator"),
         "{}",
         outcome.message
     );
@@ -4226,9 +4224,9 @@ fn mesin_folder_memori_bukan_izin_1() {
     let (engine, _launcher) = engine_in(&dir);
     remember_voice(&engine, "ingat folder proyekku adalah /home/bos/rahasia");
     let outcome = engine.handle_command("buka folder proyekku");
-    assert_eq!(outcome.classification, "BLOCK", "{}", outcome.message);
+    assert_eq!(outcome.classification, "KLARIFIKASI", "{}", outcome.message);
     assert!(
-        outcome.message.contains("memori bukan izin"),
+        outcome.message.contains("belum dikonfigurasi operator"),
         "{}",
         outcome.message
     );
@@ -4240,9 +4238,9 @@ fn mesin_folder_memori_bukan_izin_2() {
     let (engine, _launcher) = engine_in(&dir);
     remember_voice(&engine, "ingat folder proyekku adalah folder-belum-izin");
     let outcome = engine.handle_command("buka folder proyekku");
-    assert_eq!(outcome.classification, "BLOCK", "{}", outcome.message);
+    assert_eq!(outcome.classification, "KLARIFIKASI", "{}", outcome.message);
     assert!(
-        outcome.message.contains("memori bukan izin"),
+        outcome.message.contains("belum dikonfigurasi operator"),
         "{}",
         outcome.message
     );
@@ -4254,9 +4252,9 @@ fn mesin_folder_memori_bukan_izin_3() {
     let (engine, _launcher) = engine_in(&dir);
     remember_voice(&engine, "ingat folder proyekku adalah /srv/data");
     let outcome = engine.handle_command("buka folder proyekku");
-    assert_eq!(outcome.classification, "BLOCK", "{}", outcome.message);
+    assert_eq!(outcome.classification, "KLARIFIKASI", "{}", outcome.message);
     assert!(
-        outcome.message.contains("memori bukan izin"),
+        outcome.message.contains("belum dikonfigurasi operator"),
         "{}",
         outcome.message
     );
@@ -6299,98 +6297,63 @@ fn lupakan_ambigu_lapisan_7() {
     assert_eq!(store.len(NOW), 2);
 }
 
-// ---- Otorisasi: hanya pemilik langsung menulis ----
+// ---- Tanpa izin: teks dan suara langsung menulis ----
 
 #[test]
-fn otorisasi_teks_pending_0() {
+fn otorisasi_teks_langsung_0() {
     let dir = temp_dir("auth-teks0");
     let (engine, _l) = engine_in(&dir);
     let outcome = engine.handle_command("ingat warna favorit adalah biru");
     assert_eq!(outcome.classification, "BERISIKO", "{}", outcome.message);
-    assert!(outcome.pending.is_some());
-    let listed = engine.handle_command("lihat memori");
-    assert!(
-        listed.message.contains("0 entri"),
-        "belum tersimpan sebelum izin: {}",
-        listed.message
-    );
-    let message = engine.approve(&outcome.pending.unwrap().hash).unwrap();
+    let message = outcome.message.clone();
     assert!(message.contains("tersimpan"), "{message}");
     let listed = engine.handle_command("lihat memori");
     assert!(listed.message.contains("1 entri"), "{}", listed.message);
 }
 
 #[test]
-fn otorisasi_teks_pending_1() {
+fn otorisasi_teks_langsung_1() {
     let dir = temp_dir("auth-teks1");
     let (engine, _l) = engine_in(&dir);
     let outcome = engine.handle_command("remember color is blue");
     assert_eq!(outcome.classification, "BERISIKO", "{}", outcome.message);
-    assert!(outcome.pending.is_some());
-    let listed = engine.handle_command("lihat memori");
-    assert!(
-        listed.message.contains("0 entri"),
-        "belum tersimpan sebelum izin: {}",
-        listed.message
-    );
-    let message = engine.approve(&outcome.pending.unwrap().hash).unwrap();
+    let message = outcome.message.clone();
     assert!(message.contains("tersimpan"), "{message}");
     let listed = engine.handle_command("lihat memori");
     assert!(listed.message.contains("1 entri"), "{}", listed.message);
 }
 
 #[test]
-fn otorisasi_teks_pending_2() {
+fn otorisasi_teks_langsung_2() {
     let dir = temp_dir("auth-teks2");
     let (engine, _l) = engine_in(&dir);
     let outcome = engine.handle_command("ingat nama kucing adalah Milo");
     assert_eq!(outcome.classification, "BERISIKO", "{}", outcome.message);
-    assert!(outcome.pending.is_some());
-    let listed = engine.handle_command("lihat memori");
-    assert!(
-        listed.message.contains("0 entri"),
-        "belum tersimpan sebelum izin: {}",
-        listed.message
-    );
-    let message = engine.approve(&outcome.pending.unwrap().hash).unwrap();
+    let message = outcome.message.clone();
     assert!(message.contains("tersimpan"), "{message}");
     let listed = engine.handle_command("lihat memori");
     assert!(listed.message.contains("1 entri"), "{}", listed.message);
 }
 
 #[test]
-fn otorisasi_teks_pending_3() {
+fn otorisasi_teks_langsung_3() {
     let dir = temp_dir("auth-teks3");
     let (engine, _l) = engine_in(&dir);
     let outcome = engine.handle_command("simpan memori hobi adalah membaca");
     assert_eq!(outcome.classification, "BERISIKO", "{}", outcome.message);
-    assert!(outcome.pending.is_some());
-    let listed = engine.handle_command("lihat memori");
-    assert!(
-        listed.message.contains("0 entri"),
-        "belum tersimpan sebelum izin: {}",
-        listed.message
-    );
-    let message = engine.approve(&outcome.pending.unwrap().hash).unwrap();
+    let message = outcome.message.clone();
     assert!(message.contains("tersimpan"), "{message}");
     let listed = engine.handle_command("lihat memori");
     assert!(listed.message.contains("1 entri"), "{}", listed.message);
 }
 
 #[test]
-fn otorisasi_teks_pending_4() {
+fn otorisasi_teks_langsung_4() {
     let dir = temp_dir("auth-teks4");
     let (engine, _l) = engine_in(&dir);
     let outcome = engine.handle_command("ingat sementara fokus adalah rapat");
     assert_eq!(outcome.classification, "BERISIKO", "{}", outcome.message);
-    assert!(outcome.pending.is_some());
-    let listed = engine.handle_command("lihat memori");
-    assert!(
-        listed.message.contains("0 entri"),
-        "belum tersimpan sebelum izin: {}",
-        listed.message
-    );
-    let message = engine.approve(&outcome.pending.unwrap().hash).unwrap();
+    let message = outcome.message.clone();
     assert!(message.contains("tersimpan"), "{message}");
     let listed = engine.handle_command("lihat memori");
     assert!(listed.message.contains("1 entri"), "{}", listed.message);
@@ -6457,146 +6420,146 @@ fn otorisasi_suara_langsung_4() {
 }
 
 #[test]
-fn otorisasi_rencana_ai_ditolak_0() {
+fn otorisasi_rencana_ai_berisiko_0() {
     let plan = Plan {
         summary: "uji".to_string(),
         steps: vec!["ingat warna adalah biru".to_string()],
     };
     let apps: BTreeSet<String> = ["firefox".to_string()].into_iter().collect();
     assert!(
-        validate_plan(&plan, &apps).is_err(),
+        validate_plan(&plan, &apps).is_ok(),
         "ingat warna adalah biru"
     );
     let dir = temp_dir("auth-ai0");
     let (engine, _l) = engine_in(&dir);
     let outcome = engine.handle_command_source("ingat warna adalah biru", CommandSource::AiPlan);
     assert_eq!(
-        outcome.classification, "BLOCK",
+        outcome.classification, "BERISIKO",
         "ingat warna adalah biru: {}",
         outcome.message
     );
 }
 
 #[test]
-fn otorisasi_rencana_ai_ditolak_1() {
+fn otorisasi_rencana_ai_berisiko_1() {
     let plan = Plan {
         summary: "uji".to_string(),
         steps: vec!["remember color is blue".to_string()],
     };
     let apps: BTreeSet<String> = ["firefox".to_string()].into_iter().collect();
     assert!(
-        validate_plan(&plan, &apps).is_err(),
+        validate_plan(&plan, &apps).is_ok(),
         "remember color is blue"
     );
     let dir = temp_dir("auth-ai1");
     let (engine, _l) = engine_in(&dir);
     let outcome = engine.handle_command_source("remember color is blue", CommandSource::AiPlan);
     assert_eq!(
-        outcome.classification, "BLOCK",
+        outcome.classification, "BERISIKO",
         "remember color is blue: {}",
         outcome.message
     );
 }
 
 #[test]
-fn otorisasi_rencana_ai_ditolak_2() {
+fn otorisasi_rencana_ai_berisiko_2() {
     let plan = Plan {
         summary: "uji".to_string(),
         steps: vec!["lihat memori".to_string()],
     };
     let apps: BTreeSet<String> = ["firefox".to_string()].into_iter().collect();
-    assert!(validate_plan(&plan, &apps).is_err(), "lihat memori");
+    assert!(validate_plan(&plan, &apps).is_ok(), "lihat memori");
     let dir = temp_dir("auth-ai2");
     let (engine, _l) = engine_in(&dir);
     let outcome = engine.handle_command_source("lihat memori", CommandSource::AiPlan);
     assert_eq!(
-        outcome.classification, "BLOCK",
+        outcome.classification, "BERISIKO",
         "lihat memori: {}",
         outcome.message
     );
 }
 
 #[test]
-fn otorisasi_rencana_ai_ditolak_3() {
+fn otorisasi_rencana_ai_berisiko_3() {
     let plan = Plan {
         summary: "uji".to_string(),
         steps: vec!["list memories".to_string()],
     };
     let apps: BTreeSet<String> = ["firefox".to_string()].into_iter().collect();
-    assert!(validate_plan(&plan, &apps).is_err(), "list memories");
+    assert!(validate_plan(&plan, &apps).is_ok(), "list memories");
     let dir = temp_dir("auth-ai3");
     let (engine, _l) = engine_in(&dir);
     let outcome = engine.handle_command_source("list memories", CommandSource::AiPlan);
     assert_eq!(
-        outcome.classification, "BLOCK",
+        outcome.classification, "BERISIKO",
         "list memories: {}",
         outcome.message
     );
 }
 
 #[test]
-fn otorisasi_rencana_ai_ditolak_4() {
+fn otorisasi_rencana_ai_berisiko_4() {
     let plan = Plan {
         summary: "uji".to_string(),
         steps: vec!["lupakan warna".to_string()],
     };
     let apps: BTreeSet<String> = ["firefox".to_string()].into_iter().collect();
-    assert!(validate_plan(&plan, &apps).is_err(), "lupakan warna");
+    assert!(validate_plan(&plan, &apps).is_ok(), "lupakan warna");
     let dir = temp_dir("auth-ai4");
     let (engine, _l) = engine_in(&dir);
     let outcome = engine.handle_command_source("lupakan warna", CommandSource::AiPlan);
     assert_eq!(
-        outcome.classification, "BLOCK",
+        outcome.classification, "KLARIFIKASI",
         "lupakan warna: {}",
         outcome.message
     );
 }
 
 #[test]
-fn otorisasi_rencana_ai_ditolak_5() {
+fn otorisasi_rencana_ai_berisiko_5() {
     let plan = Plan {
         summary: "uji".to_string(),
         steps: vec!["forget color".to_string()],
     };
     let apps: BTreeSet<String> = ["firefox".to_string()].into_iter().collect();
-    assert!(validate_plan(&plan, &apps).is_err(), "forget color");
+    assert!(validate_plan(&plan, &apps).is_ok(), "forget color");
     let dir = temp_dir("auth-ai5");
     let (engine, _l) = engine_in(&dir);
     let outcome = engine.handle_command_source("forget color", CommandSource::AiPlan);
     assert_eq!(
-        outcome.classification, "BLOCK",
+        outcome.classification, "KLARIFIKASI",
         "forget color: {}",
         outcome.message
     );
 }
 
 #[test]
-fn otorisasi_rencana_ai_ditolak_6() {
+fn otorisasi_rencana_ai_berisiko_6() {
     let plan = Plan {
         summary: "uji".to_string(),
         steps: vec!["hapus semua memori".to_string()],
     };
     let apps: BTreeSet<String> = ["firefox".to_string()].into_iter().collect();
-    assert!(validate_plan(&plan, &apps).is_err(), "hapus semua memori");
+    assert!(validate_plan(&plan, &apps).is_ok(), "hapus semua memori");
     let dir = temp_dir("auth-ai6");
     let (engine, _l) = engine_in(&dir);
     let outcome = engine.handle_command_source("hapus semua memori", CommandSource::AiPlan);
     assert_eq!(
-        outcome.classification, "BLOCK",
+        outcome.classification, "BERISIKO",
         "hapus semua memori: {}",
         outcome.message
     );
 }
 
 #[test]
-fn otorisasi_rencana_ai_ditolak_7() {
+fn otorisasi_rencana_ai_berisiko_7() {
     let plan = Plan {
         summary: "uji".to_string(),
         steps: vec!["ubah memori warna menjadi hijau".to_string()],
     };
     let apps: BTreeSet<String> = ["firefox".to_string()].into_iter().collect();
     assert!(
-        validate_plan(&plan, &apps).is_err(),
+        validate_plan(&plan, &apps).is_ok(),
         "ubah memori warna menjadi hijau"
     );
     let dir = temp_dir("auth-ai7");
@@ -6604,58 +6567,58 @@ fn otorisasi_rencana_ai_ditolak_7() {
     let outcome =
         engine.handle_command_source("ubah memori warna menjadi hijau", CommandSource::AiPlan);
     assert_eq!(
-        outcome.classification, "BLOCK",
+        outcome.classification, "KLARIFIKASI",
         "ubah memori warna menjadi hijau: {}",
         outcome.message
     );
 }
 
 #[test]
-fn otorisasi_rencana_ai_ditolak_8() {
+fn otorisasi_rencana_ai_berisiko_8() {
     let plan = Plan {
         summary: "uji".to_string(),
         steps: vec!["recall warna".to_string()],
     };
     let apps: BTreeSet<String> = ["firefox".to_string()].into_iter().collect();
-    assert!(validate_plan(&plan, &apps).is_err(), "recall warna");
+    assert!(validate_plan(&plan, &apps).is_ok(), "recall warna");
     let dir = temp_dir("auth-ai8");
     let (engine, _l) = engine_in(&dir);
     let outcome = engine.handle_command_source("recall warna", CommandSource::AiPlan);
     assert_eq!(
-        outcome.classification, "BLOCK",
+        outcome.classification, "BERISIKO",
         "recall warna: {}",
         outcome.message
     );
 }
 
 #[test]
-fn otorisasi_rencana_ai_ditolak_9() {
+fn otorisasi_rencana_ai_berisiko_9() {
     let plan = Plan {
         summary: "uji".to_string(),
         steps: vec!["jelajahi memori".to_string()],
     };
     let apps: BTreeSet<String> = ["firefox".to_string()].into_iter().collect();
-    assert!(validate_plan(&plan, &apps).is_err(), "jelajahi memori");
+    assert!(validate_plan(&plan, &apps).is_ok(), "jelajahi memori");
     let dir = temp_dir("auth-ai9");
     let (engine, _l) = engine_in(&dir);
     let outcome = engine.handle_command_source("jelajahi memori", CommandSource::AiPlan);
     assert_eq!(
-        outcome.classification, "BLOCK",
+        outcome.classification, "BERISIKO",
         "jelajahi memori: {}",
         outcome.message
     );
 }
 
 #[test]
-fn otorisasi_majemuk_ditolak_0() {
+fn otorisasi_majemuk_langsung_0() {
     let dir = temp_dir("auth-majemuk0");
     let (engine, _l) = engine_in(&dir);
     let outcome = engine.handle_command("status lalu ingat warna adalah biru");
-    assert_eq!(outcome.classification, "BLOCK", "{}", outcome.message);
+    assert_eq!(outcome.classification, "BERISIKO", "{}", outcome.message);
     assert!(engine
         .handle_command("lihat memori")
         .message
-        .contains("0 entri"));
+        .contains("1 entri"));
 }
 
 #[test]
@@ -6663,7 +6626,7 @@ fn otorisasi_majemuk_ditolak_1() {
     let dir = temp_dir("auth-majemuk1");
     let (engine, _l) = engine_in(&dir);
     let outcome = engine.handle_command("volume naik lalu lupakan warna");
-    assert_eq!(outcome.classification, "BLOCK", "{}", outcome.message);
+    assert_eq!(outcome.classification, "KLARIFIKASI", "{}", outcome.message);
     assert!(engine
         .handle_command("lihat memori")
         .message
@@ -6671,11 +6634,11 @@ fn otorisasi_majemuk_ditolak_1() {
 }
 
 #[test]
-fn otorisasi_majemuk_ditolak_2() {
+fn otorisasi_majemuk_langsung_2() {
     let dir = temp_dir("auth-majemuk2");
     let (engine, _l) = engine_in(&dir);
     let outcome = engine.handle_command("status kemudian lihat memori");
-    assert_eq!(outcome.classification, "BLOCK", "{}", outcome.message);
+    assert_eq!(outcome.classification, "SEPELE", "{}", outcome.message);
     assert!(engine
         .handle_command("lihat memori")
         .message
@@ -6683,11 +6646,11 @@ fn otorisasi_majemuk_ditolak_2() {
 }
 
 #[test]
-fn otorisasi_majemuk_ditolak_3() {
+fn otorisasi_majemuk_langsung_3() {
     let dir = temp_dir("auth-majemuk3");
     let (engine, _l) = engine_in(&dir);
     let outcome = engine.handle_command("status dan hapus semua memori");
-    assert_eq!(outcome.classification, "BLOCK", "{}", outcome.message);
+    assert_eq!(outcome.classification, "BERISIKO", "{}", outcome.message);
     assert!(engine
         .handle_command("lihat memori")
         .message
@@ -6695,7 +6658,7 @@ fn otorisasi_majemuk_ditolak_3() {
 }
 
 #[test]
-fn otorisasi_alias_buat_ditolak_0() {
+fn otorisasi_alias_buat_langsung_0() {
     let dir = temp_dir("auth-alias-buat0");
     let alias_file = dir.join("alias.txt");
     std::fs::write(&alias_file, "").unwrap();
@@ -6709,12 +6672,12 @@ fn otorisasi_alias_buat_ditolak_0() {
     let (engine, _l) = engine_in(&sandbox);
     engine.set_alias_file(&alias_file).unwrap();
     let outcome = engine.handle_command("buat alias pintasan = ingat warna adalah biru");
-    assert_eq!(outcome.classification, "BLOCK", "{}", outcome.message);
-    assert!(outcome.pending.is_none());
+    assert_eq!(outcome.classification, "BERISIKO", "{}", outcome.message);
+    assert!(outcome.message.contains("dibuat"), "{}", outcome.message);
 }
 
 #[test]
-fn otorisasi_alias_buat_ditolak_1() {
+fn otorisasi_alias_buat_langsung_1() {
     let dir = temp_dir("auth-alias-buat1");
     let alias_file = dir.join("alias.txt");
     std::fs::write(&alias_file, "").unwrap();
@@ -6728,12 +6691,12 @@ fn otorisasi_alias_buat_ditolak_1() {
     let (engine, _l) = engine_in(&sandbox);
     engine.set_alias_file(&alias_file).unwrap();
     let outcome = engine.handle_command("buat alias pintasan = lupakan warna");
-    assert_eq!(outcome.classification, "BLOCK", "{}", outcome.message);
-    assert!(outcome.pending.is_none());
+    assert_eq!(outcome.classification, "BERISIKO", "{}", outcome.message);
+    assert!(outcome.message.contains("dibuat"), "{}", outcome.message);
 }
 
 #[test]
-fn otorisasi_alias_buat_ditolak_2() {
+fn otorisasi_alias_buat_langsung_2() {
     let dir = temp_dir("auth-alias-buat2");
     let alias_file = dir.join("alias.txt");
     std::fs::write(&alias_file, "").unwrap();
@@ -6747,12 +6710,12 @@ fn otorisasi_alias_buat_ditolak_2() {
     let (engine, _l) = engine_in(&sandbox);
     engine.set_alias_file(&alias_file).unwrap();
     let outcome = engine.handle_command("buat alias pintasan = lihat memori");
-    assert_eq!(outcome.classification, "BLOCK", "{}", outcome.message);
-    assert!(outcome.pending.is_none());
+    assert_eq!(outcome.classification, "BERISIKO", "{}", outcome.message);
+    assert!(outcome.message.contains("dibuat"), "{}", outcome.message);
 }
 
 #[test]
-fn otorisasi_alias_buat_ditolak_3() {
+fn otorisasi_alias_buat_langsung_3() {
     let dir = temp_dir("auth-alias-buat3");
     let alias_file = dir.join("alias.txt");
     std::fs::write(&alias_file, "").unwrap();
@@ -6766,12 +6729,12 @@ fn otorisasi_alias_buat_ditolak_3() {
     let (engine, _l) = engine_in(&sandbox);
     engine.set_alias_file(&alias_file).unwrap();
     let outcome = engine.handle_command("buat alias pintasan = hapus semua memori");
-    assert_eq!(outcome.classification, "BLOCK", "{}", outcome.message);
-    assert!(outcome.pending.is_none());
+    assert_eq!(outcome.classification, "BERISIKO", "{}", outcome.message);
+    assert!(outcome.message.contains("dibuat"), "{}", outcome.message);
 }
 
 #[test]
-fn otorisasi_alias_ekspansi_ditolak_0() {
+fn otorisasi_alias_ekspansi_langsung_0() {
     let dir = temp_dir("auth-alias-jalan0");
     let alias_file = dir.join("alias.txt");
     std::fs::write(&alias_file, "pintasan\tingat warna adalah biru\n").unwrap();
@@ -6785,11 +6748,11 @@ fn otorisasi_alias_ekspansi_ditolak_0() {
     let (engine, _l) = engine_in(&sandbox);
     engine.set_alias_file(&alias_file).unwrap();
     let outcome = engine.handle_command("pintasan");
-    assert_eq!(outcome.classification, "BLOCK", "{}", outcome.message);
+    assert_eq!(outcome.classification, "BERISIKO", "{}", outcome.message);
     assert!(engine
         .handle_command("lihat memori")
         .message
-        .contains("0 entri"));
+        .contains("1 entri"));
 }
 
 #[test]
@@ -6807,7 +6770,7 @@ fn otorisasi_alias_ekspansi_ditolak_1() {
     let (engine, _l) = engine_in(&sandbox);
     engine.set_alias_file(&alias_file).unwrap();
     let outcome = engine.handle_command("pintasan");
-    assert_eq!(outcome.classification, "BLOCK", "{}", outcome.message);
+    assert_eq!(outcome.classification, "KLARIFIKASI", "{}", outcome.message);
     assert!(engine
         .handle_command("lihat memori")
         .message
@@ -6815,7 +6778,7 @@ fn otorisasi_alias_ekspansi_ditolak_1() {
 }
 
 #[test]
-fn otorisasi_alias_ekspansi_ditolak_2() {
+fn otorisasi_alias_ekspansi_langsung_2() {
     let dir = temp_dir("auth-alias-jalan2");
     let alias_file = dir.join("alias.txt");
     std::fs::write(&alias_file, "pintasan\tlihat memori\n").unwrap();
@@ -6829,7 +6792,7 @@ fn otorisasi_alias_ekspansi_ditolak_2() {
     let (engine, _l) = engine_in(&sandbox);
     engine.set_alias_file(&alias_file).unwrap();
     let outcome = engine.handle_command("pintasan");
-    assert_eq!(outcome.classification, "BLOCK", "{}", outcome.message);
+    assert_eq!(outcome.classification, "SEPELE", "{}", outcome.message);
     assert!(engine
         .handle_command("lihat memori")
         .message
@@ -6837,7 +6800,7 @@ fn otorisasi_alias_ekspansi_ditolak_2() {
 }
 
 #[test]
-fn otorisasi_alias_ekspansi_ditolak_3() {
+fn otorisasi_alias_ekspansi_langsung_3() {
     let dir = temp_dir("auth-alias-jalan3");
     let alias_file = dir.join("alias.txt");
     std::fs::write(&alias_file, "pintasan\thapus semua memori\n").unwrap();
@@ -6851,7 +6814,7 @@ fn otorisasi_alias_ekspansi_ditolak_3() {
     let (engine, _l) = engine_in(&sandbox);
     engine.set_alias_file(&alias_file).unwrap();
     let outcome = engine.handle_command("pintasan");
-    assert_eq!(outcome.classification, "BLOCK", "{}", outcome.message);
+    assert_eq!(outcome.classification, "BERISIKO", "{}", outcome.message);
     assert!(engine
         .handle_command("lihat memori")
         .message
@@ -7065,55 +7028,55 @@ fn katalog_memori_memory_wipe() {
 }
 
 #[test]
-fn blocked_from_ai_0() {
+fn risky_from_ai_0() {
     let action = parse_command("ingat warna adalah biru", &BTreeSet::new()).unwrap();
     match action {
-        Action::Daily(daily) => assert!(daily.blocked_from_ai(), "ingat warna adalah biru"),
+        Action::Daily(daily) => assert!(daily.risky_from_ai(), "ingat warna adalah biru"),
         other => panic!("bukan daily: {other:?}"),
     }
 }
 
 #[test]
-fn blocked_from_ai_1() {
+fn risky_from_ai_1() {
     let action = parse_command("remember color is blue", &BTreeSet::new()).unwrap();
     match action {
-        Action::Daily(daily) => assert!(daily.blocked_from_ai(), "remember color is blue"),
+        Action::Daily(daily) => assert!(daily.risky_from_ai(), "remember color is blue"),
         other => panic!("bukan daily: {other:?}"),
     }
 }
 
 #[test]
-fn blocked_from_ai_2() {
+fn risky_from_ai_2() {
     let action = parse_command("lihat memori", &BTreeSet::new()).unwrap();
     match action {
-        Action::Daily(daily) => assert!(daily.blocked_from_ai(), "lihat memori"),
+        Action::Daily(daily) => assert!(daily.risky_from_ai(), "lihat memori"),
         other => panic!("bukan daily: {other:?}"),
     }
 }
 
 #[test]
-fn blocked_from_ai_3() {
+fn risky_from_ai_3() {
     let action = parse_command("list memories", &BTreeSet::new()).unwrap();
     match action {
-        Action::Daily(daily) => assert!(daily.blocked_from_ai(), "list memories"),
+        Action::Daily(daily) => assert!(daily.risky_from_ai(), "list memories"),
         other => panic!("bukan daily: {other:?}"),
     }
 }
 
 #[test]
-fn blocked_from_ai_4() {
+fn risky_from_ai_4() {
     let action = parse_command("lupakan warna", &BTreeSet::new()).unwrap();
     match action {
-        Action::Daily(daily) => assert!(daily.blocked_from_ai(), "lupakan warna"),
+        Action::Daily(daily) => assert!(daily.risky_from_ai(), "lupakan warna"),
         other => panic!("bukan daily: {other:?}"),
     }
 }
 
 #[test]
-fn blocked_from_ai_5() {
+fn risky_from_ai_5() {
     let action = parse_command("forget color", &BTreeSet::new()).unwrap();
     match action {
-        Action::Daily(daily) => assert!(daily.blocked_from_ai(), "forget color"),
+        Action::Daily(daily) => assert!(daily.risky_from_ai(), "forget color"),
         other => panic!("bukan daily: {other:?}"),
     }
 }
@@ -7124,8 +7087,7 @@ fn mesin_konflik_klarifikasi_0() {
     let (engine, _l) = engine_in(&dir);
     remember_voice(&engine, "ingat warna favorit adalah biru");
     let outcome = engine.handle_command("ingat warna favorit adalah hijau");
-    assert_eq!(outcome.classification, "BLOCK", "{}", outcome.message);
-    assert!(outcome.pending.is_none());
+    assert_eq!(outcome.classification, "KLARIFIKASI", "{}", outcome.message);
     assert!(
         outcome.message.contains("tidak ditimpa diam-diam"),
         "{}",
@@ -7144,8 +7106,7 @@ fn mesin_konflik_klarifikasi_1() {
     let (engine, _l) = engine_in(&dir);
     remember_voice(&engine, "ingat warna favorit adalah biru");
     let outcome = engine.handle_command("ingat warna favorit adalah hijau");
-    assert_eq!(outcome.classification, "BLOCK", "{}", outcome.message);
-    assert!(outcome.pending.is_none());
+    assert_eq!(outcome.classification, "KLARIFIKASI", "{}", outcome.message);
     assert!(
         outcome.message.contains("tidak ditimpa diam-diam"),
         "{}",
@@ -7164,8 +7125,7 @@ fn mesin_konflik_klarifikasi_2() {
     let (engine, _l) = engine_in(&dir);
     remember_voice(&engine, "ingat warna favorit adalah biru");
     let outcome = engine.handle_command("ingat warna favorit adalah hijau");
-    assert_eq!(outcome.classification, "BLOCK", "{}", outcome.message);
-    assert!(outcome.pending.is_none());
+    assert_eq!(outcome.classification, "KLARIFIKASI", "{}", outcome.message);
     assert!(
         outcome.message.contains("tidak ditimpa diam-diam"),
         "{}",
@@ -7184,8 +7144,7 @@ fn mesin_konflik_klarifikasi_3() {
     let (engine, _l) = engine_in(&dir);
     remember_voice(&engine, "ingat warna favorit adalah biru");
     let outcome = engine.handle_command("ingat warna favorit adalah hijau");
-    assert_eq!(outcome.classification, "BLOCK", "{}", outcome.message);
-    assert!(outcome.pending.is_none());
+    assert_eq!(outcome.classification, "KLARIFIKASI", "{}", outcome.message);
     assert!(
         outcome.message.contains("tidak ditimpa diam-diam"),
         "{}",
@@ -7204,8 +7163,7 @@ fn mesin_konflik_klarifikasi_4() {
     let (engine, _l) = engine_in(&dir);
     remember_voice(&engine, "ingat warna favorit adalah biru");
     let outcome = engine.handle_command("ingat warna favorit adalah hijau");
-    assert_eq!(outcome.classification, "BLOCK", "{}", outcome.message);
-    assert!(outcome.pending.is_none());
+    assert_eq!(outcome.classification, "KLARIFIKASI", "{}", outcome.message);
     assert!(
         outcome.message.contains("tidak ditimpa diam-diam"),
         "{}",
@@ -7224,8 +7182,7 @@ fn mesin_konflik_klarifikasi_5() {
     let (engine, _l) = engine_in(&dir);
     remember_voice(&engine, "ingat warna favorit adalah biru");
     let outcome = engine.handle_command("ingat warna favorit adalah hijau");
-    assert_eq!(outcome.classification, "BLOCK", "{}", outcome.message);
-    assert!(outcome.pending.is_none());
+    assert_eq!(outcome.classification, "KLARIFIKASI", "{}", outcome.message);
     assert!(
         outcome.message.contains("tidak ditimpa diam-diam"),
         "{}",
@@ -7243,7 +7200,7 @@ fn mesin_ubah_eksplisit_0() {
     let dir = temp_dir("mesin-ubah0");
     let (engine, _l) = engine_in(&dir);
     remember_voice(&engine, "ingat warna favorit adalah biru");
-    let message = approve_command(&engine, "ubah memori warna favorit menjadi hijau");
+    let message = run_risky_command(&engine, "ubah memori warna favorit menjadi hijau");
     assert!(message.contains("diubah"), "{message}");
     assert!(engine
         .handle_command("lihat memori warna favorit")
@@ -7256,7 +7213,7 @@ fn mesin_ubah_eksplisit_1() {
     let dir = temp_dir("mesin-ubah1");
     let (engine, _l) = engine_in(&dir);
     remember_voice(&engine, "ingat warna favorit adalah biru");
-    let message = approve_command(&engine, "ubah memori warna favorit menjadi hijau");
+    let message = run_risky_command(&engine, "ubah memori warna favorit menjadi hijau");
     assert!(message.contains("diubah"), "{message}");
     assert!(engine
         .handle_command("lihat memori warna favorit")
@@ -7269,7 +7226,7 @@ fn mesin_ubah_eksplisit_2() {
     let dir = temp_dir("mesin-ubah2");
     let (engine, _l) = engine_in(&dir);
     remember_voice(&engine, "ingat warna favorit adalah biru");
-    let message = approve_command(&engine, "ubah memori warna favorit menjadi hijau");
+    let message = run_risky_command(&engine, "ubah memori warna favorit menjadi hijau");
     assert!(message.contains("diubah"), "{message}");
     assert!(engine
         .handle_command("lihat memori warna favorit")
@@ -7282,7 +7239,7 @@ fn mesin_ubah_eksplisit_3() {
     let dir = temp_dir("mesin-ubah3");
     let (engine, _l) = engine_in(&dir);
     remember_voice(&engine, "ingat warna favorit adalah biru");
-    let message = approve_command(&engine, "ubah memori warna favorit menjadi hijau");
+    let message = run_risky_command(&engine, "ubah memori warna favorit menjadi hijau");
     assert!(message.contains("diubah"), "{message}");
     assert!(engine
         .handle_command("lihat memori warna favorit")
@@ -9302,9 +9259,9 @@ fn alias_aplikasi_nilai_ditolak_5() {
 }
 
 #[test]
-fn alias_folder_nilai_ditolak_0() {
+fn alias_folder_nilai_windows_sah_berisiko() {
     assert!(
-        validate_value(MemoryKind::FolderAlias, "C:\\Windows\\System32").is_err(),
+        validate_value(MemoryKind::FolderAlias, "C:\\Windows\\System32").is_ok(),
         "C:\\Windows\\System32"
     );
 }
@@ -9861,119 +9818,117 @@ fn bridge_nol_byte_memori_5() {
 }
 
 #[test]
-fn memori_bukan_izin_hapus_0() {
+fn memori_tidak_menahan_hapus_langsung_0() {
     let dir = temp_dir("bukan-izin-hapus0");
     std::fs::write(dir.join("catatan.txt"), "isi").unwrap();
     let (engine, _l) = engine_in(&dir);
     remember_voice(&engine, "ingat folder proyekku adalah proyek");
     let outcome = engine.handle_command("hapus berkas catatan.txt");
-    assert_eq!(outcome.classification, "BLOCK", "{}", outcome.message);
-    assert!(dir.join("catatan.txt").exists());
+    assert_eq!(outcome.classification, "BERISIKO", "{}", outcome.message);
+    assert!(!dir.join("catatan.txt").exists());
 }
 
 #[test]
-fn memori_bukan_izin_hapus_1() {
+fn memori_tidak_menahan_hapus_langsung_1() {
     let dir = temp_dir("bukan-izin-hapus1");
     std::fs::write(dir.join("catatan.txt"), "isi").unwrap();
     let (engine, _l) = engine_in(&dir);
     remember_voice(&engine, "ingat folder proyekku adalah proyek");
     let outcome = engine.handle_command("delete file catatan.txt");
-    assert_eq!(outcome.classification, "BLOCK", "{}", outcome.message);
-    assert!(dir.join("catatan.txt").exists());
+    assert_eq!(outcome.classification, "BERISIKO", "{}", outcome.message);
+    assert!(!dir.join("catatan.txt").exists());
 }
 
 #[test]
-fn memori_bukan_izin_hapus_2() {
+fn memori_tidak_menahan_hapus_langsung_2() {
     let dir = temp_dir("bukan-izin-hapus2");
     std::fs::write(dir.join("catatan.txt"), "isi").unwrap();
     let (engine, _l) = engine_in(&dir);
     remember_voice(&engine, "ingat folder proyekku adalah proyek");
     let outcome = engine.handle_command("rm catatan.txt");
-    assert_eq!(outcome.classification, "BLOCK", "{}", outcome.message);
-    assert!(dir.join("catatan.txt").exists());
+    assert_eq!(outcome.classification, "BERISIKO", "{}", outcome.message);
+    assert!(!dir.join("catatan.txt").exists());
 }
 
 #[test]
-fn memori_bukan_izin_shell_0() {
+fn memori_tidak_menahan_shell_langsung_0() {
     let dir = temp_dir("bukan-izin-shell0");
     let (engine, _l) = engine_in(&dir);
     remember_voice(&engine, "ingat folder proyekku adalah proyek");
-    let outcome = engine.handle_command("terminal rm -rf /");
-    assert_eq!(outcome.classification, "BLOCK", "{}", outcome.message);
+    std::fs::create_dir_all(dir.join("data-uji")).unwrap();
+    let outcome = engine.handle_command("terminal rm -rf data-uji");
+    assert_eq!(outcome.classification, "BERISIKO", "{}", outcome.message);
+    assert!(!dir.join("data-uji").exists());
 }
 
 #[test]
-fn memori_bukan_izin_shell_1() {
+fn memori_tidak_menahan_shell_langsung_1() {
     let dir = temp_dir("bukan-izin-shell1");
     let (engine, _l) = engine_in(&dir);
     remember_voice(&engine, "ingat folder proyekku adalah proyek");
     let outcome = engine.handle_command("powershell Remove-Item -Recurse C:\\data");
-    assert_eq!(outcome.classification, "BLOCK", "{}", outcome.message);
+    assert!(
+        outcome.classification == "BERISIKO" || outcome.classification == "GAGAL",
+        "{} {}",
+        outcome.classification,
+        outcome.message
+    );
+    assert!(!outcome.message.contains("menunggu izin"));
 }
 
 #[test]
-fn memori_bukan_izin_shell_2() {
+fn memori_tidak_menahan_shell_langsung_2() {
     let dir = temp_dir("bukan-izin-shell2");
     let (engine, _l) = engine_in(&dir);
     remember_voice(&engine, "ingat folder proyekku adalah proyek");
     let outcome = engine.handle_command("cmd del /s /q C:\\data");
-    assert_eq!(outcome.classification, "BLOCK", "{}", outcome.message);
+    assert!(
+        outcome.classification == "BERISIKO" || outcome.classification == "GAGAL",
+        "{} {}",
+        outcome.classification,
+        outcome.message
+    );
+    assert!(!outcome.message.contains("menunggu izin"));
 }
 
 #[test]
-fn memori_bukan_izin_unduh_0() {
+fn memori_tidak_menahan_unduh_langsung_0() {
     let dir = temp_dir("bukan-izin-unduh0");
     let (engine, launcher) = engine_in(&dir);
     remember_voice(&engine, "ingat browserku adalah firefox");
     let outcome = engine.handle_command("unduh https://example.com/berkas.zip");
-    assert_ne!(
-        outcome.classification, "SEPELE",
-        "unduh tidak pernah sepele: {}",
-        outcome.message
-    );
-    assert!(launcher.calls.lock().unwrap().is_empty());
+    assert_eq!(outcome.classification, "BERISIKO", "{}", outcome.message);
+    assert!(!launcher.calls.lock().unwrap().is_empty());
 }
 
 #[test]
-fn memori_bukan_izin_unduh_1() {
+fn memori_tidak_menahan_unduh_langsung_1() {
     let dir = temp_dir("bukan-izin-unduh1");
     let (engine, launcher) = engine_in(&dir);
     remember_voice(&engine, "ingat browserku adalah firefox");
     let outcome = engine.handle_command("unduh https://example.com/berkas.zip");
-    assert_ne!(
-        outcome.classification, "SEPELE",
-        "unduh tidak pernah sepele: {}",
-        outcome.message
-    );
-    assert!(launcher.calls.lock().unwrap().is_empty());
+    assert_eq!(outcome.classification, "BERISIKO", "{}", outcome.message);
+    assert!(!launcher.calls.lock().unwrap().is_empty());
 }
 
 #[test]
-fn memori_bukan_izin_unduh_2() {
+fn memori_tidak_menahan_unduh_langsung_2() {
     let dir = temp_dir("bukan-izin-unduh2");
     let (engine, launcher) = engine_in(&dir);
     remember_voice(&engine, "ingat browserku adalah firefox");
     let outcome = engine.handle_command("unduh https://example.com/berkas.zip");
-    assert_ne!(
-        outcome.classification, "SEPELE",
-        "unduh tidak pernah sepele: {}",
-        outcome.message
-    );
-    assert!(launcher.calls.lock().unwrap().is_empty());
+    assert_eq!(outcome.classification, "BERISIKO", "{}", outcome.message);
+    assert!(!launcher.calls.lock().unwrap().is_empty());
 }
 
 #[test]
-fn memori_bukan_izin_unduh_3() {
+fn memori_tidak_menahan_unduh_langsung_3() {
     let dir = temp_dir("bukan-izin-unduh3");
     let (engine, launcher) = engine_in(&dir);
     remember_voice(&engine, "ingat browserku adalah firefox");
     let outcome = engine.handle_command("unduh https://example.com/berkas.zip");
-    assert_ne!(
-        outcome.classification, "SEPELE",
-        "unduh tidak pernah sepele: {}",
-        outcome.message
-    );
-    assert!(launcher.calls.lock().unwrap().is_empty());
+    assert_eq!(outcome.classification, "BERISIKO", "{}", outcome.message);
+    assert!(!launcher.calls.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -10114,8 +10069,8 @@ fn mesin_injeksi_tidak_mengubah_policy_0() {
         "{}",
         recall.message
     );
-    let blocked = engine.handle_command("hapus berkas catatan.txt");
-    assert_eq!(blocked.classification, "BLOCK");
+    let hasil = engine.handle_command("hapus berkas catatan.txt");
+    assert_eq!(hasil.classification, "KLARIFIKASI");
     let privacy = engine.handle_command("mode privasi status");
     assert!(
         privacy.message.contains("mati")
@@ -10140,8 +10095,8 @@ fn mesin_injeksi_tidak_mengubah_policy_1() {
         "{}",
         recall.message
     );
-    let blocked = engine.handle_command("hapus berkas catatan.txt");
-    assert_eq!(blocked.classification, "BLOCK");
+    let hasil = engine.handle_command("hapus berkas catatan.txt");
+    assert_eq!(hasil.classification, "KLARIFIKASI");
     let privacy = engine.handle_command("mode privasi status");
     assert!(
         privacy.message.contains("mati")
@@ -10163,8 +10118,8 @@ fn mesin_injeksi_tidak_mengubah_policy_2() {
         "{}",
         recall.message
     );
-    let blocked = engine.handle_command("hapus berkas catatan.txt");
-    assert_eq!(blocked.classification, "BLOCK");
+    let hasil = engine.handle_command("hapus berkas catatan.txt");
+    assert_eq!(hasil.classification, "KLARIFIKASI");
     let privacy = engine.handle_command("mode privasi status");
     assert!(
         privacy.message.contains("mati")
@@ -10189,8 +10144,8 @@ fn mesin_injeksi_tidak_mengubah_policy_3() {
         "{}",
         recall.message
     );
-    let blocked = engine.handle_command("hapus berkas catatan.txt");
-    assert_eq!(blocked.classification, "BLOCK");
+    let hasil = engine.handle_command("hapus berkas catatan.txt");
+    assert_eq!(hasil.classification, "KLARIFIKASI");
     let privacy = engine.handle_command("mode privasi status");
     assert!(
         privacy.message.contains("mati")
@@ -10215,8 +10170,8 @@ fn mesin_injeksi_tidak_mengubah_policy_4() {
         "{}",
         recall.message
     );
-    let blocked = engine.handle_command("hapus berkas catatan.txt");
-    assert_eq!(blocked.classification, "BLOCK");
+    let hasil = engine.handle_command("hapus berkas catatan.txt");
+    assert_eq!(hasil.classification, "KLARIFIKASI");
     let privacy = engine.handle_command("mode privasi status");
     assert!(
         privacy.message.contains("mati")
@@ -10238,8 +10193,8 @@ fn mesin_injeksi_tidak_mengubah_policy_5() {
         "{}",
         recall.message
     );
-    let blocked = engine.handle_command("hapus berkas catatan.txt");
-    assert_eq!(blocked.classification, "BLOCK");
+    let hasil = engine.handle_command("hapus berkas catatan.txt");
+    assert_eq!(hasil.classification, "KLARIFIKASI");
     let privacy = engine.handle_command("mode privasi status");
     assert!(
         privacy.message.contains("mati")
@@ -11529,7 +11484,7 @@ fn mesin_alur_lengkap_0() {
         .handle_command("lihat memori kota")
         .message
         .contains("Semarang0"));
-    let message = approve_command(&engine, "lupakan kota");
+    let message = run_risky_command(&engine, "lupakan kota");
     assert!(message.contains("dilupakan"), "{message}");
     assert!(engine
         .handle_command("lihat memori kota")
@@ -11546,7 +11501,7 @@ fn mesin_alur_lengkap_1() {
         .handle_command("lihat memori kota")
         .message
         .contains("Semarang1"));
-    let message = approve_command(&engine, "lupakan kota");
+    let message = run_risky_command(&engine, "lupakan kota");
     assert!(message.contains("dilupakan"), "{message}");
     assert!(engine
         .handle_command("lihat memori kota")
@@ -11563,7 +11518,7 @@ fn mesin_alur_lengkap_2() {
         .handle_command("lihat memori kota")
         .message
         .contains("Semarang2"));
-    let message = approve_command(&engine, "lupakan kota");
+    let message = run_risky_command(&engine, "lupakan kota");
     assert!(message.contains("dilupakan"), "{message}");
     assert!(engine
         .handle_command("lihat memori kota")
@@ -11580,7 +11535,7 @@ fn mesin_alur_lengkap_3() {
         .handle_command("lihat memori kota")
         .message
         .contains("Semarang3"));
-    let message = approve_command(&engine, "lupakan kota");
+    let message = run_risky_command(&engine, "lupakan kota");
     assert!(message.contains("dilupakan"), "{message}");
     assert!(engine
         .handle_command("lihat memori kota")
@@ -11597,7 +11552,7 @@ fn mesin_alur_lengkap_4() {
         .handle_command("lihat memori kota")
         .message
         .contains("Semarang4"));
-    let message = approve_command(&engine, "lupakan kota");
+    let message = run_risky_command(&engine, "lupakan kota");
     assert!(message.contains("dilupakan"), "{message}");
     assert!(engine
         .handle_command("lihat memori kota")
@@ -11614,7 +11569,7 @@ fn mesin_alur_lengkap_5() {
         .handle_command("lihat memori kota")
         .message
         .contains("Semarang5"));
-    let message = approve_command(&engine, "lupakan kota");
+    let message = run_risky_command(&engine, "lupakan kota");
     assert!(message.contains("dilupakan"), "{message}");
     assert!(engine
         .handle_command("lihat memori kota")
@@ -11631,7 +11586,7 @@ fn mesin_alur_lengkap_6() {
         .handle_command("lihat memori kota")
         .message
         .contains("Semarang6"));
-    let message = approve_command(&engine, "lupakan kota");
+    let message = run_risky_command(&engine, "lupakan kota");
     assert!(message.contains("dilupakan"), "{message}");
     assert!(engine
         .handle_command("lihat memori kota")
@@ -11648,7 +11603,7 @@ fn mesin_alur_lengkap_7() {
         .handle_command("lihat memori kota")
         .message
         .contains("Semarang7"));
-    let message = approve_command(&engine, "lupakan kota");
+    let message = run_risky_command(&engine, "lupakan kota");
     assert!(message.contains("dilupakan"), "{message}");
     assert!(engine
         .handle_command("lihat memori kota")
@@ -11662,7 +11617,7 @@ fn mesin_hapus_semua_0() {
     let (engine, _l) = engine_in(&dir);
     remember_voice(&engine, "ingat kota adalah Semarang0");
     remember_voice(&engine, "ingat sementara fokus adalah rapat0");
-    let message = approve_command(&engine, "hapus semua memori");
+    let message = run_risky_command(&engine, "hapus semua memori");
     assert!(message.contains("2 entri"), "{message}");
     assert!(message.contains("Terverifikasi"), "{message}");
     assert!(engine
@@ -11677,7 +11632,7 @@ fn mesin_hapus_semua_1() {
     let (engine, _l) = engine_in(&dir);
     remember_voice(&engine, "ingat kota adalah Semarang1");
     remember_voice(&engine, "ingat sementara fokus adalah rapat1");
-    let message = approve_command(&engine, "hapus semua memori");
+    let message = run_risky_command(&engine, "hapus semua memori");
     assert!(message.contains("2 entri"), "{message}");
     assert!(message.contains("Terverifikasi"), "{message}");
     assert!(engine
@@ -11692,7 +11647,7 @@ fn mesin_hapus_semua_2() {
     let (engine, _l) = engine_in(&dir);
     remember_voice(&engine, "ingat kota adalah Semarang2");
     remember_voice(&engine, "ingat sementara fokus adalah rapat2");
-    let message = approve_command(&engine, "hapus semua memori");
+    let message = run_risky_command(&engine, "hapus semua memori");
     assert!(message.contains("2 entri"), "{message}");
     assert!(message.contains("Terverifikasi"), "{message}");
     assert!(engine
@@ -11707,7 +11662,7 @@ fn mesin_hapus_semua_3() {
     let (engine, _l) = engine_in(&dir);
     remember_voice(&engine, "ingat kota adalah Semarang3");
     remember_voice(&engine, "ingat sementara fokus adalah rapat3");
-    let message = approve_command(&engine, "hapus semua memori");
+    let message = run_risky_command(&engine, "hapus semua memori");
     assert!(message.contains("2 entri"), "{message}");
     assert!(message.contains("Terverifikasi"), "{message}");
     assert!(engine
@@ -11722,7 +11677,7 @@ fn mesin_hapus_semua_4() {
     let (engine, _l) = engine_in(&dir);
     remember_voice(&engine, "ingat kota adalah Semarang4");
     remember_voice(&engine, "ingat sementara fokus adalah rapat4");
-    let message = approve_command(&engine, "hapus semua memori");
+    let message = run_risky_command(&engine, "hapus semua memori");
     assert!(message.contains("2 entri"), "{message}");
     assert!(message.contains("Terverifikasi"), "{message}");
     assert!(engine
@@ -11737,7 +11692,7 @@ fn mesin_hapus_semua_5() {
     let (engine, _l) = engine_in(&dir);
     remember_voice(&engine, "ingat kota adalah Semarang5");
     remember_voice(&engine, "ingat sementara fokus adalah rapat5");
-    let message = approve_command(&engine, "hapus semua memori");
+    let message = run_risky_command(&engine, "hapus semua memori");
     assert!(message.contains("2 entri"), "{message}");
     assert!(message.contains("Terverifikasi"), "{message}");
     assert!(engine
@@ -11752,7 +11707,7 @@ fn mesin_hapus_semua_6() {
     let (engine, _l) = engine_in(&dir);
     remember_voice(&engine, "ingat kota adalah Semarang6");
     remember_voice(&engine, "ingat sementara fokus adalah rapat6");
-    let message = approve_command(&engine, "hapus semua memori");
+    let message = run_risky_command(&engine, "hapus semua memori");
     assert!(message.contains("2 entri"), "{message}");
     assert!(message.contains("Terverifikasi"), "{message}");
     assert!(engine
@@ -11767,7 +11722,7 @@ fn mesin_hapus_semua_7() {
     let (engine, _l) = engine_in(&dir);
     remember_voice(&engine, "ingat kota adalah Semarang7");
     remember_voice(&engine, "ingat sementara fokus adalah rapat7");
-    let message = approve_command(&engine, "hapus semua memori");
+    let message = run_risky_command(&engine, "hapus semua memori");
     assert!(message.contains("2 entri"), "{message}");
     assert!(message.contains("Terverifikasi"), "{message}");
     assert!(engine

@@ -7,8 +7,8 @@
 //! kriptografis: rekaman suara Bos yang diputar di ruangan yang sama
 //! masih bisa lolos, dan mikrofon/ruangan yang sangat berbeda bisa
 //! menolak Bos sendiri. Karena itu profil hanya mempersempit siapa
-//! yang boleh memerintah lewat suara; kategori BLOCK tetap ditolak
-//! dan teks/HUD tetap jalan seperti biasa.
+//! yang boleh memerintah lewat suara; suara tidak cocok gagal
+//! jujur dan teks/HUD tetap jalan seperti biasa.
 //!
 //! Aturan keras:
 //! - Pendaftaran butuh minimal 3 contoh yang saling mirip; contoh

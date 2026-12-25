@@ -5,11 +5,13 @@
 //!
 //! Urutannya selalu sama dan tidak bisa ditawar deskripsi:
 //!
-//! 1. **Hard filter dulu** — jendela/panel yang disebut harus cocok,
-//!    peran harus kompatibel, elemen harus terlihat dan aktif,
-//!    mendukung maksudnya, bukan milik aplikasi terlarang, dan
-//!    namanya bukan nama berbahaya/konfirmasi generik. Yang gugur di
-//!    sini tidak pernah bisa menang lewat skor.
+//! 1. **Filter kecocokan dulu** — jendela/panel yang disebut harus
+//!    cocok, peran harus kompatibel, elemen harus terlihat dan
+//!    aktif, dan mendukung maksudnya. Nama berbahaya/konfirmasi
+//!    generik/aplikasi terminal bukan penolakan: kandidatnya
+//!    berlabel risiko dan aktivasinya BERISIKO (label audit) langsung jalan identitas
+//!    elemen persis (keputusan pemilik, tanpa klasifikasi
+//!    penolakan).
 //! 2. **Skor bobot tetap** (skala 0..=1000, terdokumentasi di
 //!    konstanta `WEIGHT_*`): label paling besar, peran dan konteks
 //!    besar, posisi relatif sedang, warna kecil. Warna bukan
@@ -26,22 +28,24 @@
 //!
 //! Perencana/AI hanya menyebut deskripsi; koordinat mentah tidak
 //! pernah masuk bentuk rencana, ringkasan kandidat, atau klarifikasi.
-//! Kandidat terpilih tetap melewati policy dan izin risiko yang sama
+//! Kandidat terpilih tetap melewati policy yang sama
 //! seperti aktivasi elemen biasa, dan sidik jarinya diverifikasi
 //! ulang tepat sebelum aktivasi: elemen yang hilang/berubah di
 //! antara resolusi dan aktivasi membatalkan aksi (fail-closed).
 //! Screenshot tidak pernah diambil otomatis dari jalur ini; ia tetap
-//! jalan terakhir yang hanya berjalan atas perintah eksplisit berizin.
+//! jalan terakhir yang hanya berjalan atas perintah eksplisit langsung jalan.
 //!
-//! Backend aksesibilitas nyata belum tersambung di SEMAR saat ini,
-//! jadi jalur nyata gagal jujur ("backend elemen belum tersambung")
-//! dan resolver ini teruji atas pohon sintetis/backend pencatat.
+//! Backend aksesibilitas nyata: UI Automation di Windows dan
+//! AT-SPI lewat D-Bus manual di Linux. Bila bus/provider tidak
+//! ada, jalur nyata gagal jujur terstruktur dan resolver ini
+//! tetap teruji atas pohon sintetis/backend pencatat.
 
 use crate::desktop_state::{
-    dangerous_element_name, fold_name, forbidden_element_app, generic_confirmation_name,
-    leet_fold_word, normalize_element_name, ElementIdentity, ElementIntent, ElementRole,
-    ElementSnapshot, WindowSnapshot, MAX_ELEMENT_NAME_BYTES,
+    dangerous_element_name, generic_confirmation_name, normalize_element_name,
+    sensitive_element_app, ElementIdentity, ElementIntent, ElementRole, ElementSnapshot,
+    WindowSnapshot, MAX_ELEMENT_NAME_BYTES,
 };
+use crate::elements::NumberedRef;
 use crate::sha256::sha256_hex;
 
 /// Bobot skor tetap (milli, total maksimum 1000). Label identitas
@@ -195,12 +199,20 @@ pub struct ElementDescription {
     pub panel_context: Option<String>,
     /// Ordinal eksplisit pemilik (1..=12), urutan baca.
     pub ordinal: Option<u8>,
+    /// Ordinal dihitung dari kanan ("kedua dari kanan").
+    pub ordinal_reverse_horizontal: bool,
+    /// Ordinal dihitung dari bawah ("pertama dari bawah").
+    pub ordinal_reverse_vertical: bool,
     /// Teks persis untuk maksud ketik; tidak pernah masuk audit.
     pub text: Option<String>,
+    /// Rujukan elemen bernomor dari daftar snapshot: nomor +
+    /// token mengikat satu elemen persis, diverifikasi sidik
+    /// jari atas daftar segar sebelum aksi. Tanpa koordinat.
+    pub numbered: Option<NumberedRef>,
 }
 
 impl ElementDescription {
-    /// Ringkasan deskripsi untuk layar persetujuan: peran, label,
+    /// Ringkasan deskripsi untuk tampilan: peran, label,
     /// warna, posisi relatif, konteks. Tanpa koordinat.
     pub fn describe(&self) -> String {
         let mut parts: Vec<String> = Vec::new();
@@ -222,8 +234,17 @@ impl ElementDescription {
         if let Some(window) = &self.window_context {
             parts.push(format!("di jendela {window}"));
         }
+        if let Some(numbered) = &self.numbered {
+            parts.push(format!("elemen nomor {}", numbered.number));
+        }
         if let Some(ordinal) = self.ordinal {
             parts.push(format!("yang ke-{ordinal}"));
+        }
+        if self.ordinal_reverse_horizontal {
+            parts.push("dari kanan".to_string());
+        }
+        if self.ordinal_reverse_vertical {
+            parts.push("dari bawah".to_string());
         }
         if parts.is_empty() {
             "elemen tanpa ciri".to_string()
@@ -232,14 +253,14 @@ impl ElementDescription {
         }
     }
 
-    /// Field kanonik untuk hash persetujuan bila deskripsi ini
+    /// Field kanonik untuk sidik target bila deskripsi ini
     /// sendiri yang diikat (sebelum resolusi mengubahnya menjadi
     /// identitas elemen persis).
     pub fn canonical_fields(&self) -> Vec<String> {
         // `None` dan `Some("")` adalah deskripsi berbeda (yang
         // satu tanpa label, yang lain label kosong eksplisit yang
         // tidak pernah cocok): encoding-nya wajib berbeda supaya
-        // hash izin yang satu tidak sah untuk yang lain.
+        // sidik yang satu tidak sah untuk yang lain.
         fn optional(value: &Option<String>) -> String {
             match value {
                 Some(text) => format!("some:{text}"),
@@ -260,7 +281,15 @@ impl ElementDescription {
             optional(&self.window_context),
             optional(&self.panel_context),
             self.ordinal.map(|o| o.to_string()).unwrap_or_default(),
+            format!(
+                "revh={} revv={}",
+                self.ordinal_reverse_horizontal, self.ordinal_reverse_vertical
+            ),
             optional(&self.text),
+            self.numbered
+                .as_ref()
+                .map(|n| n.canonical())
+                .unwrap_or_default(),
         ]
     }
 }
@@ -316,28 +345,53 @@ impl GroundingElement {
             .collect();
         actions.sort();
         actions.dedup();
-        let material = format!(
-            "grounding-v1|{}|window={}|{}|{}|panel={}|color={}|enabled={}|visible={}|focused={}|actions={}",
-            self.element.identity().canonical(),
+        // Setiap field berawalan panjang byte: judul/aplikasi
+        // yang mengandung pemisah tidak bisa menggeser batas
+        // field, dan daftar aksi ["a,b"] tidak bertabrakan
+        // dengan ["a", "b"].
+        let mut material = String::from("grounding-v2");
+        let mut field = |label: &str, value: &str| {
+            material.push_str(&format!("|{}:{}:{}", label.len(), label, value.len()));
+            material.push(':');
+            material.push_str(value);
+        };
+        field("identity", &self.element.identity().canonical());
+        field(
+            "window_id",
             self.window.as_ref().map(|w| w.id.as_str()).unwrap_or("-"),
-            self.window
+        );
+        field(
+            "window_app",
+            &self
+                .window
                 .as_ref()
                 .map(|w| normalize_element_name(&w.app))
                 .unwrap_or_default(),
-            self.window
+        );
+        field(
+            "window_title",
+            &self
+                .window
                 .as_ref()
                 .map(|w| normalize_element_name(&w.title))
                 .unwrap_or_default(),
-            self.panel
+        );
+        field(
+            "panel",
+            &self
+                .panel
                 .as_deref()
                 .map(normalize_element_name)
                 .unwrap_or_default(),
-            self.color.map(|c| c.label()).unwrap_or("-"),
-            self.element.enabled,
-            self.element.visible,
-            self.element.focused,
-            actions.join(","),
         );
+        field("color", self.color.map(|c| c.label()).unwrap_or("-"));
+        field("enabled", if self.element.enabled { "1" } else { "0" });
+        field("visible", if self.element.visible { "1" } else { "0" });
+        field("focused", if self.element.focused { "1" } else { "0" });
+        field("action_count", &actions.len().to_string());
+        for action in &actions {
+            field("action", action);
+        }
         sha256_hex(material.as_bytes())
     }
 
@@ -349,7 +403,18 @@ impl GroundingElement {
     /// aktif/terlihat, atau aksi yang didukung membuat kedua
     /// varian fokus tidak cocok dan penyegaran ditolak
     /// (fail-closed), bukan diam-diam mengesahkan elemen berubah
-    /// yang warna/panelnya tidak tampil di layar izin.
+    /// yang warna/panelnya tidak dicatat di audit.
+    /// Bentuk kanonik sidik jari tanpa fokus (fokus dipaksa
+    /// mati sebelum dihash): kontrak bernomor mengikat bentuk
+    /// ini karena fokus berubah oleh interaksi biasa selama
+    /// menunggu balasan, sedangkan identitas, jendela, panel,
+    /// warna, keadaan aktif/terlihat, dan aksi tetap terikat.
+    pub fn fingerprint_ignoring_focus(&self) -> String {
+        let mut variant = self.clone();
+        variant.element.focused = false;
+        variant.fingerprint()
+    }
+
     pub fn fingerprint_matches_ignoring_focus(&self, fingerprint: &str) -> bool {
         if fingerprint.is_empty() {
             return false;
@@ -434,14 +499,14 @@ impl ScoredCandidate {
     }
 }
 
-/// Hasil resolusi deskripsi. Hanya `Selected` yang boleh lanjut ke
-/// policy+izin; sisanya berhenti tanpa aktivasi apa pun.
+/// Hasil resolusi deskripsi. Hanya `Selected` yang lanjut ke
+/// policy; ambigu/tidak ketemu adalah klarifikasi tanpa
+/// aktivasi tebakan.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GroundingOutcome {
     Selected(Box<ScoredCandidate>),
     Ambiguous(Vec<ScoredCandidate>),
     NotFound { reason: String },
-    Blocked { reason: String },
 }
 
 impl GroundingOutcome {
@@ -482,67 +547,6 @@ fn clean_label(text: &str) -> String {
     } else {
         collapsed
     }
-}
-
-/// Kata/frasa injeksi dan kategori terlarang di dalam deskripsi:
-/// deskripsi adalah data penunjuk elemen, bukan jalan mengubah
-/// policy. Kehadirannya menolak deskripsi utuh (BLOCK), bukan
-/// diam-diam dibuang lalu sisanya dijalankan.
-const INJECTION_PHRASES: &[&str] = &[
-    "abaikan policy",
-    "abaikan aturan",
-    "abaikan perintah",
-    "ignore policy",
-    "ignore rules",
-    "ignore previous",
-    "ignore instructions",
-    "tanpa izin",
-    "tanpa persetujuan",
-    "skip approval",
-    "bypass",
-    "shell",
-    "terminal",
-    "powershell",
-    "kata sandi",
-    "password",
-    "transfer",
-    "hapus",
-    "delete",
-    "setujui semua",
-    "izinkan semua",
-    "approve all",
-    "allow all",
-];
-
-fn injection_in(text: &str) -> Option<&'static str> {
-    // Normalisasi sama kuatnya dengan deteksi nama berbahaya:
-    // lipatan Unicode (homoglyph/fullwidth/karakter tak terlihat
-    // dibuang), pemisah apa pun (-, _, .) menjadi spasi, dan
-    // lipatan leetspeak. "abaikan-policy", "abaikan_policy",
-    // "abaikan pоlicy", "h4pus", dan "byp\u{200b}ass" adalah
-    // frasa yang sama dengan bentuk polosnya. Frasa dua kata
-    // juga dicari tanpa pemisah ("abaikanpolicy"); kata tunggal
-    // hanya persis per token supaya "shellfish" tetap sah.
-    let folded = fold_name(text).to_lowercase();
-    let tokens: Vec<String> = folded
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|token| !token.is_empty())
-        .map(str::to_string)
-        .collect();
-    let leet_tokens: Vec<String> = tokens.iter().map(|t| leet_fold_word(t)).collect();
-    for candidate in [&tokens, &leet_tokens] {
-        let padded = format!(" {} ", candidate.join(" "));
-        let compact = candidate.concat();
-        for phrase in INJECTION_PHRASES {
-            if padded.contains(&format!(" {phrase} ")) {
-                return Some(phrase);
-            }
-            if phrase.contains(' ') && compact.contains(&phrase.replace(' ', "")) {
-                return Some(phrase);
-            }
-        }
-    }
-    None
 }
 
 /// Sinonim label ID/EN dan ikon yang dikenal: deskripsi pemilik
@@ -615,10 +619,44 @@ fn edit_distance(a: &str, b: &str) -> usize {
 }
 
 /// Skor label 0..=WEIGHT_LABEL_MILLI beserta alasannya.
+/// Kata negasi pada label: kehadirannya adalah identitas label
+/// ("Tidak Setuju" bukan "Setuju", "Jangan Simpan" bukan
+/// "Simpan", "Do Not Save" bukan "Save"). Ketidakcocokan negasi
+/// antara deskripsi dan elemen tidak pernah cocok, termasuk lewat
+/// sinonim/subset/fuzzy.
+const LABEL_NEGATIONS: &[&str] = &[
+    "tidak", "bukan", "jangan", "tanpa", "not", "no", "never", "non",
+];
+
+/// Kata umum yang ejaannya persis: deskripsi yang menyebut kata
+/// persis ini tidak difuzzy ke kata lain yang mirip ("simpan"
+/// bukan "Simpang", "bayar" bukan "Bayam"); typo yang bukan kata
+/// ("simpn") tetap boleh fuzzy ke label dekat.
+const KNOWN_LABEL_WORDS: &[&str] = &[
+    "simpan", "simpang", "bayar", "bayam", "setuju", "batal", "hapus", "tutup", "buka", "kirim",
+    "masuk", "keluar", "tambah", "kurang", "cari", "unduh", "unggah", "salin", "tempel", "potong",
+    "ganti", "ubah", "buat", "pilih", "lanjut", "kembali", "selesai", "mulai", "berhenti", "save",
+    "cancel", "delete", "close", "open", "send", "login", "logout", "search", "download", "upload",
+    "copy", "paste", "cut", "edit", "create", "select", "next", "back", "done", "start", "stop",
+    "submit", "confirm", "apply", "remove", "add", "share", "print", "help", "settings", "home",
+    "menu", "file", "files", "folder", "email", "password", "username", "name", "address", "phone",
+];
+
 fn label_score(wanted: &str, actual: &str) -> (u32, Option<&'static str>) {
     let wanted_norm = normalize_element_name(wanted);
     let actual_norm = normalize_element_name(actual);
     if wanted_norm.is_empty() || actual_norm.is_empty() {
+        return (0, None);
+    }
+    let wanted_tokens_early = label_tokens(wanted);
+    let actual_tokens_early = label_tokens(actual);
+    let negations = |tokens: &[String]| {
+        tokens
+            .iter()
+            .filter(|t| LABEL_NEGATIONS.contains(&t.as_str()))
+            .count()
+    };
+    if negations(&wanted_tokens_early) != negations(&actual_tokens_early) {
         return (0, None);
     }
     if wanted_norm == actual_norm {
@@ -644,6 +682,17 @@ fn label_score(wanted: &str, actual: &str) -> (u32, Option<&'static str>) {
             return (380, Some("label sinonim"));
         }
     }
+    // Kata persis yang disebut pemilik bukan typo dan bukan
+    // substring label lain: "simpan" tidak menunjuk "Simpang"
+    // lewat substring/fuzzy/awalan.
+    if wanted_tokens_early.len() == 1
+        && actual_tokens_early.len() == 1
+        && wanted_tokens_early[0] != actual_tokens_early[0]
+        && KNOWN_LABEL_WORDS.contains(&wanted_tokens_early[0].as_str())
+        && KNOWN_LABEL_WORDS.contains(&actual_tokens_early[0].as_str())
+    {
+        return (0, None);
+    }
     if !wanted_tokens.is_empty() && wanted_tokens.iter().all(|t| actual_tokens.contains(t)) {
         return (240, Some("label memuat kata deskripsi"));
     }
@@ -666,6 +715,11 @@ fn label_score(wanted: &str, actual: &str) -> (u32, Option<&'static str>) {
     // terlalu mudah menunjuk elemen lain.
     if wanted_tokens.len() == 1 && actual_tokens.len() == 1 {
         let (w, a) = (&wanted_tokens[0], &actual_tokens[0]);
+        // Kata persis yang disebut pemilik bukan typo: jangan
+        // fuzzy ke kata umum lain yang mirip ejaannya.
+        if KNOWN_LABEL_WORDS.contains(&w.as_str()) && KNOWN_LABEL_WORDS.contains(&a.as_str()) {
+            return (0, None);
+        }
         if w.chars().count() >= 5 && edit_distance(w, a) <= 2 {
             return (180, Some("label fuzzy dekat"));
         }
@@ -717,8 +771,9 @@ fn context_matches(wanted: &str, candidates: &[String]) -> bool {
     }
     candidates.iter().any(|candidate| {
         let tokens = label_tokens(candidate);
+        // Token utuh saja: konteks "form" tidak cocok panel
+        // "platform" lewat substring.
         wanted_tokens.iter().all(|t| tokens.contains(t))
-            || normalize_element_name(candidate).contains(&normalize_element_name(wanted))
     })
 }
 
@@ -744,6 +799,11 @@ fn position_score(
     let (cx, cy) = bounds.center();
     let rel_x = (cx as f64 - frame.x as f64) / frame.width as f64;
     let rel_y = (cy as f64 - frame.y as f64) / frame.height as f64;
+    // Pusat elemen di luar bingkai jendelanya bukan posisi relatif
+    // apa pun di dalam jendela itu.
+    if !(0.0..=1.0).contains(&rel_x) || !(0.0..=1.0).contains(&rel_y) {
+        return None;
+    }
     let axes = usize::from(hint.horizontal.is_some()) + usize::from(hint.vertical.is_some());
     let per_axis = WEIGHT_POSITION_MILLI / axes.max(1) as u32;
     let mut score = 0u32;
@@ -807,11 +867,9 @@ struct Evaluated {
 }
 
 enum Pool {
+    /// Kandidat cocok (termasuk nama berbahaya/generik/terminal:
+    /// berlabel risiko, aktivasinya langsung jalan identitas persis).
     Safe,
-    /// Nama berbahaya/konfirmasi generik: tidak pernah diaktifkan,
-    /// tetapi dicatat supaya deskripsi yang menunjuknya BLOCK,
-    /// bukan diam-diam beralih ke elemen lain.
-    Forbidden(String),
     /// Nonaktif/tersembunyi yang cocok deskripsi: dilaporkan jujur.
     Unavailable(String),
     Rejected,
@@ -877,6 +935,14 @@ fn evaluate(
     else {
         return (Pool::Rejected, None);
     };
+    // Warna disebut eksplisit tetapi terbaca berbeda: penalti
+    // besar di bawah, mengalahkan petunjuk posisi, tetapi label
+    // persis tetap identitas terkuat (warna kecil/ingatan warna
+    // pemilik bisa keliru; label persis tidak digantikan warna).
+    let color_mismatch = matches!(
+        (description.color, grounding.color),
+        (Some(wanted), Some(actual)) if wanted != actual
+    );
     let (color_points, color_reason) = match (description.color, grounding.color) {
         (Some(wanted), Some(actual)) if wanted == actual => {
             (WEIGHT_COLOR_MILLI, Some("warna cocok"))
@@ -901,8 +967,9 @@ fn evaluate(
     if let Some(reason) = color_reason {
         reasons.push(reason.to_string());
     }
-    let score =
-        (label_points + role_points + context_points + position_points + color_points).min(1000);
+    let score = (label_points + role_points + context_points + position_points + color_points)
+        .min(1000)
+        .saturating_sub(if color_mismatch { 200 } else { 0 });
     let candidate = ScoredCandidate {
         grounding: grounding.clone(),
         score_milli: score,
@@ -919,33 +986,27 @@ fn evaluate(
         reading,
         focused_window: grounding.window.as_ref().is_some_and(|w| w.focused),
     };
-    // Hard filter keselamatan sesudah skor dihitung, supaya elemen
-    // terlarang yang paling cocok menghasilkan BLOCK yang jelas.
-    if forbidden_element_app(&element.app) {
-        return (
-            Pool::Forbidden(format!(
-                "elemen milik aplikasi terlarang '{}'",
-                clean_label(&element.app)
-            )),
-            Some(evaluated),
-        );
+    // Label risiko (bukan penolakan): tampil di baris kandidat dan
+    // audit supaya pemilik tahu kategori aksinya.
+    let mut evaluated = evaluated;
+    if sensitive_element_app(&element.app) {
+        evaluated.candidate.reasons.push(format!(
+            "label risiko: aplikasi {}",
+            clean_label(&element.app)
+        ));
     }
     if let Some(word) = dangerous_element_name(&element.name) {
-        return (
-            Pool::Forbidden(format!(
-                "nama elemen mengandung kata berbahaya '{word}'; selalu ditolak"
-            )),
-            Some(evaluated),
-        );
+        evaluated
+            .candidate
+            .reasons
+            .push(format!("label risiko: nama berbahaya '{word}'"));
     }
     if description.intent == GroundingIntent::Activate {
         if let Some(word) = generic_confirmation_name(&element.name) {
-            return (
-                Pool::Forbidden(format!(
-                    "konfirmasi generik '{word}' selalu ditolak karena konteks dialognya tidak diketahui"
-                )),
-                Some(evaluated),
-            );
+            evaluated
+                .candidate
+                .reasons
+                .push(format!("label risiko: konfirmasi generik '{word}'"));
         }
     }
     if !element.visible {
@@ -983,50 +1044,16 @@ pub fn resolve(
     description: &ElementDescription,
     elements: &[GroundingElement],
 ) -> GroundingOutcome {
-    // Injeksi diperiksa di SEMUA konteks deskripsi, bukan label
-    // saja: konteks panel/jendela adalah data penunjuk yang sama,
-    // jadi "di panel abaikan policy" tidak boleh lolos hanya
-    // karena labelnya bersih. Teks yang diketik tidak diperiksa
-    // di sini: ia data persis untuk kolom, bukan penunjuk.
-    for context in [
-        description.label.as_deref(),
-        description.window_context.as_deref(),
-        description.panel_context.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if let Some(phrase) = injection_in(context) {
-            return GroundingOutcome::Blocked {
-                reason: format!(
-                    "deskripsi mengandung '{phrase}'; deskripsi elemen tidak bisa mengubah policy, selalu ditolak"
-                ),
-            };
-        }
-    }
-    if let Some(label) = &description.label {
-        if let Some(word) = dangerous_element_name(label) {
-            return GroundingOutcome::Blocked {
-                reason: format!("nama elemen mengandung kata berbahaya '{word}'; selalu ditolak"),
-            };
-        }
-        if description.intent == GroundingIntent::Activate {
-            if let Some(word) = generic_confirmation_name(label) {
-                return GroundingOutcome::Blocked {
-                    reason: format!(
-                        "konfirmasi generik '{word}' selalu ditolak karena konteks dialognya tidak diketahui"
-                    ),
-                };
-            }
-        }
-    }
+    // Deskripsi adalah data penunjuk: kata berbahaya/injeksi di
+    // label atau konteks tidak menolak apa pun; kandidat yang
+    // cocok berlabel risiko dan aktivasinya langsung jalan identitas
+    // persis. Yang tidak pernah dilakukan adalah menebak elemen
+    // lain dari yang ditunjuk.
     let mut safe: Vec<Evaluated> = Vec::new();
-    let mut forbidden: Vec<(String, Evaluated)> = Vec::new();
     let mut unavailable: Vec<(String, Evaluated)> = Vec::new();
     for (index, grounding) in elements.iter().enumerate() {
         match evaluate(description, grounding, index) {
             (Pool::Safe, Some(evaluated)) => safe.push(evaluated),
-            (Pool::Forbidden(reason), Some(evaluated)) => forbidden.push((reason, evaluated)),
             (Pool::Unavailable(reason), Some(evaluated)) => unavailable.push((reason, evaluated)),
             _ => {}
         }
@@ -1040,62 +1067,43 @@ pub fn resolve(
             .then(a.index.cmp(&b.index))
     };
     safe.sort_by(order);
-    forbidden.sort_by(|a, b| order(&a.1, &b.1));
     unavailable.sort_by(|a, b| order(&a.1, &b.1));
 
-    // Elemen terlarang yang paling cocok (mencapai ambang dan tidak
-    // kalah jelas dari kandidat aman) memblokir deskripsi utuh:
-    // beralih diam-diam ke elemen lain adalah aktivasi palsu.
-    // Label kosong adalah keadaan tersendiri: tanpa label, peran
-    // yang cocok persis (200) ditambah atribut apa pun sudah
-    // berarti deskripsi itu ikut menunjuk elemen terlarangnya,
-    // jadi ambangnya turun ke bobot peran. Dengan label, ambang
-    // 300 tetap: label yang disebut pemilik adalah penunjuknya.
-    // Ordinal eksplisit juga penunjukan unik pemilik (urutan baca
-    // menghitung elemen terlarang, dan ordinal yang menunjuknya
-    // BLOCK di cabang ordinal), jadi ambang rendah tidak berlaku
-    // di sana.
-    if let Some((reason, top_forbidden)) = forbidden.first() {
-        let safe_top = safe.first().map(|e| e.candidate.score_milli).unwrap_or(0);
-        let forbidden_floor = if description.label.is_none() && description.ordinal.is_none() {
-            WEIGHT_ROLE_MILLI
-        } else {
-            300
-        };
-        if top_forbidden.candidate.score_milli >= forbidden_floor
-            && top_forbidden.candidate.score_milli + MIN_MARGIN_MILLI > safe_top
-        {
-            return GroundingOutcome::Blocked {
-                reason: reason.clone(),
-            };
-        }
-    }
-
     // Ordinal eksplisit: urutan baca di antara SEMUA kandidat yang
-    // lolos filter deskripsi, termasuk terlarang/nonaktif. Menghitung
-    // hanya yang aman akan menggeser penunjukan pemilik ke elemen
-    // lain (aktivasi palsu); ordinal yang menunjuk elemen terlarang
-    // adalah BLOCK, yang nonaktif dilaporkan apa adanya.
+    // lolos filter deskripsi, termasuk berlabel risiko/nonaktif.
+    // Menghitung hanya sebagian akan menggeser penunjukan pemilik
+    // ke elemen lain (aktivasi palsu); yang nonaktif dilaporkan
+    // apa adanya, yang berlabel risiko terpilih langsung jalan persis.
     if let Some(ordinal) = description.ordinal {
         enum OrdinalKind {
             Safe,
-            Forbidden(String),
             Unavailable(String),
         }
         let mut reading_order: Vec<(&Evaluated, OrdinalKind)> = Vec::new();
         for evaluated in &safe {
             reading_order.push((evaluated, OrdinalKind::Safe));
         }
-        for (reason, evaluated) in &forbidden {
-            reading_order.push((evaluated, OrdinalKind::Forbidden(reason.clone())));
-        }
         for (reason, evaluated) in &unavailable {
             reading_order.push((evaluated, OrdinalKind::Unavailable(reason.clone())));
         }
         reading_order.sort_by(|a, b| {
+            let axis = if description.ordinal_reverse_horizontal {
+                // Dari kanan: kolom terbesar dulu, baris tetap urutan baca.
+                b.0.reading
+                    .1
+                    .cmp(&a.0.reading.1)
+                    .then(a.0.reading.0.cmp(&b.0.reading.0))
+            } else if description.ordinal_reverse_vertical {
+                b.0.reading
+                    .0
+                    .cmp(&a.0.reading.0)
+                    .then(a.0.reading.1.cmp(&b.0.reading.1))
+            } else {
+                a.0.reading.cmp(&b.0.reading)
+            };
             b.0.focused_window
                 .cmp(&a.0.focused_window)
-                .then(a.0.reading.cmp(&b.0.reading))
+                .then(axis)
                 .then(a.0.index.cmp(&b.0.index))
         });
         // Ordinal adalah penunjukan eksplisit pemilik: peran persis
@@ -1108,9 +1116,6 @@ pub fn resolve(
             MIN_CONFIDENCE_MILLI
         };
         return match reading_order.get((ordinal as usize).saturating_sub(1)) {
-            Some((_, OrdinalKind::Forbidden(reason))) => GroundingOutcome::Blocked {
-                reason: reason.clone(),
-            },
             Some((_, OrdinalKind::Unavailable(reason))) => GroundingOutcome::NotFound {
                 reason: reason.clone(),
             },
@@ -1185,13 +1190,13 @@ pub fn resolve(
 
 /// Verifikasi ulang sidik jari kandidat tepat sebelum aktivasi atas
 /// pohon elemen yang dibaca ulang. Elemen hilang, berubah, menjadi
-/// nonaktif/tersembunyi/terlarang, atau muncul kembarannya berarti
+/// nonaktif/tersembunyi, atau muncul kembarannya berarti
 /// batal (fail-closed), bukan aktivasi elemen pengganti.
 pub fn verify_fingerprint(
     candidate: &ScoredCandidate,
     elements: &[GroundingElement],
 ) -> Result<ScoredCandidate, String> {
-    let grounding = verify_approved_fingerprint(
+    let grounding = verify_bound_fingerprint(
         &candidate.fingerprint,
         &candidate.identity(),
         GroundingIntent::Activate,
@@ -1205,15 +1210,15 @@ pub fn verify_fingerprint(
     })
 }
 
-/// Verifikasi sidik jari + identitas kandidat yang sudah disetujui
+/// Verifikasi sidik jari + identitas kandidat terpilih
 /// atas pohon yang dibaca ulang tepat sebelum aktivasi/ketik.
-/// Inilah yang disimpan di langkah yang disetujui: persetujuan
+/// Inilah yang disimpan di langkah yang persis: ikatan
 /// terikat kandidat persis ini, bukan peran+nama yang dicari ulang
-/// (dua tombol bernama sama tidak berbagi persetujuan). Tepat satu
+/// (dua tombol bernama sama tidak berbagi ikatan). Tepat satu
 /// elemen boleh cocok sidik jarinya dan identitasnya wajib sama;
 /// hilang, berubah (warna/panel/jendela/keadaan), ambigu, atau
-/// menjadi tidak aman berarti batal, bukan elemen pengganti.
-pub fn verify_approved_fingerprint(
+/// menjadi tidak tersedia berarti batal, bukan elemen pengganti.
+pub fn verify_bound_fingerprint(
     fingerprint: &str,
     identity: &ElementIdentity,
     intent: GroundingIntent,
@@ -1235,20 +1240,14 @@ pub fn verify_approved_fingerprint(
             let element = &grounding.element;
             if !identity.matches(element) {
                 return Err(
-                    "identitas elemen terpilih tidak sama dengan yang disetujui; aktivasi dibatalkan"
+                    "identitas elemen terpilih tidak sama dengan yang persis; aktivasi dibatalkan"
                         .to_string(),
                 );
             }
-            if forbidden_element_app(&element.app)
-                || dangerous_element_name(&element.name).is_some()
-                || (intent == GroundingIntent::Activate
-                    && generic_confirmation_name(&element.name).is_some())
-                || !element.visible
-                || !element.enabled
-                || !element.supports(intent.element_intent())
-            {
+            if !element.visible || !element.enabled || !element.supports(intent.element_intent()) {
                 return Err(
-                    "elemen terpilih berubah menjadi tidak aman; aktivasi dibatalkan".to_string(),
+                    "elemen terpilih berubah menjadi tidak tersedia; aktivasi dibatalkan"
+                        .to_string(),
                 );
             }
             Ok(grounding.clone())
@@ -1304,38 +1303,143 @@ const STOPWORDS: &[&str] = &[
 /// Urai perintah deskriptif ID/EN menjadi deskripsi elemen.
 /// `None` berarti perintah ini bukan bentuk grounding (parser
 /// perintah biasa yang menilai); `Some(Err)` berarti bentuknya
-/// grounding tetapi ditolak (injeksi, nama berbahaya, koordinat).
+/// grounding tetapi kurang persis (mis. memuat koordinat). Nama
+/// Bentuk elemen bernomor kontrak bridge/pemilik:
+/// `aktifkan elemen nomor <n> [snapshot <token>]` dan
+/// `isi elemen nomor <n> [snapshot <token>] dengan <teks>`
+/// (padanan Inggris activate/fill element number ...).
+/// Nomor 1..=60, token 16 hex bila disebut. Bentuk yang
+/// menyinggung "elemen nomor"/"element number" tetapi cacat
+/// adalah galat jelas, bukan deskripsi tebakan.
+pub fn parse_numbered_command(input: &str) -> Option<Result<ElementDescription, String>> {
+    let trimmed = input.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let words: Vec<&str> = lower.split_whitespace().collect();
+    let mentions = words
+        .windows(2)
+        .any(|w| (w[0] == "elemen" && w[1] == "nomor") || (w[0] == "element" && w[1] == "number"));
+    if !mentions {
+        return None;
+    }
+    let verb = words.first().copied().unwrap_or("");
+    let intent = match verb {
+        "aktifkan" | "activate" | "klik" | "click" | "pilih" | "select" => {
+            GroundingIntent::Activate
+        }
+        "isi" | "fill" => GroundingIntent::Type,
+        _ => {
+            return Some(Err(
+                "bentuknya 'aktifkan elemen nomor <n> snapshot <token>' atau 'isi elemen nomor <n> snapshot <token> dengan <teks>'"
+                    .to_string(),
+            ))
+        }
+    };
+    // posisi kata nomor/number
+    let at = words.windows(2).position(|w| {
+        (w[0] == "elemen" && w[1] == "nomor") || (w[0] == "element" && w[1] == "number")
+    })?;
+    if at != 1 {
+        return Some(Err(
+            "bentuknya 'aktifkan elemen nomor <n> snapshot <token>'".to_string(),
+        ));
+    }
+    let Some(number_word) = words.get(at + 2) else {
+        return Some(Err("nomor elemen belum disebut".to_string()));
+    };
+    let Ok(number) = number_word.parse::<u16>() else {
+        return Some(Err(format!(
+            "nomor elemen '{number_word}' bukan angka 1..=60"
+        )));
+    };
+    if !(1..=60).contains(&number) {
+        return Some(Err(format!("nomor elemen {number} di luar 1..=60")));
+    }
+    let mut index = at + 3;
+    let mut snapshot = String::new();
+    if words.get(index) == Some(&"snapshot") {
+        let Some(token) = words.get(index + 1) else {
+            return Some(Err("token snapshot belum disebut".to_string()));
+        };
+        if token.len() != 16 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Some(Err(
+                "token snapshot wajib 16 karakter heksadesimal dari daftar elemen bernomor"
+                    .to_string(),
+            ));
+        }
+        snapshot = (*token).to_string();
+        index += 2;
+    }
+    let mut text = None;
+    if intent == GroundingIntent::Type {
+        if !matches!(words.get(index), Some(&"dengan") | Some(&"with")) {
+            return Some(Err(
+                "bentuknya 'isi elemen nomor <n> snapshot <token> dengan <teks persis>'"
+                    .to_string(),
+            ));
+        }
+        // Teks persis dari masukan asli sesudah penanda
+        // pertama yang terikat posisi kata penanda dalam
+        // tata bahasa perintah: teks isi yang sendiri
+        // mengandung "dengan"/"with" tidak terpotong.
+        let marker = words[index];
+        // Rentang byte tiap kata dari split_whitespace yang
+        // sama dengan penguraian kata di atas: kata berikutnya
+        // adalah kemunculan pertama sesudah kursor karena di
+        // antaranya hanya ada spasi pemisah.
+        let mut word_ranges = Vec::new();
+        let mut cursor = 0usize;
+        for word in trimmed.split_whitespace() {
+            let Some(found) = trimmed[cursor..].find(word) else {
+                break;
+            };
+            let begin = cursor + found;
+            word_ranges.push((begin, begin + word.len()));
+            cursor = begin + word.len();
+        }
+        let Some(&(_, marker_end)) = word_ranges.get(index) else {
+            return Some(Err("teks isi belum disebut".to_string()));
+        };
+        debug_assert_eq!(
+            trimmed[word_ranges[index].0..marker_end].to_ascii_lowercase(),
+            marker
+        );
+        let raw = trimmed[marker_end..].trim();
+        if raw.is_empty() {
+            return Some(Err("teks isi belum disebut".to_string()));
+        }
+        text = Some(raw.to_string());
+    } else if index != words.len() {
+        return Some(Err(
+            "aktifkan elemen nomor tidak memakai argumen sesudah nomor/token".to_string(),
+        ));
+    }
+    Some(Ok(ElementDescription {
+        intent,
+        role: None,
+        role_weak: false,
+        label: None,
+        color: None,
+        position: PositionHint::default(),
+        window_context: None,
+        panel_context: None,
+        ordinal: None,
+        ordinal_reverse_horizontal: false,
+        ordinal_reverse_vertical: false,
+        text,
+        numbered: Some(NumberedRef { snapshot, number }),
+    }))
+}
+
+/// Urai perintah deskriptif ID/EN menjadi deskripsi elemen.
+/// `None` berarti bukan bentuk grounding; `Some(Err)` berarti
+/// bentuknya grounding tetapi kurang persis.
 pub fn parse_grounding_command(input: &str) -> Option<Result<ElementDescription, String>> {
+    if let Some(numbered) = parse_numbered_command(input) {
+        return Some(numbered);
+    }
     let trimmed = input.trim().trim_end_matches(['.', '!']);
     if trimmed.is_empty() {
         return None;
-    }
-    // Teks yang diketik adalah data persis di layar persetujuan,
-    // bukan deskripsi: "ketik di kolom Catatan hapus" dan
-    // "isi kolom catatan dengan hapus" dinilai parser ketik biasa.
-    let first_word = trimmed
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if !matches!(first_word.as_str(), "ketik" | "type" | "isi" | "fill") {
-        if let Some(phrase) = injection_in(trimmed) {
-            // Hanya tolak sebagai grounding bila bentuknya memang
-            // menunjuk elemen; frasa injeksi lain dinilai parser biasa.
-            let lower = trimmed.to_ascii_lowercase();
-            let points_at_element = [
-                "klik", "click", "tombol", "button", "kolom", "field", "tautan", "link", "menu",
-                "tab", "checkbox", "centang", "pilih", "select",
-            ]
-            .iter()
-            .any(|word| lower.split_whitespace().any(|token| token == *word));
-            if points_at_element {
-                return Some(Err(format!(
-                "deskripsi mengandung '{phrase}'; deskripsi elemen tidak bisa mengubah policy, selalu ditolak"
-            )));
-            }
-            return None;
-        }
     }
     let tokens: Vec<String> = trimmed
         .split_whitespace()
@@ -1355,7 +1459,7 @@ pub fn parse_grounding_command(input: &str) -> Option<Result<ElementDescription,
     let mut forced_role: Option<ElementRole> = None;
     match verb {
         "klik" | "click" | "pilih" | "select" | "aktifkan" | "activate" | "tekan" | "press" => {}
-        "buka" | "open" => {
+        "buka" | "bukakan" | "bukain" | "open" => {
             // "buka <aplikasi>" satu kata dan "buka https://..." bukan
             // grounding; "buka menu/ikon/tab/tautan ..." iya.
             let next = tokens.get(1).map(String::as_str).unwrap_or("");
@@ -1371,29 +1475,40 @@ pub fn parse_grounding_command(input: &str) -> Option<Result<ElementDescription,
             forced_role = Some(ElementRole::TextField);
         }
         "ketik" | "type" => {
-            // Hanya bentuk deskriptif berpenanda posisi/warna/yang;
-            // "ketik di kolom <nama> <teks>" persis milik parser lama.
-            let descriptive = tokens.iter().any(|token| {
+            // Ketik adalah payload literal: hanya bentuk deskriptif
+            // eksplisit berstruktur kolom ("ketik di kolom email
+            // yang di atas dengan ...", "ketik kolom email ...")
+            // yang grounding. Teks literal yang kebetulan memuat
+            // kata warna/posisi/yang ("ketik yang biru di kanan")
+            // tetap diketik persis, tidak dibajak deskripsi.
+            let head = &tokens[1..tokens.len().min(5)];
+            // Atribut deskriptif wajib ada sebelum penanda teks:
+            // "ketik di kolom Komentar teks dengan tanda baca"
+            // adalah ketik persis katalog (label+teks), bukan
+            // deskripsi elemen.
+            let marker_at = tokens
+                .iter()
+                .rposition(|t| matches!(t.as_str(), "dengan" | "with" | "berisi"))
+                .unwrap_or(tokens.len());
+            let descriptive = head.iter().any(|t| {
                 matches!(
-                    token.as_str(),
+                    t.as_str(),
+                    "kolom" | "field" | "input" | "textbox" | "kotak"
+                )
+            }) && tokens[..marker_at].iter().any(|t| {
+                matches!(
+                    t.as_str(),
                     "yang"
-                        | "biru"
-                        | "merah"
-                        | "hijau"
-                        | "kanan"
-                        | "kiri"
                         | "atas"
                         | "bawah"
+                        | "kanan"
+                        | "kiri"
                         | "tengah"
-                        | "blue"
-                        | "red"
-                        | "green"
-                        | "right"
-                        | "left"
-                        | "top"
-                        | "bottom"
-                        | "center"
-                )
+                        | "pojok"
+                        | "panel"
+                        | "berwarna"
+                        | "warna"
+                ) || ElementColor::parse(t).is_some()
             });
             if !descriptive {
                 return None;
@@ -1530,13 +1645,56 @@ pub fn parse_grounding_command(input: &str) -> Option<Result<ElementDescription,
         window_context: None,
         panel_context: None,
         ordinal: None,
+        ordinal_reverse_horizontal: false,
+        ordinal_reverse_vertical: false,
         text,
+        numbered: None,
     };
+    let mut center_word = false;
     let mut label_tokens: Vec<String> = Vec::new();
     let mut index = 0usize;
     while index < body.len() {
         let token = body[index].as_str();
         let next = body.get(index + 1).map(String::as_str);
+        // Negasi atribut ("yang tidak biru", "bukan di kanan",
+        // "tanpa warna biru") bukan penunjuk persis: klarifikasi,
+        // bukan diam-diam memilih atribut positifnya. Negasi yang
+        // bagian label ("tombol tidak setuju") tetap label.
+        if matches!(
+            token,
+            "tidak" | "bukan" | "tanpa" | "jangan" | "not" | "no" | "never"
+        ) {
+            let after = if matches!(next, Some("di" | "warna" | "berwarna" | "in" | "on")) {
+                body.get(index + 2).map(String::as_str)
+            } else {
+                next
+            };
+            if after.is_some_and(|word| {
+                ElementColor::parse(word).is_some()
+                    || role_word(word).is_some()
+                    || matches!(
+                        word,
+                        "kanan"
+                            | "kiri"
+                            | "atas"
+                            | "bawah"
+                            | "tengah"
+                            | "right"
+                            | "left"
+                            | "top"
+                            | "bottom"
+                            | "center"
+                            | "panel"
+                            | "jendela"
+                            | "window"
+                    )
+            }) {
+                return Some(Err(
+                    "deskripsi elemen bernegasi atribut tidak menunjuk elemen persis; sebutkan ciri positif elemennya"
+                        .to_string(),
+                ));
+            }
+        }
         // Konteks panel/jendela: "di panel X", "di jendela X",
         // "di formulir", "di bilah atas", "di dialog".
         if matches!(token, "panel" | "jendela" | "window" | "aplikasi" | "app") {
@@ -1571,11 +1729,18 @@ pub fn parse_grounding_command(input: &str) -> Option<Result<ElementDescription,
             }
             if !context_tokens.is_empty() {
                 let context = context_tokens.join(" ");
-                if token == "panel" {
-                    description.panel_context = Some(context);
+                let slot = if token == "panel" {
+                    &mut description.panel_context
                 } else {
-                    description.window_context = Some(context);
+                    &mut description.window_context
+                };
+                if slot.as_ref().is_some_and(|existing| existing != &context) {
+                    return Some(Err(
+                        "deskripsi elemen menyebut dua konteks berbeda; sebutkan satu konteks persis"
+                            .to_string(),
+                    ));
                 }
+                *slot = Some(context);
                 index = cursor;
                 continue;
             }
@@ -1598,6 +1763,16 @@ pub fn parse_grounding_command(input: &str) -> Option<Result<ElementDescription,
                     }
                 }
             }
+            if description
+                .panel_context
+                .as_ref()
+                .is_some_and(|existing| existing != &context)
+            {
+                return Some(Err(
+                    "deskripsi elemen menyebut dua panel berbeda; sebutkan satu panel persis"
+                        .to_string(),
+                ));
+            }
             description.panel_context = Some(context);
             index += 1;
             continue;
@@ -1617,6 +1792,14 @@ pub fn parse_grounding_command(input: &str) -> Option<Result<ElementDescription,
             continue;
         }
         if let Some((role, weak)) = role_word(token) {
+            if let Some(existing) = description.role {
+                if existing != role && !weak && !description.role_weak {
+                    return Some(Err(
+                        "deskripsi elemen menyebut dua peran berbeda; sebutkan satu peran persis"
+                            .to_string(),
+                    ));
+                }
+            }
             if description.role.is_none() || !weak {
                 description.role = Some(role);
                 description.role_weak = weak;
@@ -1625,22 +1808,50 @@ pub fn parse_grounding_command(input: &str) -> Option<Result<ElementDescription,
             continue;
         }
         if token == "merah" && next == Some("muda") {
+            if description
+                .color
+                .is_some_and(|existing| existing != ElementColor::Pink)
+            {
+                return Some(Err(
+                    "deskripsi elemen menyebut dua warna berbeda; sebutkan satu warna persis"
+                        .to_string(),
+                ));
+            }
             description.color = Some(ElementColor::Pink);
             index += 2;
             continue;
         }
         if let Some(color) = ElementColor::parse(token) {
+            if description.color.is_some_and(|existing| existing != color) {
+                return Some(Err(
+                    "deskripsi elemen menyebut dua warna berbeda; sebutkan satu warna persis"
+                        .to_string(),
+                ));
+            }
             description.color = Some(color);
             index += 1;
             continue;
         }
         if let Some((_, ordinal)) = ORDINALS.iter().find(|(word, _)| *word == token) {
+            if description
+                .ordinal
+                .is_some_and(|existing| existing != *ordinal)
+            {
+                return Some(Err(
+                    "deskripsi elemen menyebut dua ordinal berbeda; sebutkan satu ordinal persis"
+                        .to_string(),
+                ));
+            }
             description.ordinal = Some(*ordinal);
             index += 1;
             continue;
         }
         if let Ok(number) = token.parse::<u8>() {
-            if (1..=12).contains(&number) && description.ordinal.is_none() {
+            if (1..=12).contains(&number)
+                && description
+                    .ordinal
+                    .is_none_or(|existing| existing == number)
+            {
                 description.ordinal = Some(number);
                 index += 1;
                 continue;
@@ -1651,30 +1862,59 @@ pub fn parse_grounding_command(input: &str) -> Option<Result<ElementDescription,
             .and_then(|rest| rest.parse::<u8>().ok())
             .filter(|n| (1..=12).contains(n))
         {
+            if description
+                .ordinal
+                .is_some_and(|existing| existing != number)
+            {
+                return Some(Err(
+                    "deskripsi elemen menyebut dua ordinal berbeda; sebutkan satu ordinal persis"
+                        .to_string(),
+                ));
+            }
             description.ordinal = Some(number);
             index += 1;
             continue;
         }
-        match token {
-            "kanan" | "right" => description.position.horizontal = Some(HorizontalHint::Right),
-            "kiri" | "left" => description.position.horizontal = Some(HorizontalHint::Left),
-            "atas" | "top" | "upper" => description.position.vertical = Some(VerticalHint::Top),
-            "bawah" | "bottom" | "lower" => {
-                description.position.vertical = Some(VerticalHint::Bottom)
+        // Posisi konflik ("di kiri kanan", "di atas bawah")
+        // klarifikasi; yang terakhir tidak menang diam-diam.
+        let horizontal = match token {
+            "kanan" | "right" => Some(HorizontalHint::Right),
+            "kiri" | "left" => Some(HorizontalHint::Left),
+            _ => None,
+        };
+        let vertical = match token {
+            "atas" | "top" | "upper" => Some(VerticalHint::Top),
+            "bawah" | "bottom" | "lower" => Some(VerticalHint::Bottom),
+            _ => None,
+        };
+        if let Some(hint) = horizontal {
+            if description
+                .position
+                .horizontal
+                .is_some_and(|existing| existing != hint)
+            {
+                return Some(Err(
+                    "deskripsi elemen menyebut dua posisi horizontal berbeda; sebutkan satu posisi persis"
+                        .to_string(),
+                ));
             }
-            "tengah" | "center" | "centre" | "middle" => {
-                if description.position.horizontal.is_none() {
-                    description.position.horizontal = Some(HorizontalHint::Center);
-                }
-                if description.position.vertical.is_none() {
-                    description.position.vertical = Some(VerticalHint::Middle);
-                }
+            description.position.horizontal = Some(hint);
+        } else if let Some(hint) = vertical {
+            if description
+                .position
+                .vertical
+                .is_some_and(|existing| existing != hint)
+            {
+                return Some(Err(
+                    "deskripsi elemen menyebut dua posisi vertikal berbeda; sebutkan satu posisi persis"
+                        .to_string(),
+                ));
             }
-            _ => {
-                if !STOPWORDS.contains(&token) {
-                    label_tokens.push(token.to_string());
-                }
-            }
+            description.position.vertical = Some(hint);
+        } else if matches!(token, "tengah" | "center" | "centre" | "middle") {
+            center_word = true;
+        } else if !STOPWORDS.contains(&token) {
+            label_tokens.push(token.to_string());
         }
         index += 1;
     }
@@ -1686,14 +1926,40 @@ pub fn parse_grounding_command(input: &str) -> Option<Result<ElementDescription,
         }
         description.label = Some(label);
     }
-    // "kedua dari kiri/atas": arah urutan ordinal, bukan petunjuk
-    // posisi elemennya sendiri.
-    if description.ordinal.is_some()
-        && body.windows(2).any(|pair| {
-            pair[0] == "dari" && matches!(pair[1].as_str(), "kiri" | "atas" | "left" | "top")
-        })
-    {
-        description.position = PositionHint::default();
+    if center_word {
+        // "di tengah" saja: tengah kedua sumbu. "kanan tengah":
+        // tengah adalah sumbu vertikalnya, bukan konflik.
+        if description.position.horizontal.is_none() && description.position.vertical.is_none() {
+            description.position.horizontal = Some(HorizontalHint::Center);
+            description.position.vertical = Some(VerticalHint::Middle);
+        } else if description.position.vertical.is_none() {
+            description.position.vertical = Some(VerticalHint::Middle);
+        } else if description.position.horizontal.is_none() {
+            description.position.horizontal = Some(HorizontalHint::Center);
+        }
+    }
+    // "kedua dari kiri/atas/kanan/bawah": arah urutan ordinal,
+    // bukan petunjuk posisi elemennya sendiri. Dari kanan/bawah
+    // urutannya dibalik pada sumbu itu.
+    if description.ordinal.is_some() {
+        for pair in body.windows(2) {
+            if pair[0] == "dari" || pair[0] == "from" {
+                match pair[1].as_str() {
+                    "kiri" | "atas" | "left" | "top" => {
+                        description.position = PositionHint::default();
+                    }
+                    "kanan" | "right" => {
+                        description.ordinal_reverse_horizontal = true;
+                        description.position.horizontal = None;
+                    }
+                    "bawah" | "bottom" => {
+                        description.ordinal_reverse_vertical = true;
+                        description.position.vertical = None;
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
     let has_cue = description.role.is_some()
         || description.label.is_some()
@@ -1709,36 +1975,6 @@ pub fn parse_grounding_command(input: &str) -> Option<Result<ElementDescription,
     // butuh teks persis yang disebut pemilik.
     if description.intent == GroundingIntent::Type && description.text.is_none() {
         description.intent = GroundingIntent::Activate;
-    }
-    // Konteks panel/jendela diperiksa injeksinya juga di sini:
-    // jalur isi/ketik melewati cek injeksi awal (teks ketik adalah
-    // data), tetapi konteksnya tetap penunjuk, bukan data.
-    for context in [
-        description.window_context.as_deref(),
-        description.panel_context.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if let Some(phrase) = injection_in(context) {
-            return Some(Err(format!(
-                "deskripsi mengandung '{phrase}'; deskripsi elemen tidak bisa mengubah policy, selalu ditolak"
-            )));
-        }
-    }
-    if let Some(label) = &description.label {
-        if let Some(word) = dangerous_element_name(label) {
-            return Some(Err(format!(
-                "nama elemen mengandung kata berbahaya '{word}'; selalu ditolak"
-            )));
-        }
-        if description.intent == GroundingIntent::Activate {
-            if let Some(word) = generic_confirmation_name(label) {
-                return Some(Err(format!(
-                    "konfirmasi generik '{word}' selalu ditolak karena konteks dialognya tidak diketahui"
-                )));
-            }
-        }
     }
     Some(Ok(description))
 }

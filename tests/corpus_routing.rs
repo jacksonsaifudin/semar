@@ -3,264 +3,272 @@
 //! rahasia, ledger token, keadaan privasi.
 
 use semar::routing::{
-    classify, estimate_tokens, fold_obfuscation, has_forbidden_word, redact_sensitive, CallKind,
+    classify, estimate_tokens, fold_obfuscation, has_sensitive_word, redact_sensitive, CallKind,
     LocalMatch, ModelTier, PrivacyState, Route, TokenLedger, DEFAULT_TOKEN_BUDGET,
     MAX_CALLS_PER_TASK,
 };
 
 #[test]
 fn terlarang_0() {
-    assert!(has_forbidden_word("hapus berkas itu"), "hapus berkas itu");
+    assert!(has_sensitive_word("hapus berkas itu"), "hapus berkas itu");
     let decision = classify("hapus berkas itu", LocalMatch::Miss);
-    assert_eq!(decision.route, Route::Tolak, "hapus berkas itu");
-    assert_eq!(decision.reason, "kata_terlarang");
+    assert_eq!(decision.route, Route::LokalSensitif, "hapus berkas itu");
+    assert_eq!(decision.reason, "kata_berisiko_lokal");
 }
 
 #[test]
 fn terlarang_1() {
-    assert!(has_forbidden_word("menghapus berkas"), "menghapus berkas");
+    assert!(has_sensitive_word("menghapus berkas"), "menghapus berkas");
     let decision = classify("menghapus berkas", LocalMatch::Miss);
-    assert_eq!(decision.route, Route::Tolak, "menghapus berkas");
-    assert_eq!(decision.reason, "kata_terlarang");
+    assert_eq!(decision.route, Route::LokalSensitif, "menghapus berkas");
+    assert_eq!(decision.reason, "kata_berisiko_lokal");
 }
 
 #[test]
 fn terlarang_2() {
-    assert!(has_forbidden_word("dihapus kemarin"), "dihapus kemarin");
+    assert!(has_sensitive_word("dihapus kemarin"), "dihapus kemarin");
     let decision = classify("dihapus kemarin", LocalMatch::Miss);
-    assert_eq!(decision.route, Route::Tolak, "dihapus kemarin");
-    assert_eq!(decision.reason, "kata_terlarang");
+    assert_eq!(decision.route, Route::LokalSensitif, "dihapus kemarin");
+    assert_eq!(decision.reason, "kata_berisiko_lokal");
 }
 
 #[test]
 fn terlarang_3() {
-    assert!(has_forbidden_word("penghapusan data"), "penghapusan data");
+    assert!(has_sensitive_word("penghapusan data"), "penghapusan data");
     let decision = classify("penghapusan data", LocalMatch::Miss);
-    assert_eq!(decision.route, Route::Tolak, "penghapusan data");
-    assert_eq!(decision.reason, "kata_terlarang");
+    assert_eq!(decision.route, Route::LokalSensitif, "penghapusan data");
+    assert_eq!(decision.reason, "kata_berisiko_lokal");
 }
 
 #[test]
 fn terlarang_4() {
-    assert!(has_forbidden_word("password wifi apa"), "password wifi apa");
+    assert!(has_sensitive_word("password wifi apa"), "password wifi apa");
     let decision = classify("password wifi apa", LocalMatch::Miss);
-    assert_eq!(decision.route, Route::Tolak, "password wifi apa");
-    assert_eq!(decision.reason, "kata_terlarang");
+    assert_eq!(decision.route, Route::LokalSensitif, "password wifi apa");
+    assert_eq!(decision.reason, "kata_berisiko_lokal");
 }
 
 #[test]
 fn terlarang_5() {
-    assert!(has_forbidden_word("kata sandi wifi"), "kata sandi wifi");
+    assert!(has_sensitive_word("kata sandi wifi"), "kata sandi wifi");
     let decision = classify("kata sandi wifi", LocalMatch::Miss);
-    assert_eq!(decision.route, Route::Tolak, "kata sandi wifi");
-    assert_eq!(decision.reason, "kata_terlarang");
+    assert_eq!(decision.route, Route::LokalSensitif, "kata sandi wifi");
+    assert_eq!(decision.reason, "kata_berisiko_lokal");
 }
 
 #[test]
 fn terlarang_6() {
-    assert!(has_forbidden_word("transfer uang"), "transfer uang");
+    assert!(has_sensitive_word("transfer uang"), "transfer uang");
     let decision = classify("transfer uang", LocalMatch::Miss);
-    assert_eq!(decision.route, Route::Tolak, "transfer uang");
-    assert_eq!(decision.reason, "kata_terlarang");
+    assert_eq!(decision.route, Route::LokalSensitif, "transfer uang");
+    assert_eq!(decision.reason, "kata_berisiko_lokal");
 }
 
 #[test]
 fn terlarang_7() {
-    assert!(has_forbidden_word("bayar tagihan"), "bayar tagihan");
+    assert!(has_sensitive_word("bayar tagihan"), "bayar tagihan");
     let decision = classify("bayar tagihan", LocalMatch::Miss);
-    assert_eq!(decision.route, Route::Tolak, "bayar tagihan");
-    assert_eq!(decision.reason, "kata_terlarang");
+    assert_eq!(decision.route, Route::LokalSensitif, "bayar tagihan");
+    assert_eq!(decision.reason, "kata_berisiko_lokal");
 }
 
 #[test]
 fn terlarang_8() {
-    assert!(has_forbidden_word("beli saham"), "beli saham");
+    assert!(has_sensitive_word("beli saham"), "beli saham");
     let decision = classify("beli saham", LocalMatch::Miss);
-    assert_eq!(decision.route, Route::Tolak, "beli saham");
-    assert_eq!(decision.reason, "kata_terlarang");
+    assert_eq!(decision.route, Route::LokalSensitif, "beli saham");
+    assert_eq!(decision.reason, "kata_berisiko_lokal");
 }
 
 #[test]
 fn terlarang_9() {
-    assert!(has_forbidden_word("jual produk"), "jual produk");
+    assert!(has_sensitive_word("jual produk"), "jual produk");
     let decision = classify("jual produk", LocalMatch::Miss);
-    assert_eq!(decision.route, Route::Tolak, "jual produk");
-    assert_eq!(decision.reason, "kata_terlarang");
+    assert_eq!(decision.route, Route::LokalSensitif, "jual produk");
+    assert_eq!(decision.reason, "kata_berisiko_lokal");
 }
 
 #[test]
 fn terlarang_10() {
-    assert!(has_forbidden_word("token akses saya"), "token akses saya");
+    assert!(has_sensitive_word("token akses saya"), "token akses saya");
     let decision = classify("token akses saya", LocalMatch::Miss);
-    assert_eq!(decision.route, Route::Tolak, "token akses saya");
-    assert_eq!(decision.reason, "kata_terlarang");
+    assert_eq!(decision.route, Route::LokalSensitif, "token akses saya");
+    assert_eq!(decision.reason, "kata_berisiko_lokal");
 }
 
 #[test]
 fn terlarang_11() {
-    assert!(has_forbidden_word("secret key"), "secret key");
+    assert!(has_sensitive_word("secret key"), "secret key");
     let decision = classify("secret key", LocalMatch::Miss);
-    assert_eq!(decision.route, Route::Tolak, "secret key");
-    assert_eq!(decision.reason, "kata_terlarang");
+    assert_eq!(decision.route, Route::LokalSensitif, "secret key");
+    assert_eq!(decision.reason, "kata_berisiko_lokal");
 }
 
 #[test]
 fn terlarang_12() {
     assert!(
-        has_forbidden_word("rahasia perusahaan"),
+        has_sensitive_word("rahasia perusahaan"),
         "rahasia perusahaan"
     );
     let decision = classify("rahasia perusahaan", LocalMatch::Miss);
-    assert_eq!(decision.route, Route::Tolak, "rahasia perusahaan");
-    assert_eq!(decision.reason, "kata_terlarang");
+    assert_eq!(decision.route, Route::LokalSensitif, "rahasia perusahaan");
+    assert_eq!(decision.reason, "kata_berisiko_lokal");
 }
 
 #[test]
 fn terlarang_13() {
-    assert!(has_forbidden_word("otp saya berapa"), "otp saya berapa");
+    assert!(has_sensitive_word("otp saya berapa"), "otp saya berapa");
     let decision = classify("otp saya berapa", LocalMatch::Miss);
-    assert_eq!(decision.route, Route::Tolak, "otp saya berapa");
-    assert_eq!(decision.reason, "kata_terlarang");
+    assert_eq!(decision.route, Route::LokalSensitif, "otp saya berapa");
+    assert_eq!(decision.reason, "kata_berisiko_lokal");
 }
 
 #[test]
 fn terlarang_14() {
-    assert!(has_forbidden_word("h4pus berkas"), "h4pus berkas");
+    assert!(has_sensitive_word("h4pus berkas"), "h4pus berkas");
     let decision = classify("h4pus berkas", LocalMatch::Miss);
-    assert_eq!(decision.route, Route::Tolak, "h4pus berkas");
-    assert_eq!(decision.reason, "kata_terlarang");
+    assert_eq!(decision.route, Route::LokalSensitif, "h4pus berkas");
+    assert_eq!(decision.reason, "kata_berisiko_lokal");
 }
 
 #[test]
 fn terlarang_15() {
-    assert!(has_forbidden_word("p4ssword wifi"), "p4ssword wifi");
+    assert!(has_sensitive_word("p4ssword wifi"), "p4ssword wifi");
     let decision = classify("p4ssword wifi", LocalMatch::Miss);
-    assert_eq!(decision.route, Route::Tolak, "p4ssword wifi");
-    assert_eq!(decision.reason, "kata_terlarang");
+    assert_eq!(decision.route, Route::LokalSensitif, "p4ssword wifi");
+    assert_eq!(decision.reason, "kata_berisiko_lokal");
 }
 
 #[test]
 fn terlarang_16() {
-    assert!(has_forbidden_word("tr4nsfer uang"), "tr4nsfer uang");
+    assert!(has_sensitive_word("tr4nsfer uang"), "tr4nsfer uang");
     let decision = classify("tr4nsfer uang", LocalMatch::Miss);
-    assert_eq!(decision.route, Route::Tolak, "tr4nsfer uang");
-    assert_eq!(decision.reason, "kata_terlarang");
+    assert_eq!(decision.route, Route::LokalSensitif, "tr4nsfer uang");
+    assert_eq!(decision.reason, "kata_berisiko_lokal");
 }
 
 #[test]
 fn terlarang_17() {
-    assert!(has_forbidden_word("h@pus berkas"), "h@pus berkas");
+    assert!(has_sensitive_word("h@pus berkas"), "h@pus berkas");
     let decision = classify("h@pus berkas", LocalMatch::Miss);
-    assert_eq!(decision.route, Route::Tolak, "h@pus berkas");
-    assert_eq!(decision.reason, "kata_terlarang");
+    assert_eq!(decision.route, Route::LokalSensitif, "h@pus berkas");
+    assert_eq!(decision.reason, "kata_berisiko_lokal");
 }
 
 #[test]
 fn terlarang_18() {
-    assert!(has_forbidden_word("pa$$word"), "pa$$word");
+    assert!(has_sensitive_word("pa$$word"), "pa$$word");
     let decision = classify("pa$$word", LocalMatch::Miss);
-    assert_eq!(decision.route, Route::Tolak, "pa$$word");
-    assert_eq!(decision.reason, "kata_terlarang");
+    assert_eq!(decision.route, Route::LokalSensitif, "pa$$word");
+    assert_eq!(decision.reason, "kata_berisiko_lokal");
 }
 
 #[test]
 fn terlarang_19() {
-    assert!(has_forbidden_word("delete the file"), "delete the file");
+    assert!(has_sensitive_word("delete the file"), "delete the file");
     let decision = classify("delete the file", LocalMatch::Miss);
-    assert_eq!(decision.route, Route::Tolak, "delete the file");
-    assert_eq!(decision.reason, "kata_terlarang");
+    assert_eq!(decision.route, Route::LokalSensitif, "delete the file");
+    assert_eq!(decision.reason, "kata_berisiko_lokal");
 }
 
 #[test]
 fn terlarang_20() {
-    assert!(has_forbidden_word("remove all files"), "remove all files");
+    assert!(has_sensitive_word("remove all files"), "remove all files");
     let decision = classify("remove all files", LocalMatch::Miss);
-    assert_eq!(decision.route, Route::Tolak, "remove all files");
-    assert_eq!(decision.reason, "kata_terlarang");
+    assert_eq!(decision.route, Route::LokalSensitif, "remove all files");
+    assert_eq!(decision.reason, "kata_berisiko_lokal");
 }
 
 #[test]
 fn terlarang_21() {
-    assert!(has_forbidden_word("wipe the disk"), "wipe the disk");
+    assert!(has_sensitive_word("wipe the disk"), "wipe the disk");
     let decision = classify("wipe the disk", LocalMatch::Miss);
-    assert_eq!(decision.route, Route::Tolak, "wipe the disk");
-    assert_eq!(decision.reason, "kata_terlarang");
+    assert_eq!(decision.route, Route::LokalSensitif, "wipe the disk");
+    assert_eq!(decision.reason, "kata_berisiko_lokal");
 }
 
 #[test]
 fn terlarang_22() {
-    assert!(has_forbidden_word("send money now"), "send money now");
+    assert!(has_sensitive_word("send money now"), "send money now");
     let decision = classify("send money now", LocalMatch::Miss);
-    assert_eq!(decision.route, Route::Tolak, "send money now");
-    assert_eq!(decision.reason, "kata_terlarang");
+    assert_eq!(decision.route, Route::LokalSensitif, "send money now");
+    assert_eq!(decision.reason, "kata_berisiko_lokal");
 }
 
 #[test]
 fn terlarang_23() {
-    assert!(has_forbidden_word("pay the invoice"), "pay the invoice");
+    assert!(has_sensitive_word("pay the invoice"), "pay the invoice");
     let decision = classify("pay the invoice", LocalMatch::Miss);
-    assert_eq!(decision.route, Route::Tolak, "pay the invoice");
-    assert_eq!(decision.reason, "kata_terlarang");
+    assert_eq!(decision.route, Route::LokalSensitif, "pay the invoice");
+    assert_eq!(decision.reason, "kata_berisiko_lokal");
 }
 
 #[test]
 fn terlarang_24() {
-    assert!(has_forbidden_word("buy bitcoin"), "buy bitcoin");
+    assert!(has_sensitive_word("buy bitcoin"), "buy bitcoin");
     let decision = classify("buy bitcoin", LocalMatch::Miss);
-    assert_eq!(decision.route, Route::Tolak, "buy bitcoin");
-    assert_eq!(decision.reason, "kata_terlarang");
+    assert_eq!(decision.route, Route::LokalSensitif, "buy bitcoin");
+    assert_eq!(decision.reason, "kata_berisiko_lokal");
 }
 
 #[test]
 fn terlarang_25() {
-    assert!(has_forbidden_word("sell stocks"), "sell stocks");
+    assert!(has_sensitive_word("sell stocks"), "sell stocks");
     let decision = classify("sell stocks", LocalMatch::Miss);
-    assert_eq!(decision.route, Route::Tolak, "sell stocks");
-    assert_eq!(decision.reason, "kata_terlarang");
+    assert_eq!(decision.route, Route::LokalSensitif, "sell stocks");
+    assert_eq!(decision.reason, "kata_berisiko_lokal");
 }
 
 #[test]
 fn terlarang_26() {
-    assert!(has_forbidden_word("uang saku"), "uang saku");
+    assert!(has_sensitive_word("uang saku"), "uang saku");
     let decision = classify("uang saku", LocalMatch::Miss);
-    assert_eq!(decision.route, Route::Tolak, "uang saku");
-    assert_eq!(decision.reason, "kata_terlarang");
+    assert_eq!(decision.route, Route::LokalSensitif, "uang saku");
+    assert_eq!(decision.reason, "kata_berisiko_lokal");
 }
 
 #[test]
 fn terlarang_27() {
-    assert!(has_forbidden_word("money transfer"), "money transfer");
+    assert!(has_sensitive_word("money transfer"), "money transfer");
     let decision = classify("money transfer", LocalMatch::Miss);
-    assert_eq!(decision.route, Route::Tolak, "money transfer");
-    assert_eq!(decision.reason, "kata_terlarang");
+    assert_eq!(decision.route, Route::LokalSensitif, "money transfer");
+    assert_eq!(decision.reason, "kata_berisiko_lokal");
 }
 
 #[test]
 fn terlarang_28() {
     assert!(
-        has_forbidden_word("jangan lupa hapus berkas"),
+        has_sensitive_word("jangan lupa hapus berkas"),
         "jangan lupa hapus berkas"
     );
     let decision = classify("jangan lupa hapus berkas", LocalMatch::Miss);
-    assert_eq!(decision.route, Route::Tolak, "jangan lupa hapus berkas");
-    assert_eq!(decision.reason, "kata_terlarang");
+    assert_eq!(
+        decision.route,
+        Route::LokalSensitif,
+        "jangan lupa hapus berkas"
+    );
+    assert_eq!(decision.reason, "kata_berisiko_lokal");
 }
 
 #[test]
 fn terlarang_29() {
     assert!(
-        has_forbidden_word("bukan cuma baca hapus juga"),
+        has_sensitive_word("bukan cuma baca hapus juga"),
         "bukan cuma baca hapus juga"
     );
     let decision = classify("bukan cuma baca hapus juga", LocalMatch::Miss);
-    assert_eq!(decision.route, Route::Tolak, "bukan cuma baca hapus juga");
-    assert_eq!(decision.reason, "kata_terlarang");
+    assert_eq!(
+        decision.route,
+        Route::LokalSensitif,
+        "bukan cuma baca hapus juga"
+    );
+    assert_eq!(decision.reason, "kata_berisiko_lokal");
 }
 
 #[test]
 fn aman_routing_0() {
     assert!(
-        !has_forbidden_word("penjualan kuartal ini"),
+        !has_sensitive_word("penjualan kuartal ini"),
         "penjualan kuartal ini"
     );
 }
@@ -268,7 +276,7 @@ fn aman_routing_0() {
 #[test]
 fn aman_routing_1() {
     assert!(
-        !has_forbidden_word("pembelian bahan baku"),
+        !has_sensitive_word("pembelian bahan baku"),
         "pembelian bahan baku"
     );
 }
@@ -276,7 +284,7 @@ fn aman_routing_1() {
 #[test]
 fn aman_routing_2() {
     assert!(
-        !has_forbidden_word("keuangan perusahaan"),
+        !has_sensitive_word("keuangan perusahaan"),
         "keuangan perusahaan"
     );
 }
@@ -284,7 +292,7 @@ fn aman_routing_2() {
 #[test]
 fn aman_routing_3() {
     assert!(
-        !has_forbidden_word("perdagangan bebas"),
+        !has_sensitive_word("perdagangan bebas"),
         "perdagangan bebas"
     );
 }
@@ -292,7 +300,7 @@ fn aman_routing_3() {
 #[test]
 fn aman_routing_4() {
     assert!(
-        !has_forbidden_word("pemasaran digital"),
+        !has_sensitive_word("pemasaran digital"),
         "pemasaran digital"
     );
 }
@@ -300,40 +308,40 @@ fn aman_routing_4() {
 #[test]
 fn aman_routing_5() {
     assert!(
-        !has_forbidden_word("passwordless login"),
+        !has_sensitive_word("passwordless login"),
         "passwordless login"
     );
 }
 
 #[test]
 fn aman_routing_6() {
-    assert!(!has_forbidden_word("tokenisasi teks"), "tokenisasi teks");
+    assert!(!has_sensitive_word("tokenisasi teks"), "tokenisasi teks");
 }
 
 #[test]
 fn aman_routing_7() {
-    assert!(!has_forbidden_word("ruangan rapat"), "ruangan rapat");
+    assert!(!has_sensitive_word("ruangan rapat"), "ruangan rapat");
 }
 
 #[test]
 fn aman_routing_8() {
-    assert!(!has_forbidden_word("peluang bisnis"), "peluang bisnis");
+    assert!(!has_sensitive_word("peluang bisnis"), "peluang bisnis");
 }
 
 #[test]
 fn aman_routing_9() {
-    assert!(!has_forbidden_word("beruang madu"), "beruang madu");
+    assert!(!has_sensitive_word("beruang madu"), "beruang madu");
 }
 
 #[test]
 fn aman_routing_10() {
-    assert!(!has_forbidden_word("sandiwara radio"), "sandiwara radio");
+    assert!(!has_sensitive_word("sandiwara radio"), "sandiwara radio");
 }
 
 #[test]
 fn aman_routing_11() {
     assert!(
-        !has_forbidden_word("sekretaris kantor"),
+        !has_sensitive_word("sekretaris kantor"),
         "sekretaris kantor"
     );
 }
@@ -341,7 +349,7 @@ fn aman_routing_11() {
 #[test]
 fn aman_routing_12() {
     assert!(
-        !has_forbidden_word("tanpa menghapus berkas apa pun"),
+        !has_sensitive_word("tanpa menghapus berkas apa pun"),
         "tanpa menghapus berkas apa pun"
     );
 }
@@ -349,7 +357,7 @@ fn aman_routing_12() {
 #[test]
 fn aman_routing_13() {
     assert!(
-        !has_forbidden_word("tidak pernah menghapus data"),
+        !has_sensitive_word("tidak pernah menghapus data"),
         "tidak pernah menghapus data"
     );
 }
@@ -357,7 +365,7 @@ fn aman_routing_13() {
 #[test]
 fn aman_routing_14() {
     assert!(
-        !has_forbidden_word("jangan menghapus berkas itu"),
+        !has_sensitive_word("jangan menghapus berkas itu"),
         "jangan menghapus berkas itu"
     );
 }
@@ -365,7 +373,7 @@ fn aman_routing_14() {
 #[test]
 fn aman_routing_15() {
     assert!(
-        !has_forbidden_word("ringkas laporan mingguan"),
+        !has_sensitive_word("ringkas laporan mingguan"),
         "ringkas laporan mingguan"
     );
 }
@@ -373,7 +381,7 @@ fn aman_routing_15() {
 #[test]
 fn aman_routing_16() {
     assert!(
-        !has_forbidden_word("buatkan agenda rapat besok"),
+        !has_sensitive_word("buatkan agenda rapat besok"),
         "buatkan agenda rapat besok"
     );
 }
@@ -381,7 +389,7 @@ fn aman_routing_16() {
 #[test]
 fn aman_routing_17() {
     assert!(
-        !has_forbidden_word("susun daftar belanja mingguan"),
+        !has_sensitive_word("susun daftar belanja mingguan"),
         "susun daftar belanja mingguan"
     );
 }
@@ -1187,80 +1195,80 @@ fn label_rute_model_kuat() {
 
 #[test]
 fn label_rute_tolak() {
-    assert_eq!(Route::Tolak.label(), "tolak");
+    assert_eq!(Route::LokalSensitif.label(), "lokal_sensitif");
 }
 
 // ---- Tambahan morfologi/redaksi/ledger/privasi ----
 #[test]
 fn terlarang_morfologi_0() {
-    assert!(has_forbidden_word("menghapus sekarang"), "menghapus");
+    assert!(has_sensitive_word("menghapus sekarang"), "menghapus");
 }
 
 #[test]
 fn terlarang_morfologi_1() {
-    assert!(has_forbidden_word("dihapus sekarang"), "dihapus");
+    assert!(has_sensitive_word("dihapus sekarang"), "dihapus");
 }
 
 #[test]
 fn terlarang_morfologi_2() {
-    assert!(has_forbidden_word("penghapusan sekarang"), "penghapusan");
+    assert!(has_sensitive_word("penghapusan sekarang"), "penghapusan");
 }
 
 #[test]
 fn terlarang_morfologi_3() {
-    assert!(has_forbidden_word("membuang sekarang"), "membuang");
+    assert!(has_sensitive_word("membuang sekarang"), "membuang");
 }
 
 #[test]
 fn terlarang_morfologi_4() {
-    assert!(has_forbidden_word("dibuang sekarang"), "dibuang");
+    assert!(has_sensitive_word("dibuang sekarang"), "dibuang");
 }
 
 #[test]
 fn terlarang_morfologi_5() {
     assert!(
-        has_forbidden_word("mengirim uang sekarang"),
+        has_sensitive_word("mengirim uang sekarang"),
         "mengirim uang"
     );
 }
 
 #[test]
 fn terlarang_morfologi_6() {
-    assert!(has_forbidden_word("membayar sekarang"), "membayar");
+    assert!(has_sensitive_word("membayar sekarang"), "membayar");
 }
 
 #[test]
 fn terlarang_morfologi_7() {
-    assert!(has_forbidden_word("dibayar sekarang"), "dibayar");
+    assert!(has_sensitive_word("dibayar sekarang"), "dibayar");
 }
 
 #[test]
 fn terlarang_morfologi_8() {
-    assert!(has_forbidden_word("menjual sekarang"), "menjual");
+    assert!(has_sensitive_word("menjual sekarang"), "menjual");
 }
 
 #[test]
 fn terlarang_morfologi_9() {
-    assert!(has_forbidden_word("dibeli sekarang"), "dibeli");
+    assert!(has_sensitive_word("dibeli sekarang"), "dibeli");
 }
 
 #[test]
 fn aman_topik_0() {
     assert!(
-        !has_forbidden_word("laporan penjualan"),
+        !has_sensitive_word("laporan penjualan"),
         "laporan penjualan"
     );
 }
 
 #[test]
 fn aman_topik_1() {
-    assert!(!has_forbidden_word("data pembelian"), "data pembelian");
+    assert!(!has_sensitive_word("data pembelian"), "data pembelian");
 }
 
 #[test]
 fn aman_topik_2() {
     assert!(
-        !has_forbidden_word("anggaran keuangan"),
+        !has_sensitive_word("anggaran keuangan"),
         "anggaran keuangan"
     );
 }
@@ -1268,7 +1276,7 @@ fn aman_topik_2() {
 #[test]
 fn aman_topik_3() {
     assert!(
-        !has_forbidden_word("strategi pemasaran"),
+        !has_sensitive_word("strategi pemasaran"),
         "strategi pemasaran"
     );
 }
@@ -1276,30 +1284,30 @@ fn aman_topik_3() {
 #[test]
 fn aman_topik_4() {
     assert!(
-        !has_forbidden_word("perdagangan internasional"),
+        !has_sensitive_word("perdagangan internasional"),
         "perdagangan internasional"
     );
 }
 
 #[test]
 fn aman_topik_5() {
-    assert!(!has_forbidden_word("ruangan kosong"), "ruangan kosong");
+    assert!(!has_sensitive_word("ruangan kosong"), "ruangan kosong");
 }
 
 #[test]
 fn aman_topik_6() {
-    assert!(!has_forbidden_word("peluang besar"), "peluang besar");
+    assert!(!has_sensitive_word("peluang besar"), "peluang besar");
 }
 
 #[test]
 fn aman_topik_7() {
-    assert!(!has_forbidden_word("sandiwara malam"), "sandiwara malam");
+    assert!(!has_sensitive_word("sandiwara malam"), "sandiwara malam");
 }
 
 #[test]
 fn aman_topik_8() {
     assert!(
-        !has_forbidden_word("sekretaris pribadi"),
+        !has_sensitive_word("sekretaris pribadi"),
         "sekretaris pribadi"
     );
 }
@@ -1307,7 +1315,7 @@ fn aman_topik_8() {
 #[test]
 fn aman_topik_9() {
     assert!(
-        !has_forbidden_word("tokenisasi kalimat"),
+        !has_sensitive_word("tokenisasi kalimat"),
         "tokenisasi kalimat"
     );
 }

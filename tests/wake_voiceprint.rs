@@ -197,13 +197,9 @@ fn guard_lockout_after_failures() {
 
 #[test]
 fn tray_state_priority() {
-    assert_eq!(TrayState::derive(true, 2, true), TrayState::Stopped);
-    assert_eq!(
-        TrayState::derive(false, 1, true),
-        TrayState::PendingApproval
-    );
-    assert_eq!(TrayState::derive(false, 0, true), TrayState::Listening);
-    assert_eq!(TrayState::derive(false, 0, false), TrayState::Idle);
+    assert_eq!(TrayState::derive(true, true), TrayState::Stopped);
+    assert_eq!(TrayState::derive(false, true), TrayState::Listening);
+    assert_eq!(TrayState::derive(false, false), TrayState::Idle);
 }
 
 #[test]
@@ -218,13 +214,13 @@ fn tray_menu_by_state() {
     assert_eq!(TrayAction::EmergencyStop.command(), Some("berhenti"));
     assert_eq!(TrayAction::parse("quit"), Some(TrayAction::Quit));
     assert_eq!(TrayAction::parse("shell"), None);
-    assert!(tray_summary(TrayState::Idle, 0, true).contains("terdaftar"));
+    assert!(tray_summary(TrayState::Idle, true).contains("terdaftar"));
 }
 
 // ---- engine integration ----
 
 #[test]
-fn engine_voiceprint_gates_voice_not_text_not_stop() {
+fn engine_voiceprint_tidak_menahan_suara_siapa_pun() {
     use semar::engine::{AllowApp, Engine, Launcher};
     use semar::sandbox::Sandbox;
     use semar::voice::CommandSource;
@@ -259,12 +255,12 @@ fn engine_voiceprint_gates_voice_not_text_not_stop() {
         .enroll_voice(&[bos_sample(0.0), bos_sample(0.02), bos_sample(-0.02)])
         .unwrap();
     assert!(engine.has_voice_profile());
-    // Orang asing / tanpa ciri: ditolak.
+    // Tanpa izin: orang asing / tanpa ciri pun langsung jalan.
     let out =
         engine.handle_command_features("status", CommandSource::Voice, Some(&stranger_sample()));
-    assert_eq!(out.classification, "BLOCK");
+    assert_eq!(out.classification, "SEPELE", "{}", out.message);
     let out = engine.handle_command_features("status", CommandSource::Voice, None);
-    assert_eq!(out.classification, "BLOCK");
+    assert_eq!(out.classification, "SEPELE", "{}", out.message);
     // Bos: jalan.
     let out =
         engine.handle_command_features("status", CommandSource::Voice, Some(&bos_sample(0.01)));

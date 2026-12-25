@@ -57,25 +57,25 @@ fn anak_toolkit_tanpa_kelas_lolos_bila_judul_dan_pid_terbaca() {
 }
 
 #[test]
-fn anak_samaran_ditolak_walau_kelas_atau_tanpa_kelas() {
-    // Tanpa kelas tetapi prosesnya memegang pty: terminal samaran.
-    assert!(toolkit_child_verdict(Ok("Dokumen"), Ok(Some(4242)), true).is_err());
-    // Berkelas jinak tetapi memegang pty: pemeriksaan penuh menolak.
+fn anak_terminal_berisiko_hud_sendiri_gagal() {
+    // Proses memegang pty / kelas terminal: penerima langsung jalan
+    // identitas persis, bukan penolakan.
+    assert!(toolkit_child_verdict(Ok("Dokumen"), Ok(Some(4242)), true).is_ok());
     assert!(window_verdict(
         "WM_CLASS(STRING) = \"gedit\", \"Gedit\"",
         "Dokumen",
         4242,
         true
     )
-    .is_err());
-    // Kelas terminal terang-terangan, dan judul HUD.
+    .is_ok());
     assert!(window_verdict(
         "WM_CLASS(STRING) = \"xterm\", \"XTerm\"",
         "Dokumen",
         4242,
         false
     )
-    .is_err());
+    .is_ok());
+    // Judul HUD SEMAR sendiri tetap gagal teknis.
     assert!(toolkit_child_verdict(Ok("(1) SEMAR"), Ok(Some(4242)), false).is_err());
     assert!(window_verdict(
         "WM_CLASS(STRING) = \"gedit\", \"Gedit\"",
@@ -349,7 +349,6 @@ fn engine_with(tag: &str, desktop: FakeDesktop) -> (Engine, PathBuf) {
         BTreeMap::new(),
         Box::new(NullLauncher),
         Box::new(desktop),
-        120,
     )
     .unwrap();
     (engine, dir)
@@ -363,8 +362,8 @@ fn klik_tanpa_koordinat_ditolak_pointer_guard_tanpa_keyboard_guard() {
         ..FakeDesktop::default()
     };
     let (engine, dir) = engine_with("tolak", desktop.clone());
-    let pending = engine.handle_command("klik kanan").pending.unwrap();
-    assert!(engine.approve(&pending.hash).is_err());
+    let out = engine.handle_command("klik kanan");
+    assert_eq!(out.classification, "GAGAL", "{}", out.message);
     assert_eq!(desktop.log(), vec!["pointer_guard"]);
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -379,8 +378,8 @@ fn klik_tidak_lagi_dinilai_jendela_berfokus() {
         ..FakeDesktop::default()
     };
     let (engine, dir) = engine_with("fokus-terminal", desktop.clone());
-    let pending = engine.handle_command("klik kanan").pending.unwrap();
-    engine.approve(&pending.hash).unwrap();
+    let out = engine.handle_command("klik kanan");
+    assert_eq!(out.classification, "BERISIKO", "{}", out.message);
     assert_eq!(desktop.log(), vec!["pointer_guard", "click"]);
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -397,8 +396,8 @@ fn klik_berkoordinat_tanpa_pra_cek_mesin_backend_yang_memeriksa() {
         ..FakeDesktop::default()
     };
     let (engine, dir) = engine_with("koordinat", desktop.clone());
-    let pending = engine.handle_command("klik 300 400").pending.unwrap();
-    engine.approve(&pending.hash).unwrap();
+    let out = engine.handle_command("klik 300 400");
+    assert_eq!(out.classification, "BERISIKO", "{}", out.message);
     assert_eq!(desktop.log(), vec!["click"]);
     std::fs::remove_dir_all(&dir).ok();
 }

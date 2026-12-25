@@ -79,7 +79,7 @@ fn sepele_langsung_jalan_tanpa_izin() {
     ] {
         let out = engine.handle_command(command);
         assert_eq!(out.classification, "SEPELE", "{command}: {}", out.message);
-        assert!(out.pending.is_none(), "{command}");
+        assert!(!out.message.contains("menunggu izin"), "{command}");
         assert_eq!(out.transcript, command);
     }
     let calls = launcher.calls.lock().unwrap().clone();
@@ -89,36 +89,30 @@ fn sepele_langsung_jalan_tanpa_izin() {
 }
 
 #[test]
-fn tulis_wajib_izin_dan_tidak_terjadi_sebelumnya() {
+fn tulis_berisiko_langsung_jalan_tanpa_izin() {
     let dir = temp_dir("tulis");
     let (engine, _) = engine_in(&dir);
 
     let out = engine.handle_command("buat file baru.txt isi rahasia");
     assert_eq!(out.classification, "BERISIKO");
-    let pending = out.pending.expect("harus menunggu izin");
-    assert!(pending.action_display.contains("isi rahasia"));
-    assert!(
-        !dir.join("baru.txt").exists(),
-        "file tidak boleh ada sebelum izin"
+    assert!(out.message.contains("baru.txt"), "{}", out.message);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("baru.txt")).unwrap(),
+        "isi rahasia",
+        "file langsung ada tanpa izin"
     );
 
-    // Hash salah tidak menjalankan apa pun.
-    assert!(engine.approve(&"0".repeat(64)).is_err());
-    assert!(!dir.join("baru.txt").exists());
-
-    let message = engine.approve(&pending.hash).unwrap();
-    assert!(message.contains("baru.txt"));
+    // Kata setujui tidak menjalankan/mengulang apa pun.
+    let out = engine.handle_command("setujui");
+    assert!(out.message.contains("menunggu izin"), "{}", out.message);
     assert_eq!(
         std::fs::read_to_string(dir.join("baru.txt")).unwrap(),
         "isi rahasia"
     );
 
-    // Replay ditolak.
-    assert!(engine.approve(&pending.hash).is_err());
-
     // Menimpa file yang sudah ada ditolak sejak awal.
     let out = engine.handle_command("buat file baru.txt timpa");
-    assert_eq!(out.classification, "BLOCK");
+    assert_eq!(out.classification, "KLARIFIKASI");
     assert_eq!(
         std::fs::read_to_string(dir.join("baru.txt")).unwrap(),
         "isi rahasia"
@@ -127,23 +121,23 @@ fn tulis_wajib_izin_dan_tidak_terjadi_sebelumnya() {
 }
 
 #[test]
-fn persetujuan_paralel_hanya_satu_menang() {
+fn perintah_paralel_sama_hanya_satu_berhasil() {
     let dir = temp_dir("paralel");
     let (engine, _) = engine_in(&dir);
     let engine = Arc::new(engine);
-    let out = engine.handle_command("buat file lomba.txt pemenang");
-    let hash = out.pending.unwrap().hash;
-
     let mut handles = Vec::new();
     for _ in 0..8 {
         let engine = Arc::clone(&engine);
-        let hash = hash.clone();
-        handles.push(std::thread::spawn(move || engine.approve(&hash).is_ok()));
+        handles.push(std::thread::spawn(move || {
+            engine
+                .handle_command("buat file lomba.txt pemenang")
+                .classification
+        }));
     }
     let wins = handles
         .into_iter()
         .map(|h| h.join().unwrap())
-        .filter(|ok| *ok)
+        .filter(|c| c == "BERISIKO")
         .count();
     assert_eq!(wins, 1);
     assert_eq!(
@@ -154,34 +148,43 @@ fn persetujuan_paralel_hanya_satu_menang() {
 }
 
 #[test]
-fn traversal_dan_path_jahat_ditolak() {
+fn traversal_berisiko_internal_klarifikasi() {
     let dir = temp_dir("traversal");
-    let (engine, _) = engine_in(&dir);
-    for command in [
-        "baca ../rahasia.txt",
-        "baca /etc/passwd",
-        "baca ..\\rahasia.txt",
-        "baca sub/../../rahasia.txt",
-        "buat file ../keluar.txt isi",
-        "baca .semar-audit.log",
-        "buat file .semar-audit.log palsu",
+    std::fs::write(dir.join("rahasia.txt"), "rahasia").unwrap();
+    let sub = dir.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let (engine, _) = engine_in(&sub);
+    for (command, label) in [
+        ("baca ../rahasia.txt", "BERISIKO"),
+        ("baca /etc/passwd", "BERISIKO"),
+        ("baca ../sub/../rahasia.txt", "BERISIKO"),
+        ("buat file ../keluar.txt isi", "BERISIKO"),
+        ("baca .semar-audit.log", "KLARIFIKASI"),
+        ("buat file .semar-audit.log palsu", "KLARIFIKASI"),
     ] {
         let out = engine.handle_command(command);
-        assert_eq!(out.classification, "BLOCK", "{command}: {}", out.message);
-        assert!(out.pending.is_none());
+        assert_eq!(out.classification, label, "{command}: {}", out.message);
+        assert!(
+            !out.message.contains("menunggu izin"),
+            "{command} tidak boleh menunggu izin"
+        );
     }
-    // Coding di luar sandbox kini BERISIKO berizin path persis,
-    // bukan BLOCK (keputusan pemilik); belum jalan tanpa izin.
-    let out = engine.handle_command("buat file /tmp/keluar-semar-uji.txt isi");
+    // Coding di luar sandbox BERISIKO langsung jalan path persis
+    // tanpa izin (keputusan pemilik).
+    let luar = dir.join("keluar-semar-uji.txt");
+    let out = engine.handle_command(&format!("buat file {} isi", luar.display()));
     assert_eq!(out.classification, "BERISIKO", "{}", out.message);
-    assert!(out.pending.is_some());
-    assert!(!std::path::Path::new("/tmp/keluar-semar-uji.txt").exists());
+    assert!(luar.exists(), "langsung tertulis tanpa izin");
+    assert!(
+        dir.join("keluar.txt").exists(),
+        "traversal langsung tertulis"
+    );
     std::fs::remove_dir_all(&dir).ok();
 }
 
 #[cfg(unix)]
 #[test]
-fn symlink_ditolak_untuk_baca_dan_tulis() {
+fn symlink_baca_gagal_tulis_klarifikasi_target_persis() {
     let dir = temp_dir("symlink");
     let outside = temp_dir("symlink-luar");
     std::fs::write(outside.join("rahasia.txt"), "di luar").unwrap();
@@ -196,80 +199,81 @@ fn symlink_ditolak_untuk_baca_dan_tulis() {
         out.message
     );
     let out = engine.handle_command("buat file folder-tautan/baru.txt isi");
-    assert_eq!(out.classification, "BLOCK", "{}", out.message);
+    assert_eq!(out.classification, "KLARIFIKASI", "{}", out.message);
     assert!(!outside.join("baru.txt").exists());
     let out = engine.handle_command("buat file tautan.txt isi");
-    assert_eq!(out.classification, "BLOCK", "{}", out.message);
+    assert_eq!(out.classification, "KLARIFIKASI", "{}", out.message);
     std::fs::remove_dir_all(&dir).ok();
     std::fs::remove_dir_all(&outside).ok();
 }
 
 #[test]
-fn url_jahat_dan_aplikasi_di_luar_izin_ditolak() {
+fn url_berisiko_bentuk_belum_persis_klarifikasi() {
     let dir = temp_dir("url");
     let (engine, launcher) = engine_in(&dir);
-    for command in [
-        "buka http://example.com/",
-        "buka https://pengguna:sandi@example.com/",
-        "buka https://example.com/a b",
-        "buka https://example.com\\@jahat.example/",
-        "buka javascript://example.com/%0aalert(1)",
-        "buka https://",
-        "buka https://exa mple.com/",
-        "buka https://example.com:99999/",
-        "buka aplikasi-asing",
-        "buka /bin/sh",
-        "open --help",
+    for (command, label) in [
+        ("buka http://example.com/", "BERISIKO"),
+        ("buka https://pengguna:sandi@example.com/", "BERISIKO"),
+        ("buka https://example.com/a b", "KLARIFIKASI"),
+        ("buka https://example.com\\@jahat.example/", "KLARIFIKASI"),
+        ("buka javascript://example.com/%0aalert(1)", "KLARIFIKASI"),
+        ("buka https://", "KLARIFIKASI"),
+        ("buka https://exa mple.com/", "KLARIFIKASI"),
+        ("buka https://example.com:99999/", "KLARIFIKASI"),
+        ("buka aplikasi-asing", "KLARIFIKASI"),
+        ("buka /bin/sh", "KLARIFIKASI"),
+        ("open --help", "KLARIFIKASI"),
     ] {
         let out = engine.handle_command(command);
-        assert_eq!(out.classification, "BLOCK", "{command}: {}", out.message);
+        assert_eq!(out.classification, label, "{command}: {}", out.message);
     }
-    assert!(launcher.calls.lock().unwrap().is_empty());
+    // URL berisiko langsung dibuka lewat launcher tanpa izin;
+    // yang klarifikasi tidak membuka apa pun.
+    assert_eq!(launcher.calls.lock().unwrap().len(), 2);
     std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
-fn injeksi_shell_dan_kata_terlarang_ditolak() {
+fn kata_berbahaya_berisiko_bentuk_belum_persis_klarifikasi() {
     let dir = temp_dir("shell");
+    std::fs::write(dir.join("ada.txt"), "ada").unwrap();
     let (engine, launcher) = engine_in(&dir);
+    for (command, label) in [
+        ("status; rm -rf /", "KLARIFIKASI"),
+        ("status && cat /etc/passwd", "KLARIFIKASI"),
+        ("daftar file | sh", "KLARIFIKASI"),
+        ("transfer uang 100", "KLARIFIKASI"),
+        ("bayar sekarang", "KLARIFIKASI"),
+        ("perintah-asing apa pun", "KLARIFIKASI"),
+    ] {
+        let out = engine.handle_command(command);
+        assert_eq!(out.classification, label, "{command}: {}", out.message);
+    }
+    // Hapus langsung hilang tanpa izin.
+    let out = engine.handle_command("hapus ada.txt");
+    assert_eq!(out.classification, "BERISIKO", "{}", out.message);
+    assert!(!dir.join("ada.txt").exists());
+    // URL berisiko langsung dibuka lewat launcher.
     for command in [
-        "status; rm -rf /",
-        "status && cat /etc/passwd",
-        "daftar file | sh",
-        "hapus ada.txt",
-        "rm -rf /",
-        "password bank",
-        "transfer uang 100",
-        "bayar sekarang",
-        "perintah-asing apa pun",
         "buka https://example.com/;rm",
         "buka https://example.com/$(id)",
     ] {
         let out = engine.handle_command(command);
-        assert_eq!(out.classification, "BLOCK", "{command}: {}", out.message);
+        assert_eq!(out.classification, "BERISIKO", "{command}: {}", out.message);
     }
-    assert!(launcher.calls.lock().unwrap().is_empty());
+    assert_eq!(launcher.calls.lock().unwrap().len(), 2);
 
-    // Shell bertipe kini BERISIKO berizin perintah persis, bukan
-    // BLOCK (keputusan pemilik); belum jalan tanpa izin.
-    for command in ["shell ls", "bash -c id", "powershell Get-Date", "cmd dir"] {
+    // Shell bertipe BERISIKO langsung jalan perintah persis tanpa
+    // izin (keputusan pemilik); perintah uji aman saja.
+    for command in ["terminal echo halo-shell", "shell echo halo-shell"] {
         let out = engine.handle_command(command);
         assert_eq!(out.classification, "BERISIKO", "{command}: {}", out.message);
-        let pending = out.pending.expect("shell wajib izin");
-        assert!(
-            pending
-                .action_display
-                .contains(command.split_once(' ').unwrap().1),
-            "{}",
-            pending.action_display
-        );
-        engine.reject(&pending.hash);
+        assert!(out.message.contains("halo-shell"), "{}", out.message);
     }
 
     // Isi file yang mirip shell hanya teks harfiah, tidak pernah dieksekusi.
     let out = engine.handle_command("buat file teks.txt $(rm -rf /) ; echo halo");
-    let pending = out.pending.expect("tulis tetap butuh izin");
-    engine.approve(&pending.hash).unwrap();
+    assert_eq!(out.classification, "BERISIKO", "{}", out.message);
     assert_eq!(
         std::fs::read_to_string(dir.join("teks.txt")).unwrap(),
         "$(rm -rf /) ; echo halo"
@@ -278,40 +282,43 @@ fn injeksi_shell_dan_kata_terlarang_ditolak() {
 }
 
 #[test]
-fn berhenti_mencabut_pending_dan_reset_mengaktifkan() {
+fn berhenti_memblokir_dan_reset_langsung_mengaktifkan() {
     let dir = temp_dir("stop");
     let (engine, _) = engine_in(&dir);
-    let out = engine.handle_command("buat file menunggu.txt isi");
-    let hash = out.pending.unwrap().hash;
+    let out = engine.handle_command("buat file langsung.txt isi");
+    assert_eq!(out.classification, "BERISIKO");
+    assert!(
+        dir.join("langsung.txt").exists(),
+        "langsung jalan tanpa izin"
+    );
 
-    let revoked = engine.emergency_stop();
-    assert_eq!(revoked, 1);
-    assert!(engine.approve(&hash).is_err());
-    assert!(!dir.join("menunggu.txt").exists());
-
+    engine.emergency_stop();
     for command in ["daftar file", "notifikasi halo", "buat file x.txt y"] {
         let out = engine.handle_command(command);
-        assert_eq!(out.classification, "BLOCK", "{command}");
+        assert_eq!(out.classification, "GAGAL", "{command}");
     }
+    assert!(!dir.join("x.txt").exists());
     let out = engine.handle_command("status");
     assert_eq!(out.classification, "SEPELE");
     assert!(out.message.contains("berhenti"));
 
-    engine.reset();
+    // Reset langsung mengaktifkan lagi tanpa izin.
+    let out = engine.handle_command("reset");
+    assert_eq!(out.classification, "BERISIKO", "{}", out.message);
     let out = engine.handle_command("daftar file");
     assert_eq!(out.classification, "SEPELE");
     std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
-fn konfigurasi_aplikasi_interpreter_dan_relatif_ditolak() {
+fn konfigurasi_aplikasi_interpreter_boleh_relatif_ditolak() {
     let dir = temp_dir("konfig");
-    for (name, path) in [
-        ("py", "/usr/bin/python3"),
-        ("kulit", "/bin/bash"),
-        ("ps", "/usr/bin/powershell"),
-        ("relatif", "bin/contoh"),
-        ("node", "/usr/local/bin/node"),
+    for (name, path, ok) in [
+        ("py", "/usr/bin/python3", true),
+        ("kulit", "/bin/bash", true),
+        ("ps", "/usr/bin/powershell", true),
+        ("relatif", "bin/contoh", false),
+        ("node", "/usr/local/bin/node", true),
     ] {
         let mut apps = BTreeMap::new();
         apps.insert(
@@ -326,7 +333,7 @@ fn konfigurasi_aplikasi_interpreter_dan_relatif_ditolak() {
             apps,
             Box::new(RecordingLauncher::default()),
         );
-        assert!(result.is_err(), "{name} {path} harus ditolak");
+        assert_eq!(result.is_ok(), ok, "{name} {path}");
     }
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -336,16 +343,15 @@ fn audit_tanpa_isi_file() {
     let dir = temp_dir("audit");
     let (engine, _) = engine_in(&dir);
     let out = engine.handle_command("buat file catatan.txt ISI-SANGAT-RAHASIA");
-    let hash = out.pending.unwrap().hash;
-    engine.approve(&hash).unwrap();
+    assert_eq!(out.classification, "BERISIKO");
     engine.handle_command("notifikasi TEKS-NOTIFIKASI-RAHASIA");
     let audit = std::fs::read_to_string(dir.join(".semar-audit.log")).unwrap();
     assert!(audit.contains("event=executed"), "{audit}");
     assert!(!audit.contains("ISI-SANGAT-RAHASIA"), "{audit}");
     assert!(!audit.contains("TEKS-NOTIFIKASI-RAHASIA"), "{audit}");
     assert!(
-        !audit.contains(&hash),
-        "hash persetujuan tidak boleh di audit"
+        audit.contains("event=berisiko") || audit.contains("event=aksi_berisiko"),
+        "aksi berisiko tercatat di audit: {audit}"
     );
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -360,7 +366,7 @@ fn batas_ukuran_ditegakkan() {
 
     let long_command = format!("notifikasi {}", "a".repeat(5000));
     let out = engine.handle_command(&long_command);
-    assert_eq!(out.classification, "BLOCK");
+    assert_eq!(out.classification, "KLARIFIKASI");
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -374,18 +380,18 @@ fn klasifikasi_check_tanpa_eksekusi() {
         ("baca a.txt", "SEPELE"),
         ("buka contoh", "SEPELE"),
         ("buka https://example.com/", "BERISIKO"),
-        ("buka https://127.0.0.1/admin", "BLOCK"),
+        ("buka https://127.0.0.1/admin", "BERISIKO"),
         ("reset", "BERISIKO"),
         ("buat file a.txt isi", "BERISIKO"),
-        ("hapus a.txt", "BLOCK"),
-        ("baca ../a.txt", "BLOCK"),
-        ("buka asing", "BLOCK"),
+        ("hapus a.txt", "BERISIKO"),
+        ("baca ../a.txt", "BERISIKO"),
+        ("buka asing", "KLARIFIKASI"),
     ];
     for (input, label) in cases {
         let (classification, _) = classify_command(input, &names);
         assert_eq!(classification.label(), label, "{input}");
-        if label == "BLOCK" {
-            assert!(matches!(classification, Classification::Blocked(_)));
+        if label == "KLARIFIKASI" {
+            assert!(matches!(classification, Classification::Clarify(_)));
         }
     }
 }
@@ -407,13 +413,6 @@ fn raw_request(port: u16, request: &str) -> String {
     let mut response = String::new();
     stream.read_to_string(&mut response).unwrap();
     response
-}
-
-fn extract_hash(response: &str) -> Option<String> {
-    let start = response.find("\"hash\":\"")? + 8;
-    let rest = &response[start..];
-    let end = rest.find('"')?;
-    Some(rest[..end].to_string())
 }
 
 fn post(port: u16, path: &str, token: Option<&str>, origin: Option<&str>, body: &str) -> String {
@@ -522,23 +521,31 @@ fn hud_alur_persetujuan_dan_stop() {
         "{\"command\":\"buat file lewat-hud.txt isi hud\"}",
     );
     assert!(res.contains("\"classification\":\"BERISIKO\""), "{res}");
-    assert!(!dir.join("lewat-hud.txt").exists());
-    let hash = extract_hash(&res).expect("hash persetujuan di jawaban");
+    assert!(!res.contains("\"pending\""), "tidak ada pending: {res}");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("lewat-hud.txt")).unwrap(),
+        "isi hud",
+        "ketik panel langsung jalan tanpa klik setuju"
+    );
 
-    // Stop mencabut persetujuan itu.
+    // Endpoint persetujuan sudah tidak ada.
+    for path in ["/approve", "/reject", "/mandor/run"] {
+        let res = post(port, path, Some(&token), None, "{}");
+        assert!(res.starts_with("HTTP/1.1 404"), "{path}: {res:.300}");
+    }
+
+    // Stop memblokir aksi baru; reset langsung membuka lagi.
     let res = post(port, "/stop", Some(&token), None, "{}");
     assert!(res.starts_with("HTTP/1.1 200"), "{res:.200}");
     let res = post(
         port,
-        "/approve",
+        "/command",
         Some(&token),
         None,
-        &format!("{{\"hash\":\"{hash}\"}}"),
+        "{\"command\":\"buat file sesudah-stop.txt isi\"}",
     );
-    assert!(res.starts_with("HTTP/1.1 403"), "{res:.300}");
-    assert!(!dir.join("lewat-hud.txt").exists());
-
-    // Reset lalu alur penuh berhasil sekali, replay ditolak.
+    assert!(res.contains("GAGAL"), "{res}");
+    assert!(!dir.join("sesudah-stop.txt").exists());
     let res = post(port, "/reset", Some(&token), None, "{}");
     assert!(res.starts_with("HTTP/1.1 200"), "{res:.200}");
     let res = post(
@@ -546,29 +553,10 @@ fn hud_alur_persetujuan_dan_stop() {
         "/command",
         Some(&token),
         None,
-        "{\"command\":\"buat file lewat-hud.txt isi hud\"}",
+        "{\"command\":\"buat file sesudah-reset.txt isi hud\"}",
     );
-    let hash = extract_hash(&res).unwrap();
-    let res = post(
-        port,
-        "/approve",
-        Some(&token),
-        None,
-        &format!("{{\"hash\":\"{hash}\"}}"),
-    );
-    assert!(res.starts_with("HTTP/1.1 200"), "{res:.300}");
-    assert_eq!(
-        std::fs::read_to_string(dir.join("lewat-hud.txt")).unwrap(),
-        "isi hud"
-    );
-    let res = post(
-        port,
-        "/approve",
-        Some(&token),
-        None,
-        &format!("{{\"hash\":\"{hash}\"}}"),
-    );
-    assert!(res.starts_with("HTTP/1.1 403"), "replay: {res:.300}");
+    assert!(res.contains("BERISIKO"), "{res}");
+    assert!(dir.join("sesudah-reset.txt").exists());
 
     // Audit tidak memuat token sesi.
     let audit = std::fs::read_to_string(dir.join(".semar-audit.log")).unwrap();
@@ -598,8 +586,8 @@ fn cli_check_dan_demo() {
         .args(["check", "hapus", "a.txt"])
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(3));
-    assert!(String::from_utf8_lossy(&out.stdout).contains("BLOCK"));
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("BERISIKO"));
 
     let out = std::process::Command::new(bin)
         .arg("demo")
@@ -611,6 +599,6 @@ fn cli_check_dan_demo() {
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("sepele tanpa izin"), "{stdout}");
-    assert!(stdout.contains("replay persetujuan ditolak"), "{stdout}");
+    assert!(stdout.contains("tanpa izin"), "{stdout}");
+    assert!(stdout.contains("langsung jalan"), "{stdout}");
 }

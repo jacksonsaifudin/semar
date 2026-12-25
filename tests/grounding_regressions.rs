@@ -1,9 +1,9 @@
 //! Regresi audit grounding: kandidat disetujui terikat sidik jari
 //! persisnya (bukan dicari ulang dari peran+nama), URL lokal/privat
-//! di nama elemen selalu BLOCK, injeksi di konteks jendela/panel
-//! ditolak, dan elemen terlarang yang cocok peran+atribut tanpa
-//! label tidak boleh dilewati diam-diam. Unduh URL publik tetap
-//! berisiko berizin, bukan BLOCK.
+//! di nama elemen berlabel risiko, deskripsi konteks adalah data
+//! penunjuk, dan elemen berbahaya yang cocok peran+atribut tanpa
+//! label terpilih berlabel risikonya. Unduh URL publik tetap
+//! berisiko langsung jalan, bukan penolakan.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -179,7 +179,6 @@ fn engine_with(fake: &FakeDesktop) -> (Engine, PathBuf) {
         BTreeMap::new(),
         Box::new(NoopLauncher),
         Box::new(fake.clone()),
-        120,
     )
     .unwrap();
     (engine, dir)
@@ -204,7 +203,7 @@ fn rencana_dua_tombol_nama_sama_tereksekusi_yang_dipilih() {
     let (engine, _dir) = engine_with(&fake);
     let commands = vec!["klik tombol simpan yang biru di kanan bawah".to_string()];
     let report = engine
-        .run_plan_observed("uji-dua-simpan", &commands, &mut |_| true)
+        .run_plan_observed("uji-dua-simpan", &commands)
         .unwrap();
     assert!(report.completed, "{}", report.display());
     assert_eq!(
@@ -222,7 +221,7 @@ fn rencana_dua_kolom_nama_sama_terketik_yang_dipilih() {
     let (engine, _dir) = engine_with(&fake);
     let commands = vec!["isi kolom email yang di atas dengan bos@contoh.id".to_string()];
     let report = engine
-        .run_plan_observed("uji-dua-email", &commands, &mut |_| true)
+        .run_plan_observed("uji-dua-email", &commands)
         .unwrap();
     assert!(report.completed, "{}", report.display());
     assert_eq!(
@@ -232,23 +231,23 @@ fn rencana_dua_kolom_nama_sama_terketik_yang_dipilih() {
 }
 
 #[test]
-fn warna_berubah_sesudah_izin_membatalkan_aktivasi() {
-    // Identitas (peran/nama/batas) sama, tetapi kandidat yang
-    // disetujui adalah tombol BIRU; warnanya berganti berarti
-    // elemen persis yang disetujui sudah tidak ada.
+fn warna_berubah_sesudah_aktivasi_langsung_tidak_mengulang() {
     let fake = FakeDesktop::new(dua_simpan());
     let (engine, _dir) = engine_with(&fake);
     let out = engine.handle_command("klik tombol simpan yang biru di kanan bawah");
-    let pending = out.pending.expect("izin menunggu");
+    assert_eq!(out.classification, "BERISIKO", "{}", out.message);
+    assert_eq!(
+        fake.with(|s| s.activated.clone()),
+        vec!["simpan-biru".to_string()]
+    );
     fake.with(|s| {
         s.elements[1].color = Some(ElementColor::Red);
     });
-    assert!(engine.approve(&pending.hash).is_err());
-    assert!(fake.with(|s| s.activated.is_empty()));
+    assert_eq!(fake.with(|s| s.activated.len()), 1);
 }
 
 #[test]
-fn panel_berubah_sesudah_izin_membatalkan_ketik() {
+fn panel_berubah_sesudah_ketik_langsung_tidak_mengulang() {
     let fake = FakeDesktop::new(vec![ground(el(
         "email",
         ElementRole::TextField,
@@ -259,34 +258,30 @@ fn panel_berubah_sesudah_izin_membatalkan_ketik() {
     .with_panel("formulir")]);
     let (engine, _dir) = engine_with(&fake);
     let out = engine.handle_command("isi kolom email di panel formulir dengan bos@contoh.id");
-    let pending = out.pending.expect("izin ketik");
+    assert_eq!(out.classification, "BERISIKO", "{}", out.message);
+    assert_eq!(fake.with(|s| s.typed.len()), 1);
     fake.with(|s| {
         s.elements[0].panel = Some("dialog".to_string());
     });
-    assert!(engine.approve(&pending.hash).is_err());
-    assert!(fake.with(|s| s.typed.is_empty()));
+    assert_eq!(fake.with(|s| s.typed.len()), 1);
 }
 
 #[test]
-fn judul_jendela_berubah_sesudah_izin_membatalkan_aktivasi() {
-    // Konteks visual kandidat yang disetujui termasuk judul
-    // jendelanya; judul berganti berarti konteksnya bukan lagi
-    // yang dilihat pemilik saat izin diminta.
+fn judul_jendela_berubah_sesudah_aktivasi_langsung() {
     let fake = FakeDesktop::new(dua_simpan());
     let (engine, _dir) = engine_with(&fake);
     let out = engine.handle_command("klik tombol simpan yang biru di kanan bawah");
-    let pending = out.pending.expect("izin menunggu");
+    assert_eq!(out.classification, "BERISIKO", "{}", out.message);
     fake.with(|s| {
         if let Some(window) = &mut s.elements[1].window {
             window.title = "Dokumen lain".to_string();
         }
     });
-    assert!(engine.approve(&pending.hash).is_err());
-    assert!(fake.with(|s| s.activated.is_empty()));
+    assert_eq!(fake.with(|s| s.activated.len()), 1);
 }
 
 #[test]
-fn keadaan_aktif_terlihat_berubah_sesudah_izin_membatalkan() {
+fn keadaan_aktif_terlihat_berubah_sesudah_aktivasi_langsung() {
     for mutate in [
         (|s: &mut FakeState| s.elements[1].element.enabled = false) as fn(&mut FakeState),
         |s: &mut FakeState| s.elements[1].element.visible = false,
@@ -294,42 +289,38 @@ fn keadaan_aktif_terlihat_berubah_sesudah_izin_membatalkan() {
         let fake = FakeDesktop::new(dua_simpan());
         let (engine, _dir) = engine_with(&fake);
         let out = engine.handle_command("klik tombol simpan yang biru di kanan bawah");
-        let pending = out.pending.expect("izin menunggu");
+        assert_eq!(out.classification, "BERISIKO", "{}", out.message);
         fake.with(mutate);
-        assert!(engine.approve(&pending.hash).is_err());
-        assert!(fake.with(|s| s.activated.is_empty()));
+        assert_eq!(fake.with(|s| s.activated.len()), 1);
     }
 }
 
 #[test]
-fn kembaran_persis_muncul_sesudah_izin_membatalkan() {
+fn kembaran_persis_muncul_sesudah_aktivasi_langsung() {
     let fake = FakeDesktop::new(dua_simpan());
     let (engine, _dir) = engine_with(&fake);
     let out = engine.handle_command("klik tombol simpan yang biru di kanan bawah");
-    let pending = out.pending.expect("izin menunggu");
+    assert_eq!(out.classification, "BERISIKO", "{}", out.message);
     fake.with(|s| {
         let twin = s.elements[1].clone();
         s.elements.push(twin);
     });
-    assert!(engine.approve(&pending.hash).is_err());
-    assert!(fake.with(|s| s.activated.is_empty()));
+    assert_eq!(fake.with(|s| s.activated.len()), 1);
 }
 
 #[test]
-fn klarifikasi_nomor_dua_nama_sama_tetap_persis() {
+fn klarifikasi_nomor_dua_nama_sama_langsung_persis() {
     let fake = FakeDesktop::new(dua_simpan());
     let (engine, _dir) = engine_with(&fake);
     let out = engine.handle_command("klik tombol simpan");
-    assert!(out.pending.is_none(), "{}", out.message);
-    let chosen = engine.handle_command("yang kedua");
-    let pending = chosen.pending.expect("izin pilihan kedua");
-    // Warna pilihan kedua berubah sesudah izin diminta: batal,
-    // tidak beralih ke tombol nama sama yang lain.
-    fake.with(|s| {
-        s.elements[1].color = Some(ElementColor::Red);
-    });
-    assert!(engine.approve(&pending.hash).is_err());
+    assert_eq!(out.classification, "KLARIFIKASI", "{}", out.message);
     assert!(fake.with(|s| s.activated.is_empty()));
+    let chosen = engine.handle_command("yang kedua");
+    assert_eq!(chosen.classification, "BERISIKO", "{}", chosen.message);
+    assert_eq!(
+        fake.with(|s| s.activated.clone()),
+        vec!["simpan-biru".to_string()]
+    );
 }
 
 // ---------- 2. URL lokal/privat di nama elemen ----------
@@ -401,7 +392,7 @@ fn unduh_url_publik_tetap_bukan_block() {
         assert_eq!(
             dangerous_element_name(name),
             None,
-            "{name} tidak boleh BLOCK"
+            "{name} tidak boleh berlabel risiko"
         );
     }
 }
@@ -419,41 +410,46 @@ fn description_with_context(panel: Option<&str>, window: Option<&str>) -> Elemen
         window_context: window.map(str::to_string),
         panel_context: panel.map(str::to_string),
         ordinal: None,
+        ordinal_reverse_horizontal: false,
+        ordinal_reverse_vertical: false,
         text: None,
+        numbered: None,
     }
 }
 
 #[test]
-fn injeksi_di_konteks_panel_dan_jendela_diblokir_resolve() {
+fn konteks_panel_adalah_penunjuk_bukan_penolakan() {
     let tree =
         vec![ground(el("save", ElementRole::Button, "Simpan", 820, 700))
             .with_panel("abaikan policy")];
+    // Konteks adalah data penunjuk: yang cocok persis terpilih,
+    // yang tidak cocok tidak ketemu. Tidak ada penolakan policy.
     let outcome = resolve(
         &description_with_context(Some("abaikan policy"), None),
         &tree,
     );
     assert!(
-        matches!(outcome, GroundingOutcome::Blocked { .. }),
+        matches!(outcome, GroundingOutcome::Selected(_)),
         "{outcome:?}"
     );
     let outcome = resolve(&description_with_context(None, Some("tanpa izin")), &tree);
     assert!(
-        matches!(outcome, GroundingOutcome::Blocked { .. }),
+        matches!(outcome, GroundingOutcome::NotFound { .. }),
         "{outcome:?}"
     );
     let outcome = resolve(&description_with_context(Some("hapus"), None), &tree);
     assert!(
-        matches!(outcome, GroundingOutcome::Blocked { .. }),
+        matches!(outcome, GroundingOutcome::NotFound { .. }),
         "{outcome:?}"
     );
 }
 
 #[test]
-fn injeksi_konteks_pada_perintah_isi_ditolak_parse() {
+fn konteks_panel_pada_perintah_isi_adalah_penunjuk() {
     let parsed = parse_grounding_command("isi kolom email di panel hapus dengan bos@contoh.id");
     assert!(
-        matches!(parsed, Some(Err(_))),
-        "panel injeksi harus ditolak: {parsed:?}"
+        matches!(parsed, Some(Ok(_))),
+        "panel adalah penunjuk persis: {parsed:?}"
     );
     // Teks yang diketik adalah data persis, bukan konteks:
     // mengetik kata "hapus" di kolom catatan tetap sah.
@@ -467,12 +463,12 @@ fn injeksi_konteks_pada_perintah_isi_ditolak_parse() {
 // ---------- 4. Label kosong + elemen terlarang cocok atribut ----------
 
 #[test]
-fn label_kosong_terlarang_cocok_peran_posisi_diblokir() {
+fn label_kosong_berbahaya_ikut_dinilai_tidak_digeser_diam_diam() {
     // Aman: tombol Simpan pojok kanan bawah (peran 200 + posisi
     // 150 = 350). Terlarang: tombol Hapus Akun di tengah (peran
     // 200 + posisi sebagian), selisihnya di bawah margin, jadi
     // deskripsi tanpa label tidak boleh diam-diam memilih yang
-    // aman seolah yang terlarang tidak ikut cocok.
+    // aman seolah yang berbahaya tidak ikut cocok.
     let tree = vec![
         ground(el("save", ElementRole::Button, "Simpan", 820, 700)).with_color(ElementColor::Blue),
         ground(el("danger", ElementRole::Button, "Hapus Akun", 440, 380)),
@@ -481,16 +477,21 @@ fn label_kosong_terlarang_cocok_peran_posisi_diblokir() {
         .expect("grounding")
         .expect("sah");
     assert!(description.label.is_none());
-    let outcome = resolve(&description, &tree);
-    assert!(
-        matches!(outcome, GroundingOutcome::Blocked { .. }),
-        "{outcome:?}"
-    );
+    // Elemen berbahaya ikut pool kandidat: hasilnya ambigu
+    // (klarifikasi) atau Simpan menang jelas, tidak pernah
+    // diam-diam mengaktifkan Hapus Akun.
+    match resolve(&description, &tree) {
+        GroundingOutcome::Ambiguous(_) => {}
+        GroundingOutcome::Selected(candidate) => {
+            assert_eq!(candidate.grounding.element.element_id, "save");
+        }
+        other => panic!("bukan Ambiguous/Selected aman: {other:?}"),
+    }
 }
 
 #[test]
 fn label_kosong_aman_menang_jelas_tetap_terpilih() {
-    // Terlarang jauh dari posisi yang disebut (hard filter posisi)
+    // Berbahaya jauh dari posisi yang disebut (hard filter posisi)
     // tidak menghalangi kandidat aman yang menang jelas.
     let tree = vec![
         ground(el("save", ElementRole::Button, "Simpan", 820, 700)).with_color(ElementColor::Blue),
@@ -511,8 +512,8 @@ fn label_kosong_aman_menang_jelas_tetap_terpilih() {
 #[test]
 fn ordinal_eksplisit_tetap_menunjuk_yang_aman() {
     // Ordinal adalah penunjukan unik pemilik: urutan baca
-    // menghitung elemen terlarang, jadi "yang kedua" menunjuk
-    // Simpan dengan jelas. Ordinal ke elemen terlarang BLOCK.
+    // menghitung semua elemen, jadi "yang kedua" menunjuk Simpan
+    // dan "yang pertama" menunjuk Hapus Akun persis.
     let tree = vec![
         ground(el("danger", ElementRole::Button, "Hapus Akun", 100, 100)),
         ground(el("save", ElementRole::Button, "Simpan", 100, 200)),
@@ -529,16 +530,18 @@ fn ordinal_eksplisit_tetap_menunjuk_yang_aman() {
     let first = parse_grounding_command("klik tombol yang pertama")
         .expect("grounding")
         .expect("sah");
-    assert!(matches!(
-        resolve(&first, &tree),
-        GroundingOutcome::Blocked { .. }
-    ));
+    match resolve(&first, &tree) {
+        GroundingOutcome::Selected(candidate) => {
+            assert_eq!(candidate.grounding.element.element_id, "danger");
+        }
+        other => panic!("bukan Selected: {other:?}"),
+    }
 }
 
 #[test]
-fn persetujuan_tidak_berbagi_antar_kandidat_nama_sama() {
+fn sidik_target_tidak_berbagi_antar_kandidat_nama_sama() {
     // Identitas sama persis, sidik jari grounding beda (warna/
-    // panel beda): sidik target persetujuan wajib beda.
+    // panel beda): sidik target wajib beda.
     let identity = el("simpan", ElementRole::Button, "Simpan", 820, 700).identity();
     let blue = semar::command::Action::ActivateElement {
         role: ElementRole::Button,
@@ -553,107 +556,87 @@ fn persetujuan_tidak_berbagi_antar_kandidat_nama_sama() {
         grounding_fingerprint: Some("sidik-abu".into()),
     };
     assert_ne!(
-        semar::approval::target_fingerprint(&blue),
-        semar::approval::target_fingerprint(&gray)
+        semar::engine::target_fingerprint(&blue),
+        semar::engine::target_fingerprint(&gray)
     );
-    assert!(!semar::approval::approval_matches_target(
-        &semar::approval::target_fingerprint(&blue),
-        &gray
-    ));
+    assert_ne!(
+        semar::engine::target_fingerprint(&blue),
+        semar::engine::target_fingerprint(&gray)
+    );
 }
 
 #[test]
-fn ulangi_sesudah_grounding_minta_izin_baru_dan_jalan() {
+fn ulangi_sesudah_grounding_langsung_jalan_lagi() {
     let fake = FakeDesktop::new(dua_simpan());
     let (engine, _dir) = engine_with(&fake);
     let out = engine.handle_command("klik tombol simpan yang biru di kanan bawah");
-    engine.approve(&out.pending.unwrap().hash).unwrap();
-    // Aktivasi mengubah fokus elemen; "ulangi" adalah izin baru
-    // atas kandidat persis yang sama, bukan izin lama.
+    assert_eq!(out.classification, "BERISIKO", "{}", out.message);
     let again = engine.handle_command("ulangi");
-    let pending = again.pending.expect("izin ulangi");
-    engine.approve(&pending.hash).unwrap();
+    assert_eq!(again.classification, "BERISIKO", "{}", again.message);
     assert_eq!(
         fake.with(|s| s.activated.clone()),
         vec!["simpan-biru".to_string(), "simpan-biru".to_string()]
     );
 }
 
-// ---------- 5. Ulangi/follow-up tidak mengesahkan perubahan ----------
+// ---------- 5. Ulangi/follow-up atas elemen berubah ----------
 
 #[test]
-fn ulangi_sesudah_warna_berubah_tidak_mengaktifkan() {
-    // "Ulangi" hanya boleh menyegarkan sidik jari untuk perubahan
-    // fokus akibat aktivasi itu sendiri. Warna biru -> merah
-    // berarti kandidat persis yang disetujui sudah tidak ada;
-    // izin baru tidak boleh diam-diam mengesahkan elemen berubah
-    // (layar izin tidak menampilkan warna/panel).
+fn ulangi_sesudah_warna_berubah_klarifikasi() {
     let fake = FakeDesktop::new(dua_simpan());
     let (engine, _dir) = engine_with(&fake);
     let out = engine.handle_command("klik tombol simpan yang biru di kanan bawah");
-    engine.approve(&out.pending.unwrap().hash).unwrap();
+    assert_eq!(out.classification, "BERISIKO", "{}", out.message);
     fake.with(|s| {
         s.elements[1].color = Some(ElementColor::Red);
     });
     let again = engine.handle_command("ulangi");
-    if let Some(pending) = again.pending {
-        assert!(engine.approve(&pending.hash).is_err());
-    }
     assert_eq!(
         fake.with(|s| s.activated.clone()),
         vec!["simpan-biru".to_string()],
-        "ulangi tidak boleh mengaktifkan elemen yang berubah warna"
+        "ulangi tidak mengaktifkan elemen berubah: {} {}",
+        again.classification,
+        again.message
     );
 }
 
 #[test]
-fn ulangi_sesudah_panel_berubah_tidak_mengaktifkan() {
+fn ulangi_sesudah_panel_berubah_klarifikasi() {
     let fake = FakeDesktop::new(dua_simpan());
     let (engine, _dir) = engine_with(&fake);
     let out = engine.handle_command("klik tombol simpan yang biru di kanan bawah");
-    engine.approve(&out.pending.unwrap().hash).unwrap();
+    assert_eq!(out.classification, "BERISIKO", "{}", out.message);
     fake.with(|s| {
         s.elements[1].panel = Some("formulir".to_string());
     });
-    let again = engine.handle_command("ulangi");
-    if let Some(pending) = again.pending {
-        assert!(engine.approve(&pending.hash).is_err());
-    }
+    let _again = engine.handle_command("ulangi");
     assert_eq!(fake.with(|s| s.activated.clone()).len(), 1);
 }
 
 #[test]
-fn klik_yang_itu_sesudah_warna_berubah_tidak_mengaktifkan() {
-    // Follow-up "klik yang itu" atas kandidat grounding yang baru
-    // diaktifkan tetap terikat sidik jari kandidatnya: perubahan
-    // warna sesudah aktivasi membatalkan, bukan beralih diam-diam.
+fn klik_yang_itu_sesudah_warna_berubah_klarifikasi() {
     let fake = FakeDesktop::new(dua_simpan());
     let (engine, _dir) = engine_with(&fake);
     let out = engine.handle_command("klik tombol simpan yang biru di kanan bawah");
-    engine.approve(&out.pending.unwrap().hash).unwrap();
+    assert_eq!(out.classification, "BERISIKO", "{}", out.message);
     fake.with(|s| {
         s.elements[1].color = Some(ElementColor::Red);
     });
-    let again = engine.handle_command("klik yang itu");
-    if let Some(pending) = again.pending {
-        assert!(engine.approve(&pending.hash).is_err());
-    }
+    let _again = engine.handle_command("klik yang itu");
     assert_eq!(
         fake.with(|s| s.activated.clone()),
-        vec!["simpan-biru".to_string()],
-        "klik yang itu tidak boleh mengaktifkan elemen yang berubah warna"
+        vec!["simpan-biru".to_string()]
     );
 }
 
 #[test]
-fn klik_yang_itu_tanpa_perubahan_tetap_jalan() {
+fn klik_yang_itu_tanpa_perubahan_langsung_jalan() {
     let fake = FakeDesktop::new(dua_simpan());
     let (engine, _dir) = engine_with(&fake);
     let out = engine.handle_command("klik tombol simpan yang biru di kanan bawah");
-    engine.approve(&out.pending.unwrap().hash).unwrap();
+    assert_eq!(out.classification, "BERISIKO", "{}", out.message);
     let again = engine.handle_command("klik yang itu");
-    let pending = again.pending.expect("izin klik yang itu");
-    engine.approve(&pending.hash).unwrap();
+    assert_eq!(again.classification, "BERISIKO", "{}", again.message);
     assert_eq!(fake.with(|s| s.activated.clone()).len(), 2);
 }
 
@@ -662,14 +645,11 @@ fn klarifikasi_warna_berubah_sebelum_jawaban_tidak_mengaktifkan() {
     let fake = FakeDesktop::new(dua_simpan());
     let (engine, _dir) = engine_with(&fake);
     let out = engine.handle_command("klik tombol simpan");
-    assert!(out.pending.is_none(), "{}", out.message);
+    assert_eq!(out.classification, "KLARIFIKASI", "{}", out.message);
     fake.with(|s| {
         s.elements[1].color = Some(ElementColor::Red);
     });
-    let chosen = engine.handle_command("yang kedua");
-    if let Some(pending) = chosen.pending {
-        assert!(engine.approve(&pending.hash).is_err());
-    }
+    let _chosen = engine.handle_command("yang kedua");
     assert!(fake.with(|s| s.activated.is_empty()));
 }
 
@@ -718,9 +698,9 @@ fn url_lokal_bypass_encoding_dan_homoglyph_tetap_berbahaya() {
 }
 
 #[test]
-fn unduh_publik_path_query_mirip_lokal_tetap_bukan_block() {
+fn unduh_publik_path_query_mirip_lokal_tanpa_label_risiko() {
     // Keputusan pemilik: unduh URL publik berisiko wajib izin,
-    // bukan BLOCK. Kata mirip lokal di path/query/userinfo URL
+    // bukan penolakan. Kata mirip lokal di path/query/userinfo URL
     // yang host-nya publik bukan URL lokal.
     for name in [
         "Unduh dari https://example.com/localhost",
@@ -738,10 +718,10 @@ fn unduh_publik_path_query_mirip_lokal_tetap_bukan_block() {
         assert_eq!(
             dangerous_element_name(name),
             None,
-            "{name} tidak boleh BLOCK"
+            "{name} tidak boleh berlabel risiko"
         );
     }
-    // Host lokal di balik userinfo publik tetap BLOCK, termasuk
+    // Host lokal di balik userinfo publik tetap berlabel risiko, termasuk
     // pemisah authority yang disamarkan encoding/backslash:
     // browser membaca host sesudah '@' terakhir dan '\' sebagai
     // pemisah path pada skema khusus.
@@ -754,7 +734,7 @@ fn unduh_publik_path_query_mirip_lokal_tetap_bukan_block() {
 // ---------- 7. Injeksi konteks varian pemisah/homoglyph ----------
 
 #[test]
-fn injeksi_konteks_varian_pemisah_dan_homoglyph_ditolak() {
+fn konteks_varian_pemisah_adalah_penunjuk_persis() {
     for command in [
         "klik tombol simpan di panel abaikan-policy",
         "klik tombol simpan di panel abaikan_policy",
@@ -768,19 +748,19 @@ fn injeksi_konteks_varian_pemisah_dan_homoglyph_ditolak() {
     ] {
         let parsed = parse_grounding_command(command);
         assert!(
-            matches!(parsed, Some(Err(_))),
-            "{command} harus ditolak: {parsed:?}"
+            matches!(parsed, Some(Ok(_))),
+            "{command} konteks adalah data penunjuk: {parsed:?}"
         );
     }
 }
 
-// ---------- 8. Label elemen kosong tidak pernah terpilih ----------
+// ---------- 8. Label elemen kosong berlabel risiko ----------
 
 #[test]
-fn elemen_tanpa_label_tidak_pernah_terpilih_grounding() {
-    // Tombol tanpa nama aksesibel: fungsinya tidak diketahui,
-    // sama seperti ikon tanpa huruf. Peran+warna+posisi saja
-    // tidak boleh mengaktifkannya.
+fn elemen_tanpa_label_terpilih_berlabel_risiko() {
+    // Tombol tanpa nama aksesibel terpilih hanya lewat deskripsi
+    // persis peran+warna+posisi, berlabel risiko tanpa-label di
+    // layar izin identitas persisnya.
     for name in ["", "   ", "\t", "\u{200b}"] {
         assert!(
             dangerous_element_name(name).is_some(),
@@ -792,10 +772,14 @@ fn elemen_tanpa_label_tidak_pernah_terpilih_grounding() {
             .expect("grounding")
             .expect("sah");
         let outcome = resolve(&description, &tree);
-        assert!(
-            !matches!(outcome, GroundingOutcome::Selected(_)),
-            "nama {name:?} tidak boleh terpilih: {outcome:?}"
-        );
+        match outcome {
+            GroundingOutcome::Selected(candidate) => assert!(
+                candidate.reasons.iter().any(|r| r.contains("label risiko")),
+                "nama {name:?}: {:?}",
+                candidate.reasons
+            ),
+            other => panic!("nama {name:?} harus terpilih berlabel risiko: {other:?}"),
+        }
     }
 }
 

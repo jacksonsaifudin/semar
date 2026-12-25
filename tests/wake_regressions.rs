@@ -53,13 +53,13 @@ fn judul_hud_dengan_awalan_keadaan_tetap_dikenali() {
 }
 
 #[test]
-fn profil_suara_rusak_mengunci_suara_bukan_membukanya() {
+fn profil_suara_rusak_tidak_menahan_suara() {
     let dir = temp();
     std::fs::write(dir.join(".semar-voiceprint"), "rusak").unwrap();
     let engine = engine(&dir);
     let out = engine.handle_command_features("status", CommandSource::Voice, None);
-    assert_eq!(out.classification, "BLOCK");
-    // Teks dan berhenti tetap jalan; hapus profil memulihkan.
+    assert_eq!(out.classification, "SEPELE", "{}", out.message);
+    // Teks dan berhenti tetap jalan; hapus profil bersih.
     assert_eq!(engine.handle_command("status").classification, "SEPELE");
     let out = engine.handle_command_features("berhenti", CommandSource::Voice, None);
     assert_eq!(out.classification, "SEPELE");

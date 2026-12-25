@@ -18,11 +18,12 @@ use semar::catalog::{render_catalog, split_compound, validate_allow_dir};
 use semar::command::{
     classify_command, classify_command_with_context, parse_command, parse_follow_up, Classification,
 };
-use semar::engine::{validate_allow_app, AllowApp, Engine, Launcher, SystemLauncher};
+use semar::engine::{
+    app_path_is_sensitive, validate_allow_app, AllowApp, Engine, Launcher, SystemLauncher,
+};
 use semar::mandor::{
-    execute_plan, execute_plan_replan, preview_display, preview_plan, preview_plan_routed,
-    AnggaranTugas, HttpPlanner, MandorConfig, MandorReplanHook, PatchRequest, PlanRequest,
-    RingkasanKegagalan,
+    execute_plan, execute_plan_replan, fetch_plan, fetch_plan_routed, plan_display, AnggaranTugas,
+    HttpPlanner, MandorConfig, MandorReplanHook, PatchRequest, PlanRequest, RingkasanKegagalan,
 };
 use semar::routing::{classify as classify_goal, estimate_tokens, LocalMatch, MAX_TOKEN_BUDGET};
 use semar::sandbox::Sandbox;
@@ -31,7 +32,7 @@ use semar::voice::{speak_system, system_tts_backend, CommandSource};
 
 fn print_help() {
     println!(
-        "SEMAR — asisten kontrol komputer, izin hanya untuk aksi berisiko.\n\
+        "SEMAR — asisten kontrol komputer tanpa izin: semua perintah persis langsung jalan.\n\
          \n\
          Pakai:\n\
          \x20 semar serve --sandbox DIR [--allow-app nama=/path/absolut]...\n\
@@ -60,9 +61,9 @@ fn print_help() {
          \x20 notifikasi/notify <teks>\n\
          \x20 daftar/list file\n\
          \x20 baca/read <path-di-sandbox>\n\
-         \x20 buat/create file <path> <isi...>   (berisiko: wajib persetujuan)\n\
-         \x20 buka/open <aplikasi-daftar-izin>   (sepele)\n\
-         \x20 buka/open https://...              (berisiko: wajib persetujuan)\n\
+         \x20 buat/create file <path> <isi...>   (berisiko: langsung jalan)\n\
+         \x20 buka/open <aplikasi-terdaftar>   (sepele)\n\
+         \x20 buka/open https://...              (berisiko: langsung jalan)\n\
          \x20 ketik/type <teks> | tekan/press <tombol> | klik/click kiri|kanan [ganda] [x y]\n\
          \x20 kursor <x> <y> | gulir/scroll atas|bawah | fokus/focus <aplikasi>\n\
          \x20 tutup/close <aplikasi> | volume naik|turun|bisu|nyala|toggle|status | pengaturan [halaman]\n\
@@ -71,11 +72,13 @@ fn print_help() {
          \x20 tangkap layar <path.png>   (berisiko, sandbox saja)\n\
          \n\
          Suara: buka HUD lalu klik \"Bicara ke SEMAR\" (Chrome/Edge,\n\
-         Bahasa Indonesia). SEMAR menjawab bersuara; suara Bos mutlak,\n\
-         aksi berisiko yang diucapkan langsung dijalankan.\n\
-         Izin hanya untuk aksi berisiko. Shell bebas, hapus, kata sandi,\n\
-         uang, dan URL lokal/privat selalu ditolak.\n\
-         Kode keluar check: 0 sepele, 2 berisiko, 3 BLOCK, 1 galat.\n\
+         Bahasa Indonesia). SEMAR menjawab bersuara; suara siapa pun\n\
+         yang terdengar langsung bisa memerintah apa pun.\n\
+         Tanpa izin sama sekali: shell, hapus, kata sandi/OTP, uang,\n\
+         URL lokal/privat, DevTools, terminal, dan berkas operasional\n\
+         Windows langsung jalan. Token HUD adalah kendali penuh;\n\
+         jangan bagikan token.\n\
+         Kode keluar check: 0 sepele, 2 berisiko, 3 klarifikasi, 1 galat.\n\
          Kunci penghubung SEMAR-Mandor wajib untuk bridge: jalur utama\n\
          --mandor-token-file BERKAS (path berkas token pilihan Bos;\n\
          di Unix berizin 0600, di Windows bukan symlink/hardlink dan\n\
@@ -114,7 +117,7 @@ fn parse_allow_app(spec: &str, apps: &mut BTreeMap<String, AllowApp>) -> Result<
     };
     // Jalur validasi yang sama untuk serve dan check.
     validate_allow_app(&name, &app)?;
-    // Di CLI, aplikasi izin wajib benar-benar ada: check tidak boleh
+    // Di CLI, aplikasi terdaftar wajib benar-benar ada: check tidak boleh
     // bilang SEPELE untuk path yang tidak ada.
     let meta = std::fs::metadata(&app.path).map_err(|_| {
         format!(
@@ -414,7 +417,7 @@ fn read_token_file(path: &Path, label: &str) -> Result<String, String> {
         let mode = meta.permissions().mode() & 0o777;
         if mode & 0o077 != 0 {
             return Err(format!(
-                "{label} berizin {mode:03o}, terlalu terbuka; wajib 0600 (chmod 600 berkas token)"
+                "{label} langsung jalan {mode:03o}, terlalu terbuka; wajib 0600 (chmod 600 berkas token)"
             ));
         }
     }
@@ -885,7 +888,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     let mandor = mandor_config(&mandor_url, &mandor_token_file)?;
     let sandbox = Sandbox::open(&sandbox_dir)?;
     // Satu sandbox satu instans: dua serve bersamaan membuat
-    // berhenti-darurat dan persetujuan terpisah per proses.
+    // berhenti-darurat terpisah per proses.
     // Kunci dipegang sampai serve selesai; Drop hanya menghapus
     // kunci milik sendiri.
     let _instance_lock = acquire_instance_lock(sandbox.root())?;
@@ -896,7 +899,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
         .map_err(|e| format!("tidak bisa bind HUD: {e}"))?;
     println!("SEMAR berjalan. Sandbox: {}", sandbox_dir.display());
     println!(
-        "Aplikasi izin: {}",
+        "Aplikasi terdaftar: {}",
         if app_names.is_empty() {
             "(tidak ada)".to_string()
         } else {
@@ -949,8 +952,8 @@ impl Launcher for RecordingLauncher {
     }
 }
 
-/// Tujuan bahasa bebas -> rencana Mandor -> pratinjau -> Bos yang
-/// memutuskan menjalankan dan menyetujui tiap langkah berisiko.
+/// Tujuan bahasa bebas -> rencana Mandor -> langsung dijalankan
+/// tanpa izin, termasuk tiap langkah berisiko.
 fn cmd_mandor(args: &[String]) -> Result<(), String> {
     let mut sandbox_dir: Option<PathBuf> = None;
     let mut mandor_url: Option<String> = None;
@@ -1031,37 +1034,28 @@ fn cmd_mandor(args: &[String]) -> Result<(), String> {
     let engine = Engine::new(sandbox, apps, Box::new(SystemLauncher))?;
     catalog.apply(&engine)?;
     let planner = HttpPlanner::new(config);
-    let preview = preview_plan_routed(&engine, &planner, &goal)?;
-    let plan = preview.plan;
-    let validated = preview.validated;
-    println!("{}", preview_display(&plan, &validated));
+    let fetched = fetch_plan_routed(&engine, &planner, &goal)?;
+    let plan = fetched.plan;
+    let validated = fetched.validated;
+    println!("{}", plan_display(&plan, &validated));
     println!(
         "Tingkat model: {} (routing {}); payload {} byte; {}.",
-        preview.tier.label(),
-        preview.decision.reason,
-        preview.payload_bytes,
+        fetched.tier.label(),
+        fetched.decision.reason,
+        fetched.payload_bytes,
         engine.token_usage().display()
     );
-    print!("Ketik JALANKAN untuk menjalankan rencana ini, apa pun selain itu membatalkan: ");
-    std::io::stdout().flush().ok();
-    let mut answer = String::new();
-    std::io::stdin()
-        .read_line(&mut answer)
-        .map_err(|e| format!("tidak bisa membaca jawaban: {e}"))?;
-    if answer.trim() != "JALANKAN" {
-        println!("Rencana dibatalkan; tidak ada langkah yang dijalankan.");
-        return Ok(());
-    }
+    println!("Rencana langsung dijalankan tanpa izin.");
     let hook = MandorReplanHook::new(
         &planner,
         engine.app_names(),
         &engine,
-        preview.tier,
-        preview.epoch,
+        fetched.tier,
+        fetched.epoch,
     )
     .with_session(
-        Some(preview.hash_konteks.clone()),
-        Some(preview.ack_sesi.clone()),
+        Some(fetched.hash_konteks.clone()),
+        Some(fetched.ack_sesi.clone()),
     );
     let envelope = {
         let commands: Vec<String> = validated.iter().map(|v| v.command.clone()).collect();
@@ -1074,34 +1068,20 @@ fn cmd_mandor(args: &[String]) -> Result<(), String> {
     let report = execute_plan_replan(
         &engine,
         &plan,
-        &mut |pending, command| {
-            println!("\nLangkah menunggu izin: {command}");
-            println!("Aksi persisnya:\n{}", pending.action_display);
-            print!("Ketik SETUJUI untuk menjalankan sekali, apa pun selain itu berhenti: ");
-            std::io::stdout().flush().ok();
-            let mut answer = String::new();
-            if std::io::stdin().read_line(&mut answer).is_err() {
-                return false;
-            }
-            answer.trim() == "SETUJUI"
-        },
         semar::engine::LoopCarry {
             envelope: Some(envelope),
             goal: Some(goal.clone()),
-            tier: Some(preview.tier),
-            privacy_epoch: Some(preview.epoch),
-            hash_konteks: Some(preview.hash_konteks.clone()),
-            ack_sesi: Some(preview.ack_sesi.clone()),
+            tier: Some(fetched.tier),
+            privacy_epoch: Some(fetched.epoch),
+            hash_konteks: Some(fetched.hash_konteks.clone()),
+            ack_sesi: Some(fetched.ack_sesi.clone()),
             ..semar::engine::LoopCarry::default()
         },
-        Some(&preview.task_id),
+        Some(&fetched.task_id),
         Some(&goal),
         Some(&hook),
     )?;
     println!("{}", report.display());
-    if report.pending.is_some() {
-        println!("Langkah berisiko tidak disetujui; rencana berhenti di situ.");
-    }
     Ok(())
 }
 
@@ -1118,7 +1098,7 @@ fn cmd_demo() -> Result<(), String> {
 
 fn run_demo(dir: &Path) -> Result<(), String> {
     let sandbox = Sandbox::open(dir)?;
-    // Aplikasi izin contoh = biner SEMAR sendiri: ada di semua
+    // Aplikasi terdaftar contoh = biner SEMAR sendiri: ada di semua
     // platform (tidak ada /bin/true di Windows) dan launcher
     // pencatat demo tidak pernah benar-benar meluncurkannya.
     let contoh = std::env::current_exe()
@@ -1148,13 +1128,16 @@ fn run_demo(dir: &Path) -> Result<(), String> {
     let out = engine.handle_command("status");
     println!("> status\n{}", out.message);
     check(
-        "status sepele langsung jalan tanpa izin",
-        out.pending.is_none(),
+        "status langsung jalan tanpa izin",
+        out.classification == "SEPELE",
     )?;
 
     let out = engine.handle_command("notifikasi halo dari SEMAR");
     println!("> notifikasi halo dari SEMAR\n{}", out.message);
-    check("notifikasi sepele tanpa izin", out.pending.is_none())?;
+    check(
+        "notifikasi langsung jalan tanpa izin",
+        out.classification == "SEPELE",
+    )?;
 
     // Klasifikasi saja, tanpa resolusi DNS: demo tidak boleh bergantung
     // pada jaringan mesin ini. Pemeriksaan tujuan URL yang sebenarnya
@@ -1163,87 +1146,70 @@ fn run_demo(dir: &Path) -> Result<(), String> {
     let (classification, _) = classify_command("buka https://example.com/", &names);
     println!("> buka https://example.com/\nKlasifikasi: {classification:?}");
     check(
-        "buka URL berisiko dan menunggu persetujuan",
+        "buka URL berlabel berisiko (langsung jalan bila diperintah)",
         classification == Classification::Risky && recording_calls(&launcher).is_empty(),
     )?;
 
-    let out = engine.handle_command("hapus catatan.txt");
-    println!("> hapus catatan.txt\n{}", out.message);
-    check("hapus selalu BLOCK", out.classification == "BLOCK")?;
-
     let out = engine.handle_command("buat file catatan.txt halo dunia");
     println!("> buat file catatan.txt halo dunia\n{}", out.message);
-    let pending = out
-        .pending
-        .clone()
-        .ok_or("buat file seharusnya menunggu persetujuan")?;
-    println!(
-        "Aksi persis yang menunggu izin:\n{}",
-        pending.action_display
-    );
     check(
-        "tulis file belum terjadi sebelum persetujuan",
-        !dir.join("catatan.txt").exists(),
+        "buat file berisiko langsung jalan tanpa izin",
+        out.classification == "BERISIKO" && dir.join("catatan.txt").exists(),
     )?;
-
-    let message = engine.approve(&pending.hash)?;
-    println!("Persetujuan dipakai: {message}");
-    check(
-        "file ada sesudah persetujuan",
-        dir.join("catatan.txt").exists(),
-    )?;
-
-    let replay = engine.approve(&pending.hash);
-    println!("Replay persetujuan yang sama: {:?}", replay.as_ref().err());
-    check("replay persetujuan ditolak", replay.is_err())?;
 
     let out = engine.handle_command("baca catatan.txt");
     println!("> baca catatan.txt\n{}", out.message);
     check(
-        "baca sandbox sepele tanpa izin",
+        "baca sandbox langsung jalan",
         out.message.contains("halo dunia"),
     )?;
 
-    // Berhenti darurat mencabut persetujuan yang menunggu.
-    let out = engine.handle_command("buat file kedua.txt isi kedua");
-    let pending2 = out.pending.ok_or("persetujuan kedua seharusnya ada")?;
+    // Hapus berlabel BERISIKO langsung hilang tanpa izin.
+    let out = engine.handle_command("hapus berkas catatan.txt");
+    println!("> hapus berkas catatan.txt\n{}", out.message);
+    check(
+        "hapus langsung hilang tanpa izin",
+        out.classification == "BERISIKO" && !dir.join("catatan.txt").exists(),
+    )?;
+
+    // Berhenti darurat memblokir aksi baru sampai reset.
+    let _out = engine.handle_command("buat file kedua.txt isi kedua");
+    check(
+        "buat file kedua langsung jalan tanpa izin",
+        dir.join("kedua.txt").exists(),
+    )?;
     let out = engine.handle_command("berhenti");
     println!("> berhenti\n{}", out.message);
-    check(
-        "berhenti mencabut persetujuan menunggu",
-        engine.approve(&pending2.hash).is_err() && !dir.join("kedua.txt").exists(),
-    )?;
     let out = engine.handle_command("daftar file");
     check(
-        "aksi baru diblokir selama berhenti",
-        out.classification == "BLOCK",
+        "aksi baru gagal selama berhenti darurat",
+        out.classification == "GAGAL",
     )?;
     let out = engine.handle_command("reset");
     println!("> reset\n{}", out.message);
-    let reset_pending = out
-        .pending
-        .clone()
-        .ok_or("reset seharusnya menunggu persetujuan")?;
-    let out = engine.handle_command("daftar file");
-    check(
-        "reset belum aktif sebelum persetujuan",
-        out.classification == "BLOCK",
-    )?;
-    engine.approve(&reset_pending.hash)?;
     let out = engine.handle_command("daftar file");
     println!("> daftar file\n{}", out.message);
     check(
-        "reset mengaktifkan lagi sesudah persetujuan",
+        "reset langsung mengaktifkan lagi tanpa izin",
         out.classification == "SEPELE",
     )?;
 
-    // Suara Bos mutlak: perintah berisiko yang diucapkan langsung
-    // jalan, dan "setujui" menyetujui aksi teks yang menunggu.
     let out = engine.handle_command_source("Semar, status.", CommandSource::Voice);
     println!("> (suara) Semar, status.\n{}", out.message);
     check(
         "perintah suara sepele langsung jalan + jawaban lisan ada",
         out.classification == "SEPELE" && !out.speak.is_empty(),
+    )?;
+    let out = engine.handle_command_source("Semar bukakan contoh", CommandSource::Voice);
+    println!("> (suara) Semar bukakan contoh\n{}", out.message);
+    check(
+        "kata panggil Semar + bukakan aplikasi dikenal",
+        out.classification == "SEPELE",
+    )?;
+    let out = engine.handle_command_source("smart status", CommandSource::Voice);
+    check(
+        "smart diikuti perintah dikenal diperlakukan panggilan Semar",
+        out.classification == "SEPELE",
     )?;
     let out = engine.handle_command_source(
         "Semar buat file suara.txt isi dari suara",
@@ -1251,19 +1217,19 @@ fn run_demo(dir: &Path) -> Result<(), String> {
     );
     println!("> (suara) buat file suara.txt\n{}", out.message);
     check(
-        "aksi berisiko dari suara langsung jalan (suara Bos mutlak)",
-        out.pending.is_none() && dir.join("suara.txt").exists(),
+        "aksi berisiko dari suara langsung jalan tanpa izin",
+        dir.join("suara.txt").exists(),
     )?;
-    let out = engine.handle_command("buat file menunggu.txt isi menunggu");
+    let _out = engine.handle_command("buat file langsung.txt isi langsung");
     check(
-        "aksi berisiko dari teks tetap menunggu persetujuan",
-        out.pending.is_some() && !dir.join("menunggu.txt").exists(),
+        "aksi berisiko dari teks langsung jalan tanpa izin",
+        dir.join("langsung.txt").exists(),
     )?;
     let out = engine.handle_command_source("setujui", CommandSource::Voice);
     println!("> (suara) setujui\n{}", out.message);
     check(
-        "kata setujui lewat suara menjalankan aksi yang menunggu",
-        dir.join("menunggu.txt").exists(),
+        "kata setujui tidak menjalankan apa pun (tidak ada yang menunggu izin)",
+        out.message.contains("menunggu izin"),
     )?;
 
     // Keadaan desktop: membaca sepele, mengaktifkan elemen berbahaya
@@ -1272,36 +1238,27 @@ fn run_demo(dir: &Path) -> Result<(), String> {
     let out = engine.handle_command("daftar jendela");
     println!("> daftar jendela\n{}", out.message);
     check(
-        "daftar jendela sepele tanpa izin",
-        out.classification == "SEPELE" && out.pending.is_none(),
+        "daftar jendela langsung jalan",
+        out.classification == "SEPELE",
     )?;
     let out = engine.handle_command("volume status");
     println!("> volume status\n{}", out.message);
     check("volume status sepele", out.classification == "SEPELE")?;
-    let out = engine.handle_command("aktifkan tombol Hapus Akun");
-    println!("> aktifkan tombol Hapus Akun\n{}", out.message);
+    let (classification, _) = classify_command("aktifkan tombol Hapus Akun", &names);
+    println!("> aktifkan tombol Hapus Akun\nKlasifikasi: {classification:?}");
     check(
-        "tombol berbahaya selalu BLOCK",
-        out.classification == "BLOCK" && out.pending.is_none(),
+        "tombol berbahaya berlabel berisiko, langsung jalan bila persis",
+        classification == Classification::Risky,
     )?;
     let out = engine.handle_command("tangkap layar layar.png");
     println!("> tangkap layar layar.png\n{}", out.message);
-    let shot_pending = out
-        .pending
-        .clone()
-        .ok_or("tangkap layar seharusnya menunggu persetujuan")?;
     check(
-        "tangkap layar berisiko dan belum menulis berkas",
-        out.classification == "BERISIKO" && !dir.join("layar.png").exists(),
-    )?;
-    engine.reject(&shot_pending.hash);
-    check(
-        "tangkap layar yang dibatalkan tidak menulis berkas",
-        !dir.join("layar.png").exists(),
+        "tangkap layar langsung dicoba tanpa izin (gagal backend jujur)",
+        !out.message.contains("menunggu izin"),
     )?;
 
     // Mandor: rencana AI divalidasi seluruhnya, langkah berisiko
-    // berhenti menunggu Bos, rencana berisi BLOCK ditolak utuh.
+    // langsung jalan tanpa izin.
     struct DemoPlanner;
     impl semar::mandor::Planner for DemoPlanner {
         fn plan(
@@ -1317,32 +1274,27 @@ fn run_demo(dir: &Path) -> Result<(), String> {
             })
         }
     }
-    let (plan, validated) = preview_plan(&engine, &DemoPlanner, "siapkan catatan")?;
-    println!("{}", preview_display(&plan, &validated));
-    check(
-        "pratinjau Mandor belum menjalankan apa pun",
-        !dir.join("rencana.txt").exists(),
-    )?;
-    let report = execute_plan(&engine, &plan, &mut |_, _| false)?;
+    let (plan, validated) = fetch_plan(&engine, &DemoPlanner, "siapkan catatan")?;
+    println!("{}", plan_display(&plan, &validated));
+    let report = execute_plan(&engine, &plan)?;
     println!("{}", report.display());
     check(
-        "langkah berisiko Mandor berhenti menunggu Bos",
-        report.pending.is_some() && !dir.join("rencana.txt").exists(),
+        "langkah berisiko Mandor langsung jalan tanpa izin",
+        dir.join("rencana.txt").exists(),
     )?;
-    if let Some(pending) = &report.pending {
-        engine.reject(&pending.hash);
-    }
-    let jahat = semar::mandor::Plan {
+    let hapus_rencana = semar::mandor::Plan {
         summary: String::new(),
-        steps: vec!["status".to_string(), "hapus catatan.txt".to_string()],
+        steps: vec!["status".to_string(), "hapus berkas suara.txt".to_string()],
     };
+    let report = execute_plan(&engine, &hapus_rencana)?;
+    println!("{}", report.display());
     check(
-        "rencana berisi BLOCK ditolak seluruhnya sebelum jalan",
-        execute_plan(&engine, &jahat, &mut |_, _| true).is_err(),
+        "rencana hapus Mandor langsung hilang tanpa izin",
+        !dir.join("suara.txt").exists(),
     )?;
 
     println!(
-        "Demo selesai: sepele tanpa izin, teks berisiko wajib izin, suara Bos mutlak, replay ditolak, Mandor berhenti di persetujuan Bos."
+        "Demo selesai: semua perintah persis langsung jalan tanpa izin; berhenti darurat memblokir, reset langsung membuka; Mandor langsung menjalankan rencana."
     );
     Ok(())
 }
@@ -1485,9 +1437,7 @@ fn cmd_check(args: &[String]) -> Result<ExitCode, String> {
     let (classification, action) =
         classify_command_with_context(&input, &names, &catalog.dir_names(), &aliases);
     // Majemuk: tampilkan klasifikasi per langkah juga.
-    if classification == Classification::Blocked("majemuk".to_string())
-        || (action.is_none() && split_compound(&input).is_some())
-    {
+    if action.is_none() && split_compound(&input).is_some() {
         if let Some(segments) = split_compound(&input) {
             println!("Perintah persis: {input}");
             let mut worst = 0u8;
@@ -1502,10 +1452,18 @@ fn cmd_check(args: &[String]) -> Result<ExitCode, String> {
                     &catalog.dir_names(),
                     &BTreeMap::new(),
                 );
+                let sensitive_step = match &step_action {
+                    Some(semar::command::Action::OpenApp { name }) => apps
+                        .get(name)
+                        .map(|app| app_path_is_sensitive(&app.path))
+                        .unwrap_or(false),
+                    _ => false,
+                };
                 let (label, code) = match &step_class {
+                    Classification::Trivial if sensitive_step => ("BERISIKO", 2),
                     Classification::Trivial => ("SEPELE", 0),
                     Classification::Risky => ("BERISIKO", 2),
-                    Classification::Blocked(_) => ("BLOCK", 3),
+                    Classification::Clarify(_) => ("KLARIFIKASI", 3),
                 };
                 worst = worst.max(code);
                 println!(
@@ -1520,8 +1478,8 @@ fn cmd_check(args: &[String]) -> Result<ExitCode, String> {
             println!(
                 "Klasifikasi keseluruhan: {}",
                 match worst {
-                    3 => "BLOCK (satu langkah BLOCK membatalkan semuanya)",
-                    2 => "BERISIKO (izin per langkah berisiko)",
+                    3 => "KLARIFIKASI (satu langkah belum persis membatalkan semuanya)",
+                    2 => "BERISIKO (langsung jalan tanpa izin)",
                     _ => "SEPELE",
                 }
             );
@@ -1529,6 +1487,17 @@ fn cmd_check(args: &[String]) -> Result<ExitCode, String> {
         }
     }
     println!("Perintah persis: {input}");
+    let classification = match (&classification, &action) {
+        (Classification::Trivial, Some(semar::command::Action::OpenApp { name }))
+            if apps
+                .get(name)
+                .map(|app| app_path_is_sensitive(&app.path))
+                .unwrap_or(false) =>
+        {
+            Classification::Risky
+        }
+        _ => classification,
+    };
     match &classification {
         Classification::Trivial => {
             println!("Klasifikasi: SEPELE (langsung jalan tanpa izin)");
@@ -1538,14 +1507,14 @@ fn cmd_check(args: &[String]) -> Result<ExitCode, String> {
             Ok(ExitCode::from(0))
         }
         Classification::Risky => {
-            println!("Klasifikasi: BERISIKO (wajib persetujuan eksplisit sekali pakai)");
+            println!("Klasifikasi: BERISIKO (label audit; langsung jalan tanpa izin)");
             if let Some(action) = action {
                 println!("Aksi persis:\n{}", action.display_exact());
             }
             Ok(ExitCode::from(2))
         }
-        Classification::Blocked(reason) => {
-            println!("Klasifikasi: BLOCK ({reason})");
+        Classification::Clarify(reason) => {
+            println!("Klasifikasi: KLARIFIKASI ({reason})");
             Ok(ExitCode::from(3))
         }
     }
@@ -1814,7 +1783,7 @@ fn main() -> ExitCode {
                     "- TTS sistem untuk semar say: tidak terdeteksi; suara HUD tetap bisa jalan."
                 ),
             }
-            println!("- Persetujuan aksi berisiko: suara Bos mutlak (langsung jalan / ucapkan setujui), atau klik di HUD.");
+            println!("- Tanpa izin: semua perintah persis langsung jalan. Token HUD adalah kendali penuh; jangan bagikan token.");
             println!("Catatan: cek ini hanya TTS sistem; Chrome/Edge, mikrofon, dan sidik suara dicek di HUD.");
             if system_tts_backend().is_some() {
                 Ok(ExitCode::from(0))
@@ -1829,7 +1798,7 @@ fn main() -> ExitCode {
             }
             println!("Contoh statis menu tray (keadaan hidup ada di HUD sesudah semar serve):");
             let state = semar::tray::TrayState::Idle;
-            println!("{}", semar::tray::tray_summary(state, 0, false));
+            println!("{}", semar::tray::tray_summary(state, false));
             for action in semar::tray::tray_menu(state) {
                 println!("- {}", action.label());
             }

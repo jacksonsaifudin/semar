@@ -264,6 +264,32 @@ pub fn reject_hardlink(file: &fs::File) -> Result<(), String> {
     Ok(())
 }
 
+/// Apakah path akhir Windows berada di dalam root, sesudah
+/// menyamakan bentuk verbatim (`\\?\C:\...`, `\\?\UNC\server\share`)
+/// dengan root kanonik dan membandingkan per komponen tanpa peka
+/// kapital. Murni dan teruji di semua platform: bentuk verbatim
+/// yang tidak disamakan membuat setiap berkas sah ditolak.
+pub fn windows_path_inside_root(final_path: &str, root: &str) -> bool {
+    fn components(path: &str) -> Vec<String> {
+        let mut text = path.replace('/', "\\");
+        let lower = text.to_ascii_lowercase();
+        if lower.starts_with(r"\\?\unc\") {
+            text = format!(r"\\{}", &text[8..]);
+        } else if lower.starts_with(r"\\?\") || lower.starts_with(r"\\.\") {
+            text = text[4..].to_string();
+        }
+        text.split('\\')
+            .filter(|part| !part.is_empty())
+            .map(|part| part.to_lowercase())
+            .collect()
+    }
+    let final_components = components(final_path);
+    let root_components = components(root);
+    !root_components.is_empty()
+        && final_components.len() >= root_components.len()
+        && final_components[..root_components.len()] == root_components[..]
+}
+
 /// Windows: path akhir dari handle yang benar-benar terbuka harus di
 /// dalam root sandbox. Menutup celah tukar komponen antara cek path
 /// dan open() (junction folder induk) sebelum isi dibaca/ditulis.
@@ -280,25 +306,29 @@ pub(crate) fn verify_handle_inside_root(file: &fs::File, root: &Path) -> Result<
         ) -> u32;
     }
     let mut buf = vec![0u16; 1024];
-    // SAFETY: handle milik `file` yang masih hidup, buffer u16
-    // sepanjang yang dinyatakan ke API, dan hasil tulis hanya
-    // dipercaya bila panjang kembaliannya di dalam buffer.
-    #[allow(unsafe_code)]
-    let written = unsafe {
-        GetFinalPathNameByHandleW(file.as_raw_handle(), buf.as_mut_ptr(), buf.len() as u32, 0)
+    let written = loop {
+        // SAFETY: handle milik `file` yang masih hidup, buffer u16
+        // sepanjang yang dinyatakan ke API, dan hasil tulis hanya
+        // dipercaya bila panjang kembaliannya di dalam buffer.
+        #[allow(unsafe_code)]
+        let written = unsafe {
+            GetFinalPathNameByHandleW(file.as_raw_handle(), buf.as_mut_ptr(), buf.len() as u32, 0)
+        };
+        if written == 0 {
+            return Err("tidak bisa memeriksa path berkas".to_string());
+        }
+        if (written as usize) < buf.len() {
+            break written;
+        }
+        // Path panjang: API mengembalikan ukuran yang dibutuhkan.
+        if written as usize > 32_768 {
+            return Err("path berkas terlalu panjang untuk diperiksa".to_string());
+        }
+        buf = vec![0u16; written as usize + 1];
     };
-    if written == 0 || written as usize >= buf.len() {
-        return Err("tidak bisa memeriksa path berkas".to_string());
-    }
     buf.truncate(written as usize);
-    let final_path = PathBuf::from(String::from_utf16_lossy(&buf));
-    // Bentuk \\?\C:\... disamakan dengan root kanonik.
-    let stripped = final_path
-        .to_string_lossy()
-        .strip_prefix(r"\\?\")
-        .map(|rest| PathBuf::from(rest.to_string()))
-        .unwrap_or(final_path);
-    if stripped.starts_with(root) {
+    let final_path = String::from_utf16_lossy(&buf);
+    if windows_path_inside_root(&final_path, &root.to_string_lossy()) {
         Ok(())
     } else {
         Err("path keluar dari sandbox".to_string())
@@ -308,6 +338,23 @@ pub(crate) fn verify_handle_inside_root(file: &fs::File, root: &Path) -> Result<
 #[cfg(all(not(unix), not(windows)))]
 pub(crate) fn verify_handle_inside_root(_file: &fs::File, _root: &Path) -> Result<(), String> {
     Ok(())
+}
+
+/// Bunuh grup proses Unix (anak + cucu latar shell) dengan
+/// SIGKILL ke -pid pemimpin grupnya.
+#[cfg(unix)]
+pub(crate) fn kill_process_group(pid: u32) {
+    #[link(name = "c")]
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    const SIGKILL: i32 = 9;
+    // SAFETY: pid adalah anak yang baru di-spawn sebagai pemimpin
+    // grup prosesnya sendiri; sinyal hanya ke grup itu.
+    #[allow(unsafe_code)]
+    unsafe {
+        let _ = kill(-(pid as i32), SIGKILL);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -411,6 +458,44 @@ impl Sandbox {
         &self.root
     }
 
+    /// Root yang sama persis dengan saat dibuka: folder root yang
+    /// di-rename lalu diganti symlink/folder lain di nama yang sama
+    /// ditolak di semua jalur path (list/catatan/rename/audit/
+    /// memori), bukan hanya jalur openat Unix.
+    pub(crate) fn verify_root_identity(&self) -> Result<(), String> {
+        let meta = fs::symlink_metadata(&self.root)
+            .map_err(|_| "folder sandbox berubah sejak dibuka, ditolak".to_string())?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err("folder sandbox berubah sejak dibuka, ditolak".to_string());
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Err("folder sandbox berubah sejak dibuka, ditolak".to_string());
+            }
+            let canonical = fs::canonicalize(&self.root)
+                .map_err(|_| "folder sandbox berubah sejak dibuka, ditolak".to_string())?;
+            if !windows_path_inside_root(&canonical.to_string_lossy(), &self.root.to_string_lossy())
+                || !windows_path_inside_root(
+                    &self.root.to_string_lossy(),
+                    &canonical.to_string_lossy(),
+                )
+            {
+                return Err("folder sandbox berubah sejak dibuka, ditolak".to_string());
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if (meta.dev(), meta.ino()) != self.root_id {
+                return Err("folder sandbox berubah sejak dibuka, ditolak".to_string());
+            }
+        }
+        Ok(())
+    }
+
     pub fn audit_path(&self) -> PathBuf {
         self.root.join(AUDIT_FILE_NAME)
     }
@@ -422,6 +507,7 @@ impl Sandbox {
         rel: &Path,
         last_may_be_missing: bool,
     ) -> Result<(), String> {
+        self.verify_root_identity()?;
         let parts: Vec<_> = rel.components().collect();
         let mut current = self.root.clone();
         for (i, part) in parts.iter().enumerate() {
@@ -465,6 +551,7 @@ impl Sandbox {
 
     /// Daftar isi tingkat atas sandbox (nama saja, terurut, terbatas).
     pub fn list(&self) -> Result<Vec<String>, String> {
+        self.verify_root_identity()?;
         let entries =
             fs::read_dir(&self.root).map_err(|e| format!("tidak bisa membaca sandbox: {e}"))?;
         let mut names = Vec::new();
@@ -916,22 +1003,65 @@ impl Sandbox {
         let current = self.check_rename(from, to)?;
         if let Some(expected) = bound {
             if current != *expected {
-                return Err(
-                    "berkas sumber berubah sesudah persetujuan; rename dibatalkan".to_string(),
-                );
+                return Err("berkas sumber berubah sebelum eksekusi; rename dibatalkan".to_string());
             }
         }
         let from_abs = self.root.join(from);
         let to_abs = self.root.join(to);
         #[cfg(unix)]
         {
+            // Identitas mentah tanpa cek hardlink: sesudah link()
+            // berkas memang punya dua nama sesaat.
+            fn identity(path: &Path) -> Option<(u64, u64, u64)> {
+                use std::os::unix::fs::MetadataExt;
+                let meta = fs::symlink_metadata(path).ok()?;
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return None;
+                }
+                Some((meta.dev(), meta.ino(), meta.len()))
+            }
+            let expected = current.dev_ino.map(|(dev, ino)| (dev, ino, current.len));
             fs::hard_link(&from_abs, &to_abs).map_err(|e| {
                 format!("ganti nama gagal (tujuan mungkin sudah ada, tidak ditimpa): {e}")
             })?;
+            // Balapan tukar nama: berkas yang ter-link atau nama
+            // lama yang akan dicabut bukan lagi berkas yang
+            // diperiksa. Gulung nama baru saja; berkas lain tidak
+            // pernah dicabut/ditinggal di tujuan.
+            let linked = identity(&to_abs);
+            if linked != expected || identity(&from_abs) != expected {
+                if identity(&to_abs) == linked {
+                    let _ = fs::remove_file(&to_abs);
+                }
+                return Err(
+                    "berkas sumber berubah di tengah ganti nama; rename dibatalkan dan digulung"
+                        .to_string(),
+                );
+            }
             if let Err(e) = fs::remove_file(&from_abs) {
-                let _ = fs::remove_file(&to_abs);
+                if identity(&to_abs) == linked {
+                    let _ = fs::remove_file(&to_abs);
+                }
                 return Err(format!("ganti nama gagal mencabut nama lama: {e}"));
             }
+            if identity(&to_abs) != expected {
+                if identity(&to_abs) == linked {
+                    let _ = fs::remove_file(&to_abs);
+                }
+                return Err(
+                    "ganti nama terjadi tetapi identitas berkas sesudahnya tidak cocok; digulung"
+                        .to_string(),
+                );
+            }
+            // Identitas mentah sudah cocok; file_bound di sini
+            // bisa menolak hardlink sesaat yang dibuat penukar
+            // nama lain dan meninggalkan tujuan terisi sesudah
+            // error, jadi bound yang terverifikasi dipakai apa
+            // adanya.
+            // Return eksplisit: blok cfg(unix) ini bukan ekor
+            // fungsi di target non-Unix.
+            #[allow(clippy::needless_return)]
+            return Ok(current);
         }
         #[cfg(not(unix))]
         {
@@ -947,15 +1077,23 @@ impl Sandbox {
                     format!("ganti nama gagal (tujuan mungkin sudah ada, tidak ditimpa): {e}")
                 }
             })?;
+            // Identitas sesudah tidak cocok (sumber ditukar di
+            // jendela balapan): gulung rename kembali bila nama
+            // lama masih kosong, jangan tinggalkan berkas lain
+            // di tujuan.
+            match self.file_bound(to) {
+                Ok(after) if after.len == current.len => Ok(after),
+                _ => {
+                    if fs::symlink_metadata(&from_abs).is_err() {
+                        let _ = fs::rename(&to_abs, &from_abs);
+                    }
+                    Err(
+                        "berkas sumber berubah di tengah ganti nama; rename dibatalkan dan digulung"
+                            .to_string(),
+                    )
+                }
+            }
         }
-        // Verifikasi identitas sesudah: berkas yang sama, nama baru.
-        let after = self.file_bound(to)?;
-        if after.len != current.len || after.dev_ino != current.dev_ino {
-            return Err(
-                "ganti nama terjadi tetapi identitas berkas sesudahnya tidak cocok".to_string(),
-            );
-        }
-        Ok(after)
     }
 
     /// Batas total berkas catatan append.
@@ -1046,6 +1184,7 @@ impl Sandbox {
     /// Baris non-kosong terakhir berkas teks sandbox, bila ada.
     /// Baca terbatas dari ujung berkas catatan.
     pub fn last_line(&self, rel: &Path) -> Result<Option<String>, String> {
+        self.verify_root_identity()?;
         let rel = validate_relative_path(rel.to_str().ok_or("path bukan UTF-8 valid")?)?;
         match fs::symlink_metadata(self.root.join(&rel)) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),

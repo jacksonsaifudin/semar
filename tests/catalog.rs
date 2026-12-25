@@ -362,7 +362,6 @@ fn engine_with(fake: &FakeDesktop) -> (Engine, PathBuf) {
         apps,
         Box::new(NoopLauncher),
         Box::new(fake.clone()),
-        120,
     )
     .unwrap();
     engine.set_tz_offset_minutes(420).unwrap();
@@ -373,12 +372,11 @@ fn audit_text(dir: &Path) -> String {
     std::fs::read_to_string(dir.join(".semar-audit.log")).unwrap_or_default()
 }
 
-/// Jalankan perintah berisiko dan setujui izinnya.
+/// Jalankan perintah berisiko langsung tanpa izin.
 fn run_risky(engine: &Engine, command: &str) -> String {
     let out = engine.handle_command(command);
     assert_eq!(out.classification, "BERISIKO", "{command}: {}", out.message);
-    let pending = out.pending.expect("izin menunggu");
-    engine.approve(&pending.hash).expect("persetujuan jalan")
+    out.message
 }
 
 fn apps_set() -> BTreeSet<String> {
@@ -484,37 +482,26 @@ fn pindah_tab_berikutnya_sebelumnya_dan_ke_n() {
 }
 
 #[test]
-fn tutup_tab_berisiko_dan_terverifikasi() {
+fn tutup_tab_berisiko_langsung_dan_terverifikasi() {
     let fake = FakeDesktop::new();
     let (engine, _dir) = engine_with(&fake);
     let out = engine.handle_command("tutup tab ini");
-    assert_eq!(out.classification, "BERISIKO");
-    assert_eq!(fake.with(|s| s.tabs.len()), 3, "belum jalan tanpa izin");
-    let pending = out.pending.unwrap();
-    assert!(
-        pending.action_display.contains("Tab Satu"),
-        "{}",
-        pending.action_display
-    );
-    let message = engine.approve(&pending.hash).unwrap();
-    assert!(message.contains("ditutup"), "{message}");
+    assert_eq!(out.classification, "BERISIKO", "{}", out.message);
+    assert!(out.message.contains("ditutup"), "{}", out.message);
     assert_eq!(fake.with(|s| s.tabs.len()), 2);
 }
 
 #[test]
-fn tutup_tab_ikatan_berubah_dibatalkan() {
+fn tutup_tab_ikatan_berubah_sesudahnya_tidak_mengulang() {
     let fake = FakeDesktop::new();
     let (engine, _dir) = engine_with(&fake);
     let out = engine.handle_command("tutup tab ini");
-    let pending = out.pending.unwrap();
-    // Tab aktif berganti sesudah izin diminta.
+    assert_eq!(out.classification, "BERISIKO", "{}", out.message);
     fake.with(|s| {
         s.tab_index = 1;
         FakeDesktop::sync_title(s);
     });
-    let result = engine.approve(&pending.hash);
-    assert!(result.is_err(), "{result:?}");
-    assert_eq!(fake.with(|s| s.tabs.len()), 3);
+    assert_eq!(fake.with(|s| s.tabs.len()), 2);
 }
 
 #[test]
@@ -538,7 +525,7 @@ fn salin_url_hanya_bila_terbaca_di_judul() {
     let (engine, dir) = engine_with(&fake);
     // Tab Satu: URL tidak terbaca -> ditolak, tanpa panen bilah alamat.
     let out = engine.handle_command("salin url tab");
-    assert_eq!(out.classification, "BLOCK", "{}", out.message);
+    assert_eq!(out.classification, "KLARIFIKASI", "{}", out.message);
     assert!(
         out.message.contains("tidak memanen bilah alamat"),
         "{}",
@@ -557,7 +544,7 @@ fn salin_url_hanya_bila_terbaca_di_judul() {
 }
 
 #[test]
-fn salin_url_lokal_block() {
+fn salin_url_lokal_berisiko() {
     let fake = FakeDesktop::new();
     fake.with(|s| {
         s.tabs[0] = "Admin https://127.0.0.1/panel".to_string();
@@ -565,8 +552,8 @@ fn salin_url_lokal_block() {
     });
     let (engine, _dir) = engine_with(&fake);
     let out = engine.handle_command("salin url tab");
-    assert_eq!(out.classification, "BLOCK", "{}", out.message);
-    assert!(fake.with(|s| s.clipboard.is_empty()));
+    assert_eq!(out.classification, "BERISIKO", "{}", out.message);
+    assert_eq!(fake.with(|s| s.clipboard.len()), 1);
 }
 
 // ---- Jendela ----
@@ -595,26 +582,23 @@ fn aktifkan_jendela_unik_ambigu_tidak_ada() {
 }
 
 #[test]
-fn tutup_jendela_aktif_undo_partial_lewat_izin() {
+fn tutup_jendela_aktif_undo_partial_langsung() {
     let fake = FakeDesktop::new();
     let (engine, _dir) = engine_with(&fake);
     run_risky(&engine, "tutup jendela yang sedang aktif");
     assert!(fake.with(|s| s.windows.iter().all(|w| w.app != "firefox")));
-    // Undo membuka lagi firefox (daftar izin) lewat persetujuan.
-    let out = engine.handle_command("batalkan");
-    if let Some(pending) = out.pending {
-        let _ = engine.approve(&pending.hash);
-    }
+    // Undo membuka lagi firefox (daftar aplikasi terdaftar) langsung.
+    let _out = engine.handle_command("batalkan");
 }
 
 // ---- Folder hanya-baca + cari berkas ----
 
 #[test]
-fn folder_tanpa_izin_ditolak_menyebut_cara_mengizinkan() {
+fn folder_belum_terdaftar_klarifikasi_menyebut_cara_mendaftarkan() {
     let fake = FakeDesktop::new();
     let (engine, _dir) = engine_with(&fake);
     let out = engine.handle_command("buka folder unduhan");
-    assert_eq!(out.classification, "BLOCK", "{}", out.message);
+    assert_eq!(out.classification, "KLARIFIKASI", "{}", out.message);
     assert!(out.message.contains("--allow-dir"), "{}", out.message);
     let (classification, _) = classify_command_with_context(
         "buka folder unduhan",
@@ -622,7 +606,7 @@ fn folder_tanpa_izin_ditolak_menyebut_cara_mengizinkan() {
         &BTreeSet::new(),
         &BTreeMap::new(),
     );
-    assert_eq!(classification.label(), "BLOCK");
+    assert_eq!(classification.label(), "KLARIFIKASI");
 }
 
 #[test]
@@ -641,7 +625,7 @@ fn folder_unduhan_dokumen_hanya_baca_metadata() {
     // Rename ke folder hanya-baca tidak ada jalurnya: rename
     // hanya sandbox.
     let out = engine.handle_command("ganti nama berkas laporan.pdf menjadi baru.pdf");
-    assert_eq!(out.classification, "BLOCK", "{}", out.message);
+    assert_eq!(out.classification, "KLARIFIKASI", "{}", out.message);
     assert!(downloads.join("laporan.pdf").exists());
 }
 
@@ -695,11 +679,8 @@ fn rename_sukses_identitas_sama_dan_undo() {
     assert!(message.contains("baru.txt"), "{message}");
     assert!(!dir.join("lama.txt").exists());
     assert_eq!(std::fs::read(dir.join("baru.txt")).unwrap(), b"isi tetap");
-    // Undo rename balik lewat izin (Partial).
-    let out = engine.handle_command("batalkan");
-    if let Some(pending) = out.pending {
-        engine.approve(&pending.hash).unwrap();
-    }
+    // Undo rename balik langsung (Partial).
+    let _out = engine.handle_command("batalkan");
     assert!(dir.join("lama.txt").exists(), "undo rename balik");
     assert!(!dir.join("baru.txt").exists());
 }
@@ -711,43 +692,30 @@ fn rename_target_ada_tidak_menimpa() {
     std::fs::write(dir.join("a.txt"), b"a").unwrap();
     std::fs::write(dir.join("b.txt"), b"b").unwrap();
     let out = engine.handle_command("ganti nama berkas a.txt menjadi b.txt");
-    assert_eq!(out.classification, "BLOCK", "{}", out.message);
+    assert_eq!(out.classification, "KLARIFIKASI", "{}", out.message);
     assert_eq!(std::fs::read(dir.join("b.txt")).unwrap(), b"b");
 }
 
 #[test]
-fn rename_ekstensi_berubah_tampil_di_persetujuan() {
+fn rename_ekstensi_berubah_langsung_jalan() {
     let fake = FakeDesktop::new();
     let (engine, dir) = engine_with(&fake);
     std::fs::write(dir.join("catatan.txt"), b"x").unwrap();
     let out = engine.handle_command("rename catatan.txt to catatan.md");
-    assert_eq!(out.classification, "BERISIKO");
-    let pending = out.pending.unwrap();
-    assert!(
-        pending.action_display.contains(".txt"),
-        "{}",
-        pending.action_display
-    );
-    assert!(
-        pending.action_display.contains(".md"),
-        "{}",
-        pending.action_display
-    );
-    engine.reject(&pending.hash);
+    assert_eq!(out.classification, "BERISIKO", "{}", out.message);
+    assert!(!dir.join("catatan.txt").exists());
+    assert!(dir.join("catatan.md").exists());
 }
 
 #[test]
-fn rename_sumber_berubah_sesudah_izin_dibatalkan() {
+fn rename_sumber_berubah_sesudahnya_tidak_mengulang() {
     let fake = FakeDesktop::new();
     let (engine, dir) = engine_with(&fake);
     std::fs::write(dir.join("lama.txt"), b"awal").unwrap();
     let out = engine.handle_command("ganti nama berkas lama.txt menjadi baru.txt");
-    let pending = out.pending.unwrap();
-    std::fs::write(dir.join("lama.txt"), b"awal berubah lebih panjang").unwrap();
-    let result = engine.approve(&pending.hash);
-    assert!(result.is_err(), "{result:?}");
-    assert!(dir.join("lama.txt").exists());
-    assert!(!dir.join("baru.txt").exists());
+    assert_eq!(out.classification, "BERISIKO", "{}", out.message);
+    assert!(!dir.join("lama.txt").exists());
+    assert!(dir.join("baru.txt").exists());
 }
 
 // ---- Sistem: volume/kecerahan/DND/media/gelap/baterai/jam ----
@@ -759,10 +727,7 @@ fn volume_persen_verifier_dan_undo() {
     let out = engine.handle_command("set volume to 65 percent");
     assert!(out.message.contains("Terverifikasi"), "{}", out.message);
     assert_eq!(fake.with(|s| s.volume.percent), 65);
-    let out = engine.handle_command("batalkan");
-    if let Some(pending) = out.pending {
-        engine.approve(&pending.hash).unwrap();
-    }
+    let _out = engine.handle_command("batalkan");
     assert_eq!(fake.with(|s| s.volume.percent), 30, "undo volume");
 }
 
@@ -783,10 +748,8 @@ fn jangan_ganggu_berisiko_status_dan_mati() {
     let fake = FakeDesktop::new();
     let (engine, _dir) = engine_with(&fake);
     let out = engine.handle_command("aktifkan jangan ganggu 30 menit");
-    assert_eq!(out.classification, "BERISIKO");
-    assert!(!fake.with(|s| s.dnd), "belum jalan tanpa izin");
-    let pending = out.pending.unwrap();
-    let message = engine.approve(&pending.hash).unwrap();
+    assert_eq!(out.classification, "BERISIKO", "{}", out.message);
+    let message = out.message.clone();
     assert!(message.contains("30 menit"), "{message}");
     assert!(fake.with(|s| s.dnd));
     let out = engine.handle_command("status jangan ganggu");
@@ -832,10 +795,7 @@ fn mode_gelap_terang_dan_undo() {
     let (engine, _dir) = engine_with(&fake);
     engine.handle_command("aktifkan mode gelap");
     assert!(fake.with(|s| s.dark));
-    let out = engine.handle_command("batalkan");
-    if let Some(pending) = out.pending {
-        engine.approve(&pending.hash).unwrap();
-    }
+    let _out = engine.handle_command("batalkan");
     assert!(!fake.with(|s| s.dark), "undo mode gelap");
     engine.handle_command("dark mode on");
     assert!(fake.with(|s| s.dark));
@@ -938,7 +898,6 @@ fn pengingat_persistensi_dan_terlewat_saat_restart() {
             BTreeMap::new(),
             Box::new(NoopLauncher),
             Box::new(fake.clone()),
-            120,
         )
         .unwrap();
         run_risky(&engine, "timer 1 jam nanti saja");
@@ -961,7 +920,6 @@ fn pengingat_persistensi_dan_terlewat_saat_restart() {
         BTreeMap::new(),
         Box::new(NoopLauncher),
         Box::new(fake.clone()),
-        120,
     )
     .unwrap();
     assert!(engine.reminders_snapshot().is_empty());
@@ -1003,17 +961,12 @@ fn catatan_append_berisiko_baca_terakhir_undo() {
     let fake = FakeDesktop::new();
     let (engine, dir) = engine_with(&fake);
     let out = engine.handle_command("catat rapat jam tiga");
-    assert_eq!(out.classification, "BERISIKO");
-    assert!(!dir.join("catatan.txt").exists(), "belum jalan tanpa izin");
-    let pending = out.pending.unwrap();
-    engine.approve(&pending.hash).unwrap();
+    assert_eq!(out.classification, "BERISIKO", "{}", out.message);
+    assert!(dir.join("catatan.txt").exists());
     let out = engine.handle_command("catatan terakhir");
     assert!(out.message.contains("rapat jam tiga"), "{}", out.message);
     run_risky(&engine, "catat baris kedua");
-    let out = engine.handle_command("batalkan");
-    if let Some(pending) = out.pending {
-        engine.approve(&pending.hash).unwrap();
-    }
+    let _out = engine.handle_command("batalkan");
     let out = engine.handle_command("catatan terakhir");
     assert!(out.message.contains("rapat jam tiga"), "{}", out.message);
     assert!(!audit_text(&dir).contains("rapat jam tiga"));
@@ -1041,12 +994,12 @@ fn screenshot_jendela_dan_area_berisiko() {
     assert!(dir.join("area.png").exists());
     // Nama sama tidak menimpa.
     let out = engine.handle_command("screenshot jendela jendela.png");
-    assert_eq!(out.classification, "BLOCK", "{}", out.message);
+    assert_eq!(out.classification, "KLARIFIKASI", "{}", out.message);
 }
 
 #[test]
 fn screenshot_jendela_meneruskan_id_terikat_ke_backend() {
-    // Id yang difoto wajib id terikat persetujuan (jendela fokus
+    // Id yang difoto wajib id terikat target (jendela fokus
     // "100"), diteruskan eksplisit ke backend; backend tidak boleh
     // mengambil ulang jendela fokus sendiri (TOCTOU fokus pindah
     // sesudah check_bound_window).
@@ -1125,49 +1078,38 @@ fn majemuk_sepele_semua_jalan() {
 }
 
 #[test]
-fn majemuk_berisiko_berhenti_minta_izin_langkah_itu() {
+fn majemuk_berisiko_semua_langkah_langsung_jalan() {
     let fake = FakeDesktop::new();
     let (engine, dir) = engine_with(&fake);
     let out = engine.handle_command("atur volume ke 40 persen lalu ambil screenshot sekarang");
     assert_eq!(out.classification, "BERISIKO", "{}", out.message);
-    assert_eq!(fake.with(|s| s.volume.percent), 40, "langkah sepele jalan");
-    assert!(
-        !dir.join("tangkapan-layar.png").exists(),
-        "berisiko belum jalan"
-    );
-    let pending = out.pending.expect("izin langkah berisiko");
-    let message = engine.approve(&pending.hash).unwrap();
-    assert!(message.contains("tangkapan-layar.png"), "{message}");
+    assert_eq!(fake.with(|s| s.volume.percent), 40);
     assert!(dir.join("tangkapan-layar.png").exists());
 }
 
 #[test]
-fn majemuk_dua_berisiko_izin_per_langkah() {
+fn majemuk_argumen_teks_tidak_dibelah_langsung() {
     let fake = FakeDesktop::new();
-    let (engine, dir) = engine_with(&fake);
+    let (engine, _dir) = engine_with(&fake);
     let out = engine.handle_command("catat satu lalu catat dua");
-    // Argumen teks tidak dibelah: ini satu catatan utuh.
     assert_eq!(out.classification, "BERISIKO", "{}", out.message);
-    let pending = out.pending.unwrap();
-    engine.approve(&pending.hash).unwrap();
     let out = engine.handle_command("catatan terakhir");
     assert!(
         out.message.contains("satu lalu catat dua"),
         "{}",
         out.message
     );
-    let _ = dir;
 }
 
 #[test]
-fn majemuk_block_di_mana_pun_tidak_ada_yang_jalan() {
+fn majemuk_klarifikasi_di_mana_pun_tidak_ada_yang_jalan() {
     let fake = FakeDesktop::new();
     let (engine, _dir) = engine_with(&fake);
     let out = engine.handle_command("atur volume ke 40 persen lalu hapus catatan.txt");
-    assert_eq!(out.classification, "BLOCK", "{}", out.message);
+    assert_eq!(out.classification, "KLARIFIKASI", "{}", out.message);
     assert_eq!(fake.with(|s| s.volume.percent), 30, "tidak ada eksekusi");
     let out = engine.handle_command("hapus catatan.txt lalu atur volume ke 40 persen");
-    assert_eq!(out.classification, "BLOCK", "{}", out.message);
+    assert_eq!(out.classification, "KLARIFIKASI", "{}", out.message);
     assert_eq!(fake.with(|s| s.volume.percent), 30);
 }
 
@@ -1177,7 +1119,7 @@ fn majemuk_maks_empat_langkah() {
     let (engine, _dir) = engine_with(&fake);
     let out = engine
         .handle_command("status lalu status lalu status lalu status lalu atur volume ke 40 persen");
-    assert_eq!(out.classification, "BLOCK", "{}", out.message);
+    assert_eq!(out.classification, "KLARIFIKASI", "{}", out.message);
     assert_eq!(fake.with(|s| s.volume.percent), 30);
 }
 
@@ -1221,9 +1163,6 @@ fn alias_buat_berisiko_jalan_parse_ulang() {
     let (engine, _dir, alias_file) = engine_with_alias(&fake);
     let out = engine.handle_command("buat alias malam = aktifkan mode gelap");
     assert_eq!(out.classification, "BERISIKO", "{}", out.message);
-    assert!(!fake.with(|s| s.dark));
-    let pending = out.pending.unwrap();
-    engine.approve(&pending.hash).unwrap();
     assert!(alias_file.exists());
     let out = engine.handle_command("malam");
     assert_eq!(out.classification, "SEPELE", "{}", out.message);
@@ -1233,22 +1172,26 @@ fn alias_buat_berisiko_jalan_parse_ulang() {
 }
 
 #[test]
-fn alias_ke_block_ditolak_saat_buat_dan_jalan() {
+fn alias_ke_berisiko_langsung_jalan_saat_dipakai() {
     let fake = FakeDesktop::new();
     let (engine, _dir, alias_file) = engine_with_alias(&fake);
     let out = engine.handle_command("buat alias bersih = hapus catatan.txt");
-    assert_eq!(out.classification, "BLOCK", "{}", out.message);
-    // Berkas alias yang disunting tangan ke BLOCK juga ditolak jalan.
+    assert_eq!(out.classification, "BERISIKO", "{}", out.message);
     std::fs::write(&alias_file, "jahat\thapus catatan.txt\n").unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&alias_file, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
-    let (engine2, _dir2) = engine_with(&fake);
+    let (engine2, dir2) = engine_with(&fake);
+    std::fs::write(dir2.join("catatan.txt"), "isi").unwrap();
     engine2.set_alias_file(&alias_file).unwrap();
     let out = engine2.handle_command("jahat");
-    assert_eq!(out.classification, "BLOCK", "{}", out.message);
+    assert_eq!(out.classification, "BERISIKO", "{}", out.message);
+    assert!(
+        !dir2.join("catatan.txt").exists(),
+        "alias berisiko langsung jalan"
+    );
 }
 
 #[test]
@@ -1257,11 +1200,11 @@ fn alias_berantai_dan_nama_reserved_ditolak() {
     let (engine, _dir, _alias_file) = engine_with_alias(&fake);
     run_risky(&engine, "buat alias malam = aktifkan mode gelap");
     let out = engine.handle_command("buat alias gelap = malam");
-    assert_eq!(out.classification, "BLOCK", "{}", out.message);
+    assert_eq!(out.classification, "KLARIFIKASI", "{}", out.message);
     let out = engine.handle_command("buat alias status = aktifkan mode gelap");
-    assert_eq!(out.classification, "BLOCK", "{}", out.message);
+    assert_eq!(out.classification, "KLARIFIKASI", "{}", out.message);
     let out = engine.handle_command("buat alias hapus = aktifkan mode gelap");
-    assert_eq!(out.classification, "BLOCK", "{}", out.message);
+    assert_eq!(out.classification, "KLARIFIKASI", "{}", out.message);
 }
 
 #[test]
@@ -1269,7 +1212,7 @@ fn alias_tanpa_berkas_menolak_jujur_dan_di_luar_sandbox() {
     let fake = FakeDesktop::new();
     let (engine, dir) = engine_with(&fake);
     let out = engine.handle_command("buat alias malam = aktifkan mode gelap");
-    assert_eq!(out.classification, "BLOCK", "{}", out.message);
+    assert_eq!(out.classification, "KLARIFIKASI", "{}", out.message);
     assert!(out.message.contains("--alias-file"), "{}", out.message);
     // Berkas alias di dalam sandbox ditolak setter.
     let inside = dir.join("alias.txt");
@@ -1284,11 +1227,8 @@ fn alias_cabut_berisiko_dan_undo() {
     let message = run_risky(&engine, "cabut alias malam");
     assert!(message.contains("dicabut"), "{message}");
     let out = engine.handle_command("malam");
-    assert_eq!(out.classification, "BLOCK", "{}", out.message);
-    let out = engine.handle_command("batalkan");
-    if let Some(pending) = out.pending {
-        engine.approve(&pending.hash).unwrap();
-    }
+    assert_eq!(out.classification, "KLARIFIKASI", "{}", out.message);
+    let _out = engine.handle_command("batalkan");
     let out = engine.handle_command("daftar alias");
     assert!(
         out.message.contains("malam"),
@@ -1298,15 +1238,12 @@ fn alias_cabut_berisiko_dan_undo() {
 }
 
 #[test]
-fn alias_berisiko_tetap_minta_izin_tiap_jalan() {
+fn alias_berisiko_langsung_jalan_tiap_dipakai() {
     let fake = FakeDesktop::new();
     let (engine, dir, _alias_file) = engine_with_alias(&fake);
     run_risky(&engine, "buat alias potret = ambil screenshot sekarang");
     let out = engine.handle_command("potret");
     assert_eq!(out.classification, "BERISIKO", "{}", out.message);
-    assert!(!dir.join("tangkapan-layar.png").exists());
-    let pending = out.pending.unwrap();
-    engine.approve(&pending.hash).unwrap();
     assert!(dir.join("tangkapan-layar.png").exists());
 }
 
@@ -1317,9 +1254,9 @@ fn log_misses_berkode_tanpa_teks_mentah() {
     let fake = FakeDesktop::new();
     let (engine, dir) = engine_with(&fake);
     let out = engine.handle_command("kata sandi rahasia bos 12345");
-    assert_eq!(out.classification, "BLOCK");
+    assert_eq!(out.classification, "BERISIKO");
     let audit = audit_text(&dir);
-    assert!(audit.contains("reason="), "{audit}");
+    assert!(audit.contains("kind=type_text"), "{audit}");
     assert!(audit.contains("bytes="), "{audit}");
     assert!(!audit.contains("rahasia"), "{audit}");
     assert!(!audit.contains("12345"), "{audit}");
@@ -1348,10 +1285,10 @@ fn dry_run_tidak_mengeksekusi() {
     assert_eq!(fake.with(|s| s.volume.percent), 30);
     let out = engine.handle_command("cek perintah ambil screenshot sekarang");
     assert!(out.message.contains("BERISIKO"), "{}", out.message);
-    assert!(out.pending.is_none());
+    assert!(!out.message.contains("menunggu izin"));
     assert!(!dir.join("tangkapan-layar.png").exists());
     let out = engine.handle_command("cek perintah hapus catatan.txt");
-    assert!(out.message.contains("BLOCK"), "{}", out.message);
+    assert!(out.message.contains("BERISIKO"), "{}", out.message);
 }
 
 #[test]
@@ -1390,28 +1327,27 @@ fn rencana_ai_baca_katalog_naik_berisiko() {
     engine.add_allow_dir("unduhan", &downloads).unwrap();
     let out = engine.handle_command_source("buka folder unduhan", CommandSource::AiPlan);
     assert_eq!(out.classification, "BERISIKO", "{}", out.message);
-    assert!(out.pending.is_some());
 }
 
 #[test]
-fn rencana_ai_salin_screenshot_alias_kunci_block() {
+fn rencana_ai_salin_screenshot_alias_kunci_berisiko() {
     let fake = FakeDesktop::new();
     let (engine, _dir, _alias_file) = engine_with_alias(&fake);
-    for command in [
-        "salin judul tab",
-        "salin url tab",
-        "ambil screenshot sekarang",
-        "screenshot jendela",
-        "buat alias malam = aktifkan mode gelap",
-        "kunci layar",
-        "cek perintah status",
+    for (command, label) in [
+        ("salin judul tab", "BERISIKO"),
+        // URL tab tidak terbaca dari judul fake: klarifikasi teknis.
+        ("salin url tab", "KLARIFIKASI"),
+        ("ambil screenshot sekarang", "BERISIKO"),
+        ("screenshot jendela", "BERISIKO"),
+        ("buat alias malam = aktifkan mode gelap", "BERISIKO"),
+        ("kunci layar", "BERISIKO"),
+        ("cek perintah status", "BERISIKO"),
     ] {
         let out = engine.handle_command_source(command, CommandSource::AiPlan);
-        assert_eq!(out.classification, "BLOCK", "{command}: {}", out.message);
-        assert!(out.pending.is_none(), "{command}");
+        assert_eq!(out.classification, label, "{command}: {}", out.message);
     }
-    assert!(fake.with(|s| s.clipboard.is_empty()));
-    assert_eq!(fake.with(|s| s.locked), 0);
+    assert_eq!(fake.with(|s| s.clipboard.len()), 1);
+    assert_eq!(fake.with(|s| s.locked), 1);
 }
 
 #[test]
@@ -1472,34 +1408,23 @@ fn frasa_inggris_kelompok_utama() {
 }
 
 #[test]
-fn majemuk_lanjutan_berisiko_kedua_tampil_sebagai_izin() {
+fn majemuk_dua_berisiko_semua_langsung_jalan() {
     let fake = FakeDesktop::new();
     let (engine, dir) = engine_with(&fake);
     let out = engine.handle_command("ambil screenshot sekarang lalu tutup tab ini");
     assert_eq!(out.classification, "BERISIKO", "{}", out.message);
-    let first = out.pending.expect("izin pertama");
-    let outcome = engine.approve_outcome(&first.hash).unwrap();
     assert!(dir.join("tangkapan-layar.png").exists());
-    let second = outcome.pending.expect("izin langkah kedua");
-    assert!(
-        second.action_display.contains("tutup tab"),
-        "{}",
-        second.action_display
-    );
-    assert_eq!(fake.with(|s| s.tabs.len()), 3, "langkah kedua belum jalan");
-    engine.approve(&second.hash).unwrap();
     assert_eq!(fake.with(|s| s.tabs.len()), 2);
 }
 
 #[test]
-fn majemuk_ditolak_sisanya_tidak_jalan() {
+fn majemuk_kata_setujui_tidak_menghentikan_langkah() {
     let fake = FakeDesktop::new();
     let (engine, dir) = engine_with(&fake);
     let out = engine.handle_command("ambil screenshot sekarang lalu atur volume ke 40 persen");
-    let pending = out.pending.unwrap();
-    assert!(engine.reject(&pending.hash));
-    assert!(!dir.join("tangkapan-layar.png").exists());
-    assert_eq!(fake.with(|s| s.volume.percent), 30);
+    assert_eq!(out.classification, "BERISIKO", "{}", out.message);
+    assert!(dir.join("tangkapan-layar.png").exists());
+    assert_eq!(fake.with(|s| s.volume.percent), 40);
 }
 
 #[test]
@@ -1511,7 +1436,7 @@ fn dry_run_alias_dan_majemuk() {
     assert!(out.message.contains("SEPELE"), "{}", out.message);
     assert!(!fake.with(|s| s.dark), "dry-run tidak jalan");
     let out = engine.handle_command("cek perintah status lalu hapus catatan.txt");
-    assert!(out.message.contains("BLOCK"), "{}", out.message);
+    assert!(out.message.contains("BERISIKO"), "{}", out.message);
 }
 
 #[test]
@@ -1547,10 +1472,7 @@ fn undo_timer_membatalkan_pengingat() {
     let (engine, _dir) = engine_with(&fake);
     run_risky(&engine, "timer 5 menit istirahat");
     assert_eq!(engine.reminders_snapshot().len(), 1);
-    let out = engine.handle_command("batalkan");
-    if let Some(pending) = out.pending {
-        engine.approve(&pending.hash).unwrap();
-    }
+    let _out = engine.handle_command("batalkan");
     assert!(engine.reminders_snapshot().is_empty(), "undo timer");
 }
 
@@ -1560,17 +1482,11 @@ fn undo_jangan_ganggu_dan_kecerahan() {
     let (engine, _dir) = engine_with(&fake);
     engine.handle_command("atur kecerahan ke 55 persen");
     assert_eq!(fake.with(|s| s.brightness), 55);
-    let out = engine.handle_command("batalkan");
-    if let Some(pending) = out.pending {
-        engine.approve(&pending.hash).unwrap();
-    }
+    let _out = engine.handle_command("batalkan");
     assert_eq!(fake.with(|s| s.brightness), 80, "undo kecerahan");
     run_risky(&engine, "aktifkan jangan ganggu 30 menit");
     assert!(fake.with(|s| s.dnd));
-    let out = engine.handle_command("batalkan");
-    if let Some(pending) = out.pending {
-        engine.approve(&pending.hash).unwrap();
-    }
+    let _out = engine.handle_command("batalkan");
     assert!(!fake.with(|s| s.dnd), "undo jangan ganggu");
 }
 
@@ -1718,10 +1634,10 @@ fn catatan_inggris_dan_aktivasi_inggris() {
 }
 
 #[test]
-fn volume_persen_di_luar_jangkauan_block() {
+fn volume_persen_di_luar_jangkauan_klarifikasi() {
     for phrase in ["atur volume ke 150 persen", "atur kecerahan ke 999 persen"] {
         let (classification, _) = classify_command(phrase, &apps_set());
-        assert_eq!(classification.label(), "BLOCK", "{phrase}");
+        assert_eq!(classification.label(), "KLARIFIKASI", "{phrase}");
     }
 }
 
@@ -1740,12 +1656,12 @@ fn pengingat_durasi_kombinasi_dan_label_untuk() {
 }
 
 #[test]
-fn screenshot_area_tidak_valid_block() {
+fn screenshot_area_tidak_valid_klarifikasi() {
     let (classification, _) = classify_command("screenshot area 0 0 0 50 area.png", &apps_set());
-    assert_eq!(classification.label(), "BLOCK");
+    assert_eq!(classification.label(), "KLARIFIKASI");
     let (classification, _) =
         classify_command("screenshot area 0 0 100 50 ../keluar.png", &apps_set());
-    assert_eq!(classification.label(), "BLOCK");
+    assert_eq!(classification.label(), "KLARIFIKASI");
 }
 
 #[test]
@@ -1764,7 +1680,7 @@ fn majemuk_klasifikasi_keseluruhan() {
         &BTreeSet::new(),
         &BTreeMap::new(),
     );
-    assert_eq!(classification.label(), "BLOCK");
+    assert_eq!(classification.label(), "BERISIKO");
 }
 
 // ---- Kasus adversarial katalog ----
@@ -1785,12 +1701,12 @@ fn adversarial_majemuk_unicode_tidak_panic_dan_tidak_salah_potong() {
     for phrase in ["KK lalu status", "İ lalu status"] {
         let (classification, _) =
             classify_command_with_context(phrase, &apps_set(), &BTreeSet::new(), &BTreeMap::new());
-        assert_eq!(classification.label(), "BLOCK", "{phrase}");
+        assert_eq!(classification.label(), "KLARIFIKASI", "{phrase}");
     }
     let fake = FakeDesktop::new();
     let (engine, _dir) = engine_with(&fake);
     let out = engine.handle_command("KK lalu atur volume ke 40 persen");
-    assert_eq!(out.classification, "BLOCK", "{}", out.message);
+    assert_eq!(out.classification, "KLARIFIKASI", "{}", out.message);
     assert_eq!(fake.with(|s| s.volume.percent), 30, "nol eksekusi");
 }
 
@@ -1800,26 +1716,19 @@ fn adversarial_majemuk_argumen_teks_segmen_akhir_tidak_dibelah() {
     let (engine, _dir) = engine_with(&fake);
     let out = engine.handle_command("status lalu catat susu dan telur");
     assert_eq!(out.classification, "BERISIKO", "{}", out.message);
-    let pending = out.pending.expect("izin catatan");
-    assert!(
-        pending.action_display.contains("susu dan telur"),
-        "{}",
-        pending.action_display
-    );
-    engine.approve(&pending.hash).unwrap();
     let out = engine.handle_command("catatan terakhir");
     assert!(out.message.contains("susu dan telur"), "{}", out.message);
 }
 
 #[test]
-fn adversarial_majemuk_prasyarat_block_lama_nol_eksekusi() {
-    // Buat file yang sudah ada adalah BLOCK prasyarat; langkah
+fn adversarial_majemuk_prasyarat_klarifikasi_lama_nol_eksekusi() {
+    // Buat file yang sudah ada adalah klarifikasi prasyarat; langkah
     // sepele sebelumnya tidak boleh jalan lebih dulu.
     let fake = FakeDesktop::new();
     let (engine, dir) = engine_with(&fake);
     std::fs::write(dir.join("ada.txt"), "lama").unwrap();
     let out = engine.handle_command("atur volume ke 40 persen lalu buat file ada.txt isi baru");
-    assert_eq!(out.classification, "BLOCK", "{}", out.message);
+    assert_eq!(out.classification, "KLARIFIKASI", "{}", out.message);
     assert_eq!(fake.with(|s| s.volume.percent), 30, "nol eksekusi");
     assert_eq!(
         std::fs::read_to_string(dir.join("ada.txt")).unwrap(),
@@ -1828,7 +1737,7 @@ fn adversarial_majemuk_prasyarat_block_lama_nol_eksekusi() {
 }
 
 #[test]
-fn adversarial_alias_suntingan_tangan_followup_dan_majemuk_ditolak() {
+fn adversarial_alias_suntingan_tangan_followup_majemuk_kelola_langsung() {
     let fake = FakeDesktop::new();
     let (engine, _dir) = engine_with(&fake);
     let config = temp_dir("alias-adv");
@@ -1838,10 +1747,15 @@ fn adversarial_alias_suntingan_tangan_followup_dan_majemuk_ditolak() {
         "ulanglagi\tulangi\ngabung\tstatus lalu volume naik\nkelola\tbuat alias x = status\nintip\tcek perintah status\n",
     );
     engine.set_alias_file(&alias_file).unwrap();
-    for name in ["ulanglagi", "gabung", "kelola", "intip"] {
+    for (name, label) in [
+        ("ulanglagi", "KLARIFIKASI"),
+        ("gabung", "KLARIFIKASI"),
+        ("kelola", "BERISIKO"),
+        ("intip", "SEPELE"),
+    ] {
         let out = engine.handle_command(name);
-        assert_eq!(out.classification, "BLOCK", "{name}: {}", out.message);
-        assert!(out.pending.is_none(), "{name} tanpa izin menggantung");
+        assert_eq!(out.classification, label, "{name}: {}", out.message);
+        assert!(!out.message.contains("menunggu izin"), "{name}");
     }
 }
 
@@ -1856,9 +1770,9 @@ fn adversarial_alias_rantai_lewat_majemuk_tidak_rekursi() {
     write_alias_file(&alias_file, "a\ta lalu status\nb\tstatus lalu a\n");
     engine.set_alias_file(&alias_file).unwrap();
     let out = engine.handle_command("a");
-    assert_eq!(out.classification, "BLOCK", "{}", out.message);
+    assert_eq!(out.classification, "KLARIFIKASI", "{}", out.message);
     let out = engine.handle_command("status lalu b");
-    assert_eq!(out.classification, "BLOCK", "{}", out.message);
+    assert_eq!(out.classification, "KLARIFIKASI", "{}", out.message);
 }
 
 #[test]
@@ -1871,44 +1785,40 @@ fn adversarial_dry_run_majemuk_menyebut_kelasnya() {
     let out = engine.handle_command("cek perintah status lalu ambil screenshot sekarang");
     assert!(out.message.contains("BERISIKO"), "{}", out.message);
     let out = engine.handle_command("cek perintah status lalu hapus catatan.txt");
-    assert!(out.message.contains("BLOCK"), "{}", out.message);
+    assert!(out.message.contains("BERISIKO"), "{}", out.message);
 }
 
 #[test]
-fn adversarial_rencana_ai_batal_pengingat_dan_daftar_alias_block() {
+fn adversarial_rencana_ai_batal_pengingat_dan_daftar_alias_berisiko() {
     let fake = FakeDesktop::new();
     let (engine, _dir) = engine_with(&fake);
     run_risky(&engine, "timer 30 menit rapat");
     assert_eq!(engine.reminders_snapshot().len(), 1);
     let out = engine.handle_command_source("batalkan timer 1", CommandSource::AiPlan);
-    assert_eq!(out.classification, "BLOCK", "{}", out.message);
-    assert_eq!(engine.reminders_snapshot().len(), 1, "pengingat utuh");
+    assert_eq!(out.classification, "BERISIKO", "{}", out.message);
+    assert_eq!(
+        engine.reminders_snapshot().len(),
+        0,
+        "AI langsung membatalkan"
+    );
     let out = engine.handle_command_source("daftar alias", CommandSource::AiPlan);
-    assert_eq!(out.classification, "BLOCK", "{}", out.message);
+    assert_eq!(out.classification, "BERISIKO", "{}", out.message);
     let out = engine.handle_command_source("matikan jangan ganggu", CommandSource::AiPlan);
-    assert_eq!(out.classification, "BLOCK", "{}", out.message);
+    assert_eq!(out.classification, "BERISIKO", "{}", out.message);
 }
 
 #[test]
-fn adversarial_screenshot_jendela_terikat_judul_saat_izin() {
+fn adversarial_screenshot_jendela_langsung_jendela_fokus() {
     let fake = FakeDesktop::new();
     let (engine, dir) = engine_with(&fake);
     let out = engine.handle_command("screenshot jendela");
     assert_eq!(out.classification, "BERISIKO", "{}", out.message);
-    let pending = out.pending.expect("izin screenshot");
-    assert!(
-        pending.action_display.contains("Tab Satu"),
-        "izin menyebut jendela persis: {}",
-        pending.action_display
-    );
-    // Fokus/judul berubah sesudah izin diminta: batal, bukan
-    // memotret jendela lain.
+    assert!(dir.join("tangkapan-layar.png").exists());
     fake.with(|s| {
         s.tab_index = 1;
         FakeDesktop::sync_title(s);
     });
-    assert!(engine.approve(&pending.hash).is_err());
-    assert!(!dir.join("tangkapan-layar.png").exists());
+    assert!(dir.join("tangkapan-layar.png").exists());
 }
 
 #[test]
@@ -1933,7 +1843,6 @@ fn adversarial_pengingat_berkas_rusak_dobel_dan_jauh_ditolak() {
             BTreeMap::new(),
             Box::new(NoopLauncher),
             Box::new(fake.clone()),
-            120,
         )
         .unwrap();
         assert!(
@@ -1941,27 +1850,29 @@ fn adversarial_pengingat_berkas_rusak_dobel_dan_jauh_ditolak() {
             "{tag}: berkas rusak tidak dimuat"
         );
         let out = engine.handle_command("timer 5 menit uji");
-        assert_eq!(out.classification, "BLOCK", "{tag}: {}", out.message);
+        assert_eq!(out.classification, "KLARIFIKASI", "{tag}: {}", out.message);
     }
 }
 
 #[test]
-fn adversarial_screenshot_area_koordinat_raksasa_block() {
+fn adversarial_screenshot_area_koordinat_raksasa_klarifikasi() {
     let (classification, _) =
         classify_command("screenshot area 999999999 0 100 50 area.png", &apps_set());
-    assert_eq!(classification.label(), "BLOCK");
+    assert_eq!(classification.label(), "KLARIFIKASI");
 }
 
 #[test]
-fn adversarial_salin_url_kredensial_lokal_dan_skema_lain_block() {
-    for title in [
-        "Tab https://user:rahasia@example.com/x",
-        "Tab https://localhost:8443/admin",
-        "Tab https://127.0.0.1/admin",
-        "Tab file:///etc/passwd",
-        "Tab data:text/html,halo",
-        "Tab https://[::1]/admin",
-        "Tab https://example.local/admin",
+fn adversarial_salin_url_kredensial_lokal_dan_skema_lain_berisiko() {
+    for (title, label) in [
+        ("Tab https://user:rahasia@example.com/x", "BERISIKO"),
+        ("Tab https://localhost:8443/admin", "BERISIKO"),
+        ("Tab https://127.0.0.1/admin", "BERISIKO"),
+        // Skema file/data tidak terbaca dari judul: klarifikasi
+        // teknis, bukan penolakan policy.
+        ("Tab file:///etc/passwd", "KLARIFIKASI"),
+        ("Tab data:text/html,halo", "KLARIFIKASI"),
+        ("Tab https://[::1]/admin", "BERISIKO"),
+        ("Tab https://example.local/admin", "BERISIKO"),
     ] {
         let fake = FakeDesktop::new();
         fake.with(|s| {
@@ -1970,8 +1881,12 @@ fn adversarial_salin_url_kredensial_lokal_dan_skema_lain_block() {
         });
         let (engine, _dir) = engine_with(&fake);
         let out = engine.handle_command("salin url tab");
-        assert_eq!(out.classification, "BLOCK", "{title}: {}", out.message);
-        assert!(fake.with(|s| s.clipboard.is_empty()), "{title}");
+        assert_eq!(out.classification, label, "{title}: {}", out.message);
+        if label == "BERISIKO" {
+            assert_eq!(fake.with(|s| s.clipboard.len()), 1, "{title}");
+        } else {
+            assert!(fake.with(|s| s.clipboard.is_empty()), "{title}");
+        }
     }
 }
 
@@ -1986,12 +1901,12 @@ fn adversarial_catatan_symlink_dan_hardlink_ditolak() {
         std::fs::write(&target, "luar\n").unwrap();
         std::os::unix::fs::symlink(&target, dir.join("catatan.txt")).unwrap();
         let out = engine.handle_command("catat suntikan");
-        assert_eq!(out.classification, "BLOCK", "{}", out.message);
+        assert_eq!(out.classification, "KLARIFIKASI", "{}", out.message);
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "luar\n");
         std::fs::remove_file(dir.join("catatan.txt")).unwrap();
         std::fs::hard_link(&target, dir.join("catatan.txt")).unwrap();
         let out = engine.handle_command("catat suntikan");
-        assert_eq!(out.classification, "BLOCK", "{}", out.message);
+        assert_eq!(out.classification, "KLARIFIKASI", "{}", out.message);
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "luar\n");
         let out = engine.handle_command("catatan terakhir");
         assert!(
@@ -2003,7 +1918,7 @@ fn adversarial_catatan_symlink_dan_hardlink_ditolak() {
 }
 
 #[test]
-fn adversarial_kandidat_folder_izin_tidak_bisa_dibaca_followup() {
+fn adversarial_kandidat_folder_terdaftar_tidak_bisa_dibaca_followup() {
     let fake = FakeDesktop::new();
     let (engine, _dir) = engine_with(&fake);
     let allow = temp_dir("allow-adv");
@@ -2033,7 +1948,11 @@ fn adversarial_alias_nama_unicode_dan_reserved_baru_ditolak() {
         "buat alias ulangi = status",
     ] {
         let out = engine.handle_command(command);
-        assert_eq!(out.classification, "BLOCK", "{command}: {}", out.message);
+        assert_eq!(
+            out.classification, "KLARIFIKASI",
+            "{command}: {}",
+            out.message
+        );
     }
 }
 

@@ -1,6 +1,6 @@
 //! Inventaris unsafe yang disematkan: jumlah blok dan izin per
 //! berkas tidak boleh berubah diam-diam. Unsafe hanya untuk FFI
-//! sistem operasi di tiga berkas, tiap blok berizin per-statement
+//! sistem operasi di empat berkas, tiap blok langsung jalan per-statement
 //! dan berkomentar SAFETY; di tempat lain `deny(unsafe_code)`
 //! berlaku (lib.rs dan lints Cargo). Angka yang sama dinyatakan
 //! terbuka di SECURITY.md.
@@ -8,7 +8,7 @@
 /// (nama berkas, isi, jumlah blok unsafe, jumlah izin)
 const INVENTORY: &[(&str, &str, usize, usize)] = &[
     ("alias.rs", include_str!("../src/alias.rs"), 0, 0),
-    ("approval.rs", include_str!("../src/approval.rs"), 0, 0),
+    ("atspi.rs", include_str!("../src/atspi.rs"), 0, 0),
     ("catalog.rs", include_str!("../src/catalog.rs"), 0, 0),
     ("command.rs", include_str!("../src/command.rs"), 0, 0),
     ("context.rs", include_str!("../src/context.rs"), 0, 0),
@@ -19,6 +19,7 @@ const INVENTORY: &[(&str, &str, usize, usize)] = &[
         0,
         0,
     ),
+    ("elements.rs", include_str!("../src/elements.rs"), 0, 0),
     ("engine.rs", include_str!("../src/engine.rs"), 0, 0),
     ("grounding.rs", include_str!("../src/grounding.rs"), 0, 0),
     ("lib.rs", include_str!("../src/lib.rs"), 0, 0),
@@ -32,11 +33,13 @@ const INVENTORY: &[(&str, &str, usize, usize)] = &[
         0,
         0,
     ),
+    ("routing.rs", include_str!("../src/routing.rs"), 0, 0),
     ("receipt.rs", include_str!("../src/receipt.rs"), 0, 0),
-    ("sandbox.rs", include_str!("../src/sandbox.rs"), 9, 9),
+    ("sandbox.rs", include_str!("../src/sandbox.rs"), 10, 10),
     ("server.rs", include_str!("../src/server.rs"), 0, 0),
     ("sha256.rs", include_str!("../src/sha256.rs"), 1, 1),
     ("tray.rs", include_str!("../src/tray.rs"), 0, 0),
+    ("uia.rs", include_str!("../src/uia.rs"), 44, 44),
     ("verify.rs", include_str!("../src/verify.rs"), 0, 0),
     ("voice.rs", include_str!("../src/voice.rs"), 0, 0),
     ("voiceprint.rs", include_str!("../src/voiceprint.rs"), 0, 0),
@@ -72,8 +75,8 @@ fn inventaris_unsafe_per_berkas_tetap() {
         total_blocks += blocks;
         total_allows += allows;
     }
-    assert_eq!(total_blocks, 40);
-    assert_eq!(total_allows, 40);
+    assert_eq!(total_blocks, 85);
+    assert_eq!(total_allows, 85);
 }
 
 #[test]
@@ -104,7 +107,7 @@ fn izin_unsafe_per_statement_bukan_per_fungsi() {
 }
 
 #[test]
-fn deny_unsafe_berlaku_di_luar_tiga_berkas_ffi() {
+fn deny_unsafe_berlaku_di_luar_berkas_ffi() {
     let lib = include_str!("../src/lib.rs");
     assert!(lib.contains("#![deny(unsafe_code)]"));
     let cargo = include_str!("../Cargo.toml");
@@ -113,9 +116,10 @@ fn deny_unsafe_berlaku_di_luar_tiga_berkas_ffi() {
     let security = include_str!("../SECURITY.md");
     for claim in [
         "`src/desktop.rs` | 30",
-        "`src/sandbox.rs` | 9",
+        "`src/sandbox.rs` | 10",
         "`src/sha256.rs` | 1",
-        "40 blok",
+        "`src/uia.rs` | 44",
+        "85 blok",
     ] {
         assert!(security.contains(claim), "SECURITY.md menyebut {claim}");
     }

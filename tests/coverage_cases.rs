@@ -11,7 +11,7 @@ use semar::verify::{
     check_freshness, verify_close, verify_focus, verify_screenshot, verify_volume, with_freshness,
     Verification,
 };
-use semar::voice::{has_wake_prefix, is_voice_approval, normalize_voice_transcript};
+use semar::voice::{has_wake_prefix, is_voice_confirm_word, normalize_voice_transcript};
 use semar::voiceprint::{normalize_features, similarity};
 use semar::wake::{WakeDecision, WakeState, WakeWord};
 
@@ -47,7 +47,9 @@ wake_split_cases! {
     wake_split_kosong: "" => None;
     wake_split_spasi_saja: "   " => None;
     wake_split_sapaan_saja: "hei" => None;
-    wake_split_dua_sapaan_ditolak: "hei halo semar status" => None;
+    wake_split_dua_sapaan: "hei halo semar status" => Some("status");
+    wake_split_tiga_sapaan: "eh hei halo semar status" => Some("status");
+    wake_split_empat_sapaan_ditolak: "eh hei halo woi semar status" => None;
     wake_split_kapital: "SEMAR STATUS" => Some("STATUS");
     wake_split_titik_dua: "semar: status" => Some("status");
 }
@@ -118,7 +120,7 @@ macro_rules! approval_word_cases {
     ($($name:ident: $input:expr => $expected:expr;)*) => {
         $(#[test]
         fn $name() {
-            assert_eq!(is_voice_approval($input), $expected, "ucapan: {}", $input);
+            assert_eq!(is_voice_confirm_word($input), $expected, "ucapan: {}", $input);
         })*
     };
 }
@@ -182,21 +184,19 @@ wake_prefix_cases! {
 }
 
 macro_rules! tray_derive_cases {
-    ($($name:ident: $stopped:expr, $pending:expr, $listening:expr => $expected:expr;)*) => {
+    ($($name:ident: $stopped:expr, $listening:expr => $expected:expr;)*) => {
         $(#[test]
         fn $name() {
-            assert_eq!(TrayState::derive($stopped, $pending, $listening), $expected);
+            assert_eq!(TrayState::derive($stopped, $listening), $expected);
         })*
     };
 }
 
 tray_derive_cases! {
-    tray_diam: false, 0, false => TrayState::Idle;
-    tray_mendengar: false, 0, true => TrayState::Listening;
-    tray_menunggu: false, 1, false => TrayState::PendingApproval;
-    tray_menunggu_menang_atas_dengar: false, 2, true => TrayState::PendingApproval;
-    tray_berhenti_menang_semua: true, 3, true => TrayState::Stopped;
-    tray_berhenti_saja: true, 0, false => TrayState::Stopped;
+    tray_diam: false, false => TrayState::Idle;
+    tray_mendengar: false, true => TrayState::Listening;
+    tray_berhenti_menang_semua: true, true => TrayState::Stopped;
+    tray_berhenti_saja: true, false => TrayState::Stopped;
 }
 
 #[test]
@@ -236,8 +236,8 @@ tray_parse_cases! {
 
 #[test]
 fn tray_ringkasan_tanpa_data_sensitif() {
-    let text = tray_summary(TrayState::PendingApproval, 2, true);
-    assert!(text.contains("menunggu persetujuan: 2"));
+    let text = tray_summary(TrayState::Idle, true);
+    assert!(text.contains("tanpa izin"));
     assert!(text.contains("sidik suara: terdaftar"));
 }
 
@@ -537,7 +537,7 @@ macro_rules! classify_extra_cases {
                 ["firefox".to_string(), "gedit".to_string()].into_iter().collect();
             let (classification, action) = semar::command::classify_command($input, &allow);
             assert_eq!(classification.label(), $label, "perintah: {}", $input);
-            assert_eq!(action.is_some(), $label != "BLOCK");
+            assert_eq!(action.is_some(), $label != "KLARIFIKASI");
         })*
     };
 }
@@ -548,19 +548,19 @@ classify_extra_cases! {
     kelas_volume_nyala: "volume nyala" => "SEPELE";
     kelas_pengaturan_umum: "pengaturan" => "SEPELE";
     kelas_pengaturan_privasi: "pengaturan privasi" => "SEPELE";
-    kelas_pengaturan_asing: "pengaturan kamera" => "BLOCK";
+    kelas_pengaturan_asing: "pengaturan kamera" => "KLARIFIKASI";
     kelas_gulir_batas_atas: "gulir atas 20" => "SEPELE";
-    kelas_gulir_nol: "gulir bawah 0" => "BLOCK";
-    kelas_gulir_lewat: "gulir bawah 21" => "BLOCK";
+    kelas_gulir_nol: "gulir bawah 0" => "KLARIFIKASI";
+    kelas_gulir_lewat: "gulir bawah 21" => "KLARIFIKASI";
     kelas_kursor_pojok: "kursor 0 0" => "SEPELE";
-    kelas_kursor_negatif: "kursor -1 5" => "BLOCK";
-    kelas_klik_tengah: "klik tengah" => "BLOCK";
-    kelas_tekan_alt_f4: "tekan alt+f4" => "BLOCK";
-    kelas_berhenti_argumen: "berhenti sekarang" => "BLOCK";
-    kelas_tangkap_jpg: "tangkap layar a.jpg" => "BLOCK";
+    kelas_kursor_negatif: "kursor -1 5" => "KLARIFIKASI";
+    kelas_klik_tengah: "klik tengah" => "BERISIKO";
+    kelas_tekan_alt_f4: "tekan alt+f4" => "BERISIKO";
+    kelas_berhenti_argumen: "berhenti sekarang" => "KLARIFIKASI";
+    kelas_tangkap_jpg: "tangkap layar a.jpg" => "KLARIFIKASI";
     kelas_reset_berisiko: "reset" => "BERISIKO";
-    kelas_buka_http: "buka http://example.com" => "BLOCK";
-    kelas_baca_traversal: "baca ../rahasia" => "BLOCK";
+    kelas_buka_http: "buka http://example.com" => "BERISIKO";
+    kelas_baca_traversal: "baca ../rahasia" => "BERISIKO";
 }
 
 #[test]
@@ -572,7 +572,7 @@ fn regresi_klik_ambigu_ditolak() {
         "klik ganda ganda 10 10",
     ] {
         let (classification, action) = semar::command::classify_command(input, &allow);
-        assert_eq!(classification.label(), "BLOCK", "perintah: {input}");
+        assert_eq!(classification.label(), "KLARIFIKASI", "perintah: {input}");
         assert!(action.is_none());
     }
 }
@@ -615,14 +615,35 @@ fn regresi_rencana_ai_ketik_url_lokal_ditolak() {
 }
 
 #[test]
-fn regresi_ttl_persetujuan_raksasa_tidak_panic() {
-    let store = semar::approval::ApprovalStore::new(u64::MAX);
-    let action = semar::command::Action::CreateFile {
-        path: std::path::PathBuf::from("a.txt"),
-        content: "isi".to_string(),
-    };
-    let (_hash, expiry) = store.request(action, 1_000).unwrap();
-    assert!(expiry <= 1_000 + 3_600);
+fn regresi_tidak_ada_ttl_persetujuan() {
+    // Tidak ada store/TTL persetujuan: aksi berisiko langsung jalan
+    // dan kata setujui tidak menjalankan apa pun.
+    let dir = std::env::temp_dir().join(format!(
+        "semar-coverage-tanpa-izin-{}-{}",
+        std::process::id(),
+        semar::sha256::random_hex(6)
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let engine = semar::engine::Engine::new(
+        semar::sandbox::Sandbox::open(&dir).unwrap(),
+        std::collections::BTreeMap::new(),
+        Box::new(NullLauncherCoverage),
+    )
+    .unwrap();
+    let out = engine.handle_command("buat file a.txt isi");
+    assert_eq!(out.classification, "BERISIKO", "{}", out.message);
+    assert!(dir.join("a.txt").exists());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+struct NullLauncherCoverage;
+impl semar::engine::Launcher for NullLauncherCoverage {
+    fn launch_app(&self, _: &std::path::Path, _: &[String]) -> Result<(), String> {
+        Ok(())
+    }
+    fn open_url(&self, _: &str) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 #[test]

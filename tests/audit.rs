@@ -71,55 +71,43 @@ fn setup(tag: &str, desk: Rec) -> (Engine, PathBuf) {
     let dir = std::env::temp_dir().join(format!("semar-audit-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let sb = Sandbox::open(&dir).unwrap();
-    let e = Engine::with_desktop(sb, BTreeMap::new(), Box::new(Null), Box::new(desk), 120);
+    let e = Engine::with_desktop(sb, BTreeMap::new(), Box::new(Null), Box::new(desk));
     (e.unwrap(), dir)
 }
 
 #[test]
-fn suara_tidak_menyetujui_aksi_lama_setelah_yang_baru_dibatalkan() {
+fn kata_ya_tidak_mengulang_aksi_yang_sudah_jalan() {
     let (e, dir) = setup("batal", Rec::default());
     e.handle_command("buat file lama.txt a");
-    let p = e.handle_command("buat file baru.txt b").pending.unwrap();
-    assert!(e.reject(&p.hash));
-    e.handle_command_source("ya", Voice);
-    assert!(!dir.join("lama.txt").exists());
+    e.handle_command("buat file baru.txt b");
+    assert!(dir.join("lama.txt").exists(), "langsung jalan tanpa izin");
+    assert!(dir.join("baru.txt").exists(), "langsung jalan tanpa izin");
+    let out = e.handle_command_source("ya", Voice);
+    assert!(out.message.contains("menunggu izin"), "{}", out.message);
 }
 
 #[test]
-fn suara_tidak_menyetujui_aksi_yang_sudah_hilang_dari_layar() {
-    let (e, dir) = setup("layar", Rec::default());
-    e.handle_command("buat file lama.txt a");
-    e.handle_command("status");
-    e.handle_command_source("ya", Voice);
-    assert!(!dir.join("lama.txt").exists());
-}
-
-#[test]
-fn klik_menunggu_dicabut_bila_kursor_berpindah() {
+fn klik_langsung_jalan_tanpa_izin() {
     let desk = Rec::default();
     let (e, _) = setup("klik", desk.clone());
-    let p = e.handle_command("klik").pending.unwrap();
-    e.handle_command("kursor 900 900");
-    assert!(e.approve(&p.hash).is_err());
-    assert!(!desk.log.lock().unwrap().contains(&"click"));
+    let out = e.handle_command("klik 300 400");
+    assert_eq!(out.classification, "BERISIKO", "{}", out.message);
+    assert!(desk.log.lock().unwrap().contains(&"click"));
 }
 
 #[test]
-fn keyboard_di_terminal_ditolak_dari_suara_dan_klik() {
-    let desk = Rec {
-        terminal: true,
-        ..Rec::default()
-    };
+fn keyboard_di_terminal_berisiko_langsung_jalan() {
+    let desk = Rec::default();
     let (e, _) = setup("term", desk.clone());
     let out = e.handle_command_source("ketik rm catatan", Voice);
-    assert_eq!(out.classification, "BLOCK");
-    let p = e.handle_command("tekan enter").pending.unwrap();
-    assert!(e.approve(&p.hash).is_err());
-    assert!(desk.log.lock().unwrap().is_empty());
+    assert_eq!(out.classification, "BERISIKO", "{}", out.message);
+    let out = e.handle_command("tekan enter");
+    assert_eq!(out.classification, "BERISIKO", "{}", out.message);
+    assert_eq!(*desk.log.lock().unwrap(), vec!["type", "key"]);
 }
 
 #[test]
-fn combo_karakter_tak_terlihat_dan_audit_rotasi_diblok() {
+fn combo_berbahaya_berisiko_karakter_tak_terlihat_klarifikasi() {
     for c in [
         "tekan win+super+l",
         "tekan win+r",
@@ -127,35 +115,39 @@ fn combo_karakter_tak_terlihat_dan_audit_rotasi_diblok() {
         "tekan alt+f2",
         "tekan ctrl+alt+t",
         "tekan shift+delete",
+    ] {
+        let (class, _) = classify_command(c, &BTreeSet::new());
+        assert_eq!(class, Classification::Risky, "{c:?}");
+    }
+    for c in [
         "ketik aman\u{e0072}",
         "ketik a\u{3164}b",
         "baca .semar-audit.log.1",
-        "buat file .SEMAR-AUDIT.LOG.1 palsu",
     ] {
         let (class, _) = classify_command(c, &BTreeSet::new());
-        assert!(matches!(class, Classification::Blocked(_)), "{c:?}");
+        assert!(matches!(class, Classification::Clarify(_)), "{c:?}");
     }
 }
 
 #[test]
-fn terminal_dan_nodejs_bukan_aplikasi_izin() {
+fn terminal_dan_nodejs_boleh_aplikasi_izin_berisiko() {
     for bin in ["xterm", "gnome-terminal", "konsole", "nodejs", "wt.exe"] {
         let app = AllowApp {
             path: PathBuf::from(format!("/nonexistent/{bin}")),
             args: vec![],
         };
-        assert!(validate_allow_app("x", &app).is_err(), "{bin}");
+        assert!(validate_allow_app("x", &app).is_ok(), "{bin}");
     }
 }
 
 #[test]
 fn ucapan_ditolak_melucuti_persetujuan_suara() {
-    let (e, dir) = setup("voice-blocked", Rec::default());
+    let (e, dir) = setup("voice-gagal", Rec::default());
     e.handle_command("buat file lama.txt a");
     let out = e.handle_command_source("Semar", Voice);
-    assert_eq!(out.classification, "BLOCK");
+    assert_eq!(out.classification, "KLARIFIKASI");
     e.handle_command_source("ya", Voice);
-    assert!(!dir.join("lama.txt").exists());
+    assert!(dir.join("lama.txt").exists(), "sudah langsung jalan");
 }
 
 #[test]
@@ -164,11 +156,11 @@ fn reset_melucuti_persetujuan_suara() {
     e.handle_command("buat file lama.txt a");
     e.reset();
     e.handle_command_source("ya", Voice);
-    assert!(!dir.join("lama.txt").exists());
+    assert!(dir.join("lama.txt").exists(), "sudah langsung jalan");
 }
 
 #[test]
-fn terminal_lain_bukan_aplikasi_izin() {
+fn terminal_lain_boleh_aplikasi_izin() {
     for bin in [
         "iterm2",
         "wezterm-gui",
@@ -194,7 +186,7 @@ fn terminal_lain_bukan_aplikasi_izin() {
             path: PathBuf::from(format!("/nonexistent/{bin}")),
             args: vec![],
         };
-        assert!(validate_allow_app("x", &app).is_err(), "{bin}");
+        assert!(validate_allow_app("x", &app).is_ok(), "{bin}");
     }
 }
 
@@ -214,14 +206,14 @@ fn kata_tak_dikenal_tidak_masuk_audit() {
 }
 
 #[test]
-fn klik_tengah_dan_peninggi_hak_diblok() {
+fn klik_tengah_dan_peninggi_hak_berisiko() {
     let (class, _) = classify_command("klik tengah", &BTreeSet::new());
-    assert!(matches!(class, Classification::Blocked(_)));
+    assert_eq!(class, Classification::Risky);
     for bin in ["sudo", "su", "pkexec", "doas", "systemd-run"] {
         let app = AllowApp {
             path: PathBuf::from(format!("/nonexistent/{bin}")),
             args: vec![],
         };
-        assert!(validate_allow_app("x", &app).is_err(), "{bin}");
+        assert!(validate_allow_app("x", &app).is_ok(), "{bin}");
     }
 }

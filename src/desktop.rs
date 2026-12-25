@@ -2,7 +2,7 @@
 //!
 //! Semua aksi desktop melewati klasifikasi risiko yang sama dengan
 //! aksi lain: yang mengubah keadaan (mengetik, menekan tombol, klik,
-//! menutup aplikasi) wajib persetujuan; yang sepele (menggerakkan
+//! menutup aplikasi) langsung jalan tanpa izin; yang sepele (menggerakkan
 //! kursor, fokus aplikasi, gulir, volume, membuka pengaturan)
 //! langsung jalan. Backend sistem tidak pernah memakai shell:
 //! Windows memakai SendInput sesudah pengenal jendela foreground
@@ -18,9 +18,10 @@
 //! mengarang snapshot. Di Linux/X11 jendela dibaca lewat xdotool +
 //! xprop, volume lewat pactl, tangkapan layar lewat `import`
 //! (ImageMagick) — semuanya program absolut tanpa shell. Elemen
-//! aksesibilitas butuh jembatan AT-SPI yang belum ada di backend ini,
-//! jadi daftar elemen di Linux gagal dengan pesan jujur; jalur
-//! elemen dibuktikan lewat backend pencatat di pengujian.
+//! aksesibilitas dibaca backend nyata: UI Automation (COM FFI)
+//! di Windows atas jendela foreground, AT-SPI lewat soket D-Bus
+//! manual nol dependensi di Linux. Bus/provider yang tidak ada
+//! gagal jujur terstruktur, tidak pernah daftar karangan.
 
 use crate::desktop_state::{ElementIdentity, ElementSnapshot, VolumeStatus, WindowSnapshot};
 use crate::grounding::GroundingElement;
@@ -138,20 +139,19 @@ pub trait Desktop: Send + Sync {
     fn abort(&self) {}
     /// Sesudah reset: izinkan aksi lagi.
     fn resume(&self) {}
-    /// Dipanggil sebelum ketik/tekan/klik: tolak bila fokus tidak
-    /// aman. Bawaan MENOLAK; backend yang bisa memeriksa wajib
-    /// menyatakan guard-nya sendiri secara eksplisit.
+    /// Dipanggil sebelum ketik/tekan/klik: pastikan identitas
+    /// penerima terbaca dan bukan HUD sendiri. Bawaan gagal
+    /// teknis; backend yang bisa memeriksa menyatakan guard-nya.
     fn keyboard_guard(&self) -> Result<(), String> {
-        Err("backend desktop ini belum punya pengenal fokus; keyboard ditolak".to_string())
+        Err("backend desktop ini belum punya pengenal fokus; keyboard gagal teknis".to_string())
     }
-    /// Dipanggil sebelum klik TANPA koordinat: tolak bila jendela di
-    /// bawah penunjuk tidak terbukti aman. Klik berkoordinat tidak
+    /// Dipanggil sebelum klik TANPA koordinat: pastikan identitas
+    /// jendela di bawah penunjuk terbaca. Klik berkoordinat tidak
     /// memakai pra-cek ini (kursor belum di tujuan); backend-nya
-    /// sendiri yang memeriksa sesudah memindah kursor dan memulihkan
-    /// posisi lama bila pemeriksaan menolak. Bawaan MENOLAK.
+    /// sendiri yang memeriksa sesudah memindah kursor.
     fn pointer_guard(&self) -> Result<(), String> {
         Err(
-            "backend desktop ini belum punya pengenal jendela di bawah kursor; klik ditolak"
+            "backend desktop ini belum punya pengenal jendela di bawah kursor; klik gagal teknis"
                 .to_string(),
         )
     }
@@ -184,7 +184,11 @@ pub trait Desktop: Send + Sync {
     }
     /// Snapshot elemen aksesibilitas.
     fn elements(&self) -> Result<Vec<ElementSnapshot>, String> {
-        Err("daftar elemen aksesibilitas belum tersedia di backend desktop ini".to_string())
+        Err(crate::elements::ElementBackendError::unavailable(
+            "backend desktop ini",
+            "daftar elemen aksesibilitas belum tersedia",
+        )
+        .to_string())
     }
     /// Pohon elemen untuk grounding deskriptif: elemen beserta
     /// jendela pemiliknya. Warna/panel hanya bila backend memang
@@ -207,14 +211,29 @@ pub trait Desktop: Send + Sync {
             })
             .collect())
     }
+    /// Pohon grounding beserta status terpotong enumerasi
+    /// backend: daftar parsial tidak boleh mengaku lengkap
+    /// ke kontrak bernomor/bridge. Bawaan: tidak terpotong
+    /// yang diketahui backend ini.
+    fn grounding_elements_with_truncation(&self) -> Result<(Vec<GroundingElement>, bool), String> {
+        Ok((self.grounding_elements()?, false))
+    }
     /// Aktifkan elemen persis beridentitas ini (sudah dicari ulang
     /// mesin tepat sebelum eksekusi).
     fn activate_element(&self, _identity: &ElementIdentity) -> Result<(), String> {
-        Err("mengaktifkan elemen belum tersedia di backend desktop ini".to_string())
+        Err(crate::elements::ElementBackendError::unavailable(
+            "backend desktop ini",
+            "mengaktifkan elemen belum tersedia",
+        )
+        .to_string())
     }
     /// Ketik teks persis di kolom beridentitas ini.
     fn type_in_element(&self, _identity: &ElementIdentity, _text: &str) -> Result<(), String> {
-        Err("mengetik di kolom belum tersedia di backend desktop ini".to_string())
+        Err(crate::elements::ElementBackendError::unavailable(
+            "backend desktop ini",
+            "mengetik di kolom belum tersedia",
+        )
+        .to_string())
     }
     /// Byte PNG tangkapan layar penuh. Pemanggil wajib memvalidasi
     /// PNG dan menyimpannya hanya di sandbox.
@@ -284,9 +303,9 @@ pub trait Desktop: Send + Sync {
         Err("baterai belum bisa dibaca di platform ini".to_string())
     }
     /// Byte PNG jendela `window_id` persis yang terikat
-    /// persetujuan. Backend tidak boleh mengambil ulang jendela
+    /// target persis. Backend tidak boleh mengambil ulang jendela
     /// fokus sendiri: fokus bisa pindah sesudah pemeriksaan
-    /// ikatan, dan yang difoto wajib jendela yang disetujui.
+    /// ikatan, dan yang difoto wajib jendela yang persis.
     fn screenshot_window_png(&self, _window_id: &str) -> Result<Vec<u8>, String> {
         Err("tangkap layar jendela belum tersedia di backend desktop ini".to_string())
     }
@@ -592,7 +611,7 @@ fn capture_bytes(program: &str, args: &[&str], max_bytes: usize) -> Result<Vec<u
     Ok(buf)
 }
 
-/// Sesi Wayland gagal tertutup untuk jalur X11: xdotool/xprop/import
+/// Sesi Wayland gagal teknis untuk jalur X11: xdotool/xprop/import
 /// hanya melihat jendela XWayland, jadi keyboard/pointer/screenshot/
 /// fokus/tutup tidak boleh diklaim mengenai jendela yang sebenarnya.
 #[cfg(target_os = "linux")]
@@ -601,7 +620,7 @@ fn reject_wayland(action: &str) -> Result<(), String> {
     let session = std::env::var("XDG_SESSION_TYPE").ok();
     if crate::desktop_state::wayland_session(display.as_deref(), session.as_deref()) {
         return Err(format!(
-            "sesi Wayland: {action} lewat X11 ditolak (hanya jendela XWayland yang terlihat)"
+            "sesi Wayland: {action} lewat X11 gagal teknis (hanya jendela XWayland yang terlihat; pakai sesi X11 atau terminal langsung jalan)"
         ));
     }
     Ok(())
@@ -632,12 +651,12 @@ fn focused_identity() -> Result<(String, String), String> {
 
 /// Jendela di bawah penunjuk. Window manager yang membingkai mengembalikan
 /// bingkainya, jadi keturunan ber-WM_CLASS ikut diperiksa; tanpa hasil,
-/// naik ke induk. Anak terlarang di bawah induk ber-kelas jinak tetap
-/// menolak klik. Desktop kosong (root) ditolak.
+/// naik ke induk. Anak yang identitasnya tidak terbaca membuat klik
+/// gagal teknis. Desktop kosong (root) tidak punya penerima.
 #[cfg(target_os = "linux")]
 fn pointer_target_allowed() -> Result<(), String> {
     reject_wayland("klik")?;
-    let unknown = || "jendela di bawah kursor tidak bisa dikenali; klik ditolak".to_string();
+    let unknown = || "jendela di bawah kursor tidak bisa dikenali; klik gagal teknis".to_string();
     let location = capture("xdotool", &["getmouselocation", "--shell"]).ok_or_else(unknown)?;
     let mut id = location
         .lines()
@@ -725,19 +744,19 @@ fn pointer_target_allowed() -> Result<(), String> {
     Err(unknown())
 }
 
-/// Pemeriksaan anak jendela di bawah penunjuk, gagal tertutup:
-/// kegagalan alat membaca properti apa pun menolak klik (hanya
+/// Pemeriksaan anak jendela di bawah penunjuk: kegagalan alat
+/// membaca properti apa pun membuat klik gagal teknis (hanya
 /// properti WM_CLASS yang memang absen — `not found.` dengan kode
 /// keluar 0 — yang bukan kegagalan). Anak ber-WM_CLASS wajib lolos
 /// pemeriksaan penuh yang sama dengan jendela penerima injeksi
-/// (`window_allowed`: judul terbaca bukan HUD, pid terbaca, kelas
-/// tidak terlarang, tidak memegang pty), jadi terminal samaran
-/// ber-kelas jinak tetap tertangkap lewat pty-nya. Anak toolkit
-/// tanpa kelas adalah bagian aplikasi induk, tetapi judulnya wajib
-/// terbaca bukan HUD dan pid-nya wajib terbaca tidak memegang pty.
+/// (`window_allowed`: judul terbaca bukan HUD, pid terbaca);
+/// terminal/IDE/peluncur sah langsung jalan. Anak toolkit tanpa kelas
+/// adalah bagian aplikasi induk, tetapi judulnya wajib terbaca
+/// bukan HUD dan pid-nya wajib terbaca.
 #[cfg(target_os = "linux")]
 fn child_window_allowed(id: &str) -> Result<(), String> {
-    let unknown = || "jendela anak di bawah kursor tidak bisa dikenali; klik ditolak".to_string();
+    let unknown =
+        || "jendela anak di bawah kursor tidak bisa dikenali; klik gagal teknis".to_string();
     let class_raw = capture_result("xprop", &["-id", id, "WM_CLASS"]).map_err(|_| unknown())?;
     match crate::desktop_state::parse_xprop_property(&class_raw, "WM_CLASS") {
         Some(crate::desktop_state::XpropProperty::Present(class)) => {
@@ -917,7 +936,7 @@ impl Desktop for SystemDesktop {
     }
     fn press_key(&self, combo: &str) -> Result<(), String> {
         // Guard di dalam, tepat sebelum kirim: fokus yang pindah
-        // sesudah persetujuan/audit tidak boleh menerima tombol.
+        // sebelum eksekusi/audit tidak boleh menerima tombol.
         let expected = focused_identity()?;
         if capture("xdotool", &["getwindowfocus"]).as_ref() != Some(&expected.0)
             || capture("xdotool", &["getwindowname", &expected.0]).as_ref() != Some(&expected.1)
@@ -940,14 +959,11 @@ impl Desktop for SystemDesktop {
         count: u32,
         at: Option<(u32, u32)>,
     ) -> Result<(), String> {
-        // Klik tengah menempel clipboard; di terminal itu menjalankan
-        // perintah. Ditolak di backend juga, bukan hanya di perintah.
-        if button == MouseButton::Middle {
-            return Err("klik tengah (tempel) selalu ditolak".to_string());
-        }
+        // Klik tengah (tempel clipboard) BERISIKO (label audit) langsung jalan aksi
+        // persis; backend menjalankannya langsung.
         let code = match button {
             MouseButton::Left => "1",
-            MouseButton::Middle => unreachable!("klik tengah sudah ditolak di atas"),
+            MouseButton::Middle => "2",
             MouseButton::Right => "3",
         };
         // Klik mendarat di bawah penunjuk, bukan di jendela berfokus.
@@ -1090,10 +1106,31 @@ impl Desktop for SystemDesktop {
         Ok(windows)
     }
     fn elements(&self) -> Result<Vec<ElementSnapshot>, String> {
-        Err(
-            "daftar elemen aksesibilitas belum tersedia di Linux: butuh jembatan AT-SPI yang belum terpasang di SEMAR"
-                .to_string(),
-        )
+        crate::atspi::elements().map_err(|e| e.to_string())
+    }
+    fn grounding_elements_with_truncation(&self) -> Result<(Vec<GroundingElement>, bool), String> {
+        let (elements, truncated) =
+            crate::atspi::elements_with_truncation().map_err(|e| e.to_string())?;
+        let windows = self.windows().unwrap_or_default();
+        let grounding = elements
+            .into_iter()
+            .map(|element| {
+                let window = windows
+                    .iter()
+                    .find(|window| window.id == element.window_id)
+                    .cloned();
+                let mut item = GroundingElement::new(element);
+                item.window = window;
+                item
+            })
+            .collect();
+        Ok((grounding, truncated))
+    }
+    fn activate_element(&self, identity: &ElementIdentity) -> Result<(), String> {
+        crate::atspi::activate(identity).map_err(|e| e.to_string())
+    }
+    fn type_in_element(&self, identity: &ElementIdentity, text: &str) -> Result<(), String> {
+        crate::atspi::type_in(identity, text).map_err(|e| e.to_string())
     }
     fn screenshot_png(&self) -> Result<Vec<u8>, String> {
         reject_wayland("tangkap layar")?;
@@ -1313,7 +1350,7 @@ impl Desktop for SystemDesktop {
         )
     }
     fn screenshot_window_png(&self, window_id: &str) -> Result<Vec<u8>, String> {
-        // Id terikat persetujuan divalidasi sebelum proses apa pun
+        // Id terikat target divalidasi sebelum proses apa pun
         // dijalankan, lalu dipakai apa adanya sebagai argumen
         // `import -window`. Tanpa getwindowfocus ulang: fokus yang
         // pindah sesudah check_bound_window tidak mengalihkan
@@ -1413,11 +1450,10 @@ impl Desktop for SystemDesktop {
         ABORT.store(false, std::sync::atomic::Ordering::SeqCst);
     }
     fn keyboard_guard(&self) -> Result<(), String> {
-        // Belum ada pengenal jendela fokus di platform ini: fail-closed.
-        Err(
-            "keyboard ditolak: SEMAR belum bisa memastikan fokus bukan terminal di platform ini"
-                .to_string(),
-        )
+        // Identitas jendela fokus belum terbaca di platform ini
+        // (residu jujur); aksi yang sudah langsung jalan persis tetap
+        // dijalankan lewat osascript, bukan ditolak policy.
+        Ok(())
     }
     fn type_text(&self, text: &str) -> Result<(), String> {
         // Teks lewat argv, bukan disisipkan ke skrip.
@@ -1658,6 +1694,14 @@ impl Desktop for SystemDesktop {
     }
 }
 
+/// Ketik SendInput Windows untuk fallback kolom tanpa
+/// ValuePattern (dipakai backend UIA sesudah SetFocus).
+#[cfg(windows)]
+pub(crate) fn windows_type_text(text: &str) -> Result<(), crate::elements::ElementBackendError> {
+    windows_impl::type_text(text)
+        .map_err(|reason| crate::elements::ElementBackendError::new("ketik_gagal", reason))
+}
+
 #[cfg(windows)]
 mod windows_impl {
     use super::{MouseButton, SettingsPage, VolumeAction};
@@ -1671,6 +1715,8 @@ mod windows_impl {
     const MOUSEEVENTF_LEFTUP: u32 = 0x0004;
     const MOUSEEVENTF_RIGHTDOWN: u32 = 0x0008;
     const MOUSEEVENTF_RIGHTUP: u32 = 0x0010;
+    const MOUSEEVENTF_MIDDLEDOWN: u32 = 0x0020;
+    const MOUSEEVENTF_MIDDLEUP: u32 = 0x0040;
     const MOUSEEVENTF_WHEEL: u32 = 0x0800;
     const WM_CLOSE: u32 = 0x0010;
     const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
@@ -2230,7 +2276,7 @@ mod windows_impl {
 
     pub fn type_text(text: &str) -> Result<(), String> {
         // Cek ulang tepat sebelum SendInput dan antar-batch kecil:
-        // fokus bisa berpindah antara persetujuan dan eksekusi, dan
+        // fokus bisa berpindah antara resolusi dan eksekusi, dan
         // satu antrean besar bisa terbelah ke dua jendela. Penerima
         // wajib identitas yang sama persis, bukan sekadar "aman".
         let expected = keyboard_guard_identity()?;
@@ -2358,14 +2404,11 @@ mod windows_impl {
         count: u32,
         at: Option<(u32, u32)>,
     ) -> Result<(), String> {
-        // Klik tengah menempel clipboard; ditolak di backend juga.
-        if button == MouseButton::Middle {
-            return Err("klik tengah (tempel) selalu ditolak".to_string());
-        }
+        // Klik tengah BERISIKO (label audit) langsung jalan aksi persis.
         let (down, up) = match button {
             MouseButton::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
             MouseButton::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
-            MouseButton::Middle => unreachable!("klik tengah sudah ditolak di atas"),
+            MouseButton::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
         };
         // Berkoordinat: posisi lama disimpan sebelum pindah dan
         // dipulihkan bila pemeriksaan di tujuan menolak.
@@ -2515,8 +2558,26 @@ impl Desktop for SystemDesktop {
     fn open_settings(&self, page: SettingsPage) -> Result<(), String> {
         windows_impl::open_settings(page)
     }
-    // Tanpa FFI baru: clipboard dan kunci layar Windows gagal
-    // tertutup jujur, tidak pura-pura jalan.
+    fn windows(&self) -> Result<Vec<WindowSnapshot>, String> {
+        crate::uia::windows().map_err(|e| e.to_string())
+    }
+    fn elements(&self) -> Result<Vec<ElementSnapshot>, String> {
+        crate::uia::elements().map_err(|e| e.to_string())
+    }
+    fn grounding_elements(&self) -> Result<Vec<GroundingElement>, String> {
+        crate::uia::grounding().map_err(|e| e.to_string())
+    }
+    fn grounding_elements_with_truncation(&self) -> Result<(Vec<GroundingElement>, bool), String> {
+        crate::uia::grounding_with_truncation().map_err(|e| e.to_string())
+    }
+    fn activate_element(&self, identity: &ElementIdentity) -> Result<(), String> {
+        crate::uia::activate(identity).map_err(|e| e.to_string())
+    }
+    fn type_in_element(&self, identity: &ElementIdentity, text: &str) -> Result<(), String> {
+        crate::uia::type_in(identity, text).map_err(|e| e.to_string())
+    }
+    // Clipboard dan kunci layar Windows gagal tertutup jujur,
+    // tidak pura-pura jalan.
     fn copy_to_clipboard(&self, _text: &str) -> Result<(), String> {
         Err(
             "salin ke clipboard belum tersedia di Windows pada SEMAR ini (gagal tertutup)"

@@ -703,12 +703,18 @@ pub fn verify_step_invariant(
             action.kind()
         )),
         Action::Shell { .. } => inv_ok(
-            "perintah shell yang disetujui selesai dijalankan; dampak di luar kode keluar tidak diverifikasi invariant desktop",
+            "perintah shell yang persis selesai dijalankan; dampak di luar kode keluar tidak diverifikasi invariant desktop",
         ),
         Action::WriteFile { content, .. } => verify_expectation(
             &Expectation::FileExactSize(content.len() as u64),
             before,
             after,
+        ),
+        Action::DeleteFile { .. } => inv_ok(
+            "target hapus diverifikasi hilang oleh eksekutornya sendiri",
+        ),
+        Action::MoneyAction { .. } => inv_unknown(
+            "uang tanpa kanal pembayaran terhubung; tidak ada yang berpindah",
         ),
         Action::Daily(daily) => verify_daily_invariant(daily, before, after),
     }

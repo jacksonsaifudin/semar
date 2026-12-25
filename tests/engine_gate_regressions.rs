@@ -158,7 +158,6 @@ fn engine_with(desktop: BlockingDesktop) -> (Arc<Engine>, PathBuf) {
         BTreeMap::<String, AllowApp>::new(),
         Box::new(NoLaunch),
         Box::new(desktop),
-        120,
     )
     .unwrap();
     (Arc::new(engine), dir)
@@ -176,29 +175,23 @@ fn assert_still_waiting<T>(rx: &mpsc::Receiver<T>, what: &str) {
     );
 }
 
-/// Jalankan `approve_for_plan` yang observasi jendelanya ke-`block_on`
-/// ditahan, buktikan perintah status lain menunggu gerbang, lalu
-/// lepas dan buktikan urutan selesainya approve dulu, status
-/// sesudahnya.
-fn approve_for_plan_blocked_at(block_on: usize) {
+/// Jalankan perintah ketik langsung yang observasi jendelanya
+/// ke-`pending_on` ditahan, buktikan perintah status lain
+/// menunggu gerbang, lalu lepas.
+fn perintah_langsung_pending_at(pending_on: usize) {
     let (desktop, entered, release) = BlockingDesktop::new();
     let (engine, dir) = engine_with(desktop.clone());
-    let pending = engine
-        .handle_command("ketik halo")
-        .pending
-        .expect("ketik menunggu persetujuan");
-    *desktop.block_windows_on.lock().unwrap() = Some(block_on);
+    *desktop.block_windows_on.lock().unwrap() = Some(pending_on);
 
     let (done_tx, done_rx) = mpsc::channel::<&'static str>();
-    let approve_engine = engine.clone();
-    let approve_done = done_tx.clone();
-    let hash = pending.hash.clone();
-    let approve_thread = std::thread::spawn(move || {
-        let result = approve_engine.approve_for_plan(&hash, "tugas-uji");
-        let _ = approve_done.send("approve");
-        result
+    let ketik_engine = engine.clone();
+    let ketik_done = done_tx.clone();
+    let ketik_thread = std::thread::spawn(move || {
+        let report = ketik_engine.run_plan_observed("tugas-uji", &["ketik halo".to_string()]);
+        let _ = ketik_done.send("ketik");
+        report
     });
-    assert_eq!(recv(&entered, "observasi approve_for_plan"), "jendela");
+    assert_eq!(recv(&entered, "observasi perintah langsung"), "jendela");
 
     let status_engine = engine.clone();
     let status_thread = std::thread::spawn(move || {
@@ -206,49 +199,36 @@ fn approve_for_plan_blocked_at(block_on: usize) {
         let _ = done_tx.send("status");
         outcome
     });
-    assert_still_waiting(&done_rx, "status di celah approve_for_plan");
+    assert_still_waiting(&done_rx, "status di celah perintah langsung");
 
     release.send(()).unwrap();
-    // Sesudah gerbang lepas urutan kirim kanal tidak dijamin:
-    // status bisa selesai dan terkirim sebelum thread approve
-    // sempat mengirim. Yang dijamin status menunggu selama
-    // observasi ditahan (assert_still_waiting di atas).
     let first = recv(&done_rx, "salah satu selesai");
     let second = recv(&done_rx, "keduanya selesai");
     assert_ne!(first, second);
-    let step = approve_thread
-        .join()
-        .unwrap()
-        .expect("approve_for_plan berhasil");
+    let report = ketik_thread.join().unwrap().expect("rencana jalan");
+    assert_eq!(report.steps.len(), 1, "{}", report.display());
     assert_eq!(desktop.typed.load(Ordering::SeqCst), 1);
-    assert_eq!(engine.receipt_count(), 1);
-    assert_eq!(step.receipt_id, 1);
     let status = status_thread.join().unwrap();
     assert_eq!(status.classification, "SEPELE");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn approve_for_plan_gate_melintasi_observasi_sebelum_dan_sesudah() {
-    // Panggilan jendela ke-1 = observasi sebelum persetujuan,
-    // ke-2 = observasi sesudah eksekusi (sebelum receipt/konteks).
-    // Keduanya dulu di luar gerbang.
-    approve_for_plan_blocked_at(1);
-    approve_for_plan_blocked_at(2);
+fn perintah_langsung_gate_melintasi_observasi_sebelum_dan_sesudah() {
+    perintah_langsung_pending_at(1);
+    perintah_langsung_pending_at(2);
 }
 
-fn execute_step_blocked_at(block_on: usize) {
+fn execute_step_pending_at(pending_on: usize) {
     let (desktop, entered, release) = BlockingDesktop::new();
     let (engine, dir) = engine_with(desktop.clone());
-    *desktop.block_windows_on.lock().unwrap() = Some(block_on);
+    *desktop.block_windows_on.lock().unwrap() = Some(pending_on);
 
     let (done_tx, done_rx) = mpsc::channel::<&'static str>();
     let plan_engine = engine.clone();
     let plan_done = done_tx.clone();
     let plan_thread = std::thread::spawn(move || {
-        let report =
-            plan_engine
-                .run_plan_observed("tugas-uji", &["volume naik".to_string()], &mut |_| false);
+        let report = plan_engine.run_plan_observed("tugas-uji", &["volume naik".to_string()]);
         let _ = plan_done.send("rencana");
         report
     });
@@ -279,28 +259,22 @@ fn execute_step_blocked_at(block_on: usize) {
 
 #[test]
 fn execute_step_loop_gate_melintasi_observasi_sebelum_dan_sesudah() {
-    execute_step_blocked_at(1);
-    execute_step_blocked_at(2);
+    execute_step_pending_at(1);
+    execute_step_pending_at(2);
 }
 
 #[test]
 fn berhenti_preempt_tidak_antre_di_belakang_gate() {
     let (desktop, entered, release) = BlockingDesktop::new();
     let (engine, dir) = engine_with(desktop.clone());
-    let pending = engine
-        .handle_command("ketik halo")
-        .pending
-        .expect("ketik menunggu persetujuan");
     desktop.block_type.store(true, Ordering::SeqCst);
 
-    let approve_engine = engine.clone();
-    let hash = pending.hash.clone();
-    let approve_thread =
-        std::thread::spawn(move || approve_engine.approve_for_plan(&hash, "tugas-uji"));
+    let ketik_engine = engine.clone();
+    let ketik_thread = std::thread::spawn(move || ketik_engine.handle_command("ketik halo"));
     assert_eq!(recv(&entered, "ketik berjalan"), "ketik");
 
-    // Berhenti darurat menandai berhenti dan mencabut persetujuan
-    // tanpa menunggu gerbang yang sedang dipegang eksekusi.
+    // Berhenti darurat menandai berhenti tanpa menunggu gerbang
+    // yang sedang dipegang eksekusi.
     let stop_engine = engine.clone();
     let stop_thread = std::thread::spawn(move || stop_engine.emergency_stop());
     let deadline = Instant::now() + TIMEOUT;
@@ -310,11 +284,17 @@ fn berhenti_preempt_tidak_antre_di_belakang_gate() {
     }
 
     release.send(()).unwrap();
-    let _ = approve_thread.join().unwrap();
-    let _ = stop_thread.join().unwrap();
+    let _ = ketik_thread.join().unwrap();
+    stop_thread.join().unwrap();
     assert!(engine.is_stopped());
-    // Persetujuan yang sama tidak bisa dipakai lagi sesudah berhenti.
-    assert!(engine.approve_for_plan(&pending.hash, "tugas-uji").is_err());
+    // Aksi baru diblokir sampai reset langsung.
+    assert_eq!(engine.handle_command("daftar file").classification, "GAGAL");
+    let out = engine.handle_command("reset");
+    assert_eq!(out.classification, "BERISIKO", "{}", out.message);
+    assert_eq!(
+        engine.handle_command("daftar file").classification,
+        "SEPELE"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -331,7 +311,7 @@ fn stranger_sample() -> Vec<f64> {
 }
 
 #[test]
-fn suara_diperiksa_ulang_otoritatif_sesudah_gate() {
+fn suara_siapa_pun_antre_gate_dan_langsung_jalan() {
     let (desktop, entered, release) = BlockingDesktop::new();
     let (engine, dir) = engine_with(desktop.clone());
     engine
@@ -339,54 +319,33 @@ fn suara_diperiksa_ulang_otoritatif_sesudah_gate() {
         .unwrap();
 
     // Eksekusi teks memegang gerbang selama ketiknya ditahan.
-    let pending = engine
-        .handle_command("ketik halo")
-        .pending
-        .expect("ketik menunggu persetujuan");
     desktop.block_type.store(true, Ordering::SeqCst);
-    let approve_engine = engine.clone();
-    let hash = pending.hash.clone();
-    let approve_thread =
-        std::thread::spawn(move || approve_engine.approve_for_plan(&hash, "tugas-uji"));
+    let pemblokir_engine = engine.clone();
+    let pemblokir_thread =
+        std::thread::spawn(move || pemblokir_engine.handle_command("ketik halo"));
     assert_eq!(recv(&entered, "ketik pemblokir berjalan"), "ketik");
 
-    // Perintah suara Bos lolos pra-cek lalu antre di gerbang.
+    // Perintah suara antre di gerbang; sidik suara tidak menahannya.
     let voice_engine = engine.clone();
     let voice_thread = std::thread::spawn(move || {
         voice_engine.handle_command_features(
             "ketik dunia",
             CommandSource::Voice,
-            Some(&bos_sample(0.0)),
+            Some(&stranger_sample()),
         )
     });
-    // Beri thread suara waktu melewati pra-cek (pekerjaan
-    // mikrodetik) sampai antre gerbang sebelum kunci terpasang.
-    std::thread::sleep(Duration::from_millis(400));
-
-    // Kegagalan orang asing memasang kunci suara selama perintah
-    // Bos masih antre: pra-ceknya yang lama tidak boleh cukup.
-    for _ in 0..5 {
-        let out = engine.handle_command_features(
-            "status",
-            CommandSource::Voice,
-            Some(&stranger_sample()),
-        );
-        assert_eq!(out.classification, "BLOCK");
-        assert!(out.voice_rejected);
-    }
-
+    std::thread::sleep(Duration::from_millis(200));
     release.send(()).unwrap();
-    approve_thread.join().unwrap().expect("pemblokir selesai");
+    // Ketik suara juga melewati block_type yang masih menyala:
+    // lepas lagi supaya selesai.
+    let _ = release.send(());
+    pemblokir_thread.join().unwrap();
     let voice = voice_thread.join().unwrap();
-    assert_eq!(voice.classification, "BLOCK");
-    assert!(voice.voice_rejected);
-    assert!(
-        voice.message.contains("suara tidak cocok"),
-        "{}",
-        voice.message
-    );
-    // Hanya ketik pemblokir yang terjadi; ketik suara tidak jalan.
-    assert_eq!(desktop.typed.load(Ordering::SeqCst), 1);
+    assert_eq!(voice.classification, "BERISIKO", "{}", voice.message);
+    assert_eq!(desktop.typed.load(Ordering::SeqCst), 2);
+    // Orang asing tanpa ciri pun langsung jalan.
+    let out = engine.handle_command_features("status", CommandSource::Voice, None);
+    assert_eq!(out.classification, "SEPELE", "{}", out.message);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -557,44 +516,21 @@ fn tanpa_ciri_audit_rate_limited_tanpa_menyentuh_lockout() {
 }
 
 #[test]
-fn tanpa_ciri_banjir_audit_terbatas_respons_tetap() {
+fn tanpa_ciri_banjir_semua_langsung_jalan() {
     let (desktop, _entered, _release) = BlockingDesktop::new();
     let (engine, dir) = engine_with(desktop);
     engine
         .enroll_voice(&[bos_sample(0.0), bos_sample(0.02), bos_sample(-0.02)])
         .unwrap();
 
-    let mut messages = Vec::new();
     for _ in 0..150 {
         let out = engine.handle_command_features("status", CommandSource::Voice, None);
-        assert_eq!(out.classification, "BLOCK");
-        assert!(out.voice_rejected);
-        messages.push(out.message);
+        assert_eq!(out.classification, "SEPELE", "{}", out.message);
     }
-    // Respons identik dan tidak membocorkan hitungan audit.
-    assert!(messages.iter().all(|m| m == &messages[0]));
-    assert!(!messages[0].contains("missing_features"));
-
     let log = std::fs::read_to_string(dir.join(".semar-audit.log")).unwrap();
-    let rejected: Vec<&str> = log
-        .lines()
-        .filter(|line| line.contains("event=voiceprint_rejected"))
-        .collect();
-    assert_eq!(rejected.len(), 2, "audit banjir harus terbatas: {log}");
     assert!(
-        rejected[0].contains("missing_features=1"),
-        "{}",
-        rejected[0]
+        !log.contains("event=voiceprint_rejected"),
+        "tidak ada penolakan sidik suara: {log}"
     );
-    assert!(
-        rejected[1].contains("missing_features=100"),
-        "{}",
-        rejected[1]
-    );
-
-    // Bos tetap bisa memerintah: banjir tanpa ciri tidak mengunci.
-    let out =
-        engine.handle_command_features("status", CommandSource::Voice, Some(&bos_sample(0.0)));
-    assert_eq!(out.classification, "SEPELE");
     let _ = std::fs::remove_dir_all(&dir);
 }

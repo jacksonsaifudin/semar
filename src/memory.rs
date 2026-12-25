@@ -3,7 +3,7 @@
 //! Tiga lapisan: sesi (RAM saja, hilang saat proses berhenti),
 //! preferensi, dan fakta (keduanya persisten di berkas internal
 //! sandbox). Isi memori adalah data pemilik yang tidak tepercaya
-//! sebagai instruksi: mengingat folder/aplikasi tidak memberi izin
+//! sebagai instruksi: mengingat folder/aplikasi tidak memberi akses
 //! apa pun, teks injeksi di dalam nilai tidak mengubah policy, dan
 //! isi memori tidak pernah masuk payload bridge. Hanya perintah
 //! pemilik langsung yang menulis; rencana AI, ekspansi alias,
@@ -34,7 +34,14 @@ pub const SESSION_DEFAULT_TTL_SECS: u64 = 12 * 3600;
 /// sama dengan jalur tulis, revisi/generasi tidak suntingan
 /// ekstrem. Di luar rentang = berkas rusak fail-closed.
 pub const MIN_ENTRY_UNIX: u64 = 946_684_800; // 2000-01-01 UTC
-pub const MAX_CLOCK_SKEW_SECS: u64 = 300;
+/// Toleransi jam mundur: entri sah yang dibuat sebelum jam
+/// sistem dimundurkan (koreksi NTP/manual) tidak dikarantina
+/// hanya karena timestamp-nya kini di masa depan. Masa depan
+/// lebih jauh dari ini dikarantina tetapi barisnya dipertahankan
+/// apa adanya pada simpan berikutnya (tidak terhapus diam-diam);
+/// hanya 'perbaiki memori'/'hapus semua memori' eksplisit yang
+/// membuangnya.
+pub const MAX_CLOCK_SKEW_SECS: u64 = 366 * 24 * 3600;
 pub const MAX_REVISION: u64 = 1_000_000;
 pub const MAX_GENERATION: u64 = 10_000_000;
 
@@ -494,7 +501,7 @@ fn looks_like_bare_secret(token: &str) -> bool {
 
 /// Kata kendali persetujuan/berhenti: tidak pernah jadi nilai
 /// alias, supaya resolusi memori tidak bisa menyelundupkan kata
-/// izin ke jalur suara ("jalankan browserku" -> "jalankan
+/// jalur suara ("jalankan browserku" -> "jalankan
 /// setujui"). Dinilai sesudah lipatan obfuskasi dan pemisah
 /// dibuang, jadi "setuju-i"/homoglyph ikut tertolak.
 pub fn is_control_word(value: &str) -> bool {
@@ -553,6 +560,27 @@ fn redaction_is_certain(redacted: &str) -> bool {
                 .is_some_and(|c| c.is_alphanumeric() || c == '_')
             {
                 return false;
+            }
+            // Label + kata pengantar posesif ("password saya X")
+            // diredaksi routing/receipt, tetapi memori menolak
+            // utuh: rentang nilai sesudah pengantar tidak pasti.
+            {
+                let before = redacted[..at].to_ascii_lowercase();
+                let segment = before
+                    .rsplit([',', ';', '&', '|'])
+                    .next()
+                    .unwrap_or(&before);
+                let intro = [
+                    " saya ", " aku ", " milik ", " untuk ", " buat ", " the ", " my ",
+                ]
+                .iter()
+                .any(|word| segment.contains(word));
+                let explicit = segment.contains(" adalah ")
+                    || segment.contains(" is ")
+                    || segment.contains(" yaitu ");
+                if intro && !explicit {
+                    return false;
+                }
             }
             let rest = after.trim_start_matches([' ', '\t', ')', ']', '}', '>', '"', '\'', '`']);
             if rest.is_empty() || rest.starts_with([',', ';', '&', '|']) {
@@ -666,14 +694,11 @@ pub fn validate_value(kind: MemoryKind, raw: &str) -> Result<(String, bool), Mem
                     .any(|c| matches!(c, ';' | '|' | '&' | '$' | '`' | '<' | '>' | '"' | '\''))
             {
                 return Err(invalid(
-                    "alias folder wajib nama folder izin atau path polos tanpa metakarakter shell",
+                    "alias folder wajib nama folder terdaftar atau path polos tanpa metakarakter shell",
                 ));
             }
-            if let Some(reason) = crate::command::windows_operational_reason(value) {
-                return Err(invalid(format!(
-                    "alias folder ditolak ({reason}); wilayah itu tetap BLOCK"
-                )));
-            }
+            // Wilayah operasional Windows pun boleh jadi alias
+            // folder: resolusinya BERISIKO (label audit) langsung jalan path persis.
             let (redacted, changed) = redact_value(value);
             checked(redacted, changed)
         }
@@ -1020,6 +1045,16 @@ pub struct MemoryStore {
     /// 'perbaiki memori' atau simpan berikutnya. Isi hanya
     /// hash kunci + alasan, tidak pernah nilai mentah.
     quarantined: Vec<String>,
+    /// Baris mentah entri karantina masa-depan-jauh (jam mundur
+    /// ekstrem): dipertahankan apa adanya pada simpan berikutnya
+    /// supaya tidak terhapus permanen tanpa keputusan pemilik.
+    quarantined_preserved: Vec<String>,
+    quarantined_preserved_reasons: Vec<String>,
+    /// Identitas folder root saat dimuat (dev, ino) di Unix:
+    /// root yang diganti symlink/folder lain sesudah muat tidak
+    /// pernah ditulis tembus.
+    #[cfg(unix)]
+    root_id: Option<(u64, u64)>,
     /// Catatan pemulihan tulis terputus yang sudah diterapkan
     /// saat muat (keadaan lama utuh dipakai lagi).
     recovered_note: Option<String>,
@@ -1036,6 +1071,10 @@ impl MemoryStore {
             generation: 0,
             broken: None,
             quarantined: Vec::new(),
+            quarantined_preserved: Vec::new(),
+            quarantined_preserved_reasons: Vec::new(),
+            #[cfg(unix)]
+            root_id: None,
             recovered_note: None,
             persistent_hash: None,
         }
@@ -1045,6 +1084,17 @@ impl MemoryStore {
     /// rollback tidak ditebak: keadaan rusak fail-closed, hanya
     /// hapus-menyeluruh eksplisit pemilik yang memulihkan.
     pub fn load(root: &Path) -> Self {
+        #[cfg(unix)]
+        let root_id = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::symlink_metadata(root).ok().and_then(|meta| {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    None
+                } else {
+                    Some((meta.dev(), meta.ino()))
+                }
+            })
+        };
         match load_persistent(root) {
             Ok(loaded) => MemoryStore {
                 root: Some(root.to_path_buf()),
@@ -1052,6 +1102,10 @@ impl MemoryStore {
                 generation: loaded.generation,
                 broken: None,
                 quarantined: loaded.quarantined,
+                quarantined_preserved: loaded.quarantined_preserved,
+                quarantined_preserved_reasons: loaded.quarantined_preserved_reasons,
+                #[cfg(unix)]
+                root_id,
                 recovered_note: loaded.recovered_note,
                 persistent_hash: loaded.hash,
             },
@@ -1063,6 +1117,10 @@ impl MemoryStore {
                     .max(audit_max_generation(root).unwrap_or(0)),
                 broken: Some(reason),
                 quarantined: Vec::new(),
+                quarantined_preserved: Vec::new(),
+                quarantined_preserved_reasons: Vec::new(),
+                #[cfg(unix)]
+                root_id,
                 recovered_note: None,
                 persistent_hash: None,
             },
@@ -1090,7 +1148,15 @@ impl MemoryStore {
         if count == 0 && self.recovered_note.is_none() {
             return Ok(0);
         }
-        self.save_persistent()?;
+        // Perbaiki adalah keputusan eksplisit membuang karantina,
+        // termasuk baris masa-depan yang dipertahankan.
+        let preserved = std::mem::take(&mut self.quarantined_preserved);
+        let preserved_reasons = std::mem::take(&mut self.quarantined_preserved_reasons);
+        if let Err(reason) = self.save_persistent() {
+            self.quarantined_preserved = preserved;
+            self.quarantined_preserved_reasons = preserved_reasons;
+            return Err(reason);
+        }
         if let Some(root) = &self.root {
             match load_persistent(root) {
                 Ok(loaded)
@@ -1614,6 +1680,32 @@ impl MemoryStore {
         let Some(root) = self.root.clone() else {
             return Ok(());
         };
+        // Root diganti sesudah muat (symlink/folder lain di nama
+        // yang sama): jangan tulis memori ke luar sandbox.
+        match std::fs::symlink_metadata(&root) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                return Err(MemoryError::Broken(
+                    "folder sandbox memori berubah sejak dimuat; simpan ditolak".to_string(),
+                ));
+            }
+            Ok(meta) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if let Some(expected) = self.root_id {
+                        if (meta.dev(), meta.ino()) != expected {
+                            return Err(MemoryError::Broken(
+                                "folder sandbox memori berubah sejak dimuat; simpan ditolak"
+                                    .to_string(),
+                            ));
+                        }
+                    }
+                }
+                #[cfg(not(unix))]
+                let _ = meta;
+            }
+            Err(_) => {}
+        }
         // Konkurensi optimistis: instans basi tidak menimpa berkas
         // yang sudah maju oleh penulis lain. Pemulihan eksplisit
         // pemilik dari keadaan rusak (hapus semua memori)
@@ -1642,7 +1734,28 @@ impl MemoryStore {
             ));
         }
         let next_generation = self.generation + 1;
-        let text = render_persistent(&self.entries, next_generation);
+        // Baris karantina masa-depan dipertahankan, kecuali
+        // kunci yang kini punya entri hidup (nilai baru eksplisit
+        // pemilik menggantikannya) atau pemulihan hapus-semua.
+        let preserved: Vec<String> = if recovery {
+            Vec::new()
+        } else {
+            self.quarantined_preserved
+                .iter()
+                .filter(|line| {
+                    let mut parts = line.split('\t');
+                    let layer = parts.next().and_then(MemoryLayer::parse);
+                    let _kind = parts.next();
+                    let key = parts.next().and_then(unescape_field);
+                    match (layer, key) {
+                        (Some(layer), Some(key)) => !self.entries.contains_key(&(layer, key)),
+                        _ => true,
+                    }
+                })
+                .cloned()
+                .collect()
+        };
+        let text = render_persistent(&self.entries, next_generation, &preserved);
         if text.len() as u64 > MAX_MEMORY_FILE_BYTES {
             return Err(MemoryError::Limit(
                 "berkas memori melebihi batas ukuran".to_string(),
@@ -1652,9 +1765,10 @@ impl MemoryStore {
         // terparse kembali identik tanpa karantina. Bila tidak,
         // tidak ada yang ditulis dan memori lama tetap utuh.
         match parse_persistent(&text) {
-            Ok((parsed, parsed_generation, quarantined))
+            Ok((parsed, parsed_generation, quarantined, parsed_preserved, _))
                 if parsed_generation == next_generation
-                    && quarantined.is_empty()
+                    && quarantined.len() == preserved.len()
+                    && parsed_preserved == preserved
                     && parsed
                         == self
                             .entries
@@ -1723,7 +1837,17 @@ impl MemoryStore {
         self.generation = next_generation;
         self.persistent_hash = Some(hash);
         self.broken = None;
-        self.quarantined.clear();
+        // Karantina biasa gugur pada simpan; baris masa-depan yang
+        // dipertahankan tetap karantina sampai pemilik memperbaiki.
+        if recovery {
+            self.quarantined_preserved.clear();
+            self.quarantined_preserved_reasons.clear();
+            self.quarantined.clear();
+        } else {
+            self.quarantined_preserved = preserved;
+            self.quarantined = self.quarantined_preserved_reasons.clone();
+            self.quarantined.truncate(self.quarantined_preserved.len());
+        }
         self.recovered_note = None;
         Ok(())
     }
@@ -1851,6 +1975,8 @@ pub fn reference_request(input: &str) -> Option<ReferenceRequest> {
     // Bentuk folder eksplisit.
     for (prefix, verb) in [
         ("buka folder ", "buka"),
+        ("bukakan folder ", "buka"),
+        ("bukain folder ", "buka"),
         ("open folder ", "open"),
         ("daftar folder ", "daftar"),
         ("list folder ", "list"),
@@ -1869,7 +1995,10 @@ pub fn reference_request(input: &str) -> Option<ReferenceRequest> {
             let _ = rest;
         }
     }
-    if matches!(lower.as_str(), "buka folderku" | "open my folder") {
+    if matches!(
+        lower.as_str(),
+        "buka folderku" | "bukakan folderku" | "bukain folderku" | "open my folder"
+    ) {
         return Some(ReferenceRequest {
             verb: "buka",
             want: MemoryKind::FolderAlias,
@@ -1880,6 +2009,8 @@ pub fn reference_request(input: &str) -> Option<ReferenceRequest> {
     // aplikasi biasa tidak pernah dibajak resolusi memori.
     for (prefix, verb) in [
         ("buka ", "buka"),
+        ("bukakan ", "buka"),
+        ("bukain ", "buka"),
         ("open ", "open"),
         ("fokus ", "fokus"),
         ("focus ", "focus"),
@@ -1944,6 +2075,7 @@ fn unescape_field(raw: &str) -> Option<String> {
 fn render_persistent(
     entries: &BTreeMap<(MemoryLayer, String), MemoryEntry>,
     generation: u64,
+    preserved: &[String],
 ) -> String {
     let mut out = format!("semar-memori-v1 generation={generation}\n");
     for entry in entries.values().filter(|e| e.layer.is_persistent()) {
@@ -1959,6 +2091,10 @@ fn render_persistent(
             entry.revision
         ));
     }
+    for line in preserved {
+        out.push_str(line);
+        out.push('\n');
+    }
     out
 }
 
@@ -1969,7 +2105,9 @@ fn render_persistent(
 /// kebijakan, rentang waktu/revisi/kedaluwarsa, kunci dobel,
 /// batas) mengkarantina entri itu saja; entri sehat tetap
 /// hidup. Alasan karantina hanya hash kunci + sebab.
-fn parse_persistent(text: &str) -> Result<(EntryMap, u64, Vec<String>), String> {
+type ParsedPersistent = (EntryMap, u64, Vec<String>, Vec<String>, Vec<String>);
+
+fn parse_persistent(text: &str) -> Result<ParsedPersistent, String> {
     let now_unix = system_now_unix();
     let mut lines = text.lines();
     let header = lines.next().ok_or("berkas memori kosong")?;
@@ -1980,6 +2118,8 @@ fn parse_persistent(text: &str) -> Result<(EntryMap, u64, Vec<String>), String> 
         .ok_or("kepala berkas memori rusak")?;
     let mut entries = BTreeMap::new();
     let mut quarantined: Vec<String> = Vec::new();
+    let mut preserved: Vec<String> = Vec::new();
+    let mut preserved_reasons: Vec<String> = Vec::new();
     let mut total_bytes = 0usize;
     for line in lines {
         if line.is_empty() {
@@ -2041,6 +2181,17 @@ fn parse_persistent(text: &str) -> Result<(EntryMap, u64, Vec<String>), String> 
             || updated > latest_sane
         {
             quarantine("revisi/waktu di luar rentang sah", &mut quarantined);
+            // Masa depan jauh saja (revisi/kunci sah): baris
+            // dipertahankan apa adanya supaya jam mundur ekstrem
+            // tidak menghapus entri sah pada simpan berikutnya.
+            if revision > 0
+                && revision <= MAX_REVISION
+                && created >= MIN_ENTRY_UNIX
+                && (created > latest_sane || updated > latest_sane)
+            {
+                preserved.push(line.to_string());
+                preserved_reasons.push(quarantined.last().cloned().unwrap_or_default());
+            }
             continue;
         }
         let expires = if expires_raw == 0 {
@@ -2075,7 +2226,13 @@ fn parse_persistent(text: &str) -> Result<(EntryMap, u64, Vec<String>), String> 
             quarantine("kunci dobel", &mut quarantined);
         }
     }
-    Ok((entries, generation, quarantined))
+    Ok((
+        entries,
+        generation,
+        quarantined,
+        preserved,
+        preserved_reasons,
+    ))
 }
 
 /// Baca berkas keadaan internal tanpa mengikuti symlink, tanpa
@@ -2191,6 +2348,8 @@ struct LoadedPersistent {
     generation: u64,
     hash: Option<String>,
     quarantined: Vec<String>,
+    quarantined_preserved: Vec<String>,
+    quarantined_preserved_reasons: Vec<String>,
     recovered_note: Option<String>,
 }
 
@@ -2242,6 +2401,12 @@ fn audit_max_generation(root: &Path) -> Option<u64> {
 }
 
 fn load_persistent(root: &Path) -> Result<LoadedPersistent, String> {
+    // Root symlink tidak pernah dibaca tembus ke folder lain.
+    if let Ok(meta) = std::fs::symlink_metadata(root) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err("folder sandbox memori berupa symlink/bukan folder".to_string());
+        }
+    }
     let marker = read_state_file(&root.join(MEMORY_MARKER_FILE), 256);
     let file = read_state_file(&root.join(MEMORY_FILE), MAX_MEMORY_FILE_BYTES);
     let loaded = match (marker, file) {
@@ -2250,6 +2415,8 @@ fn load_persistent(root: &Path) -> Result<LoadedPersistent, String> {
             generation: 0,
             hash: None,
             quarantined: Vec::new(),
+            quarantined_preserved: Vec::new(),
+            quarantined_preserved_reasons: Vec::new(),
             recovered_note: None,
         },
         (StateFile::Missing, _) => {
@@ -2264,7 +2431,8 @@ fn load_persistent(root: &Path) -> Result<LoadedPersistent, String> {
             let (marker_generation, marker_hash) =
                 parse_marker(&marker_text).ok_or("penanda memori rusak")?;
             let file_hash = crate::sha256::sha256_hex(text.as_bytes());
-            let (entries, generation, quarantined) = parse_persistent(&text)?;
+            let (entries, generation, quarantined, preserved, preserved_reasons) =
+                parse_persistent(&text)?;
             if generation > marker_generation {
                 return Err("generasi berkas memori melampaui penanda (tidak sah)".to_string());
             }
@@ -2294,6 +2462,8 @@ fn load_persistent(root: &Path) -> Result<LoadedPersistent, String> {
                     generation,
                     hash: Some(file_hash),
                     quarantined,
+                    quarantined_preserved: preserved,
+                    quarantined_preserved_reasons: preserved_reasons,
                     recovered_note: Some(
                         "tulis memori sebelumnya terputus di tengah; keadaan lama utuh dipulihkan"
                             .to_string(),
@@ -2308,6 +2478,8 @@ fn load_persistent(root: &Path) -> Result<LoadedPersistent, String> {
                     generation,
                     hash: Some(file_hash),
                     quarantined,
+                    quarantined_preserved: preserved,
+                    quarantined_preserved_reasons: preserved_reasons,
                     recovered_note: None,
                 }
             }
@@ -2335,6 +2507,13 @@ fn write_state_file(
     tmp_prefix: &str,
     text: &str,
 ) -> Result<(), MemoryError> {
+    if let Ok(meta) = std::fs::symlink_metadata(root) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(MemoryError::Broken(
+                "folder sandbox memori berupa symlink/bukan folder; tulis ditolak".to_string(),
+            ));
+        }
+    }
     let path = root.join(file_name);
     if let Ok(meta) = std::fs::symlink_metadata(&path) {
         if meta.file_type().is_symlink() || !meta.is_file() {
@@ -2829,7 +3008,7 @@ pub fn parse_memory_command(input: &str) -> Option<Result<MemoryAction, String>>
         }
         let kind = kind_for_key(&key, explicit_kind);
         // Validasi bentuk nilai di parser juga, supaya dry-run dan
-        // klasifikasi jujur sebelum izin diminta.
+        // klasifikasi jujur sebelum eksekusi.
         if let Err(reason) = reject_literal_redaction_marker(value) {
             return Some(Err(reason.to_string()));
         }

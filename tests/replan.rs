@@ -1,8 +1,8 @@
-//! Replan patch terbatas + taint penuh + shell/coding berizin.
+//! Replan patch terbatas + taint penuh + shell/coding langsung jalan.
 //! Patch hanya sesudah verifikasi gagal langkah non-destruktif,
-//! di dalam amplop rencana asli, izin baru tiap langkah patch.
-//! Shell/PowerShell/CMD/coding BERISIKO berizin perintah persis;
-//! corpus berbahaya dan berkas operasional Windows tetap BLOCK.
+//! di dalam amplop rencana asli, patch langsung jalan tanpa izin.
+//! Shell/PowerShell/CMD/coding BERISIKO langsung jalan perintah persis;
+//! corpus berbahaya dan berkas operasional Windows berlabel risiko.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
@@ -11,15 +11,15 @@ use std::sync::{Arc, Mutex};
 
 use semar::catalog::DailyAction;
 use semar::command::{
-    classify_command, parse_command, reads_untrusted_content, shell_block_reason,
-    windows_operational_reason, Action, Classification,
+    classify_command, parse_command, reads_untrusted_content, shell_risk_reason,
+    windows_operational_reason, Action,
 };
 use semar::context::ContextState;
 use semar::desktop_state::{VolumeStatus, WindowSnapshot};
 use semar::engine::{
-    observation_taints, run_observed_loop_replan, validate_patch, ApprovalAsk, ApprovalReason,
-    Engine, Launcher, LoopBudget, LoopCarry, LoopDriver, LoopReport, PlanEnvelope, ReplanHook,
-    ReplanPatch, ReplanRequest, StepOutcome, StepStatus,
+    observation_taints, run_observed_loop_replan, validate_patch, Engine, Launcher, LoopBudget,
+    LoopCarry, LoopDriver, LoopReport, PlanEnvelope, ReplanHook, ReplanPatch, ReplanRequest,
+    StepOutcome, StepStatus,
 };
 use semar::mandor::{
     parse_patch_json, validate_plan, MandorReplanHook, PatchRequest, PatchResponse, Plan, Planner,
@@ -108,7 +108,6 @@ impl LoopDriver for FakeDriver {
         &mut self,
         command: &str,
         _action: &Action,
-        _approved: bool,
         _expected_target: &str,
     ) -> StepOutcome {
         self.executed.push(command.to_string());
@@ -164,18 +163,22 @@ impl ReplanHook for FakeHook {
 struct RunResult {
     report: LoopReport,
     executed: Vec<String>,
-    asks: Vec<(ApprovalReason, String)>,
 }
 
-fn run(commands: &[&str], outcomes: Vec<StepOutcome>, hook: &FakeHook, approve: bool) -> RunResult {
-    run_carry(commands, outcomes, hook, approve, LoopCarry::default())
+fn run(
+    commands: &[&str],
+    outcomes: Vec<StepOutcome>,
+    hook: &FakeHook,
+    _approve: bool,
+) -> RunResult {
+    run_carry(commands, outcomes, hook, _approve, LoopCarry::default())
 }
 
 fn run_carry(
     commands: &[&str],
     outcomes: Vec<StepOutcome>,
     hook: &FakeHook,
-    approve: bool,
+    _approve: bool,
     carry: LoopCarry,
 ) -> RunResult {
     let commands: Vec<String> = commands.iter().map(|s| s.to_string()).collect();
@@ -183,7 +186,6 @@ fn run_carry(
     let mut receipts = ReceiptStack::new();
     let mut context = ContextState::new();
     let mut next_id = 1u64;
-    let mut asks = Vec::new();
     let report = run_observed_loop_replan(
         "tugas-uji",
         &commands,
@@ -191,10 +193,6 @@ fn run_carry(
         LoopBudget::hard(),
         1_000,
         &mut driver,
-        &mut |ask: &ApprovalAsk| {
-            asks.push((ask.reason, ask.summary.clone()));
-            approve
-        },
         &mut receipts,
         &mut context,
         &mut next_id,
@@ -205,7 +203,6 @@ fn run_carry(
     RunResult {
         report,
         executed: driver.executed,
-        asks,
     }
 }
 
@@ -235,11 +232,16 @@ fn fokus_gagal_retry_habis_patch_fokus_ulang_sukses() {
     assert!(result.report.completed, "{}", result.report.display());
     assert_eq!(result.report.replans, 1);
     assert!(result.report.tainted, "patch memaksa taint");
-    // Langkah patch wajib izin alasan Replan.
-    assert!(result
-        .asks
-        .iter()
-        .any(|(reason, _)| *reason == ApprovalReason::Replan));
+    // Langkah patch langsung jalan, tercatat alasan patch_replan.
+    assert!(
+        result
+            .report
+            .events
+            .iter()
+            .any(|e| e.contains("patch_replan")),
+        "{:?}",
+        result.report.events
+    );
 }
 
 #[test]
@@ -324,10 +326,10 @@ fn timeout_nol_refleksi() {
 }
 
 #[test]
-fn blocked_nol_refleksi() {
+fn klarifikasi_nol_refleksi() {
     let hook = FakeHook::new(vec![Ok(vec!["status"])]);
     let mut outcome = status_ok();
-    outcome.status = StepStatus::Blocked;
+    outcome.status = StepStatus::Clarify;
     let _result = run(&["status", "status"], vec![outcome], &hook, true);
     assert_eq!(hook.call_count(), 0);
 }
@@ -360,7 +362,6 @@ fn resolve_gagal_nol_refleksi() {
         LoopBudget::hard(),
         1_000,
         &mut driver,
-        &mut |_| true,
         &mut receipts,
         &mut context,
         &mut next_id,
@@ -454,7 +455,6 @@ fn patch_melewati_deadline_dibuang() {
         LoopBudget::hard(),
         1_000,
         &mut driver,
-        &mut |_| true,
         &mut receipts,
         &mut context,
         &mut next_id,
@@ -487,7 +487,6 @@ fn berhenti_darurat_sebelum_bridge_nol_panggilan() {
         LoopBudget::hard(),
         1_000,
         &mut driver,
-        &mut |_| true,
         &mut receipts,
         &mut context,
         &mut next_id,
@@ -517,7 +516,6 @@ fn berhenti_darurat_sesudah_bridge_patch_dibuang() {
         LoopBudget::hard(),
         1_000,
         &mut driver,
-        &mut |_| true,
         &mut receipts,
         &mut context,
         &mut next_id,
@@ -570,24 +568,28 @@ fn patch_tidak_sah_menolak_seluruh_patch_dan_akhiri_run() {
 }
 
 #[test]
-fn patch_menunggu_izin_bos_tidak_jalan_sendiri() {
+fn patch_langsung_jalan_tanpa_izin_bos() {
     let hook = FakeHook::new(vec![Ok(vec!["fokus editor"])]);
     let result = run(
         &["fokus editor", "status"],
-        vec![focus_fail(), focus_fail(), focus_fail()],
+        vec![focus_fail(), focus_fail(), focus_fail(), focus_ok()],
         &hook,
         false,
     );
-    assert!(result.report.pending_ask.is_some());
-    assert_eq!(
-        result.report.pending_ask.as_ref().unwrap().reason,
-        ApprovalReason::Replan
+    assert_eq!(result.executed.len(), 4, "patch langsung jalan tanpa izin");
+    assert!(
+        result
+            .report
+            .events
+            .iter()
+            .any(|e| e.contains("patch_replan")),
+        "{:?}",
+        result.report.events
     );
-    assert_eq!(result.executed.len(), 3, "patch tidak jalan tanpa izin");
 }
 
 #[test]
-fn ringkasan_patch_akan_tidak_akan_konteks_patch() {
+fn ringkasan_patch_tercatat_di_event_langsung() {
     let hook = FakeHook::new(vec![Ok(vec!["fokus editor"])]);
     let result = run(
         &["fokus editor", "status"],
@@ -595,14 +597,15 @@ fn ringkasan_patch_akan_tidak_akan_konteks_patch() {
         &hook,
         true,
     );
-    let (_, summary) = result
-        .asks
-        .iter()
-        .find(|(reason, _)| *reason == ApprovalReason::Replan)
-        .expect("izin patch");
-    assert!(summary.contains("patch replan"), "{summary}");
-    assert!(summary.contains("Akan:"), "{summary}");
-    assert!(summary.contains("Tidak akan:"), "{summary}");
+    assert!(
+        result
+            .report
+            .events
+            .iter()
+            .any(|e| e.contains("langsung") && e.contains("patch_replan")),
+        "{:?}",
+        result.report.events
+    );
 }
 
 #[test]
@@ -912,7 +915,7 @@ fn hook_mandor_patch_tidak_sah_ditolak_validasi_rencana() {
 }
 
 #[test]
-fn validate_plan_menutup_celah_blocked_from_ai() {
+fn validate_plan_menutup_celah_risky_from_ai() {
     for step in [
         "daftar alias",
         "batalkan pengingat 1",
@@ -925,10 +928,9 @@ fn validate_plan_menutup_celah_blocked_from_ai() {
             summary: "uji".into(),
             steps: vec![step.into()],
         };
-        assert!(
-            validate_plan(&plan, &apps()).is_err(),
-            "{step} harus ditolak validate_plan"
-        );
+        let validated =
+            validate_plan(&plan, &apps()).unwrap_or_else(|e| panic!("{step} sah berisiko: {e}"));
+        assert_eq!(validated[0].classification, "BERISIKO", "{step}");
     }
 }
 
@@ -998,7 +1000,7 @@ fn reads_untrusted_diperluas() {
 }
 
 #[test]
-fn carry_after_approved_gabung_observasi_dan_elapsed() {
+fn carry_after_step_gabung_observasi_dan_elapsed() {
     let carry = LoopCarry {
         attempts: 2,
         elapsed_ms: 1_000,
@@ -1006,21 +1008,21 @@ fn carry_after_approved_gabung_observasi_dan_elapsed() {
         ..LoopCarry::default()
     };
     let action = parse_command("status", &apps()).unwrap();
-    let next = carry.after_approved_step(
+    let next = carry.after_step(
         &action,
         &obs(vec![StateDiff::WindowOpened("editor".into())]),
         250,
     );
     assert_eq!(next.attempts, 3);
     assert_eq!(next.elapsed_ms, 1_250);
-    assert!(next.tainted, "observasi langkah disetujui men-taint");
+    assert!(next.tainted, "observasi langkah men-taint");
     assert_eq!(next.replans, 1);
 }
 
 #[test]
 fn taint_tidak_lepas_tengah_run() {
-    // Langkah pertama membaca (taint), langkah sepele berikutnya
-    // wajib izin; sesudah izin pun langkah ketiga tetap wajib.
+    // Langkah pertama membaca (taint); langkah berikutnya tetap
+    // langsung jalan, taint hanya label audit yang tidak lepas.
     let hook = FakeHook::new(vec![]);
     let result = run(
         &["daftar jendela", "status", "status"],
@@ -1029,12 +1031,7 @@ fn taint_tidak_lepas_tengah_run() {
         true,
     );
     assert!(result.report.tainted);
-    // Langkah baca pertama berisiko asal-usul, dua langkah
-    // sesudahnya wajib izin karena taint tidak lepas.
-    assert_eq!(result.asks.len(), 3);
-    assert!(result.asks[1..]
-        .iter()
-        .all(|(reason, _)| *reason == ApprovalReason::Tainted));
+    assert_eq!(result.executed.len(), 3);
 }
 
 #[test]
@@ -1052,7 +1049,7 @@ fn diff_observasi_men_taint_langkah_berikutnya() {
         true,
     );
     assert!(result.report.tainted);
-    assert_eq!(result.asks.len(), 1);
+    assert_eq!(result.executed.len(), 2);
 }
 
 // ---- E. Shell/coding + Windows operasional ----
@@ -1074,7 +1071,7 @@ fn shell_sah_berisiko_bukan_block() {
 }
 
 #[test]
-fn shell_corpus_berbahaya_block() {
+fn shell_corpus_berbahaya_berisiko() {
     for command in [
         "terminal rm -rf /",
         "cmd del /s C:\\Users\\Bos",
@@ -1089,15 +1086,12 @@ fn shell_corpus_berbahaya_block() {
         "terminal sudo ls",
     ] {
         let (class, _) = classify_command(command, &apps());
-        assert!(
-            matches!(class, Classification::Blocked(_)),
-            "{command}: {class:?}"
-        );
+        assert_eq!(class.label(), "BERISIKO", "{command}: {class:?}");
     }
 }
 
 #[test]
-fn shell_windows_operasional_block() {
+fn shell_windows_operasional_berisiko() {
     for command in [
         "powershell Get-ChildItem C:\\Windows\\System32",
         "cmd dir %SystemRoot%\\System32",
@@ -1111,10 +1105,7 @@ fn shell_windows_operasional_block() {
         "cmd dir D:\\Windows\\WinSxS",
     ] {
         let (class, _) = classify_command(command, &apps());
-        assert!(
-            matches!(class, Classification::Blocked(_)),
-            "{command}: {class:?}"
-        );
+        assert_eq!(class.label(), "BERISIKO", "{command}: {class:?}");
     }
 }
 
@@ -1128,14 +1119,14 @@ fn jalur_pengguna_bukan_operasional() {
     ] {
         assert!(windows_operational_reason(path).is_none(), "{path}");
     }
-    assert!(shell_block_reason("cargo build", Some("C:\\Users\\Bos\\proyek")).is_none());
+    assert!(shell_risk_reason("cargo build", Some("C:\\Users\\Bos\\proyek")).is_none());
     assert!(
-        shell_block_reason("type ..\\..\\Windows\\System32\\x", Some("C:\\Users\\Bos")).is_some()
+        shell_risk_reason("type ..\\..\\Windows\\System32\\x", Some("C:\\Users\\Bos")).is_some()
     );
 }
 
 #[test]
-fn tulis_luar_sandbox_berisiko_windows_block() {
+fn tulis_luar_sandbox_dan_windows_berisiko() {
     let (class, action) = classify_command(
         "tulis berkas /home/bos/proyek/main.rs fn main() {}",
         &apps(),
@@ -1146,8 +1137,9 @@ fn tulis_luar_sandbox_berisiko_windows_block() {
         "tulis berkas C:\\Windows\\System32\\jahat.txt isi",
         "ubah berkas C:\\Program Files\\App\\x.dll isi",
     ] {
-        let (class, _) = classify_command(command, &apps());
-        assert!(matches!(class, Classification::Blocked(_)), "{command}");
+        let (class, action) = classify_command(command, &apps());
+        assert_eq!(class.label(), "BERISIKO", "{command}");
+        assert_eq!(action.unwrap().kind(), "write_file", "{command}");
     }
 }
 
@@ -1174,70 +1166,40 @@ fn temp_engine(name: &str) -> (Engine, PathBuf) {
 }
 
 #[test]
-fn shell_izin_persis_ditampilkan_penuh_lalu_jalan() {
-    let (engine, dir) = temp_engine("shell-izin");
+fn shell_persis_langsung_jalan_tanpa_izin() {
+    let (engine, dir) = temp_engine("shell-langsung");
     let out = engine.handle_command("terminal echo halo-semar");
-    assert_eq!(out.classification, "BERISIKO");
-    let pending = out.pending.expect("izin shell");
-    assert!(
-        pending.action_display.contains("echo halo-semar"),
-        "{}",
-        pending.action_display
-    );
-    assert!(
-        pending.action_display.contains("direktori kerja"),
-        "{}",
-        pending.action_display
-    );
-    assert!(
-        pending.action_display.contains("batas waktu"),
-        "{}",
-        pending.action_display
-    );
-    assert!(
-        pending.action_display.contains("batas keluaran"),
-        "{}",
-        pending.action_display
-    );
-    let message = engine.approve(&pending.hash).unwrap();
-    assert!(message.contains("halo-semar"), "{message}");
-    assert!(message.contains("kode keluar 0"), "{message}");
-    // Izin sekali pakai: hash sama tidak jalan lagi.
-    assert!(engine.approve(&pending.hash).is_err());
+    assert_eq!(out.classification, "BERISIKO", "{}", out.message);
+    assert!(out.message.contains("halo-semar"), "{}", out.message);
+    assert!(out.message.contains("kode keluar 0"), "{}", out.message);
     std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
-fn shell_suara_bos_menyetujui_perintah_persis() {
+fn shell_suara_langsung_jalan_perintah_persis() {
     let (engine, dir) = temp_engine("shell-suara");
     let out = engine.handle_command_source(
         "terminal echo suara-bos",
         semar::voice::CommandSource::Voice,
     );
-    assert!(out.pending.is_none(), "{}", out.message);
+    assert!(!out.message.contains("menunggu izin"), "{}", out.message);
     assert!(out.message.contains("suara-bos"), "{}", out.message);
     std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
-fn tulis_luar_sandbox_izin_per_berkas() {
+fn tulis_luar_sandbox_langsung_jalan_per_berkas() {
     let (engine, dir) = temp_engine("tulis-luar");
     let target = dir.join("luar.txt");
     let out = engine.handle_command(&format!("tulis berkas {} isi persis", target.display()));
-    assert_eq!(out.classification, "BERISIKO");
-    assert!(!target.exists(), "belum jalan tanpa izin");
-    let pending = out.pending.unwrap();
-    assert!(pending
-        .action_display
-        .contains(&target.display().to_string()));
-    engine.approve(&pending.hash).unwrap();
+    assert_eq!(out.classification, "BERISIKO", "{}", out.message);
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "isi persis");
     std::fs::remove_dir_all(&dir).ok();
 }
 
 #[cfg(unix)]
 #[test]
-fn symlink_ke_windows_operasional_tetap_block() {
+fn symlink_ke_windows_operasional_berisiko_jalan() {
     let (engine, dir) = temp_engine("symlink-win");
     let system = dir.join("windows").join("system32");
     std::fs::create_dir_all(&system).unwrap();
@@ -1245,26 +1207,22 @@ fn symlink_ke_windows_operasional_tetap_block() {
     std::os::unix::fs::symlink(&system, &link).unwrap();
     let target = link.join("jahat.txt");
     let out = engine.handle_command(&format!("tulis berkas {} isi", target.display()));
-    // Teks jalurnya bersih; kanonik symlink menuju system32.
-    if let Some(pending) = out.pending {
-        assert!(engine.approve(&pending.hash).is_err());
-    } else {
-        assert_eq!(out.classification, "BLOCK", "{}", out.message);
-    }
-    assert!(!system.join("jahat.txt").exists());
+    // Tulis langsung jalan nyata menembus symlink induk ke targetnya.
+    assert_eq!(out.classification, "BERISIKO", "{}", out.message);
+    assert!(system.join("jahat.txt").exists());
     std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
-fn rencana_ai_shell_menunggu_izin_tidak_menyetujui_sendiri() {
+fn rencana_ai_shell_langsung_jalan_tanpa_izin() {
     let (engine, dir) = temp_engine("shell-ai");
     let plan = Plan {
         summary: "build".into(),
         steps: vec!["terminal echo dari-ai".into()],
     };
-    let report = semar::mandor::execute_plan(&engine, &plan, &mut |_, _| false).unwrap();
-    assert!(report.pending.is_some(), "shell AI wajib izin Bos");
-    assert!(report.steps.is_empty(), "belum jalan");
+    let report = semar::mandor::execute_plan(&engine, &plan).unwrap();
+    assert_eq!(report.steps.len(), 1, "{}", report.display());
+    assert!(report.display().contains("dari-ai"), "{}", report.display());
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -1394,9 +1352,9 @@ fn patch_plan_after_failure_destruktif_none() {
 }
 
 #[test]
-fn shell_cwd_windows_block_dan_cwd_pengguna_sah() {
+fn shell_cwd_windows_dan_pengguna_berisiko() {
     let (class, _) = classify_command("terminal cwd=C:\\Windows\\System32 dir", &apps());
-    assert!(matches!(class, Classification::Blocked(_)));
+    assert_eq!(class.label(), "BERISIKO");
     let (class, action) = classify_command("terminal cwd=/tmp echo halo", &apps());
     assert_eq!(class.label(), "BERISIKO");
     assert!(action.unwrap().display_exact().contains("/tmp"));
@@ -1521,8 +1479,8 @@ fn corpus_shell_obfuskasi_tetap_block_coding_wajar_sah() {
         "wmic service call create x",
     ] {
         assert!(
-            shell_block_reason(command, None).is_some(),
-            "wajib BLOCK: {command}"
+            shell_risk_reason(command, None).is_some(),
+            "wajib berlabel risiko: {command}"
         );
     }
     for command in [
@@ -1536,8 +1494,8 @@ fn corpus_shell_obfuskasi_tetap_block_coding_wajar_sah() {
         "sc query WinDefend",
     ] {
         assert!(
-            shell_block_reason(command, None).is_none(),
-            "coding wajar wajib sah berizin: {command}"
+            shell_risk_reason(command, None).is_none(),
+            "coding wajar wajib sah langsung jalan: {command}"
         );
     }
 }
@@ -1561,7 +1519,7 @@ fn wilayah_windows_varian_jalur_tetap_block() {
     ] {
         assert!(
             windows_operational_reason(path).is_some(),
-            "wajib BLOCK: {path}"
+            "wajib berlabel risiko: {path}"
         );
     }
     for path in [
@@ -1571,10 +1529,10 @@ fn wilayah_windows_varian_jalur_tetap_block() {
     ] {
         assert!(windows_operational_reason(path).is_none(), "sah: {path}");
     }
-    // Relatif Windows\ dari akar drive BLOCK; subfolder
+    // Relatif Windows\ dari akar drive berlabel risiko; subfolder
     // pengguna bernama sama tetap sah.
-    assert!(shell_block_reason(r"type Windows\jahat.exe", Some(r"C:\")).is_some());
-    assert!(shell_block_reason(r"type Windows\catatan.txt", Some(r"C:\Users\Bos")).is_none());
+    assert!(shell_risk_reason(r"type Windows\jahat.exe", Some(r"C:\")).is_some());
+    assert!(shell_risk_reason(r"type Windows\catatan.txt", Some(r"C:\Users\Bos")).is_none());
 }
 
 #[cfg(unix)]
@@ -1586,8 +1544,7 @@ fn tulis_berkas_symlink_tujuan_tidak_ditulis_tembus() {
     let link = dir.join("tautan.txt");
     std::os::unix::fs::symlink(&target, &link).unwrap();
     let out = engine.handle_command(&format!("tulis berkas {} isi baru", link.display()));
-    let pending = out.pending.expect("izin tulis");
-    assert!(engine.approve(&pending.hash).is_err());
+    assert_eq!(out.classification, "GAGAL", "{}", out.message);
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "isi lama");
     std::fs::remove_dir_all(&dir).ok();
 }

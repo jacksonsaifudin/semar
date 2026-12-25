@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use semar::engine::{AllowApp, Engine, Launcher};
 use semar::mandor::{
-    ask_and_execute, execute_plan, hmac_sha256_hex, parse_plan_json, preview_plan, validate_plan,
+    ask_and_execute, execute_plan, fetch_plan, hmac_sha256_hex, parse_plan_json, validate_plan,
     HttpPlanner, MandorConfig, Plan, PlanRequest, Planner,
 };
 use semar::sandbox::Sandbox;
@@ -51,8 +51,7 @@ fn engine() -> (Engine, PathBuf, RecordingLauncher) {
         },
     );
     let launcher = RecordingLauncher::default();
-    let mut engine = Engine::new(sandbox, apps, Box::new(launcher.clone())).unwrap();
-    engine.set_url_local_check(|_| false);
+    let engine = Engine::new(sandbox, apps, Box::new(launcher.clone())).unwrap();
     (engine, dir, launcher)
 }
 
@@ -133,18 +132,19 @@ fn json_rencana_ketat() {
 }
 
 #[test]
-fn rencana_block_ditolak_seluruhnya_sebelum_jalan() {
+fn rencana_hapus_berisiko_langsung_jalan() {
     let (engine, dir, _launcher) = engine();
-    let jahat = plan(&["buat file a.txt isi", "hapus a.txt"]);
-    // Approver yang selalu menyetujui pun tidak menolong: validasi
-    // seluruh rencana terjadi sebelum langkah pertama.
-    assert!(execute_plan(&engine, &jahat, &mut |_, _| true).is_err());
-    assert!(!dir.join("a.txt").exists());
-    assert_eq!(engine.pending_count(), 0);
+    let rencana = plan(&["buat file a.txt isi", "hapus a.txt"]);
+    let report = execute_plan(&engine, &rencana).unwrap();
+    assert!(report.remaining.is_empty(), "{}", report.display());
+    assert!(
+        !dir.join("a.txt").exists(),
+        "terbuat lalu terhapus tanpa izin"
+    );
 }
 
 #[test]
-fn kendali_darurat_dan_klik_screenshot_ditolak_dari_ai() {
+fn kendali_darurat_dan_klik_screenshot_berisiko_dari_ai() {
     let (engine, _dir, _launcher) = engine();
     for langkah in [
         "berhenti",
@@ -155,48 +155,36 @@ fn kendali_darurat_dan_klik_screenshot_ditolak_dari_ai() {
         "tekan ctrl+v",
         "tekan f5",
     ] {
-        assert!(
-            validate_plan(&plan(&[langkah]), &engine.app_names()).is_err(),
-            "seharusnya ditolak dari rencana AI: {langkah}"
-        );
+        let validated = validate_plan(&plan(&[langkah]), &engine.app_names())
+            .unwrap_or_else(|e| panic!("{langkah} sah diusulkan berisiko: {e}"));
+        assert_eq!(validated[0].classification, "BERISIKO", "{langkah}");
     }
     assert!(validate_plan(&plan(&["tekan enter"]), &engine.app_names()).is_ok());
     assert!(validate_plan(&plan(&["tekan ctrl+s"]), &engine.app_names()).is_ok());
 }
 
 #[test]
-fn langkah_berisiko_berhenti_menunggu_bos() {
+fn langkah_berisiko_langsung_jalan_dan_rencana_lanjut() {
     let (engine, dir, _launcher) = engine();
     let rencana = plan(&["status", "buat file catatan.txt halo", "daftar file"]);
-    let report = execute_plan(&engine, &rencana, &mut |_, _| false).unwrap();
-    assert!(report.pending.is_some());
-    assert!(!dir.join("catatan.txt").exists(), "belum disetujui Bos");
-    assert_eq!(report.remaining, vec!["daftar file".to_string()]);
-    // Bos menyetujui aksi persisnya lewat jalur persetujuan biasa.
-    let pending = report.pending.unwrap();
-    engine.approve(&pending.hash).unwrap();
-    assert!(dir.join("catatan.txt").exists());
+    let report = execute_plan(&engine, &rencana).unwrap();
+    assert!(
+        dir.join("catatan.txt").exists(),
+        "langsung jalan tanpa izin"
+    );
+    assert!(report.remaining.is_empty(), "{}", report.display());
 }
 
 #[test]
-fn persetujuan_bos_di_tempat_melanjutkan_rencana() {
+fn rencana_berisiko_semua_langkah_langsung_jalan() {
     let (engine, dir, _launcher) = engine();
     let rencana = plan(&[
         "buat file satu.txt isi satu",
         "buat file dua.txt isi dua",
         "status",
     ]);
-    let mut ditanya = 0;
-    let report = execute_plan(&engine, &rencana, &mut |_, _| {
-        ditanya += 1;
-        true
-    })
-    .unwrap();
-    // Dua langkah berisiko + status sesudah observasi berkas
-    // tercipta men-taint run (taint penuh): izin ketiga.
-    assert_eq!(ditanya, 3);
-    assert!(report.pending.is_none());
-    assert!(report.remaining.is_empty());
+    let report = execute_plan(&engine, &rencana).unwrap();
+    assert!(report.remaining.is_empty(), "{}", report.display());
     assert!(dir.join("satu.txt").exists());
     assert!(dir.join("dua.txt").exists());
 }
@@ -205,19 +193,18 @@ fn persetujuan_bos_di_tempat_melanjutkan_rencana() {
 fn pratinjau_tidak_menjalankan_apa_pun() {
     let (engine, dir, _launcher) = engine();
     let planner = FixedPlanner(plan(&["buat file pratinjau.txt isi"]));
-    let (_plan, validated) = preview_plan(&engine, &planner, "buatkan berkas").unwrap();
+    let (_plan, validated) = fetch_plan(&engine, &planner, "buatkan berkas").unwrap();
     assert_eq!(validated[0].classification, "BERISIKO");
     assert!(!dir.join("pratinjau.txt").exists());
-    assert_eq!(engine.pending_count(), 0);
 }
 
 #[test]
 fn berhenti_darurat_memblokir_rencana() {
     let (engine, _dir, _launcher) = engine();
     engine.emergency_stop();
-    assert!(execute_plan(&engine, &plan(&["status"]), &mut |_, _| true).is_err());
+    assert!(execute_plan(&engine, &plan(&["status"])).is_err());
     let planner = FixedPlanner(plan(&["status"]));
-    assert!(preview_plan(&engine, &planner, "status saja").is_err());
+    assert!(fetch_plan(&engine, &planner, "status saja").is_err());
 }
 
 #[test]
@@ -237,8 +224,8 @@ fn anggaran_rencana_keras() {
         &apps
     )
     .is_err());
-    // Notifikasi tidak boleh datang dari AI (rekayasa sosial).
-    assert!(validate_plan(&plan(&["notifikasi halo"]), &apps).is_err());
+    // Notifikasi dari AI BERISIKO menunggu langsung jalan.
+    assert!(validate_plan(&plan(&["notifikasi halo"]), &apps).is_ok());
     // Langkah berulang persis dan berkas skrip ditolak.
     assert!(validate_plan(&plan(&["status", "status"]), &apps).is_err());
     assert!(validate_plan(&plan(&["buat file jahat.bat isi"]), &apps).is_err());
@@ -346,7 +333,7 @@ fn http_planner_ke_bridge_lokal() {
     .with_timeout(Duration::from_secs(5));
     let planner = HttpPlanner::new(config);
     let (engine, _dir, _launcher) = engine();
-    let report = ask_and_execute(&engine, &planner, "cek status", &mut |_, _| false).unwrap();
+    let report = ask_and_execute(&engine, &planner, "cek status").unwrap();
     assert_eq!(report.executed(), 1);
     let request = seen.lock().unwrap().clone();
     assert!(request.starts_with("POST /plan HTTP/1.1"));
@@ -372,17 +359,15 @@ fn bridge_mati_gagal_jelas_tanpa_menjalankan() {
     .with_timeout(Duration::from_secs(2));
     let planner = HttpPlanner::new(config);
     let (engine, _dir, _launcher) = engine();
-    let err =
-        ask_and_execute(&engine, &planner, "siapkan catatan rapat", &mut |_, _| true).unwrap_err();
+    let err = ask_and_execute(&engine, &planner, "siapkan catatan rapat").unwrap_err();
     assert!(err.contains("bridge Mandor"), "pesan jelas: {err}");
-    assert_eq!(engine.pending_count(), 0);
 }
 
 #[test]
 fn audit_rencana_hanya_hitungan() {
     let (engine, dir, _launcher) = engine();
     let rencana = plan(&["buat file audit-uji.txt teks-sensitif-uji", "status"]);
-    execute_plan(&engine, &rencana, &mut |_, _| true).unwrap();
+    execute_plan(&engine, &rencana).unwrap();
     let audit = std::fs::read_to_string(dir.join(".semar-audit.log")).unwrap();
     assert!(audit.contains("event=mandor_plan"));
     assert!(audit.contains("planned=2"));
@@ -395,11 +380,13 @@ fn baca_dari_ai_naik_kelas_berisiko() {
     std::fs::write(dir.join("catatan.txt"), "isi catatan").unwrap();
     let validated = validate_plan(&plan(&["baca catatan.txt"]), &engine.app_names()).unwrap();
     assert_eq!(validated[0].classification, "BERISIKO");
-    let report = execute_plan(&engine, &plan(&["baca catatan.txt"]), &mut |_, _| false).unwrap();
-    assert!(report.pending.is_some(), "baca dari AI menunggu Bos");
-    let pending = report.pending.unwrap();
-    let message = engine.approve(&pending.hash).unwrap();
-    assert!(message.contains("isi catatan"));
+    let report = execute_plan(&engine, &plan(&["baca catatan.txt"])).unwrap();
+    assert!(report.remaining.is_empty(), "{}", report.display());
+    assert!(
+        report.display().contains("isi catatan"),
+        "{}",
+        report.display()
+    );
 }
 
 #[test]
@@ -483,7 +470,7 @@ fn langkah_disetujui_yang_gagal_menghentikan_sisa_rencana() {
     // Baca berkas tidak ada: origin-risky, disetujui Bos, lalu gagal.
     // Langkah status sesudahnya tidak boleh tetap jalan.
     let rencana = plan(&["baca tidakada.txt", "status"]);
-    let report = execute_plan(&engine, &rencana, &mut |_, _| true).unwrap();
+    let report = execute_plan(&engine, &rencana).unwrap();
     assert_eq!(report.executed(), 1, "{:?}", report.steps);
     assert!(report.halted_reason.is_some());
     assert_eq!(report.remaining, vec!["status".to_string()]);

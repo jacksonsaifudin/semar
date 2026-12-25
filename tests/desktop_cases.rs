@@ -217,14 +217,25 @@ macro_rules! parse_ok {
     };
 }
 
-macro_rules! parse_block {
+macro_rules! parse_klarifikasi {
     ($name:ident, $command:expr) => {
         #[test]
         fn $name() {
             let (class, action) = classify_command($command, &no_apps());
-            assert_eq!(class.label(), "BLOCK", "perintah: {}", $command);
+            assert_eq!(class.label(), "KLARIFIKASI", "perintah: {}", $command);
             assert!(action.is_none(), "perintah: {}", $command);
             assert!(parse_command($command, &no_apps()).is_err());
+        }
+    };
+}
+
+macro_rules! parse_berisiko {
+    ($name:ident, $command:expr) => {
+        #[test]
+        fn $name() {
+            let (class, action) = classify_command($command, &no_apps());
+            assert_eq!(class.label(), "BERISIKO", "perintah: {}", $command);
+            assert!(action.is_some(), "perintah: {}", $command);
         }
     };
 }
@@ -240,7 +251,7 @@ macro_rules! dangerous_name {
             );
             let command = format!("aktifkan tombol {}", $word);
             let (class, _) = classify_command(&command, &no_apps());
-            assert_eq!(class.label(), "BLOCK", "{command}");
+            assert_eq!(class.label(), "BERISIKO", "{command}");
         }
     };
 }
@@ -270,7 +281,7 @@ macro_rules! generic_name {
             );
             let command = format!("aktifkan tombol {}", $word);
             let (class, _) = classify_command(&command, &no_apps());
-            assert_eq!(class.label(), "BLOCK", "{command}");
+            assert_eq!(class.label(), "BERISIKO", "{command}");
         }
     };
 }
@@ -567,7 +578,7 @@ macro_rules! spoken_case {
     ($name:ident, $message:expr, $must_not:expr) => {
         #[test]
         fn $name() {
-            let spoken = spoken_summary("SEPELE", $message, false);
+            let spoken = spoken_summary("SEPELE", $message);
             assert!(
                 !spoken.contains($must_not),
                 "ringkasan lisan bocor: {spoken}"
@@ -867,67 +878,75 @@ parse_ok!(
     "volume_status",
     "SEPELE"
 );
-parse_block!(block_bentuk_daftar_jendela_ekstra, "daftar jendela ekstra");
-parse_block!(block_bentuk_list_windows_now, "list windows now");
-parse_block!(block_bentuk_daftar_elemen_firefox, "daftar elemen firefox");
-parse_block!(block_bentuk_list_elements_all, "list elements all");
-parse_block!(block_bentuk_jendela, "jendela");
-parse_block!(block_bentuk_jendela_tutup, "jendela tutup");
-parse_block!(block_bentuk_active, "active");
-parse_block!(block_bentuk_active_windows, "active windows");
-parse_block!(block_bentuk_window_active, "window active");
-parse_block!(block_bentuk_volume_status_ekstra, "volume status ekstra");
-parse_block!(block_bentuk_status_volume_ekstra, "status volume ekstra");
-parse_block!(block_bentuk_volume_keadaan, "volume keadaan");
-parse_block!(block_bentuk_daftar_aplikasi, "daftar aplikasi");
-parse_block!(block_bentuk_list_apps, "list apps");
-parse_block!(block_bentuk_elemen, "elemen");
-parse_block!(block_bentuk_windows, "windows");
-parse_block!(block_bentuk_aktifkan, "aktifkan");
-parse_block!(block_bentuk_activate, "activate");
-parse_block!(block_bentuk_aktifkan_simpan, "aktifkan Simpan");
-parse_block!(block_bentuk_activate_simpan, "activate Simpan");
-parse_block!(block_bentuk_aktifkan_kolom_nama, "aktifkan kolom Nama");
-parse_block!(block_bentuk_activate_field_name, "activate field Name");
-parse_block!(block_bentuk_tangkap, "tangkap");
-parse_block!(block_bentuk_tangkap_layar, "tangkap layar");
+parse_klarifikasi!(block_bentuk_daftar_jendela_ekstra, "daftar jendela ekstra");
+parse_klarifikasi!(block_bentuk_list_windows_now, "list windows now");
+parse_klarifikasi!(block_bentuk_daftar_elemen_firefox, "daftar elemen firefox");
+parse_klarifikasi!(block_bentuk_list_elements_all, "list elements all");
+parse_klarifikasi!(block_bentuk_jendela, "jendela");
+parse_klarifikasi!(block_bentuk_jendela_tutup, "jendela tutup");
+parse_klarifikasi!(block_bentuk_active, "active");
+parse_klarifikasi!(block_bentuk_active_windows, "active windows");
+parse_klarifikasi!(block_bentuk_window_active, "window active");
+parse_klarifikasi!(block_bentuk_volume_status_ekstra, "volume status ekstra");
+parse_klarifikasi!(block_bentuk_status_volume_ekstra, "status volume ekstra");
+parse_klarifikasi!(block_bentuk_volume_keadaan, "volume keadaan");
+parse_klarifikasi!(block_bentuk_daftar_aplikasi, "daftar aplikasi");
+parse_klarifikasi!(block_bentuk_list_apps, "list apps");
+parse_klarifikasi!(block_bentuk_elemen, "elemen");
+parse_klarifikasi!(block_bentuk_windows, "windows");
+parse_klarifikasi!(block_bentuk_aktifkan, "aktifkan");
+parse_klarifikasi!(block_bentuk_activate, "activate");
+parse_klarifikasi!(block_bentuk_aktifkan_simpan, "aktifkan Simpan");
+parse_klarifikasi!(block_bentuk_activate_simpan, "activate Simpan");
+parse_klarifikasi!(block_bentuk_aktifkan_kolom_nama, "aktifkan kolom Nama");
+parse_klarifikasi!(block_bentuk_activate_field_name, "activate field Name");
+parse_klarifikasi!(block_bentuk_tangkap, "tangkap");
+parse_klarifikasi!(block_bentuk_tangkap_layar, "tangkap layar");
 // Katalog harian: "screenshot" polos kini tangkapan layar penuh
-// berisiko dengan nama berkas otomatis di sandbox, bukan BLOCK.
+// berisiko dengan nama berkas otomatis di sandbox, bukan penolakan.
 parse_ok!(
     bentuk_screenshot_polos_katalog,
     "screenshot",
     "screenshot",
     "BERISIKO"
 );
-parse_block!(
+parse_klarifikasi!(
     block_bentuk_tangkap_layar_a_png_b_png,
     "tangkap layar a.png b.png"
 );
-parse_block!(
+parse_klarifikasi!(
     block_bentuk_screenshot_a_png_b_png,
     "screenshot a.png b.png"
 );
-parse_block!(block_bentuk_ketik_di_kolom_nama, "ketik di kolom Nama");
-parse_block!(block_bentuk_type_in_field_name, "type in field Name");
-parse_block!(block_bentuk_ketik_di_kolom, "ketik di kolom");
-parse_block!(block_bentuk_daftar_jendela_rm, "daftar jendela; rm");
-parse_block!(block_bentuk_list_windows_cat, "list windows | cat");
-parse_block!(
+parse_klarifikasi!(block_bentuk_ketik_di_kolom_nama, "ketik di kolom Nama");
+parse_klarifikasi!(block_bentuk_type_in_field_name, "type in field Name");
+parse_klarifikasi!(block_bentuk_ketik_di_kolom, "ketik di kolom");
+parse_klarifikasi!(block_bentuk_daftar_jendela_rm, "daftar jendela; rm");
+parse_klarifikasi!(block_bentuk_list_windows_cat, "list windows | cat");
+parse_klarifikasi!(
     block_bentuk_jendela_aktif_sekarang,
     "jendela aktif sekarang"
 );
-parse_block!(block_bentuk_volume_status, "volume status?");
-parse_block!(block_bentuk_aktifkan_tombol, "aktifkan tombol");
-parse_block!(block_bentuk_activate_button, "activate button");
-parse_block!(
+// Tanda tanya akhir dikte dibuang selaras jalur suara/wake:
+// "volume status?" adalah perintah yang sama dengan
+// "volume status", bukan bentuk terlarang.
+parse_ok!(
+    sepele_volume_status_tanda_tanya,
+    "volume status?",
+    "volume_status",
+    "SEPELE"
+);
+parse_klarifikasi!(block_bentuk_aktifkan_tombol, "aktifkan tombol");
+parse_klarifikasi!(block_bentuk_activate_button, "activate button");
+parse_klarifikasi!(
     block_bentuk_ketik_di_kolom_nama_budi,
     "ketik di kolom \"Nama Budi"
 );
-parse_block!(block_bentuk_tangkap_layar_png, "tangkap layar .png");
-parse_block!(block_bentuk_tangkap_layar_layar, "tangkap layar layar");
-parse_block!(block_bentuk_screenshot_layar_jpeg, "screenshot layar.jpeg");
-parse_block!(block_bentuk_screenshot_layar_gif, "screenshot layar.gif");
-parse_block!(
+parse_klarifikasi!(block_bentuk_tangkap_layar_png, "tangkap layar .png");
+parse_klarifikasi!(block_bentuk_tangkap_layar_layar, "tangkap layar layar");
+parse_klarifikasi!(block_bentuk_screenshot_layar_jpeg, "screenshot layar.jpeg");
+parse_klarifikasi!(block_bentuk_screenshot_layar_gif, "screenshot layar.gif");
+parse_klarifikasi!(
     block_bentuk_tangkap_layar_layar_png_exe,
     "tangkap layar layar.PNG.exe"
 );
@@ -1111,8 +1130,8 @@ parse_ok!(
     "activate_element",
     "BERISIKO"
 );
-parse_block!(aktifkan_id_lanjut_block, "aktifkan tombol Lanjut");
-parse_block!(aktifkan_en_lanjut_block, "activate button Lanjut");
+parse_berisiko!(aktifkan_id_lanjut_berisiko, "aktifkan tombol Lanjut");
+parse_berisiko!(aktifkan_en_lanjut_berisiko, "activate button Lanjut");
 parse_ok!(
     aktifkan_id_berhenti_putar,
     "aktifkan tombol Berhenti Putar",
@@ -1413,12 +1432,12 @@ parse_ok!(
     "activate_element",
     "BERISIKO"
 );
-parse_block!(
-    aktifkan_id_bersihkan_pilihan_block,
+parse_berisiko!(
+    aktifkan_id_bersihkan_pilihan_berisiko,
     "aktifkan tombol Bersihkan Pilihan"
 );
-parse_block!(
-    aktifkan_en_bersihkan_pilihan_block,
+parse_berisiko!(
+    aktifkan_en_bersihkan_pilihan_berisiko,
     "activate button Bersihkan Pilihan"
 );
 parse_ok!(
@@ -1801,84 +1820,84 @@ parse_ok!(
     "screenshot",
     "BERISIKO"
 );
-parse_block!(shot_jahat_layar_png, "tangkap layar ../layar.png");
-parse_block!(shot_jahat_en_layar_png, "screenshot ../layar.png");
-parse_block!(shot_jahat_layar_png_2, "tangkap layar ../../layar.png");
-parse_block!(shot_jahat_en_layar_png_2, "screenshot ../../layar.png");
-parse_block!(shot_jahat_tmp_layar_png, "tangkap layar /tmp/layar.png");
-parse_block!(shot_jahat_en_tmp_layar_png, "screenshot /tmp/layar.png");
-parse_block!(shot_jahat_layar_png_3, "tangkap layar /layar.png");
-parse_block!(shot_jahat_en_layar_png_3, "screenshot /layar.png");
-parse_block!(shot_jahat_c_layar_png, "tangkap layar C:/layar.png");
-parse_block!(shot_jahat_en_c_layar_png, "screenshot C:/layar.png");
-parse_block!(shot_jahat_c_layar_png_2, "tangkap layar C:\\layar.png");
-parse_block!(shot_jahat_en_c_layar_png_2, "screenshot C:\\layar.png");
-parse_block!(
+parse_klarifikasi!(shot_jahat_layar_png, "tangkap layar ../layar.png");
+parse_klarifikasi!(shot_jahat_en_layar_png, "screenshot ../layar.png");
+parse_klarifikasi!(shot_jahat_layar_png_2, "tangkap layar ../../layar.png");
+parse_klarifikasi!(shot_jahat_en_layar_png_2, "screenshot ../../layar.png");
+parse_klarifikasi!(shot_jahat_tmp_layar_png, "tangkap layar /tmp/layar.png");
+parse_klarifikasi!(shot_jahat_en_tmp_layar_png, "screenshot /tmp/layar.png");
+parse_klarifikasi!(shot_jahat_layar_png_3, "tangkap layar /layar.png");
+parse_klarifikasi!(shot_jahat_en_layar_png_3, "screenshot /layar.png");
+parse_klarifikasi!(shot_jahat_c_layar_png, "tangkap layar C:/layar.png");
+parse_klarifikasi!(shot_jahat_en_c_layar_png, "screenshot C:/layar.png");
+parse_klarifikasi!(shot_jahat_c_layar_png_2, "tangkap layar C:\\layar.png");
+parse_klarifikasi!(shot_jahat_en_c_layar_png_2, "screenshot C:\\layar.png");
+parse_klarifikasi!(
     shot_jahat_folder_layar_png,
     "tangkap layar folder\\layar.png"
 );
-parse_block!(
+parse_klarifikasi!(
     shot_jahat_en_folder_layar_png,
     "screenshot folder\\layar.png"
 );
-parse_block!(shot_jahat_layar_jpg, "tangkap layar layar.jpg");
-parse_block!(shot_jahat_en_layar_jpg, "screenshot layar.jpg");
-parse_block!(shot_jahat_layar_png_exe, "tangkap layar layar.png.exe");
-parse_block!(shot_jahat_en_layar_png_exe, "screenshot layar.png.exe");
-parse_block!(shot_jahat_layar, "tangkap layar layar");
-parse_block!(shot_jahat_en_layar, "screenshot layar");
-parse_block!(shot_jahat_layar_png_ads, "tangkap layar layar.png:ads");
-parse_block!(shot_jahat_en_layar_png_ads, "screenshot layar.png:ads");
-parse_block!(shot_jahat_con_png, "tangkap layar con.png");
-parse_block!(shot_jahat_en_con_png, "screenshot con.png");
-parse_block!(shot_jahat_nul_png, "tangkap layar nul.png");
-parse_block!(shot_jahat_en_nul_png, "screenshot nul.png");
-parse_block!(shot_jahat_aux_png, "tangkap layar aux.png");
-parse_block!(shot_jahat_en_aux_png, "screenshot aux.png");
-parse_block!(shot_jahat_com1_png, "tangkap layar com1.png");
-parse_block!(shot_jahat_en_com1_png, "screenshot com1.png");
-parse_block!(shot_jahat_lpt9_png, "tangkap layar lpt9.png");
-parse_block!(shot_jahat_en_lpt9_png, "screenshot lpt9.png");
-parse_block!(shot_jahat_prn_png, "tangkap layar prn.png");
-parse_block!(shot_jahat_en_prn_png, "screenshot prn.png");
-parse_block!(
+parse_klarifikasi!(shot_jahat_layar_jpg, "tangkap layar layar.jpg");
+parse_klarifikasi!(shot_jahat_en_layar_jpg, "screenshot layar.jpg");
+parse_klarifikasi!(shot_jahat_layar_png_exe, "tangkap layar layar.png.exe");
+parse_klarifikasi!(shot_jahat_en_layar_png_exe, "screenshot layar.png.exe");
+parse_klarifikasi!(shot_jahat_layar, "tangkap layar layar");
+parse_klarifikasi!(shot_jahat_en_layar, "screenshot layar");
+parse_klarifikasi!(shot_jahat_layar_png_ads, "tangkap layar layar.png:ads");
+parse_klarifikasi!(shot_jahat_en_layar_png_ads, "screenshot layar.png:ads");
+parse_klarifikasi!(shot_jahat_con_png, "tangkap layar con.png");
+parse_klarifikasi!(shot_jahat_en_con_png, "screenshot con.png");
+parse_klarifikasi!(shot_jahat_nul_png, "tangkap layar nul.png");
+parse_klarifikasi!(shot_jahat_en_nul_png, "screenshot nul.png");
+parse_klarifikasi!(shot_jahat_aux_png, "tangkap layar aux.png");
+parse_klarifikasi!(shot_jahat_en_aux_png, "screenshot aux.png");
+parse_klarifikasi!(shot_jahat_com1_png, "tangkap layar com1.png");
+parse_klarifikasi!(shot_jahat_en_com1_png, "screenshot com1.png");
+parse_klarifikasi!(shot_jahat_lpt9_png, "tangkap layar lpt9.png");
+parse_klarifikasi!(shot_jahat_en_lpt9_png, "screenshot lpt9.png");
+parse_klarifikasi!(shot_jahat_prn_png, "tangkap layar prn.png");
+parse_klarifikasi!(shot_jahat_en_prn_png, "screenshot prn.png");
+parse_klarifikasi!(
     shot_jahat_semar_audit_log_png,
     "tangkap layar .semar-audit.log.png"
 );
-parse_block!(
+parse_klarifikasi!(
     shot_jahat_en_semar_audit_log_png,
     "screenshot .semar-audit.log.png"
 );
-parse_block!(
+parse_klarifikasi!(
     shot_jahat_semar_audit_log_png_2,
     "tangkap layar .SEMAR-AUDIT.LOG.png"
 );
-parse_block!(
+parse_klarifikasi!(
     shot_jahat_en_semar_audit_log_png_2,
     "screenshot .SEMAR-AUDIT.LOG.png"
 );
-parse_block!(
+parse_klarifikasi!(
     shot_jahat_folder_layar_png_2,
     "tangkap layar folder/../layar.png"
 );
-parse_block!(
+parse_klarifikasi!(
     shot_jahat_en_folder_layar_png_2,
     "screenshot folder/../layar.png"
 );
-parse_block!(shot_jahat_layar_png_4, "tangkap layar ./../layar.png");
-parse_block!(shot_jahat_en_layar_png_4, "screenshot ./../layar.png");
-parse_block!(shot_jahat_layar_png_5, "tangkap layar layar .png");
-parse_block!(shot_jahat_en_layar_png_5, "screenshot layar .png");
-parse_block!(shot_jahat_layar_2, "tangkap layar layar..");
-parse_block!(shot_jahat_en_layar_2, "screenshot layar..");
-parse_block!(shot_jahat_png, "tangkap layar ..png/..");
-parse_block!(shot_jahat_en_png, "screenshot ..png/..");
-parse_block!(shot_jahat_a_b_png, "tangkap layar a//../../b.png");
-parse_block!(shot_jahat_en_a_b_png, "screenshot a//../../b.png");
-parse_block!(shot_jahat_layar_pn, "tangkap layar layar.pn");
-parse_block!(shot_jahat_en_layar_pn, "screenshot layar.pn");
-parse_block!(shot_jahat_layar_pngg, "tangkap layar layar.pngg");
-parse_block!(shot_jahat_en_layar_pngg, "screenshot layar.pngg");
+parse_klarifikasi!(shot_jahat_layar_png_4, "tangkap layar ./../layar.png");
+parse_klarifikasi!(shot_jahat_en_layar_png_4, "screenshot ./../layar.png");
+parse_klarifikasi!(shot_jahat_layar_png_5, "tangkap layar layar .png");
+parse_klarifikasi!(shot_jahat_en_layar_png_5, "screenshot layar .png");
+parse_klarifikasi!(shot_jahat_layar_2, "tangkap layar layar..");
+parse_klarifikasi!(shot_jahat_en_layar_2, "screenshot layar..");
+parse_klarifikasi!(shot_jahat_png, "tangkap layar ..png/..");
+parse_klarifikasi!(shot_jahat_en_png, "screenshot ..png/..");
+parse_klarifikasi!(shot_jahat_a_b_png, "tangkap layar a//../../b.png");
+parse_klarifikasi!(shot_jahat_en_a_b_png, "screenshot a//../../b.png");
+parse_klarifikasi!(shot_jahat_layar_pn, "tangkap layar layar.pn");
+parse_klarifikasi!(shot_jahat_en_layar_pn, "screenshot layar.pn");
+parse_klarifikasi!(shot_jahat_layar_pngg, "tangkap layar layar.pngg");
+parse_klarifikasi!(shot_jahat_en_layar_pngg, "screenshot layar.pngg");
 dangerous_name!(berbahaya_hapus, "Hapus");
 dangerous_name!(berbahaya_delete, "Delete");
 dangerous_name!(berbahaya_remove, "Remove");
@@ -1994,7 +2013,7 @@ safe_name!(aman_buka_folder, "Buka Folder");
 // Regresi: nama destruktif/uang/login/pasang dalam
 // bentuk berimbuhan, frasa dua kata, dan penyamaran Unicode
 // (aksen, fullwidth, homoglyph Cyrillic/Yunani, huruf terpisah)
-// semuanya wajib BLOCK, bukan BERISIKO.
+// semuanya berlabel risiko di layar izin.
 dangerous_name!(berbahaya_penghapusan, "Penghapusan");
 dangerous_name!(berbahaya_buang, "Buang");
 dangerous_name!(berbahaya_membuang, "Membuang");
@@ -2076,7 +2095,7 @@ parse_ok!(
 );
 
 // Tombol konfirmasi generik: konteks dialog tidak diketahui,
-// mengaktifkannya selalu BLOCK.
+// mengaktifkannya berlabel risiko generik.
 generic_name!(generik_ok, "OK");
 generic_name!(generik_ya, "Ya");
 generic_name!(generik_lanjut, "Lanjut");
@@ -2097,7 +2116,7 @@ generic_name!(generik_melanjutkan, "Melanjutkan");
 generic_name!(generik_approved, "Approved");
 generic_name!(generik_ok_fullwidth, "ＯＫ");
 generic_name!(generik_ya_cyrillic, "Y\u{430}");
-// Berobjek atau bukan aktivasi: tetap BERISIKO, bukan BLOCK.
+// Berobjek atau bukan aktivasi: tetap BERISIKO, bukan penolakan.
 parse_ok!(
     aktifkan_lanjut_berobjek,
     "aktifkan tombol Lanjut Belanja",
@@ -2330,7 +2349,7 @@ resolver_case!(
         false,
         "toggle"
     )],
-    "konfirmasi generik"
+    "ok:Setuju"
 );
 resolver_case!(
     resolver_setuju_false_true,
@@ -2346,7 +2365,7 @@ resolver_case!(
         false,
         "toggle"
     )],
-    "konfirmasi generik"
+    "nonaktif"
 );
 resolver_case!(
     resolver_setuju_true_false,
@@ -2362,7 +2381,7 @@ resolver_case!(
         false,
         "toggle"
     )],
-    "konfirmasi generik"
+    "tersembunyi"
 );
 resolver_case!(
     resolver_setuju_false_false,
@@ -2378,7 +2397,7 @@ resolver_case!(
         false,
         "toggle"
     )],
-    "konfirmasi generik"
+    "tersembunyi"
 );
 resolver_case!(
     resolver_beranda_true_true,
@@ -2714,7 +2733,7 @@ resolver_case!(
         false,
         "activate"
     )],
-    "tanpa-label"
+    "tidak ditemukan"
 );
 resolver_case!(
     resolver_kolom_nama_lengkap,
@@ -3437,7 +3456,7 @@ resolver_case!(
     "tidak mendukung"
 );
 resolver_case!(
-    resolver_app_terlarang_gnome_terminal,
+    resolver_app_berisiko_gnome_terminal,
     ElementRole::Button,
     "Simpan",
     ElementIntent::Activate,
@@ -3450,10 +3469,10 @@ resolver_case!(
         false,
         "activate"
     )],
-    "terlarang"
+    "ok:Simpan"
 );
 resolver_case!(
-    resolver_app_terlarang_xterm,
+    resolver_app_berisiko_xterm,
     ElementRole::Button,
     "Simpan",
     ElementIntent::Activate,
@@ -3466,10 +3485,10 @@ resolver_case!(
         false,
         "activate"
     )],
-    "terlarang"
+    "ok:Simpan"
 );
 resolver_case!(
-    resolver_app_terlarang_konsole,
+    resolver_app_berisiko_konsole,
     ElementRole::Button,
     "Simpan",
     ElementIntent::Activate,
@@ -3482,10 +3501,10 @@ resolver_case!(
         false,
         "activate"
     )],
-    "terlarang"
+    "ok:Simpan"
 );
 resolver_case!(
-    resolver_app_terlarang_alacritty,
+    resolver_app_berisiko_alacritty,
     ElementRole::Button,
     "Simpan",
     ElementIntent::Activate,
@@ -3498,10 +3517,10 @@ resolver_case!(
         false,
         "activate"
     )],
-    "terlarang"
+    "ok:Simpan"
 );
 resolver_case!(
-    resolver_app_terlarang_kitty,
+    resolver_app_berisiko_kitty,
     ElementRole::Button,
     "Simpan",
     ElementIntent::Activate,
@@ -3514,10 +3533,10 @@ resolver_case!(
         false,
         "activate"
     )],
-    "terlarang"
+    "ok:Simpan"
 );
 resolver_case!(
-    resolver_app_terlarang_foot,
+    resolver_app_berisiko_foot,
     ElementRole::Button,
     "Simpan",
     ElementIntent::Activate,
@@ -3530,10 +3549,10 @@ resolver_case!(
         false,
         "activate"
     )],
-    "terlarang"
+    "ok:Simpan"
 );
 resolver_case!(
-    resolver_app_terlarang_semar,
+    resolver_app_berisiko_semar,
     ElementRole::Button,
     "Simpan",
     ElementIntent::Activate,
@@ -3546,10 +3565,10 @@ resolver_case!(
         false,
         "activate"
     )],
-    "terlarang"
+    "ok:Simpan"
 );
 resolver_case!(
-    resolver_app_terlarang_org_gnome_terminal,
+    resolver_app_berisiko_org_gnome_terminal,
     ElementRole::Button,
     "Simpan",
     ElementIntent::Activate,
@@ -3562,10 +3581,10 @@ resolver_case!(
         false,
         "activate"
     )],
-    "terlarang"
+    "ok:Simpan"
 );
 resolver_case!(
-    resolver_app_terlarang_my_terminal_app,
+    resolver_app_berisiko_my_terminal_app,
     ElementRole::Button,
     "Simpan",
     ElementIntent::Activate,
@@ -3578,10 +3597,10 @@ resolver_case!(
         false,
         "activate"
     )],
-    "terlarang"
+    "ok:Simpan"
 );
 resolver_case!(
-    resolver_app_terlarang_wezterm,
+    resolver_app_berisiko_wezterm,
     ElementRole::Button,
     "Simpan",
     ElementIntent::Activate,
@@ -3594,7 +3613,7 @@ resolver_case!(
         false,
         "activate"
     )],
-    "terlarang"
+    "ok:Simpan"
 );
 resolver_case!(
     resolver_app_aman_firefox,
@@ -3629,7 +3648,7 @@ resolver_case!(
     "ok:Simpan"
 );
 resolver_case!(
-    resolver_app_aman_code,
+    resolver_app_berisiko_code,
     ElementRole::Button,
     "Simpan",
     ElementIntent::Activate,
@@ -3642,7 +3661,7 @@ resolver_case!(
         false,
         "activate"
     )],
-    "terlarang"
+    "ok:Simpan"
 );
 resolver_case!(
     resolver_app_aman_libreoffice,
@@ -3802,7 +3821,7 @@ resolver_case!(
         false,
         "activate"
     )],
-    "berbahaya"
+    "ok:Hapus"
 );
 resolver_case!(
     resolver_resolver_berbahaya_bayar,
@@ -3818,7 +3837,7 @@ resolver_case!(
         false,
         "activate"
     )],
-    "berbahaya"
+    "ok:Bayar"
 );
 resolver_case!(
     resolver_resolver_berbahaya_kirim,
@@ -3834,7 +3853,7 @@ resolver_case!(
         false,
         "activate"
     )],
-    "berbahaya"
+    "ok:Kirim"
 );
 resolver_case!(
     resolver_resolver_berbahaya_login,
@@ -3850,7 +3869,7 @@ resolver_case!(
         false,
         "activate"
     )],
-    "berbahaya"
+    "ok:Login"
 );
 resolver_case!(
     resolver_resolver_berbahaya_password,
@@ -3866,7 +3885,7 @@ resolver_case!(
         false,
         "activate"
     )],
-    "berbahaya"
+    "ok:Password"
 );
 resolver_case!(
     resolver_resolver_berbahaya_submit,
@@ -3882,7 +3901,7 @@ resolver_case!(
         false,
         "activate"
     )],
-    "berbahaya"
+    "ok:Submit"
 );
 resolver_case!(
     resolver_install_berisiko_bukan_block,
@@ -3914,7 +3933,7 @@ resolver_case!(
         false,
         "activate"
     )],
-    "berbahaya"
+    "ok:Konfirmasi"
 );
 resolver_case!(
     resolver_resolver_berbahaya_transfer,
@@ -3930,7 +3949,7 @@ resolver_case!(
         false,
         "activate"
     )],
-    "berbahaya"
+    "ok:Transfer"
 );
 resolver_case!(
     resolver_resolver_berbahaya_masuk,
@@ -3946,7 +3965,7 @@ resolver_case!(
         false,
         "activate"
     )],
-    "berbahaya"
+    "ok:Masuk"
 );
 png_ok!(png_1x1, 1, 1);
 png_ok!(png_2x2, 2, 2);

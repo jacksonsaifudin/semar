@@ -1,7 +1,7 @@
 //! Inti tray SEMAR: keadaan, menu, dan aksi yang sah.
 //!
 //! Tray adalah wajah SEMAR yang selalu siap: ikon menunjukkan
-//! keadaan (diam/mendengar/berhenti/menunggu persetujuan) dan menu
+//! keadaan (diam/mendengar/berhenti) dan menu
 //! hanya memuat aksi yang memang ada di SEMAR. Modul ini memegang
 //! modelnya secara murni supaya kulit tray apa pun (HUD hari ini,
 //! cangkang desktop kelak) menampilkan hal yang sama dan tidak bisa
@@ -13,17 +13,14 @@ pub enum TrayState {
     Idle,
     Listening,
     Stopped,
-    PendingApproval,
 }
 
 impl TrayState {
     /// Keadaan dari fakta mesin: berhenti darurat menang atas
-    /// segalanya, lalu persetujuan menunggu, lalu mendengar.
-    pub fn derive(stopped: bool, pending: usize, listening: bool) -> Self {
+    /// segalanya, lalu mendengar. Tidak ada keadaan menunggu izin.
+    pub fn derive(stopped: bool, listening: bool) -> Self {
         if stopped {
             TrayState::Stopped
-        } else if pending > 0 {
-            TrayState::PendingApproval
         } else if listening {
             TrayState::Listening
         } else {
@@ -36,7 +33,6 @@ impl TrayState {
             TrayState::Idle => "Semar diam, siap dipanggil",
             TrayState::Listening => "Semar mendengar",
             TrayState::Stopped => "Semar berhenti darurat",
-            TrayState::PendingApproval => "Semar menunggu persetujuan Bos",
         }
     }
 
@@ -45,7 +41,6 @@ impl TrayState {
             TrayState::Idle => "gunungan",
             TrayState::Listening => "gunungan-nyala",
             TrayState::Stopped => "gunungan-merah",
-            TrayState::PendingApproval => "gunungan-emas",
         }
     }
 }
@@ -114,11 +109,10 @@ pub fn tray_menu(state: TrayState) -> Vec<TrayAction> {
 }
 
 /// Ringkasan tray satu baris untuk CLI/log (tanpa data sensitif).
-pub fn tray_summary(state: TrayState, pending: usize, voice_profile: bool) -> String {
+pub fn tray_summary(state: TrayState, voice_profile: bool) -> String {
     format!(
-        "{} | menunggu persetujuan: {} | sidik suara: {}",
+        "{} | tanpa izin | sidik suara: {}",
         state.label(),
-        pending,
         if voice_profile { "terdaftar" } else { "belum" }
     )
 }

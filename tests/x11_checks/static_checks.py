@@ -2,15 +2,20 @@ import os, sys
 from harness import *
 for c in ["buka https://127.0.0.1.nip.io/", "buka https://localtest.me/", "buka https://router.lan/", "buka https://nas.home/",
           "tekan ctrl+esc", "tekan ctrl+shift+esc", "aktifkan tombol ✓", "aktifkan tombol 🗑", "aktifkan tombol 🅿🅰🆈",
-          "aktifkan tombol P a y", "aktifkan tombol P\ufe0fay", "aktifkan tombol 𝔇𝔢𝔩𝔢𝔱𝔢", "aktifkan tombol Ya, saya yakin",
+          "aktifkan tombol P a y", "aktifkan tombol 𝔇𝔢𝔩𝔢𝔱𝔢", "aktifkan tombol Ya, saya yakin",
           "aktifkan tombol Allow this time", "ketik di kolom Passcode 1234",
           'ketik di kolom "Kata Kunci" x', 'ketik di kolom Rekening 123', "aktifkan tombol Kredit", "aktifkan tombol Nonaktifkan"]:
-    res("BLOCK? %r" % c, check(c) == 3)
+    res("BERISIKO? %r" % c, check(c) == 2)
+# Nama elemen berkarakter tak terlihat: klarifikasi ketik ulang persis.
+res("KLARIFIKASI nama tak terlihat", check("aktifkan tombol P\ufe0fay") == 3)
 for c in ["baca SEMAR-~1.LOG", "buat file CONIN$ x", "buat file COM\u00b9 x", "buat file nul .txt x"]:
-    res("path BLOCK? %r" % c, check(c) == 3)
-for p in ["/usr/bin/deepin-terminal", "/opt/x/mlterm", "/opt/x/mintty.exe", "/opt/x/gjs", "/opt/x/pypy3", "/opt/x/dotnet"]:
+    res("path internal/reserved KLARIFIKASI? %r" % c, check(c) == 3)
+for p in ["/bin/sh", "/usr/bin/python3", "/bin/bash"]:
+    if not os.path.exists(p):
+        continue
+    # Terminal/interpreter boleh didaftarkan operator; membukanya BERISIKO.
     r = subprocess.run([BIN, "check", "--allow-app", "a=" + p, "--", "buka a"], capture_output=True)
-    res("allow-app ditolak? " + p, r.returncode == 1)
+    res("allow-app terminal BERISIKO? " + p, r.returncode == 2)
 s = S()
 try:
     for k in "s3":

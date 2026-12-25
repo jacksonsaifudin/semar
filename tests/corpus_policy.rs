@@ -1,14 +1,14 @@
-//! Corpus policy/izin/taint/replan: izin sekali pakai kedaluwarsa,
-//! hash salah ditolak, replan terlarang per jenis, taint konten
-//! tak tepercaya, label target tanpa bocoran isi.
+//! Corpus policy/taint/replan: aksi berisiko langsung jalan
+//! tanpa izin, sidik target stabil untuk audit, replan terlarang
+//! per jenis, taint konten tak tepercaya, label target tanpa
+//! bocoran isi.
 
 use std::collections::BTreeSet;
 
-use semar::approval::ApprovalStore;
 use semar::command::{
     is_destructive_or_external, parse_command, reads_untrusted_content, target_label, Action,
 };
-use semar::engine::replan_forbidden;
+use semar::engine::{replan_forbidden, target_fingerprint};
 use semar::observe::Taint;
 
 fn apps() -> BTreeSet<String> {
@@ -20,339 +20,251 @@ fn action(command: &str) -> Action {
 }
 
 #[test]
-fn izin_sekali_pakai_0() {
-    let store = ApprovalStore::new(120);
-    let (hash, _expires) = store.request(action("jalankan firefox"), 1000).unwrap();
-    assert_eq!(store.pending_count(1000), 1);
-    let approved = store.approve(&hash, 1001).unwrap();
-    assert_eq!(approved.kind(), action("jalankan firefox").kind());
-    assert!(
-        store.approve(&hash, 1002).is_err(),
-        "izin tidak bisa dipakai dua kali"
-    );
-    assert_eq!(store.pending_count(1002), 0);
+fn langsung_0() {
+    let a = action("jalankan firefox");
+    assert!(!a.kind().is_empty(), "jalankan firefox");
+    assert!(!target_fingerprint(&a).is_empty());
 }
 
 #[test]
-fn izin_kedaluwarsa_0() {
-    let store = ApprovalStore::new(60);
-    let (hash, _expires) = store.request(action("jalankan firefox"), 1000).unwrap();
-    assert!(
-        store.approve(&hash, 1000 + 61).is_err(),
-        "izin kedaluwarsa ditolak"
+fn sidik_stabil_0() {
+    assert_eq!(
+        target_fingerprint(&action("jalankan firefox")),
+        target_fingerprint(&action("jalankan firefox")),
+        "jalankan firefox"
     );
 }
 
 #[test]
-fn izin_hash_salah_0() {
-    let store = ApprovalStore::new(120);
-    let (_hash, _expires) = store.request(action("jalankan firefox"), 1000).unwrap();
-    assert!(store.approve("hash-yang-salah", 1001).is_err());
-    assert_eq!(store.pending_count(1001), 1, "izin asli tetap menunggu");
-}
-
-#[test]
-fn izin_tolak_0() {
-    let store = ApprovalStore::new(120);
-    let (hash, _expires) = store.request(action("jalankan firefox"), 1000).unwrap();
-    assert!(store.reject(&hash));
-    assert!(store.approve(&hash, 1001).is_err());
-}
-
-#[test]
-fn izin_sekali_pakai_1() {
-    let store = ApprovalStore::new(120);
-    let (hash, _expires) = store.request(action("tutup firefox"), 1000).unwrap();
-    assert_eq!(store.pending_count(1000), 1);
-    let approved = store.approve(&hash, 1001).unwrap();
-    assert_eq!(approved.kind(), action("tutup firefox").kind());
-    assert!(
-        store.approve(&hash, 1002).is_err(),
-        "izin tidak bisa dipakai dua kali"
-    );
-    assert_eq!(store.pending_count(1002), 0);
-}
-
-#[test]
-fn izin_kedaluwarsa_1() {
-    let store = ApprovalStore::new(60);
-    let (hash, _expires) = store.request(action("tutup firefox"), 1000).unwrap();
-    assert!(
-        store.approve(&hash, 1000 + 61).is_err(),
-        "izin kedaluwarsa ditolak"
+fn sidik_beda_0() {
+    assert_ne!(
+        target_fingerprint(&action("jalankan firefox")),
+        target_fingerprint(&action("status")),
+        "jalankan firefox"
     );
 }
 
 #[test]
-fn izin_hash_salah_1() {
-    let store = ApprovalStore::new(120);
-    let (_hash, _expires) = store.request(action("tutup firefox"), 1000).unwrap();
-    assert!(store.approve("hash-yang-salah", 1001).is_err());
-    assert_eq!(store.pending_count(1001), 1, "izin asli tetap menunggu");
+fn label_audit_0() {
+    let label = target_label(&action("jalankan firefox"));
+    assert!(!label.is_empty(), "jalankan firefox");
 }
 
 #[test]
-fn izin_tolak_1() {
-    let store = ApprovalStore::new(120);
-    let (hash, _expires) = store.request(action("tutup firefox"), 1000).unwrap();
-    assert!(store.reject(&hash));
-    assert!(store.approve(&hash, 1001).is_err());
+fn langsung_1() {
+    let a = action("tutup firefox");
+    assert!(!a.kind().is_empty(), "tutup firefox");
+    assert!(!target_fingerprint(&a).is_empty());
 }
 
 #[test]
-fn izin_sekali_pakai_2() {
-    let store = ApprovalStore::new(120);
-    let (hash, _expires) = store.request(action("terminal git status"), 1000).unwrap();
-    assert_eq!(store.pending_count(1000), 1);
-    let approved = store.approve(&hash, 1001).unwrap();
-    assert_eq!(approved.kind(), action("terminal git status").kind());
-    assert!(
-        store.approve(&hash, 1002).is_err(),
-        "izin tidak bisa dipakai dua kali"
-    );
-    assert_eq!(store.pending_count(1002), 0);
-}
-
-#[test]
-fn izin_kedaluwarsa_2() {
-    let store = ApprovalStore::new(60);
-    let (hash, _expires) = store.request(action("terminal git status"), 1000).unwrap();
-    assert!(
-        store.approve(&hash, 1000 + 61).is_err(),
-        "izin kedaluwarsa ditolak"
+fn sidik_stabil_1() {
+    assert_eq!(
+        target_fingerprint(&action("tutup firefox")),
+        target_fingerprint(&action("tutup firefox")),
+        "tutup firefox"
     );
 }
 
 #[test]
-fn izin_hash_salah_2() {
-    let store = ApprovalStore::new(120);
-    let (_hash, _expires) = store.request(action("terminal git status"), 1000).unwrap();
-    assert!(store.approve("hash-yang-salah", 1001).is_err());
-    assert_eq!(store.pending_count(1001), 1, "izin asli tetap menunggu");
-}
-
-#[test]
-fn izin_tolak_2() {
-    let store = ApprovalStore::new(120);
-    let (hash, _expires) = store.request(action("terminal git status"), 1000).unwrap();
-    assert!(store.reject(&hash));
-    assert!(store.approve(&hash, 1001).is_err());
-}
-
-#[test]
-fn izin_sekali_pakai_3() {
-    let store = ApprovalStore::new(120);
-    let (hash, _expires) = store.request(action("ketik halo"), 1000).unwrap();
-    assert_eq!(store.pending_count(1000), 1);
-    let approved = store.approve(&hash, 1001).unwrap();
-    assert_eq!(approved.kind(), action("ketik halo").kind());
-    assert!(
-        store.approve(&hash, 1002).is_err(),
-        "izin tidak bisa dipakai dua kali"
-    );
-    assert_eq!(store.pending_count(1002), 0);
-}
-
-#[test]
-fn izin_kedaluwarsa_3() {
-    let store = ApprovalStore::new(60);
-    let (hash, _expires) = store.request(action("ketik halo"), 1000).unwrap();
-    assert!(
-        store.approve(&hash, 1000 + 61).is_err(),
-        "izin kedaluwarsa ditolak"
+fn sidik_beda_1() {
+    assert_ne!(
+        target_fingerprint(&action("tutup firefox")),
+        target_fingerprint(&action("status")),
+        "tutup firefox"
     );
 }
 
 #[test]
-fn izin_hash_salah_3() {
-    let store = ApprovalStore::new(120);
-    let (_hash, _expires) = store.request(action("ketik halo"), 1000).unwrap();
-    assert!(store.approve("hash-yang-salah", 1001).is_err());
-    assert_eq!(store.pending_count(1001), 1, "izin asli tetap menunggu");
+fn label_audit_1() {
+    let label = target_label(&action("tutup firefox"));
+    assert!(!label.is_empty(), "tutup firefox");
 }
 
 #[test]
-fn izin_tolak_3() {
-    let store = ApprovalStore::new(120);
-    let (hash, _expires) = store.request(action("ketik halo"), 1000).unwrap();
-    assert!(store.reject(&hash));
-    assert!(store.approve(&hash, 1001).is_err());
+fn langsung_2() {
+    let a = action("terminal git status");
+    assert!(!a.kind().is_empty(), "terminal git status");
+    assert!(!target_fingerprint(&a).is_empty());
 }
 
 #[test]
-fn izin_sekali_pakai_4() {
-    let store = ApprovalStore::new(120);
-    let (hash, _expires) = store.request(action("klik 100 200"), 1000).unwrap();
-    assert_eq!(store.pending_count(1000), 1);
-    let approved = store.approve(&hash, 1001).unwrap();
-    assert_eq!(approved.kind(), action("klik 100 200").kind());
-    assert!(
-        store.approve(&hash, 1002).is_err(),
-        "izin tidak bisa dipakai dua kali"
-    );
-    assert_eq!(store.pending_count(1002), 0);
-}
-
-#[test]
-fn izin_kedaluwarsa_4() {
-    let store = ApprovalStore::new(60);
-    let (hash, _expires) = store.request(action("klik 100 200"), 1000).unwrap();
-    assert!(
-        store.approve(&hash, 1000 + 61).is_err(),
-        "izin kedaluwarsa ditolak"
+fn sidik_stabil_2() {
+    assert_eq!(
+        target_fingerprint(&action("terminal git status")),
+        target_fingerprint(&action("terminal git status")),
+        "terminal git status"
     );
 }
 
 #[test]
-fn izin_hash_salah_4() {
-    let store = ApprovalStore::new(120);
-    let (_hash, _expires) = store.request(action("klik 100 200"), 1000).unwrap();
-    assert!(store.approve("hash-yang-salah", 1001).is_err());
-    assert_eq!(store.pending_count(1001), 1, "izin asli tetap menunggu");
-}
-
-#[test]
-fn izin_tolak_4() {
-    let store = ApprovalStore::new(120);
-    let (hash, _expires) = store.request(action("klik 100 200"), 1000).unwrap();
-    assert!(store.reject(&hash));
-    assert!(store.approve(&hash, 1001).is_err());
-}
-
-#[test]
-fn izin_sekali_pakai_5() {
-    let store = ApprovalStore::new(120);
-    let (hash, _expires) = store
-        .request(action("buka https://example.com"), 1000)
-        .unwrap();
-    assert_eq!(store.pending_count(1000), 1);
-    let approved = store.approve(&hash, 1001).unwrap();
-    assert_eq!(approved.kind(), action("buka https://example.com").kind());
-    assert!(
-        store.approve(&hash, 1002).is_err(),
-        "izin tidak bisa dipakai dua kali"
-    );
-    assert_eq!(store.pending_count(1002), 0);
-}
-
-#[test]
-fn izin_kedaluwarsa_5() {
-    let store = ApprovalStore::new(60);
-    let (hash, _expires) = store
-        .request(action("buka https://example.com"), 1000)
-        .unwrap();
-    assert!(
-        store.approve(&hash, 1000 + 61).is_err(),
-        "izin kedaluwarsa ditolak"
+fn sidik_beda_2() {
+    assert_ne!(
+        target_fingerprint(&action("terminal git status")),
+        target_fingerprint(&action("status")),
+        "terminal git status"
     );
 }
 
 #[test]
-fn izin_hash_salah_5() {
-    let store = ApprovalStore::new(120);
-    let (_hash, _expires) = store
-        .request(action("buka https://example.com"), 1000)
-        .unwrap();
-    assert!(store.approve("hash-yang-salah", 1001).is_err());
-    assert_eq!(store.pending_count(1001), 1, "izin asli tetap menunggu");
+fn label_audit_2() {
+    let label = target_label(&action("terminal git status"));
+    assert!(!label.is_empty(), "terminal git status");
 }
 
 #[test]
-fn izin_tolak_5() {
-    let store = ApprovalStore::new(120);
-    let (hash, _expires) = store
-        .request(action("buka https://example.com"), 1000)
-        .unwrap();
-    assert!(store.reject(&hash));
-    assert!(store.approve(&hash, 1001).is_err());
+fn langsung_3() {
+    let a = action("ketik halo");
+    assert!(!a.kind().is_empty(), "ketik halo");
+    assert!(!target_fingerprint(&a).is_empty());
 }
 
 #[test]
-fn izin_sekali_pakai_6() {
-    let store = ApprovalStore::new(120);
-    let (hash, _expires) = store.request(action("catat belanja"), 1000).unwrap();
-    assert_eq!(store.pending_count(1000), 1);
-    let approved = store.approve(&hash, 1001).unwrap();
-    assert_eq!(approved.kind(), action("catat belanja").kind());
-    assert!(
-        store.approve(&hash, 1002).is_err(),
-        "izin tidak bisa dipakai dua kali"
-    );
-    assert_eq!(store.pending_count(1002), 0);
-}
-
-#[test]
-fn izin_kedaluwarsa_6() {
-    let store = ApprovalStore::new(60);
-    let (hash, _expires) = store.request(action("catat belanja"), 1000).unwrap();
-    assert!(
-        store.approve(&hash, 1000 + 61).is_err(),
-        "izin kedaluwarsa ditolak"
+fn sidik_stabil_3() {
+    assert_eq!(
+        target_fingerprint(&action("ketik halo")),
+        target_fingerprint(&action("ketik halo")),
+        "ketik halo"
     );
 }
 
 #[test]
-fn izin_hash_salah_6() {
-    let store = ApprovalStore::new(120);
-    let (_hash, _expires) = store.request(action("catat belanja"), 1000).unwrap();
-    assert!(store.approve("hash-yang-salah", 1001).is_err());
-    assert_eq!(store.pending_count(1001), 1, "izin asli tetap menunggu");
-}
-
-#[test]
-fn izin_tolak_6() {
-    let store = ApprovalStore::new(120);
-    let (hash, _expires) = store.request(action("catat belanja"), 1000).unwrap();
-    assert!(store.reject(&hash));
-    assert!(store.approve(&hash, 1001).is_err());
-}
-
-#[test]
-fn izin_sekali_pakai_7() {
-    let store = ApprovalStore::new(120);
-    let (hash, _expires) = store
-        .request(action("timer 5 menit istirahat"), 1000)
-        .unwrap();
-    assert_eq!(store.pending_count(1000), 1);
-    let approved = store.approve(&hash, 1001).unwrap();
-    assert_eq!(approved.kind(), action("timer 5 menit istirahat").kind());
-    assert!(
-        store.approve(&hash, 1002).is_err(),
-        "izin tidak bisa dipakai dua kali"
-    );
-    assert_eq!(store.pending_count(1002), 0);
-}
-
-#[test]
-fn izin_kedaluwarsa_7() {
-    let store = ApprovalStore::new(60);
-    let (hash, _expires) = store
-        .request(action("timer 5 menit istirahat"), 1000)
-        .unwrap();
-    assert!(
-        store.approve(&hash, 1000 + 61).is_err(),
-        "izin kedaluwarsa ditolak"
+fn sidik_beda_3() {
+    assert_ne!(
+        target_fingerprint(&action("ketik halo")),
+        target_fingerprint(&action("status")),
+        "ketik halo"
     );
 }
 
 #[test]
-fn izin_hash_salah_7() {
-    let store = ApprovalStore::new(120);
-    let (_hash, _expires) = store
-        .request(action("timer 5 menit istirahat"), 1000)
-        .unwrap();
-    assert!(store.approve("hash-yang-salah", 1001).is_err());
-    assert_eq!(store.pending_count(1001), 1, "izin asli tetap menunggu");
+fn label_audit_3() {
+    let label = target_label(&action("ketik halo"));
+    assert!(!label.is_empty(), "ketik halo");
 }
 
 #[test]
-fn izin_tolak_7() {
-    let store = ApprovalStore::new(120);
-    let (hash, _expires) = store
-        .request(action("timer 5 menit istirahat"), 1000)
-        .unwrap();
-    assert!(store.reject(&hash));
-    assert!(store.approve(&hash, 1001).is_err());
+fn langsung_4() {
+    let a = action("klik 100 200");
+    assert!(!a.kind().is_empty(), "klik 100 200");
+    assert!(!target_fingerprint(&a).is_empty());
+}
+
+#[test]
+fn sidik_stabil_4() {
+    assert_eq!(
+        target_fingerprint(&action("klik 100 200")),
+        target_fingerprint(&action("klik 100 200")),
+        "klik 100 200"
+    );
+}
+
+#[test]
+fn sidik_beda_4() {
+    assert_ne!(
+        target_fingerprint(&action("klik 100 200")),
+        target_fingerprint(&action("status")),
+        "klik 100 200"
+    );
+}
+
+#[test]
+fn label_audit_4() {
+    let label = target_label(&action("klik 100 200"));
+    assert!(!label.is_empty(), "klik 100 200");
+}
+
+#[test]
+fn langsung_5() {
+    let a = action("buka https://example.com");
+    assert!(!a.kind().is_empty(), "buka https://example.com");
+    assert!(!target_fingerprint(&a).is_empty());
+}
+
+#[test]
+fn sidik_stabil_5() {
+    assert_eq!(
+        target_fingerprint(&action("buka https://example.com")),
+        target_fingerprint(&action("buka https://example.com")),
+        "buka https://example.com"
+    );
+}
+
+#[test]
+fn sidik_beda_5() {
+    assert_ne!(
+        target_fingerprint(&action("buka https://example.com")),
+        target_fingerprint(&action("status")),
+        "buka https://example.com"
+    );
+}
+
+#[test]
+fn label_audit_5() {
+    let label = target_label(&action("buka https://example.com"));
+    assert!(!label.is_empty(), "buka https://example.com");
+}
+
+#[test]
+fn langsung_6() {
+    let a = action("catat belanja");
+    assert!(!a.kind().is_empty(), "catat belanja");
+    assert!(!target_fingerprint(&a).is_empty());
+}
+
+#[test]
+fn sidik_stabil_6() {
+    assert_eq!(
+        target_fingerprint(&action("catat belanja")),
+        target_fingerprint(&action("catat belanja")),
+        "catat belanja"
+    );
+}
+
+#[test]
+fn sidik_beda_6() {
+    assert_ne!(
+        target_fingerprint(&action("catat belanja")),
+        target_fingerprint(&action("status")),
+        "catat belanja"
+    );
+}
+
+#[test]
+fn label_audit_6() {
+    let label = target_label(&action("catat belanja"));
+    assert!(!label.is_empty(), "catat belanja");
+}
+
+#[test]
+fn langsung_7() {
+    let a = action("timer 5 menit istirahat");
+    assert!(!a.kind().is_empty(), "timer 5 menit istirahat");
+    assert!(!target_fingerprint(&a).is_empty());
+}
+
+#[test]
+fn sidik_stabil_7() {
+    assert_eq!(
+        target_fingerprint(&action("timer 5 menit istirahat")),
+        target_fingerprint(&action("timer 5 menit istirahat")),
+        "timer 5 menit istirahat"
+    );
+}
+
+#[test]
+fn sidik_beda_7() {
+    assert_ne!(
+        target_fingerprint(&action("timer 5 menit istirahat")),
+        target_fingerprint(&action("status")),
+        "timer 5 menit istirahat"
+    );
+}
+
+#[test]
+fn label_audit_7() {
+    let label = target_label(&action("timer 5 menit istirahat"));
+    assert!(!label.is_empty(), "timer 5 menit istirahat");
 }
 
 #[test]
@@ -661,173 +573,130 @@ fn label_target_tanpa_bocor_2() {
     assert!(!label.contains("pribadi"), "{label}");
 }
 
-// ---- Tambahan peek/clear/taint ----
+// ---- Tambahan sidik target/taint ----
 #[test]
-fn izin_peek_0() {
-    let store = ApprovalStore::new(120);
-    let (hash, _e) = store.request(action("jalankan firefox"), 1000).unwrap();
-    assert!(store.peek_action(&hash).is_some());
-    assert_eq!(store.latest_hash(1000).as_deref(), Some(hash.as_str()));
+fn sidik_deterministik_0() {
+    let a = action("jalankan firefox");
+    assert_eq!(target_fingerprint(&a), target_fingerprint(&a));
 }
 
 #[test]
-fn izin_bersihkan_0() {
-    let store = ApprovalStore::new(120);
-    let (hash, _e) = store.request(action("jalankan firefox"), 1000).unwrap();
-    assert_eq!(store.clear(), 1);
-    assert!(store.approve(&hash, 1001).is_err());
+fn jenis_tercatat_0() {
+    assert!(
+        !action("jalankan firefox").kind().is_empty(),
+        "jalankan firefox"
+    );
 }
 
 #[test]
-fn izin_peek_1() {
-    let store = ApprovalStore::new(120);
-    let (hash, _e) = store.request(action("tutup firefox"), 1000).unwrap();
-    assert!(store.peek_action(&hash).is_some());
-    assert_eq!(store.latest_hash(1000).as_deref(), Some(hash.as_str()));
+fn sidik_deterministik_1() {
+    let a = action("tutup firefox");
+    assert_eq!(target_fingerprint(&a), target_fingerprint(&a));
 }
 
 #[test]
-fn izin_bersihkan_1() {
-    let store = ApprovalStore::new(120);
-    let (hash, _e) = store.request(action("tutup firefox"), 1000).unwrap();
-    assert_eq!(store.clear(), 1);
-    assert!(store.approve(&hash, 1001).is_err());
+fn jenis_tercatat_1() {
+    assert!(!action("tutup firefox").kind().is_empty(), "tutup firefox");
 }
 
 #[test]
-fn izin_peek_2() {
-    let store = ApprovalStore::new(120);
-    let (hash, _e) = store.request(action("terminal git status"), 1000).unwrap();
-    assert!(store.peek_action(&hash).is_some());
-    assert_eq!(store.latest_hash(1000).as_deref(), Some(hash.as_str()));
+fn sidik_deterministik_2() {
+    let a = action("terminal git status");
+    assert_eq!(target_fingerprint(&a), target_fingerprint(&a));
 }
 
 #[test]
-fn izin_bersihkan_2() {
-    let store = ApprovalStore::new(120);
-    let (hash, _e) = store.request(action("terminal git status"), 1000).unwrap();
-    assert_eq!(store.clear(), 1);
-    assert!(store.approve(&hash, 1001).is_err());
+fn jenis_tercatat_2() {
+    assert!(
+        !action("terminal git status").kind().is_empty(),
+        "terminal git status"
+    );
 }
 
 #[test]
-fn izin_peek_3() {
-    let store = ApprovalStore::new(120);
-    let (hash, _e) = store.request(action("ketik halo"), 1000).unwrap();
-    assert!(store.peek_action(&hash).is_some());
-    assert_eq!(store.latest_hash(1000).as_deref(), Some(hash.as_str()));
+fn sidik_deterministik_3() {
+    let a = action("ketik halo");
+    assert_eq!(target_fingerprint(&a), target_fingerprint(&a));
 }
 
 #[test]
-fn izin_bersihkan_3() {
-    let store = ApprovalStore::new(120);
-    let (hash, _e) = store.request(action("ketik halo"), 1000).unwrap();
-    assert_eq!(store.clear(), 1);
-    assert!(store.approve(&hash, 1001).is_err());
+fn jenis_tercatat_3() {
+    assert!(!action("ketik halo").kind().is_empty(), "ketik halo");
 }
 
 #[test]
-fn izin_peek_4() {
-    let store = ApprovalStore::new(120);
-    let (hash, _e) = store.request(action("klik 100 200"), 1000).unwrap();
-    assert!(store.peek_action(&hash).is_some());
-    assert_eq!(store.latest_hash(1000).as_deref(), Some(hash.as_str()));
+fn sidik_deterministik_4() {
+    let a = action("klik 100 200");
+    assert_eq!(target_fingerprint(&a), target_fingerprint(&a));
 }
 
 #[test]
-fn izin_bersihkan_4() {
-    let store = ApprovalStore::new(120);
-    let (hash, _e) = store.request(action("klik 100 200"), 1000).unwrap();
-    assert_eq!(store.clear(), 1);
-    assert!(store.approve(&hash, 1001).is_err());
+fn jenis_tercatat_4() {
+    assert!(!action("klik 100 200").kind().is_empty(), "klik 100 200");
 }
 
 #[test]
-fn izin_peek_5() {
-    let store = ApprovalStore::new(120);
-    let (hash, _e) = store
-        .request(action("buka https://example.com"), 1000)
-        .unwrap();
-    assert!(store.peek_action(&hash).is_some());
-    assert_eq!(store.latest_hash(1000).as_deref(), Some(hash.as_str()));
+fn sidik_deterministik_5() {
+    let a = action("buka https://example.com");
+    assert_eq!(target_fingerprint(&a), target_fingerprint(&a));
 }
 
 #[test]
-fn izin_bersihkan_5() {
-    let store = ApprovalStore::new(120);
-    let (hash, _e) = store
-        .request(action("buka https://example.com"), 1000)
-        .unwrap();
-    assert_eq!(store.clear(), 1);
-    assert!(store.approve(&hash, 1001).is_err());
+fn jenis_tercatat_5() {
+    assert!(
+        !action("buka https://example.com").kind().is_empty(),
+        "buka https://example.com"
+    );
 }
 
 #[test]
-fn izin_peek_6() {
-    let store = ApprovalStore::new(120);
-    let (hash, _e) = store.request(action("catat belanja"), 1000).unwrap();
-    assert!(store.peek_action(&hash).is_some());
-    assert_eq!(store.latest_hash(1000).as_deref(), Some(hash.as_str()));
+fn sidik_deterministik_6() {
+    let a = action("catat belanja");
+    assert_eq!(target_fingerprint(&a), target_fingerprint(&a));
 }
 
 #[test]
-fn izin_bersihkan_6() {
-    let store = ApprovalStore::new(120);
-    let (hash, _e) = store.request(action("catat belanja"), 1000).unwrap();
-    assert_eq!(store.clear(), 1);
-    assert!(store.approve(&hash, 1001).is_err());
+fn jenis_tercatat_6() {
+    assert!(!action("catat belanja").kind().is_empty(), "catat belanja");
 }
 
 #[test]
-fn izin_peek_7() {
-    let store = ApprovalStore::new(120);
-    let (hash, _e) = store
-        .request(action("timer 5 menit istirahat"), 1000)
-        .unwrap();
-    assert!(store.peek_action(&hash).is_some());
-    assert_eq!(store.latest_hash(1000).as_deref(), Some(hash.as_str()));
+fn sidik_deterministik_7() {
+    let a = action("timer 5 menit istirahat");
+    assert_eq!(target_fingerprint(&a), target_fingerprint(&a));
 }
 
 #[test]
-fn izin_bersihkan_7() {
-    let store = ApprovalStore::new(120);
-    let (hash, _e) = store
-        .request(action("timer 5 menit istirahat"), 1000)
-        .unwrap();
-    assert_eq!(store.clear(), 1);
-    assert!(store.approve(&hash, 1001).is_err());
+fn jenis_tercatat_7() {
+    assert!(
+        !action("timer 5 menit istirahat").kind().is_empty(),
+        "timer 5 menit istirahat"
+    );
 }
 
 #[test]
-fn izin_peek_8() {
-    let store = ApprovalStore::new(120);
-    let (hash, _e) = store.request(action("tekan enter"), 1000).unwrap();
-    assert!(store.peek_action(&hash).is_some());
-    assert_eq!(store.latest_hash(1000).as_deref(), Some(hash.as_str()));
+fn sidik_deterministik_8() {
+    let a = action("tekan enter");
+    assert_eq!(target_fingerprint(&a), target_fingerprint(&a));
 }
 
 #[test]
-fn izin_bersihkan_8() {
-    let store = ApprovalStore::new(120);
-    let (hash, _e) = store.request(action("tekan enter"), 1000).unwrap();
-    assert_eq!(store.clear(), 1);
-    assert!(store.approve(&hash, 1001).is_err());
+fn jenis_tercatat_8() {
+    assert!(!action("tekan enter").kind().is_empty(), "tekan enter");
 }
 
 #[test]
-fn izin_peek_9() {
-    let store = ApprovalStore::new(120);
-    let (hash, _e) = store.request(action("salin judul tab"), 1000).unwrap();
-    assert!(store.peek_action(&hash).is_some());
-    assert_eq!(store.latest_hash(1000).as_deref(), Some(hash.as_str()));
+fn sidik_deterministik_9() {
+    let a = action("salin judul tab");
+    assert_eq!(target_fingerprint(&a), target_fingerprint(&a));
 }
 
 #[test]
-fn izin_bersihkan_9() {
-    let store = ApprovalStore::new(120);
-    let (hash, _e) = store.request(action("salin judul tab"), 1000).unwrap();
-    assert_eq!(store.clear(), 1);
-    assert!(store.approve(&hash, 1001).is_err());
+fn jenis_tercatat_9() {
+    assert!(
+        !action("salin judul tab").kind().is_empty(),
+        "salin judul tab"
+    );
 }
 
 #[test]

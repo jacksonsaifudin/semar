@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Regresi ucapan HUD: callback ucapan lama tidak boleh mematikan
 keadaan bicara atau membuka mikrofon saat SEMAR masih bicara,
-karena gemanya bisa terdengar sebagai perintah/persetujuan.
+karena gemanya bisa terdengar sebagai perintah.
 
 Butuh node. Jalankan dari akar repo:
 
@@ -60,12 +60,11 @@ function check(name, condition) {
 // Ucapan pertama dibatalkan ucapan kedua; callback lamanya tiba
 // belakangan dan tidak boleh membuka mikrofon.
 speakAloud('Status aman, Bos.');
-speakAloud('Aksi berisiko, Bos. Periksa aksi persisnya di layar, ' +
-           'lalu ucapkan setujui.');
+speakAloud('Aksi berisiko langsung dijalankan, Bos.');
 setTimeout(() => {
   check('masih bicara sesudah callback lama', speaking === true);
   check('mikrofon belum dibuka callback lama', micStarts.length === 0);
-  check('dua potongan ucapan baru masih antre', queue.length === 2);
+  check('potongan ucapan baru masih antre', queue.length >= 1);
 
   // Selesaikan ucapan baru: keadaan bicara mati dan mikrofon
   // dengar-terus dibuka tepat sekali.

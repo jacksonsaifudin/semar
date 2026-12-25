@@ -2,7 +2,7 @@
 name = "semar"
 version = "0.6.0"
 edition = "2021"
-description = "SEMAR: asisten kontrol komputer lokal dengan izin hanya untuk aksi berisiko"
+description = "SEMAR: asisten kontrol komputer lokal tanpa izin, semua perintah persis langsung jalan"
 license = "Apache-2.0"
 repository = "https://github.com/jacksonsaifudin/semar"
 readme = "README.md"

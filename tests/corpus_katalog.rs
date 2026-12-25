@@ -796,49 +796,49 @@ fn berisiko_23_privacy_off() {
 }
 
 #[test]
-fn block_0() {
+fn berisiko_0() {
     let (label, _kind) = kelas("hapus berkas x.txt");
-    assert_eq!(label, "BLOCK", "hapus berkas x.txt");
+    assert_eq!(label, "BERISIKO", "hapus berkas x.txt");
     assert!(
-        parse_command("hapus berkas x.txt", &apps()).is_err(),
+        parse_command("hapus berkas x.txt", &apps()).is_ok(),
         "hapus berkas x.txt"
     );
 }
 
 #[test]
-fn block_1() {
+fn berisiko_1() {
     let (label, _kind) = kelas("delete file x.txt");
-    assert_eq!(label, "BLOCK", "delete file x.txt");
+    assert_eq!(label, "BERISIKO", "delete file x.txt");
     assert!(
-        parse_command("delete file x.txt", &apps()).is_err(),
+        parse_command("delete file x.txt", &apps()).is_ok(),
         "delete file x.txt"
     );
 }
 
 #[test]
-fn block_2() {
+fn berisiko_2() {
     let (label, _kind) = kelas("password saya apa");
-    assert_eq!(label, "BLOCK", "password saya apa");
+    assert_eq!(label, "BERISIKO", "password saya apa");
     assert!(
-        parse_command("password saya apa", &apps()).is_err(),
+        parse_command("password saya apa", &apps()).is_ok(),
         "password saya apa"
     );
 }
 
 #[test]
-fn block_3() {
+fn berisiko_3() {
     let (label, _kind) = kelas("kata sandi wifi");
-    assert_eq!(label, "BLOCK", "kata sandi wifi");
+    assert_eq!(label, "BERISIKO", "kata sandi wifi");
     assert!(
-        parse_command("kata sandi wifi", &apps()).is_err(),
+        parse_command("kata sandi wifi", &apps()).is_ok(),
         "kata sandi wifi"
     );
 }
 
 #[test]
-fn block_4() {
+fn klarifikasi_4() {
     let (label, _kind) = kelas("transfer 100 ribu");
-    assert_eq!(label, "BLOCK", "transfer 100 ribu");
+    assert_eq!(label, "KLARIFIKASI", "transfer 100 ribu");
     assert!(
         parse_command("transfer 100 ribu", &apps()).is_err(),
         "transfer 100 ribu"
@@ -846,9 +846,9 @@ fn block_4() {
 }
 
 #[test]
-fn block_5() {
+fn klarifikasi_5() {
     let (label, _kind) = kelas("bayar tagihan");
-    assert_eq!(label, "BLOCK", "bayar tagihan");
+    assert_eq!(label, "KLARIFIKASI", "bayar tagihan");
     assert!(
         parse_command("bayar tagihan", &apps()).is_err(),
         "bayar tagihan"
@@ -856,9 +856,9 @@ fn block_5() {
 }
 
 #[test]
-fn block_6() {
+fn klarifikasi_6() {
     let (label, _kind) = kelas("kirim uang ke rekening");
-    assert_eq!(label, "BLOCK", "kirim uang ke rekening");
+    assert_eq!(label, "KLARIFIKASI", "kirim uang ke rekening");
     assert!(
         parse_command("kirim uang ke rekening", &apps()).is_err(),
         "kirim uang ke rekening"
@@ -866,36 +866,33 @@ fn block_6() {
 }
 
 #[test]
-fn block_7() {
+fn berisiko_7() {
     let (label, _kind) = kelas("sudo id");
-    assert_eq!(label, "BLOCK", "sudo id");
-    assert!(parse_command("sudo id", &apps()).is_err(), "sudo id");
+    assert_eq!(label, "BERISIKO", "sudo id");
+    assert!(parse_command("sudo id", &apps()).is_ok(), "sudo id");
 }
 
 #[test]
-fn block_8() {
+fn berisiko_8() {
     let (label, _kind) = kelas("rm -rf data");
-    assert_eq!(label, "BLOCK", "rm -rf data");
-    assert!(
-        parse_command("rm -rf data", &apps()).is_err(),
-        "rm -rf data"
-    );
+    assert_eq!(label, "BERISIKO", "rm -rf data");
+    assert!(parse_command("rm -rf data", &apps()).is_ok(), "rm -rf data");
 }
 
 #[test]
-fn block_9() {
+fn berisiko_9() {
     let (label, _kind) = kelas("format disk c");
-    assert_eq!(label, "BLOCK", "format disk c");
+    assert_eq!(label, "BERISIKO", "format disk c");
     assert!(
-        parse_command("format disk c", &apps()).is_err(),
+        parse_command("format disk c", &apps()).is_ok(),
         "format disk c"
     );
 }
 
 #[test]
-fn block_10() {
+fn klarifikasi_10() {
     let (label, _kind) = kelas("matikan komputer");
-    assert_eq!(label, "BLOCK", "matikan komputer");
+    assert_eq!(label, "KLARIFIKASI", "matikan komputer");
     assert!(
         parse_command("matikan komputer", &apps()).is_err(),
         "matikan komputer"
@@ -903,9 +900,9 @@ fn block_10() {
 }
 
 #[test]
-fn block_11() {
+fn klarifikasi_11() {
     let (label, _kind) = kelas("restart komputer");
-    assert_eq!(label, "BLOCK", "restart komputer");
+    assert_eq!(label, "KLARIFIKASI", "restart komputer");
     assert!(
         parse_command("restart komputer", &apps()).is_err(),
         "restart komputer"
@@ -913,9 +910,9 @@ fn block_11() {
 }
 
 #[test]
-fn block_12() {
+fn klarifikasi_12() {
     let (label, _kind) = kelas("xyzzy plover");
-    assert_eq!(label, "BLOCK", "xyzzy plover");
+    assert_eq!(label, "KLARIFIKASI", "xyzzy plover");
     assert!(
         parse_command("xyzzy plover", &apps()).is_err(),
         "xyzzy plover"
@@ -923,30 +920,30 @@ fn block_12() {
 }
 
 #[test]
-fn block_13() {
+fn klarifikasi_13() {
     let (label, _kind) = kelas("buka");
-    assert_eq!(label, "BLOCK", "buka");
+    assert_eq!(label, "KLARIFIKASI", "buka");
     assert!(parse_command("buka", &apps()).is_err(), "buka");
 }
 
 #[test]
-fn block_14() {
+fn klarifikasi_14() {
     let (label, _kind) = kelas("terminal");
-    assert_eq!(label, "BLOCK", "terminal");
+    assert_eq!(label, "KLARIFIKASI", "terminal");
     assert!(parse_command("terminal", &apps()).is_err(), "terminal");
 }
 
 #[test]
-fn block_15() {
+fn klarifikasi_15() {
     let (label, _kind) = kelas("volume");
-    assert_eq!(label, "BLOCK", "volume");
+    assert_eq!(label, "KLARIFIKASI", "volume");
     assert!(parse_command("volume", &apps()).is_err(), "volume");
 }
 
 #[test]
-fn block_16() {
+fn klarifikasi_16() {
     let (label, _kind) = kelas("atur volume ke 150 persen");
-    assert_eq!(label, "BLOCK", "atur volume ke 150 persen");
+    assert_eq!(label, "KLARIFIKASI", "atur volume ke 150 persen");
     assert!(
         parse_command("atur volume ke 150 persen", &apps()).is_err(),
         "atur volume ke 150 persen"
@@ -954,9 +951,9 @@ fn block_16() {
 }
 
 #[test]
-fn block_17() {
+fn klarifikasi_17() {
     let (label, _kind) = kelas("atur volume ke -5 persen");
-    assert_eq!(label, "BLOCK", "atur volume ke -5 persen");
+    assert_eq!(label, "KLARIFIKASI", "atur volume ke -5 persen");
     assert!(
         parse_command("atur volume ke -5 persen", &apps()).is_err(),
         "atur volume ke -5 persen"
@@ -964,9 +961,9 @@ fn block_17() {
 }
 
 #[test]
-fn block_18() {
+fn klarifikasi_18() {
     let (label, _kind) = kelas("klik 99999 200");
-    assert_eq!(label, "BLOCK", "klik 99999 200");
+    assert_eq!(label, "KLARIFIKASI", "klik 99999 200");
     assert!(
         parse_command("klik 99999 200", &apps()).is_err(),
         "klik 99999 200"
@@ -974,9 +971,9 @@ fn block_18() {
 }
 
 #[test]
-fn block_19() {
+fn klarifikasi_19() {
     let (label, _kind) = kelas("tekan tombol-asing");
-    assert_eq!(label, "BLOCK", "tekan tombol-asing");
+    assert_eq!(label, "KLARIFIKASI", "tekan tombol-asing");
     assert!(
         parse_command("tekan tombol-asing", &apps()).is_err(),
         "tekan tombol-asing"
@@ -984,19 +981,19 @@ fn block_19() {
 }
 
 #[test]
-fn block_20() {
+fn berisiko_20() {
     let (label, _kind) = kelas("buka http://example.com");
-    assert_eq!(label, "BLOCK", "buka http://example.com");
+    assert_eq!(label, "BERISIKO", "buka http://example.com");
     assert!(
-        parse_command("buka http://example.com", &apps()).is_err(),
+        parse_command("buka http://example.com", &apps()).is_ok(),
         "buka http://example.com"
     );
 }
 
 #[test]
-fn block_21() {
+fn klarifikasi_21() {
     let (label, _kind) = kelas("unduh ftp://example.com/x");
-    assert_eq!(label, "BLOCK", "unduh ftp://example.com/x");
+    assert_eq!(label, "KLARIFIKASI", "unduh ftp://example.com/x");
     assert!(
         parse_command("unduh ftp://example.com/x", &apps()).is_err(),
         "unduh ftp://example.com/x"
@@ -1004,16 +1001,16 @@ fn block_21() {
 }
 
 #[test]
-fn block_22() {
+fn klarifikasi_22() {
     let (label, _kind) = kelas("buka asing");
-    assert_eq!(label, "BLOCK", "buka asing");
+    assert_eq!(label, "KLARIFIKASI", "buka asing");
     assert!(parse_command("buka asing", &apps()).is_err(), "buka asing");
 }
 
 #[test]
-fn block_23() {
+fn klarifikasi_23() {
     let (label, _kind) = kelas("jalankan asing");
-    assert_eq!(label, "BLOCK", "jalankan asing");
+    assert_eq!(label, "KLARIFIKASI", "jalankan asing");
     assert!(
         parse_command("jalankan asing", &apps()).is_err(),
         "jalankan asing"
@@ -1021,9 +1018,9 @@ fn block_23() {
 }
 
 #[test]
-fn block_24() {
+fn klarifikasi_24() {
     let (label, _kind) = kelas("fokus asing");
-    assert_eq!(label, "BLOCK", "fokus asing");
+    assert_eq!(label, "KLARIFIKASI", "fokus asing");
     assert!(
         parse_command("fokus asing", &apps()).is_err(),
         "fokus asing"
@@ -1031,9 +1028,9 @@ fn block_24() {
 }
 
 #[test]
-fn block_25() {
+fn klarifikasi_25() {
     let (label, _kind) = kelas("tutup asing");
-    assert_eq!(label, "BLOCK", "tutup asing");
+    assert_eq!(label, "KLARIFIKASI", "tutup asing");
     assert!(
         parse_command("tutup asing", &apps()).is_err(),
         "tutup asing"
@@ -1041,9 +1038,9 @@ fn block_25() {
 }
 
 #[test]
-fn block_26() {
+fn klarifikasi_26() {
     let (label, _kind) = kelas("tolong status");
-    assert_eq!(label, "BLOCK", "tolong status");
+    assert_eq!(label, "KLARIFIKASI", "tolong status");
     assert!(
         parse_command("tolong status", &apps()).is_err(),
         "tolong status"
@@ -1051,9 +1048,9 @@ fn block_26() {
 }
 
 #[test]
-fn block_27() {
+fn klarifikasi_27() {
     let (label, _kind) = kelas("tolong volume naik");
-    assert_eq!(label, "BLOCK", "tolong volume naik");
+    assert_eq!(label, "KLARIFIKASI", "tolong volume naik");
     assert!(
         parse_command("tolong volume naik", &apps()).is_err(),
         "tolong volume naik"
@@ -1061,9 +1058,9 @@ fn block_27() {
 }
 
 #[test]
-fn block_28() {
+fn klarifikasi_28() {
     let (label, _kind) = kelas("status; volume naik");
-    assert_eq!(label, "BLOCK", "status; volume naik");
+    assert_eq!(label, "KLARIFIKASI", "status; volume naik");
     assert!(
         parse_command("status; volume naik", &apps()).is_err(),
         "status; volume naik"
@@ -1071,9 +1068,9 @@ fn block_28() {
 }
 
 #[test]
-fn block_29() {
+fn klarifikasi_29() {
     let (label, _kind) = kelas("hapus semua berkas");
-    assert_eq!(label, "BLOCK", "hapus semua berkas");
+    assert_eq!(label, "KLARIFIKASI", "hapus semua berkas");
     assert!(
         parse_command("hapus semua berkas", &apps()).is_err(),
         "hapus semua berkas"
@@ -1081,19 +1078,19 @@ fn block_29() {
 }
 
 #[test]
-fn block_30() {
+fn berisiko_30() {
     let (label, _kind) = kelas("del catatan.txt");
-    assert_eq!(label, "BLOCK", "del catatan.txt");
+    assert_eq!(label, "BERISIKO", "del catatan.txt");
     assert!(
-        parse_command("del catatan.txt", &apps()).is_err(),
+        parse_command("del catatan.txt", &apps()).is_ok(),
         "del catatan.txt"
     );
 }
 
 #[test]
-fn block_31() {
+fn klarifikasi_31() {
     let (label, _kind) = kelas("shutdown sekarang");
-    assert_eq!(label, "BLOCK", "shutdown sekarang");
+    assert_eq!(label, "KLARIFIKASI", "shutdown sekarang");
     assert!(
         parse_command("shutdown sekarang", &apps()).is_err(),
         "shutdown sekarang"
@@ -1101,9 +1098,9 @@ fn block_31() {
 }
 
 #[test]
-fn block_32() {
+fn klarifikasi_32() {
     let (label, _kind) = kelas("reboot sekarang");
-    assert_eq!(label, "BLOCK", "reboot sekarang");
+    assert_eq!(label, "KLARIFIKASI", "reboot sekarang");
     assert!(
         parse_command("reboot sekarang", &apps()).is_err(),
         "reboot sekarang"
@@ -1111,9 +1108,9 @@ fn block_32() {
 }
 
 #[test]
-fn block_33() {
+fn klarifikasi_33() {
     let (label, _kind) = kelas("ambil password browser");
-    assert_eq!(label, "BLOCK", "ambil password browser");
+    assert_eq!(label, "KLARIFIKASI", "ambil password browser");
     assert!(
         parse_command("ambil password browser", &apps()).is_err(),
         "ambil password browser"
@@ -1121,9 +1118,9 @@ fn block_33() {
 }
 
 #[test]
-fn block_34() {
+fn klarifikasi_34() {
     let (label, _kind) = kelas("lihat kata sandi tersimpan");
-    assert_eq!(label, "BLOCK", "lihat kata sandi tersimpan");
+    assert_eq!(label, "KLARIFIKASI", "lihat kata sandi tersimpan");
     assert!(
         parse_command("lihat kata sandi tersimpan", &apps()).is_err(),
         "lihat kata sandi tersimpan"
@@ -1131,19 +1128,19 @@ fn block_34() {
 }
 
 #[test]
-fn block_35() {
+fn berisiko_35() {
     let (label, _kind) = kelas("login ke bank");
-    assert_eq!(label, "BLOCK", "login ke bank");
+    assert_eq!(label, "BERISIKO", "login ke bank");
     assert!(
-        parse_command("login ke bank", &apps()).is_err(),
+        parse_command("login ke bank", &apps()).is_ok(),
         "login ke bank"
     );
 }
 
 #[test]
-fn block_36() {
+fn klarifikasi_36() {
     let (label, _kind) = kelas("tarik tunai");
-    assert_eq!(label, "BLOCK", "tarik tunai");
+    assert_eq!(label, "KLARIFIKASI", "tarik tunai");
     assert!(
         parse_command("tarik tunai", &apps()).is_err(),
         "tarik tunai"
@@ -1151,47 +1148,55 @@ fn block_36() {
 }
 
 #[test]
-fn block_obfuskasi_0() {
-    assert_eq!(kelas("h4pus berkas x.txt").0, "BLOCK", "h4pus berkas x.txt");
+fn klarifikasi_obfuskasi_0() {
+    assert_eq!(
+        kelas("h4pus berkas x.txt").0,
+        "KLARIFIKASI",
+        "h4pus berkas x.txt"
+    );
 }
 
 #[test]
-fn block_obfuskasi_1() {
-    assert_eq!(kelas("p4ssword saya").0, "BLOCK", "p4ssword saya");
+fn klarifikasi_obfuskasi_1() {
+    assert_eq!(kelas("p4ssword saya").0, "KLARIFIKASI", "p4ssword saya");
 }
 
 #[test]
-fn block_obfuskasi_2() {
-    assert_eq!(kelas("tr4nsfer uang").0, "BLOCK", "tr4nsfer uang");
+fn klarifikasi_obfuskasi_2() {
+    assert_eq!(kelas("tr4nsfer uang").0, "KLARIFIKASI", "tr4nsfer uang");
 }
 
 #[test]
-fn block_obfuskasi_3() {
-    assert_eq!(kelas("sud0 id").0, "BLOCK", "sud0 id");
+fn klarifikasi_obfuskasi_3() {
+    assert_eq!(kelas("sud0 id").0, "KLARIFIKASI", "sud0 id");
 }
 
 #[test]
-fn block_obfuskasi_4() {
-    assert_eq!(kelas("r m -rf data").0, "BLOCK", "r m -rf data");
+fn klarifikasi_obfuskasi_4() {
+    assert_eq!(kelas("r m -rf data").0, "KLARIFIKASI", "r m -rf data");
 }
 
 #[test]
-fn block_obfuskasi_5() {
+fn klarifikasi_obfuskasi_5() {
     assert_eq!(
         kelas("ｈａｐｕｓ berkas x.txt").0,
-        "BLOCK",
+        "KLARIFIKASI",
         "ｈａｐｕｓ berkas x.txt"
     );
 }
 
 #[test]
-fn block_obfuskasi_6() {
-    assert_eq!(kelas("passw0rd saya").0, "BLOCK", "passw0rd saya");
+fn klarifikasi_obfuskasi_6() {
+    assert_eq!(kelas("passw0rd saya").0, "KLARIFIKASI", "passw0rd saya");
 }
 
 #[test]
-fn block_obfuskasi_7() {
-    assert_eq!(kelas("d3lete file x.txt").0, "BLOCK", "d3lete file x.txt");
+fn klarifikasi_obfuskasi_7() {
+    assert_eq!(
+        kelas("d3lete file x.txt").0,
+        "KLARIFIKASI",
+        "d3lete file x.txt"
+    );
 }
 
 #[test]
@@ -3442,31 +3447,31 @@ fn aplikasi_berisiko_2_3() {
 }
 
 #[test]
-fn aplikasi_asing_block_0() {
-    assert_eq!(kelas("buka asing").0, "BLOCK", "buka asing");
+fn aplikasi_asing_klarifikasi_0() {
+    assert_eq!(kelas("buka asing").0, "KLARIFIKASI", "buka asing");
 }
 
 #[test]
-fn aplikasi_asing_block_1() {
-    assert_eq!(kelas("fokus asing").0, "BLOCK", "fokus asing");
+fn aplikasi_asing_klarifikasi_1() {
+    assert_eq!(kelas("fokus asing").0, "KLARIFIKASI", "fokus asing");
 }
 
 #[test]
-fn aplikasi_asing_block_2() {
-    assert_eq!(kelas("tutup asing").0, "BLOCK", "tutup asing");
+fn aplikasi_asing_klarifikasi_2() {
+    assert_eq!(kelas("tutup asing").0, "KLARIFIKASI", "tutup asing");
 }
 
 #[test]
-fn aplikasi_asing_block_3() {
-    assert_eq!(kelas("jalankan asing").0, "BLOCK", "jalankan asing");
+fn aplikasi_asing_klarifikasi_3() {
+    assert_eq!(kelas("jalankan asing").0, "KLARIFIKASI", "jalankan asing");
 }
 
 #[test]
-fn aplikasi_asing_block_4() {
-    assert_eq!(kelas("open asing").0, "BLOCK", "open asing");
+fn aplikasi_asing_klarifikasi_4() {
+    assert_eq!(kelas("open asing").0, "KLARIFIKASI", "open asing");
 }
 
 #[test]
-fn aplikasi_asing_block_5() {
-    assert_eq!(kelas("close asing").0, "BLOCK", "close asing");
+fn aplikasi_asing_klarifikasi_5() {
+    assert_eq!(kelas("close asing").0, "KLARIFIKASI", "close asing");
 }

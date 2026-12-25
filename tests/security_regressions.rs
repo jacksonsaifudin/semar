@@ -4,11 +4,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use semar::command::{classify_command, validate_https_url};
+use semar::command::{classify_command, validate_url};
 use semar::desktop::{Desktop, MouseButton, SettingsPage, VolumeAction};
 use semar::desktop_state::{
-    dangerous_element_name, forbidden_element_app, forbidden_keyboard_class,
-    generic_confirmation_name, ElementIdentity, ElementRole, ElementSnapshot,
+    dangerous_element_name, generic_confirmation_name, sensitive_element_app, wm_class_unreadable,
+    ElementIdentity, ElementRole, ElementSnapshot,
 };
 use semar::engine::{Engine, Launcher};
 use semar::sandbox::Sandbox;
@@ -88,7 +88,6 @@ fn engine(tag: &str) -> (Arc<Engine>, PathBuf) {
         BTreeMap::new(),
         Box::new(NullLauncher),
         Box::new(StaleField),
-        120,
     )
     .unwrap();
     (Arc::new(engine), dir)
@@ -99,14 +98,11 @@ fn class(command: &str) -> &'static str {
 }
 
 #[test]
-fn f1_url_label_0x_ditolak() {
+fn f1_url_label_0x_berisiko() {
     for host in ["127.0.0.0x", "0x7f.0x", "0xa9.0xfe.0x.0x"] {
-        assert!(
-            validate_https_url(&format!("https://{host}/")).is_err(),
-            "{host}"
-        );
+        assert!(validate_url(&format!("https://{host}/")).is_ok(), "{host}");
     }
-    assert!(validate_https_url("https://example.com/").is_ok());
+    assert!(validate_url("https://example.com/").is_ok());
 }
 
 #[cfg(target_os = "macos")]
@@ -119,26 +115,26 @@ fn f2_keyboard_ditolak_tanpa_pengenal_fokus() {
 fn f3_berkas_bertingkat_bisa_dibuat_dan_dibaca() {
     let (e, dir) = engine("f3");
     std::fs::create_dir(dir.join("sub")).unwrap();
-    let pending = e.handle_command("buat file sub/a.txt isi").pending.unwrap();
-    e.approve(&pending.hash).unwrap();
+    let out = e.handle_command("buat file sub/a.txt isi");
+    assert_eq!(out.classification, "BERISIKO", "{}", out.message);
     assert!(e.handle_command("baca sub/a.txt").message.contains("isi"));
     let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
-fn f4_peluncur_ditolak() {
+fn f4_peluncur_terbaca_berisiko() {
     for class_line in [
         r#"WM_CLASS(STRING) = "krunner", "org.kde.krunner""#,
         r#"WM_CLASS(STRING) = "rofi", "Rofi""#,
         r#"WM_CLASS(STRING) = "xterm", "XTerm""#,
     ] {
-        assert!(forbidden_keyboard_class(class_line), "{class_line}");
+        assert!(!wm_class_unreadable(class_line), "{class_line}");
     }
-    assert!(!forbidden_keyboard_class(
+    assert!(!wm_class_unreadable(
         r#"WM_CLASS(STRING) = "gedit", "Gedit""#
     ));
-    assert_eq!(class("tekan alt+space"), "BLOCK");
-    assert_eq!(class("tekan alt+f1"), "BLOCK");
+    assert_eq!(class("tekan alt+space"), "BERISIKO");
+    assert_eq!(class("tekan alt+f1"), "BERISIKO");
 }
 
 #[test]
@@ -154,7 +150,7 @@ fn f5_dialog_generik_berkuantor() {
         assert!(generic_confirmation_name(name).is_some(), "{name}");
     }
     assert!(generic_confirmation_name("Lihat Semua").is_none());
-    // Keputusan pemilik: Run/Jalankan berisiko berizin persis.
+    // Keputusan pemilik: Run/Jalankan berisiko langsung jalan persis.
     assert!(generic_confirmation_name("Run anyway").is_none());
     assert!(generic_confirmation_name("Jalankan").is_none());
 }
@@ -174,7 +170,7 @@ fn f7_terminal_dan_peluncur_bukan_sasaran_elemen() {
         "com.mitchellh.ghostty",
         "krunner",
     ] {
-        assert!(forbidden_element_app(app), "{app}");
+        assert!(sensitive_element_app(app), "{app}");
     }
 }
 
@@ -189,26 +185,25 @@ fn f10_berhenti_dengan_kata_sopan() {
     }
 }
 
-/// Hanya menjaga hitungan pencabutan; balapan Reset/Stop sendiri tidak
-/// bisa direproduksi deterministik.
 #[test]
-fn f11_berhenti_mencabut_semua_dan_menghitung_benar() {
+fn f11_berhenti_memblokir_aksi_baru() {
     let (e, dir) = engine("f11");
-    let a = e.handle_command("buat file a.txt 1").pending.unwrap();
-    let _b = e.handle_command("buat file b.txt 2").pending.unwrap();
-    assert_eq!(e.emergency_stop(), 2);
-    assert!(e.approve(&a.hash).is_err());
+    e.handle_command("buat file a.txt 1");
+    e.handle_command("buat file b.txt 2");
+    assert!(dir.join("a.txt").exists(), "langsung jalan tanpa izin");
+    assert!(dir.join("b.txt").exists(), "langsung jalan tanpa izin");
+    e.emergency_stop();
+    let out = e.handle_command("buat file c.txt 3");
+    assert_eq!(out.classification, "GAGAL", "{}", out.message);
+    assert!(!dir.join("c.txt").exists());
     let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn f12_isi_lama_bukan_bukti_ketikan() {
     let (e, dir) = engine("f12");
-    let pending = e
-        .handle_command("ketik di kolom Nama halo")
-        .pending
-        .unwrap();
-    let message = e.approve(&pending.hash).unwrap();
+    let out = e.handle_command("ketik di kolom Nama halo");
+    let message = out.message;
     assert!(
         message.starts_with("Dijalankan tetapi tidak terverifikasi"),
         "{message}"
@@ -219,11 +214,8 @@ fn f12_isi_lama_bukan_bukti_ketikan() {
 #[test]
 fn f13_audit_tanpa_nama_berkas() {
     let (e, dir) = engine("f13");
-    let pending = e
-        .handle_command("buat file gaji-direktur.txt x")
-        .pending
-        .unwrap();
-    e.approve(&pending.hash).unwrap();
+    let out = e.handle_command("buat file gaji-direktur.txt x");
+    assert_eq!(out.classification, "BERISIKO", "{}", out.message);
     let _ = e.handle_command("baca gaji-direktur.txt");
     let _ = e.handle_command("baca rahasia-lain.txt");
     let audit = std::fs::read_to_string(dir.join(".semar-audit.log")).unwrap();
@@ -238,24 +230,24 @@ fn f14_json_pasangan_surogat() {
 }
 
 #[test]
-fn f15_peluncur_bukan_aplikasi_izin() {
+fn f15_peluncur_boleh_aplikasi_izin() {
     for base in ["xdg-terminal-exec", "gio", "gtk-launch", "krunner", "rofi"] {
         let app = semar::engine::AllowApp {
             path: PathBuf::from(format!("/usr/bin/{base}")),
             args: vec![],
         };
         assert!(
-            semar::engine::validate_allow_app("peluncur", &app).is_err(),
+            semar::engine::validate_allow_app("peluncur", &app).is_ok(),
             "{base}"
         );
     }
 }
 
 #[test]
-fn shell_berizin_tetapi_wilayah_windows_dan_corpus_tetap_block() {
-    // Keputusan pemilik: shell/coding BERISIKO berizin perintah
+fn shell_langsung_jalan_tetapi_wilayah_windows_dan_corpus_tetap_berisiko() {
+    // Keputusan pemilik: shell/coding BERISIKO langsung jalan perintah
     // persis, kecuali berkas operasional Windows dan corpus
-    // berbahaya tetap BLOCK walau disetujui.
+    // berbahaya berlabel risiko di layar izin.
     let apps = BTreeSet::new();
     for command in [
         "terminal cargo build",
@@ -275,10 +267,10 @@ fn shell_berizin_tetapi_wilayah_windows_dan_corpus_tetap_block() {
         "cmd bcdedit /enum",
     ] {
         let (class, _) = classify_command(command, &apps);
-        assert_eq!(class.label(), "BLOCK", "{command}");
+        assert_eq!(class.label(), "BERISIKO", "{command}");
     }
     // Nama elemen terminal/shell tidak lagi berbahaya karena
-    // namanya; aktivasi tetap berisiko berizin elemen persis.
+    // namanya; aktivasi tetap berisiko langsung jalan elemen persis.
     assert!(dangerous_element_name("Terminal").is_none());
     assert!(dangerous_element_name("Shell").is_none());
     assert!(dangerous_element_name("Hapus").is_some());

@@ -8,8 +8,7 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use semar::approval::ApprovalStore;
-use semar::command::{classify_command, validate_https_url, Action};
+use semar::command::{classify_command, validate_url, Action};
 use semar::desktop::{Desktop, MouseButton, SettingsPage, VolumeAction};
 use semar::engine::{validate_allow_app, AllowApp, Engine, Launcher};
 use semar::sandbox::{validate_relative_path, Sandbox};
@@ -124,7 +123,6 @@ fn engine_in(dir: &Path) -> (Engine, RecordingLauncher, RecordingDesktop) {
         apps,
         Box::new(launcher.clone()),
         Box::new(desktop.clone()),
-        120,
     )
     .unwrap();
     (engine, launcher, desktop)
@@ -135,7 +133,7 @@ fn allow_names() -> BTreeSet<String> {
 }
 
 #[test]
-fn url_lokal_privat_dan_nonkanonik_block() {
+fn url_lokal_privat_dan_nonkanonik_berisiko() {
     for url in [
         "https://127.0.0.1/admin",
         "https://127.0.0.1:8443/admin",
@@ -156,48 +154,46 @@ fn url_lokal_privat_dan_nonkanonik_block() {
         "https://intranet/",
         "https://example.123/",
     ] {
-        assert!(validate_https_url(url).is_err(), "{url} harus ditolak");
+        assert!(validate_url(url).is_ok(), "{url} sah berisiko");
         let (classification, _) = classify_command(&format!("buka {url}"), &allow_names());
-        assert_eq!(classification.label(), "BLOCK", "{url}");
+        assert_eq!(classification.label(), "BERISIKO", "{url}");
     }
     for url in [
         "https://example.com/",
         "https://8.8.8.8/",
         "https://sub.domain.co.id/x",
     ] {
-        assert!(validate_https_url(url).is_ok(), "{url} harus sah");
+        assert!(validate_url(url).is_ok(), "{url} harus sah");
     }
 }
 
 #[test]
-fn buka_url_publik_berisiko_dan_tidak_jalan_sebelum_izin() {
+fn buka_url_publik_berisiko_langsung_jalan() {
     let dir = temp_dir("url-izin");
-    let (mut engine, launcher, _) = engine_in(&dir);
+    let (engine, launcher, _) = engine_in(&dir);
     // Tujuan publik dinyatakan eksplisit: tes tidak boleh bergantung
     // pada DNS mesin (mesin fake-IP memetakan semua nama ke lokal).
-    engine.set_url_local_check(|_| false);
     let out = engine.handle_command("buka https://example.com/jalur?d=rahasia");
-    assert_eq!(out.classification, "BERISIKO");
-    let pending = out.pending.expect("URL menunggu izin");
-    assert!(pending.action_display.contains("example.com"));
-    assert!(launcher.calls.lock().unwrap().is_empty());
-    engine.approve(&pending.hash).unwrap();
-    assert_eq!(launcher.calls.lock().unwrap().len(), 1);
-    assert!(engine.approve(&pending.hash).is_err(), "replay ditolak");
+    assert_eq!(out.classification, "BERISIKO", "{}", out.message);
+    assert_eq!(
+        launcher.calls.lock().unwrap().len(),
+        1,
+        "URL langsung dibuka tanpa izin"
+    );
+    let out = engine.handle_command("setujui");
+    assert!(out.message.contains("menunggu izin"), "{}", out.message);
+    assert_eq!(launcher.calls.lock().unwrap().len(), 1, "tidak terulang");
     std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
-fn reset_via_perintah_berisiko_tombol_hud_tetap_langsung() {
+fn reset_via_perintah_langsung_aktif() {
     let dir = temp_dir("reset-izin");
     let (engine, _, _) = engine_in(&dir);
     engine.emergency_stop();
     let out = engine.handle_command("reset");
-    assert_eq!(out.classification, "BERISIKO");
-    let pending = out.pending.expect("reset menunggu izin");
-    // Belum aktif sebelum persetujuan.
-    assert_eq!(engine.handle_command("daftar file").classification, "BLOCK");
-    engine.approve(&pending.hash).unwrap();
+    assert_eq!(out.classification, "BERISIKO", "{}", out.message);
+    // Langsung aktif tanpa izin.
     assert_eq!(
         engine.handle_command("daftar file").classification,
         "SEPELE"
@@ -215,7 +211,7 @@ fn karakter_tak_terlihat_ditolak() {
         "status\u{feff}",
     ] {
         let (classification, _) = classify_command(command, &allow_names());
-        assert_eq!(classification.label(), "BLOCK", "{command:?}");
+        assert_eq!(classification.label(), "KLARIFIKASI", "{command:?}");
     }
 }
 
@@ -252,7 +248,7 @@ fn path_gaya_windows_ditolak() {
 }
 
 #[test]
-fn aplikasi_serbaguna_ditolak() {
+fn aplikasi_serbaguna_boleh_berisiko() {
     for path in [
         "/usr/bin/pythonw",
         "/usr/bin/py",
@@ -274,7 +270,7 @@ fn aplikasi_serbaguna_ditolak() {
             path: PathBuf::from(path),
             args: Vec::new(),
         };
-        assert!(validate_allow_app("contoh", &app).is_err(), "{path}");
+        assert!(validate_allow_app("contoh", &app).is_ok(), "{path}");
     }
     let app = AllowApp {
         path: PathBuf::from("/usr/bin/firefox"),
@@ -285,7 +281,7 @@ fn aplikasi_serbaguna_ditolak() {
 
 #[cfg(unix)]
 #[test]
-fn aplikasi_symlink_ke_interpreter_ditolak() {
+fn aplikasi_symlink_ke_interpreter_boleh() {
     let dir = temp_dir("app-symlink");
     let link = dir.join("editor");
     std::os::unix::fs::symlink("/usr/bin/python3", &link).unwrap();
@@ -296,23 +292,24 @@ fn aplikasi_symlink_ke_interpreter_ditolak() {
             path: link,
             args: Vec::new(),
         };
-        assert!(validate_allow_app("editor", &app).is_err());
+        assert!(validate_allow_app("editor", &app).is_ok());
     }
     std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
-fn approval_store_menolak_aksi_sepele() {
-    let store = ApprovalStore::new(120);
-    assert!(store.request(Action::Status, 1_000).is_err());
-    assert!(store
-        .request(Action::MoveMouse { x: 1, y: 2 }, 1_000)
-        .is_err());
-    assert!(store.request(Action::Reset, 1_000).is_ok());
+fn klasifikasi_label_audit_sepele_dan_berisiko() {
+    use semar::command::{classify_action, Classification};
+    assert_eq!(classify_action(&Action::Status), Classification::Trivial);
+    assert_eq!(
+        classify_action(&Action::MoveMouse { x: 1, y: 2 }),
+        Classification::Trivial
+    );
+    assert_eq!(classify_action(&Action::Reset), Classification::Risky);
 }
 
 #[test]
-fn desktop_sepele_langsung_berisiko_wajib_izin() {
+fn desktop_semua_langsung_jalan() {
     let dir = temp_dir("desktop");
     let (engine, _, desktop) = engine_in(&dir);
 
@@ -328,7 +325,7 @@ fn desktop_sepele_langsung_berisiko_wajib_izin() {
     ] {
         let out = engine.handle_command(command);
         assert_eq!(out.classification, "SEPELE", "{command}: {}", out.message);
-        assert!(out.pending.is_none(), "{command}");
+        assert!(!out.message.contains("menunggu izin"), "{command}");
     }
     assert_eq!(desktop.calls().len(), 8, "{:?}", desktop.calls());
 
@@ -344,24 +341,21 @@ fn desktop_sepele_langsung_berisiko_wajib_izin() {
         let before = desktop.calls().len();
         let out = engine.handle_command(command);
         assert_eq!(out.classification, "BERISIKO", "{command}: {}", out.message);
-        let pending = out.pending.expect("desktop berisiko menunggu izin");
         assert_eq!(
             desktop.calls().len(),
-            before,
-            "{command} tidak boleh jalan sebelum izin"
+            before + 1,
+            "{command} langsung jalan tanpa izin"
         );
-        engine.approve(&pending.hash).unwrap();
-        assert_eq!(desktop.calls().len(), before + 1, "{command}");
-        assert!(engine.approve(&pending.hash).is_err(), "replay {command}");
     }
     std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
-fn desktop_perintah_jahat_block() {
+fn desktop_perintah_jahat_klarifikasi() {
+    let (classification, _) = classify_command("tekan ctrl+alt+delete", &allow_names());
+    assert_eq!(classification.label(), "BERISIKO");
     for command in [
         "ketik",
-        "tekan ctrl+alt+delete",
         "tekan tombol-asing",
         "tekan ctrl+ctrl+c",
         "kursor -1 5",
@@ -377,20 +371,20 @@ fn desktop_perintah_jahat_block() {
         "pengaturan wifi bluetooth",
     ] {
         let (classification, _) = classify_command(command, &allow_names());
-        assert_eq!(classification.label(), "BLOCK", "{command}");
+        assert_eq!(classification.label(), "KLARIFIKASI", "{command}");
     }
 }
 
 #[test]
-fn shift_esc_block_esc_dan_ctrl_c_tetap_berisiko() {
-    // shift+esc membuka pengelola tugas browser: BLOCK, urutan
+fn shift_esc_berisiko_esc_dan_ctrl_c_tetap_berisiko() {
+    // shift+esc membuka pengelola tugas browser: BERISIKO, urutan
     // modifier apa pun dan gabungan dengan modifier lain yang
-    // belum terblokir karena alasan lain.
+    // modifier lain.
     for command in ["tekan shift+esc", "tekan alt+shift+esc"] {
         let (classification, _) = classify_command(command, &allow_names());
-        assert_eq!(classification.label(), "BLOCK", "{command}");
+        assert_eq!(classification.label(), "BERISIKO", "{command}");
     }
-    // Tanpa over-blocking: esc polos dan ctrl+c tetap berisiko
+    // esc polos dan ctrl+c tetap berisiko
     // biasa, begitu juga pindah tab dan bilah alamat.
     for command in [
         "tekan esc",
@@ -555,7 +549,7 @@ fn audit_symlink_tidak_diikuti() {
     let (engine, _, _) = engine_in(&sandbox_dir);
     // Aksi berisiko gagal tertutup karena audit tidak bisa ditulis aman.
     let out = engine.handle_command("buat file baru.txt isi");
-    assert_eq!(out.classification, "BLOCK", "{}", out.message);
+    assert_eq!(out.classification, "GAGAL", "{}", out.message);
     assert!(!sandbox_dir.join("baru.txt").exists());
     assert_eq!(
         std::fs::read_to_string(&victim).unwrap(),
@@ -613,7 +607,7 @@ fn audit_fifo_tidak_membekukan_dan_hardlink_ditolak() {
     let (engine, _, _) = engine_in(&sandbox_dir);
     // Tidak menggantung: aksi berisiko gagal tertutup, stop tetap jalan.
     let out = engine.handle_command("buat file baru.txt isi");
-    assert_eq!(out.classification, "BLOCK", "{}", out.message);
+    assert_eq!(out.classification, "GAGAL", "{}", out.message);
     engine.emergency_stop();
     assert!(engine.is_stopped());
 

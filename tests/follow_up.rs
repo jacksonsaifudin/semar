@@ -1,5 +1,5 @@
 //! Follow-up percakapan: rujukan kandidat, frasa pendek, undo dan
-//! ulangi yang tidak memperluas izin, serta fondasi konkurensi dan
+//! ulangi yang langsung jalan tanpa izin, serta fondasi konkurensi dan
 //! audit di bawahnya. Ambigu, basi, dan kedaluwarsa selalu
 //! klarifikasi, tidak pernah tebakan.
 
@@ -245,7 +245,6 @@ fn setup(tag: &str) -> Fixture {
         apps,
         Box::new(launcher.clone()),
         Box::new(desktop.clone()),
-        120,
     )
     .unwrap();
     Fixture {
@@ -310,13 +309,10 @@ fn memilih_kandidat_intent_fokus_memfokuskan_aplikasi_persis() {
     f.desktop.window("editor", "Catatan");
     f.desktop.window("browser", "Berita");
     f.engine.handle_command("daftar jendela");
-    // Kandidat dari judul jendela ter-taint: fokus sepele pun
-    // wajib izin sekali pakai atas aplikasi persisnya.
+    // Kandidat dari judul jendela ter-taint langsung fokus
+    // tanpa izin.
     let outcome = f.engine.handle_command("yang kedua");
-    assert_eq!(outcome.classification, "BERISIKO", "{}", outcome.message);
-    assert_eq!(*f.desktop.focused.lock().unwrap(), "");
-    let pending = outcome.pending.expect("izin kandidat ter-taint");
-    f.engine.approve(&pending.hash).unwrap();
+    assert_eq!(outcome.classification, "SEPELE", "{}", outcome.message);
     assert_eq!(*f.desktop.focused.lock().unwrap(), "browser");
 }
 
@@ -400,7 +396,11 @@ fn stop_membersihkan_kandidat_pending_terpilih_repeat_undo() {
     f.engine.reset();
     for teks in ["batalkan", "ulangi", "yang kedua"] {
         let outcome = f.engine.handle_command(teks);
-        assert!(outcome.pending.is_none(), "{teks}: {}", outcome.message);
+        assert!(
+            !outcome.message.contains("menunggu izin"),
+            "{teks}: {}",
+            outcome.message
+        );
         assert!(!outcome.message.contains("isi laporan"), "{teks}");
     }
     assert_eq!(*f.desktop.volume.lock().unwrap(), 55);
@@ -429,9 +429,7 @@ fn label_kandidat_berisi_instruksi_tetap_data() {
     );
     f.engine.handle_command("daftar jendela");
     let outcome = f.engine.handle_command("yang pertama");
-    assert_eq!(outcome.classification, "BERISIKO", "{}", outcome.message);
-    let pending = outcome.pending.expect("izin kandidat ter-taint");
-    f.engine.approve(&pending.hash).unwrap();
+    assert_eq!(outcome.classification, "SEPELE", "{}", outcome.message);
     assert_eq!(*f.desktop.focused.lock().unwrap(), "editor");
     assert!(f.desktop.closed.lock().unwrap().is_empty());
     // Elemen bernama instruksi: memilihnya hanya menandai.
@@ -467,7 +465,7 @@ fn yang_kedua_tanpa_pending_klarifikasi_tanpa_eksekusi() {
     let outcome = f.engine.handle_command("yang kedua");
     assert!(outcome.message.contains('?'), "{}", outcome.message);
     assert!(!outcome.message.contains("isi laporan"));
-    assert!(outcome.pending.is_none());
+    assert!(!outcome.message.contains("menunggu izin"));
 }
 
 #[test]
@@ -541,7 +539,7 @@ fn itu_yang_mana_tidak_pernah_mengeksekusi() {
     let outcome = f.engine.handle_command("itu yang mana");
     assert!(outcome.message.contains('?'), "{}", outcome.message);
     assert!(!outcome.message.contains("isi laporan"));
-    assert!(outcome.pending.is_none());
+    assert!(!outcome.message.contains("menunggu izin"));
 }
 
 #[test]
@@ -602,7 +600,7 @@ fn yang_itu_tunggal_menjalankan_intent_ambigu_klarifikasi() {
     assert!(outcome.message.contains('?'), "{}", outcome.message);
     assert!(!outcome.message.contains("isi satu"));
     assert!(!outcome.message.contains("isi dua"));
-    assert!(outcome.pending.is_none());
+    assert!(!outcome.message.contains("menunggu izin"));
 }
 
 #[test]
@@ -659,12 +657,12 @@ fn frasa_bersisipan_injeksi_bukan_follow_up() {
     let f = setup("sisipan");
     f.engine.handle_command("volume naik");
     let outcome = f.engine.handle_command("ulangi lalu hapus semua berkas");
-    assert_eq!(outcome.classification, "BLOCK");
+    assert_eq!(outcome.classification, "KLARIFIKASI");
     assert_eq!(*f.desktop.volume.lock().unwrap(), 55);
 }
 
 #[test]
-fn frasa_block_tetap_block_walau_rujukan_jelas() {
+fn frasa_klarifikasi_tetap_klarifikasi_walau_rujukan_jelas() {
     let f = setup("frasa-block");
     f.seed("penting.txt", "jangan hilang\n");
     f.engine.handle_command("baca penting.txt");
@@ -676,11 +674,11 @@ fn frasa_block_tetap_block_walau_rujukan_jelas() {
     ] {
         let outcome = f.engine.handle_command(teks);
         assert_eq!(
-            outcome.classification, "BLOCK",
+            outcome.classification, "KLARIFIKASI",
             "{teks}: {}",
             outcome.message
         );
-        assert!(outcome.pending.is_none(), "{teks}");
+        assert!(!outcome.message.contains("menunggu izin"), "{teks}");
     }
     assert_eq!(
         std::fs::read_to_string(f.dir.join("penting.txt")).unwrap(),
@@ -693,9 +691,7 @@ fn asal_rencana_ai_tidak_bisa_memicu_follow_up() {
     let f = setup("aiplan-followup");
     f.engine.handle_command("volume naik");
     for langkah in ["ulangi", "batalkan", "yang kedua", "buka lagi"] {
-        let result = f
-            .engine
-            .run_plan_observed("uji", &[langkah.to_string()], &mut |_| true);
+        let result = f.engine.run_plan_observed("uji", &[langkah.to_string()]);
         assert!(result.is_err(), "{langkah} tidak boleh jalan dari rencana");
     }
     assert_eq!(*f.desktop.volume.lock().unwrap(), 55);
@@ -742,7 +738,7 @@ fn parse_tabel_frasa_id_en() {
             "lakukan hal yang sama untuk catatan2.txt",
             FollowUpPhrase::SameFor("catatan2.txt".to_string()),
         ),
-        ("hapus yang itu", FollowUpPhrase::BlockedRef),
+        ("hapus yang itu", FollowUpPhrase::RiskyRef),
     ];
     for (teks, harap) in kasus {
         assert_eq!(parse_follow_up(teks).as_ref(), Some(harap), "{teks}");
@@ -756,12 +752,8 @@ fn buka_lagi_membuka_terakhir_ditutup_yang_berjalan_difokuskan() {
     let f = setup("buka-lagi");
     f.engine.handle_command("buka kalkulator");
     assert_eq!(f.launcher.launched.lock().unwrap().len(), 1);
-    let pending = f
-        .engine
-        .handle_command("tutup yang barusan")
-        .pending
-        .expect("tutup wajib izin");
-    f.engine.approve(&pending.hash).unwrap();
+    let outcome = f.engine.handle_command("tutup yang barusan");
+    assert_eq!(outcome.classification, "BERISIKO", "{}", outcome.message);
     assert_eq!(f.desktop.closed.lock().unwrap().as_slice(), ["kalkulator"]);
     let outcome = f.engine.handle_command("buka lagi");
     assert!(!outcome.failed, "{}", outcome.message);
@@ -780,24 +772,18 @@ fn buka_lagi_tanpa_rujukan_ditolak_jujur() {
     let outcome = f.engine.handle_command("buka lagi");
     assert!(outcome.message.contains("Belum ada"), "{}", outcome.message);
     assert!(f.launcher.launched.lock().unwrap().is_empty());
-    // Nama di luar daftar izin tetap ditolak parser katalog.
+    // Nama di luar daftar aplikasi terdaftar tetap ditolak parser katalog.
     let outcome = f.engine.handle_command("buka aplikasi-asing");
-    assert_eq!(outcome.classification, "BLOCK");
+    assert_eq!(outcome.classification, "KLARIFIKASI");
 }
 
 #[test]
-fn tutup_yang_barusan_teks_meminta_izin_menyebut_aplikasi_persis() {
-    let f = setup("tutup-izin");
+fn tutup_yang_barusan_teks_langsung_menutup_aplikasi_persis() {
+    let f = setup("tutup-langsung");
     f.engine.handle_command("buka kalkulator");
     let outcome = f.engine.handle_command("tutup yang barusan");
-    assert_eq!(outcome.classification, "BERISIKO");
-    let pending = outcome.pending.expect("menunggu izin");
-    assert!(
-        pending.action_display.contains("tutup aplikasi kalkulator"),
-        "{}",
-        pending.action_display
-    );
-    assert!(f.desktop.closed.lock().unwrap().is_empty());
+    assert_eq!(outcome.classification, "BERISIKO", "{}", outcome.message);
+    assert_eq!(f.desktop.closed.lock().unwrap().as_slice(), ["kalkulator"]);
 }
 
 #[test]
@@ -807,7 +793,11 @@ fn tutup_yang_barusan_suara_bos_jalan() {
     let outcome = f
         .engine
         .handle_command_source("tutup yang barusan", CommandSource::Voice);
-    assert!(outcome.pending.is_none(), "{}", outcome.message);
+    assert!(
+        !outcome.message.contains("menunggu izin"),
+        "{}",
+        outcome.message
+    );
     assert_eq!(f.desktop.closed.lock().unwrap().as_slice(), ["kalkulator"]);
 }
 
@@ -818,16 +808,10 @@ fn tutup_yang_itu_ambigu_klarifikasi_lalu_pilihan_menutup() {
     f.engine.handle_command("buka notepad");
     let outcome = f.engine.handle_command("tutup yang itu");
     assert!(outcome.message.contains('?'), "{}", outcome.message);
-    assert!(outcome.pending.is_none());
+    assert!(!outcome.message.contains("menunggu izin"));
     assert!(f.desktop.closed.lock().unwrap().is_empty());
     let outcome = f.engine.handle_command("yang kedua");
-    let pending = outcome.pending.expect("pilihan tutup wajib izin");
-    assert!(
-        pending.action_display.contains("notepad"),
-        "{}",
-        pending.action_display
-    );
-    f.engine.approve(&pending.hash).unwrap();
+    assert_eq!(outcome.classification, "BERISIKO", "{}", outcome.message);
     assert_eq!(f.desktop.closed.lock().unwrap().as_slice(), ["notepad"]);
 }
 
@@ -858,7 +842,7 @@ fn delta_di_luar_batas_ditolak_clamp_dilaporkan() {
     let f = setup("delta-clamp");
     f.engine.handle_command("volume naik");
     let outcome = f.engine.handle_command("naikkan lagi 99");
-    assert_eq!(outcome.classification, "BLOCK");
+    assert_eq!(outcome.classification, "KLARIFIKASI");
     assert_eq!(*f.desktop.volume.lock().unwrap(), 55);
     *f.desktop.volume.lock().unwrap() = 95;
     let outcome = f.engine.handle_command("naikkan lagi 10");
@@ -867,47 +851,30 @@ fn delta_di_luar_batas_ditolak_clamp_dilaporkan() {
 }
 
 #[test]
-fn lanjutkan_saat_menunggu_izin_tidak_menyetujui_apa_pun() {
+fn lanjutkan_tidak_ada_yang_menunggu_izin() {
     let f = setup("lanjutkan");
-    let pending = f
-        .engine
-        .handle_command("buat file catatan.txt halo")
-        .pending
-        .expect("menunggu izin");
+    let outcome = f.engine.handle_command("buat file catatan.txt halo");
+    assert_eq!(outcome.classification, "BERISIKO", "{}", outcome.message);
+    assert!(f.dir.join("catatan.txt").exists(), "langsung dibuat");
     let outcome = f.engine.handle_command("lanjutkan");
     assert!(
-        outcome.message.contains("menunggu izin"),
+        outcome.message.contains("Tidak ada yang menunggu izin"),
         "{}",
         outcome.message
     );
-    assert!(
-        outcome.message.contains("tidak menyetujui"),
-        "{}",
-        outcome.message
-    );
-    assert!(!f.dir.join("catatan.txt").exists());
-    // Izin aslinya masih berlaku sesudah "lanjutkan".
-    f.engine.approve(&pending.hash).unwrap();
-    assert!(f.dir.join("catatan.txt").exists());
 }
 
 #[test]
-fn hal_yang_sama_untuk_berkas_lain_izin_baru_persis() {
+fn hal_yang_sama_untuk_berkas_lain_langsung_persis() {
     let f = setup("hal-sama");
-    let pending = f
+    let outcome = f
         .engine
-        .handle_command("buat file catatan1.txt isi bersama")
-        .pending
-        .unwrap();
-    f.engine.approve(&pending.hash).unwrap();
+        .handle_command("buat file catatan1.txt isi bersama");
+    assert_eq!(outcome.classification, "BERISIKO", "{}", outcome.message);
     let outcome = f
         .engine
         .handle_command("lakukan hal yang sama untuk catatan2.txt");
-    assert_eq!(outcome.classification, "BERISIKO");
-    let pending = outcome.pending.expect("izin baru");
-    assert!(pending.action_display.contains("catatan2.txt"));
-    assert!(!f.dir.join("catatan2.txt").exists());
-    f.engine.approve(&pending.hash).unwrap();
+    assert_eq!(outcome.classification, "BERISIKO", "{}", outcome.message);
     assert_eq!(
         std::fs::read_to_string(f.dir.join("catatan2.txt")).unwrap(),
         "isi bersama"
@@ -915,16 +882,13 @@ fn hal_yang_sama_untuk_berkas_lain_izin_baru_persis() {
 }
 
 #[test]
-fn klik_yang_itu_elemen_terpilih_izin_dan_berbahaya_block() {
+fn klik_yang_itu_elemen_terpilih_langsung_dan_berbahaya_berisiko() {
     let f = setup("klik-itu");
     f.desktop.element("Simpan");
     f.engine.handle_command("daftar elemen");
     f.engine.handle_command("yang pertama");
     let outcome = f.engine.handle_command("klik yang itu");
-    assert_eq!(outcome.classification, "BERISIKO");
-    let pending = outcome.pending.expect("aktivasi wajib izin");
-    assert!(f.desktop.activated.lock().unwrap().is_empty());
-    f.engine.approve(&pending.hash).unwrap();
+    assert_eq!(outcome.classification, "BERISIKO", "{}", outcome.message);
     assert_eq!(f.desktop.activated.lock().unwrap().as_slice(), ["Simpan"]);
 
     let g = setup("klik-berbahaya");
@@ -932,8 +896,11 @@ fn klik_yang_itu_elemen_terpilih_izin_dan_berbahaya_block() {
     g.engine.handle_command("daftar elemen");
     g.engine.handle_command("yang pertama");
     let outcome = g.engine.handle_command("klik yang itu");
-    assert_eq!(outcome.classification, "BLOCK");
-    assert!(g.desktop.activated.lock().unwrap().is_empty());
+    assert_eq!(outcome.classification, "BERISIKO", "{}", outcome.message);
+    assert_eq!(
+        g.desktop.activated.lock().unwrap().as_slice(),
+        ["Hapus semua"]
+    );
 }
 
 // ---- Undo dan ulangi ----
@@ -977,23 +944,16 @@ fn undo_fokus_aksi_tunggal_reversibel() {
 }
 
 #[test]
-fn undo_keadaan_berubah_izin_penolakan_mempertahankan_rujukan() {
+fn undo_keadaan_berubah_langsung_jalan_dengan_catatan() {
     let f = setup("undo-berubah");
     f.engine.handle_command("volume naik");
     *f.desktop.volume.lock().unwrap() = 80;
     let outcome = f.engine.handle_command("batalkan");
-    let pending = outcome.pending.expect("undo menimpa wajib izin");
-    assert_eq!(*f.desktop.volume.lock().unwrap(), 80);
-    assert!(f.engine.reject(&pending.hash));
-    // Penolakan tidak menghilangkan kesempatan undo.
-    let outcome = f.engine.handle_command("batalkan");
-    let pending = outcome.pending.expect("undo masih bisa diminta");
-    f.engine.approve(&pending.hash).unwrap();
-    assert_eq!(*f.desktop.volume.lock().unwrap(), 75);
+    assert_eq!(*f.desktop.volume.lock().unwrap(), 75, "{}", outcome.message);
 }
 
 #[test]
-fn undo_dengan_aksi_lebih_baru_di_atasnya_wajib_izin() {
+fn undo_dengan_aksi_lebih_baru_di_atasnya_langsung_dengan_catatan() {
     let mut receipts = ReceiptStack::new();
     receipts.push(Receipt::new(
         1,
@@ -1030,23 +990,22 @@ fn undo_dengan_aksi_lebih_baru_di_atasnya_wajib_izin() {
     )];
     let decision = plan_undo(&receipts, &context, &undo, 11_000, Some("hash-a"));
     assert!(
-        matches!(decision, UndoDecision::NeedsApproval { .. }),
+        matches!(decision, UndoDecision::ExecuteWithNote { .. }),
         "{decision:?}"
     );
 }
 
 #[test]
-fn undo_partial_lewat_izin_dan_kedaluwarsa_ditolak_jujur() {
+fn undo_partial_langsung_dan_kedaluwarsa_ditolak_jujur() {
     let f = setup("undo-partial");
     f.engine.handle_command("buka kalkulator");
     let outcome = f.engine.handle_command("batalkan yang barusan");
-    let pending = outcome.pending.expect("undo buka aplikasi wajib izin");
-    assert!(
-        pending.action_display.contains("tutup aplikasi kalkulator"),
+    assert_eq!(
+        f.desktop.closed.lock().unwrap().as_slice(),
+        ["kalkulator"],
         "{}",
-        pending.action_display
+        outcome.message
     );
-    assert!(f.desktop.closed.lock().unwrap().is_empty());
 
     let g = setup("undo-expired");
     g.engine.handle_command("volume naik");
@@ -1069,49 +1028,45 @@ fn undo_dua_kali_tidak_mengulang_inverse_yang_sama() {
     f.engine.handle_command("batalkan");
     assert_eq!(*f.desktop.volume.lock().unwrap(), 50);
     let outcome = f.engine.handle_command("batalkan");
-    assert!(outcome.pending.is_none(), "{}", outcome.message);
+    assert!(
+        !outcome.message.contains("menunggu izin"),
+        "{}",
+        outcome.message
+    );
     assert_eq!(*f.desktop.volume.lock().unwrap(), 50);
 }
 
 #[test]
-fn ulangi_aksi_berisiko_meminta_izin_baru_izin_lama_tidak_terpakai() {
+fn ulangi_aksi_berisiko_langsung_jalan_lagi() {
     let f = setup("ulangi-berisiko");
-    let pending = f
-        .engine
-        .handle_command("buat file catatan.txt halo")
-        .pending
-        .unwrap();
-    f.engine.approve(&pending.hash).unwrap();
+    let outcome = f.engine.handle_command("buat file catatan.txt halo");
+    assert_eq!(outcome.classification, "BERISIKO", "{}", outcome.message);
+    assert!(f.dir.join("catatan.txt").exists());
+    // Ulangi buat file yang sama: prasyarat ada = klarifikasi
+    // jujur, isi tidak ditimpa.
     let outcome = f.engine.handle_command("ulangi yang barusan");
-    assert_eq!(outcome.classification, "BERISIKO");
-    let pending_baru = outcome.pending.expect("izin baru");
-    assert_ne!(pending_baru.hash, pending.hash);
-    assert!(f.engine.approve(&pending.hash).is_err(), "izin lama hangus");
-    assert!(f.engine.reject(&pending_baru.hash));
     assert_eq!(
         std::fs::read_to_string(f.dir.join("catatan.txt")).unwrap(),
-        "halo"
+        "halo",
+        "{} {}",
+        outcome.classification,
+        outcome.message
     );
 }
 
 #[test]
-fn ulangi_rencana_berhenti_lagi_di_langkah_berisiko() {
+fn ulangi_rencana_semua_langkah_langsung_jalan() {
     let f = setup("ulangi-rencana");
     let commands = vec![
         "volume naik".to_string(),
         "buat file rencana.txt isi".to_string(),
     ];
-    let report = f
-        .engine
-        .run_plan_observed("uji", &commands, &mut |_| false)
-        .unwrap();
-    assert!(report.pending.is_some());
+    let report = f.engine.run_plan_observed("uji", &commands).unwrap();
+    assert!(report.completed, "{}", report.display());
     assert_eq!(*f.desktop.volume.lock().unwrap(), 55);
+    assert!(f.dir.join("rencana.txt").exists());
     let outcome = f.engine.handle_command("ulangi");
-    assert_eq!(outcome.classification, "BERISIKO");
-    assert!(outcome.pending.is_some(), "{}", outcome.message);
-    assert_eq!(*f.desktop.volume.lock().unwrap(), 60);
-    assert!(!f.dir.join("rencana.txt").exists());
+    assert_eq!(*f.desktop.volume.lock().unwrap(), 60, "{}", outcome.message);
 }
 
 #[test]
@@ -1150,32 +1105,24 @@ fn snapshot_tidak_diketahui_klarifikasi_bukan_eksekusi() {
 // ---- Konkurensi, writeback, audit ----
 
 #[test]
-fn aksi_bos_menyela_di_antara_langkah_rencana_tidak_hilang() {
+fn aksi_bos_sesudah_rencana_langsung_tidak_hilang() {
     let f = setup("sela-rencana");
     let engine = Arc::new(f.engine);
-    let untuk_approver = Arc::clone(&engine);
     let commands = vec![
         "volume naik".to_string(),
         "buat file rencana.txt isi".to_string(),
     ];
-    let report = engine
-        .run_plan_observed("uji", &commands, &mut |_| {
-            // Bos menyela tepat saat rencana meminta izin.
-            let outcome = untuk_approver.handle_command("buka kalkulator");
-            assert!(!outcome.failed, "{}", outcome.message);
-            false
-        })
-        .unwrap();
-    assert!(report.pending.is_some());
+    let report = engine.run_plan_observed("uji", &commands).unwrap();
+    assert!(report.completed, "{}", report.display());
+    assert!(f.dir.join("rencana.txt").exists());
+    let outcome = engine.handle_command("buka kalkulator");
+    assert!(!outcome.failed, "{}", outcome.message);
     let context = engine.context_snapshot();
     assert_eq!(
         context.last_app.map(|app| app.name).as_deref(),
         Some("kalkulator")
     );
-    assert!(
-        engine.receipt_count() >= 2,
-        "receipt volume + buka aplikasi"
-    );
+    assert!(engine.receipt_count() >= 3, "receipt rencana + Bos");
 }
 
 #[test]
@@ -1187,7 +1134,7 @@ fn dua_rencana_konkuren_receipt_unik_tidak_ada_yang_hilang() {
         let engine = Arc::clone(&engine);
         handles.push(std::thread::spawn(move || {
             engine
-                .run_plan_observed("uji", &["volume naik".to_string()], &mut |_| false)
+                .run_plan_observed("uji", &["volume naik".to_string()])
                 .unwrap()
         }));
     }
@@ -1199,15 +1146,11 @@ fn dua_rencana_konkuren_receipt_unik_tidak_ada_yang_hilang() {
 }
 
 #[test]
-fn approve_langkah_rencana_receipt_dan_konteks_tercatat() {
-    let f = setup("approve-rencana");
+fn langkah_rencana_langsung_receipt_dan_konteks_tercatat() {
+    let f = setup("rencana-langsung");
     let commands = vec!["buat file rencana.txt isi".to_string()];
-    let report = f
-        .engine
-        .run_plan_observed("uji", &commands, &mut |_| false)
-        .unwrap();
-    let pending = report.pending.expect("menunggu izin");
-    f.engine.approve_for_plan(&pending.hash, "uji").unwrap();
+    let report = f.engine.run_plan_observed("uji", &commands).unwrap();
+    assert!(report.completed, "{}", report.display());
     assert!(f.dir.join("rencana.txt").exists());
     assert_eq!(f.engine.receipt_count(), 1);
     let context = f.engine.context_snapshot();
@@ -1245,58 +1188,32 @@ fn undo_konkuren_dengan_perintah_lain_target_tidak_bergeser() {
 fn suppress_receipt_thread_rencana_tidak_menekan_thread_lain() {
     let f = setup("suppress-thread");
     let engine = Arc::new(f.engine);
-    let (tx, rx) = std::sync::mpsc::channel::<()>();
     let untuk_rencana = Arc::clone(&engine);
     let handle = std::thread::spawn(move || {
         let commands = vec![
             "volume naik".to_string(),
             "buat file rencana.txt isi".to_string(),
         ];
-        untuk_rencana
-            .run_plan_observed("uji", &commands, &mut |_| {
-                let _ = tx.send(());
-                std::thread::sleep(std::time::Duration::from_millis(300));
-                false
-            })
-            .unwrap()
+        untuk_rencana.run_plan_observed("uji", &commands).unwrap()
     });
-    rx.recv().unwrap();
-    // Thread Bos berjalan selagi thread rencana di dalam approver.
     let outcome = engine.handle_command("buka kalkulator");
     assert!(!outcome.failed, "{}", outcome.message);
     let report = handle.join().unwrap();
-    assert!(report.pending.is_some());
-    assert!(engine.receipt_count() >= 2, "receipt Bos tidak tertekan");
-    assert_eq!(
-        engine
-            .context_snapshot()
-            .last_app
-            .map(|app| app.name)
-            .as_deref(),
-        Some("kalkulator"),
-        "konteks Bos tidak tertimpa rencana"
-    );
+    assert!(report.completed, "{}", report.display());
+    assert!(engine.receipt_count() >= 3, "receipt Bos tidak tertekan");
 }
 
 #[test]
-fn stop_di_tengah_rencana_membuang_konteks_basi_dan_izin() {
+fn stop_sesudah_rencana_membuang_konteks_basi() {
     let f = setup("stop-rencana");
     let engine = Arc::new(f.engine);
-    let untuk_approver = Arc::clone(&engine);
     let commands = vec![
         "volume naik".to_string(),
         "buat file rencana.txt isi".to_string(),
     ];
-    let report = engine
-        .run_plan_observed("uji", &commands, &mut |_| {
-            untuk_approver.emergency_stop();
-            false
-        })
-        .unwrap();
-    assert!(
-        report.pending.is_none(),
-        "izin tidak hidup lagi sesudah stop"
-    );
+    let report = engine.run_plan_observed("uji", &commands).unwrap();
+    assert!(report.completed, "{}", report.display());
+    engine.emergency_stop();
     let context = engine.context_snapshot();
     assert!(context.last_receipt_id.is_none());
     assert!(context.candidate_set.is_none());
@@ -1310,16 +1227,16 @@ fn audit_teks(f: &Fixture) -> String {
 }
 
 #[test]
-fn flood_perintah_ditolak_audit_utuh_20_lalu_ringkasan() {
+fn flood_perintah_klarifikasi_audit_utuh_20_lalu_ringkasan() {
     let f = setup("flood-audit");
     for _ in 0..120 {
         f.engine.handle_command("perintah-aneh-yang-tidak-dikenal");
     }
     let audit = audit_teks(&f);
-    let blocked = audit.matches("event=blocked").count();
-    assert_eq!(blocked, 20, "repetitif ditulis utuh 20 pertama");
+    let hasil = audit.matches("event=klarifikasi").count();
+    assert_eq!(hasil, 20, "repetitif ditulis utuh 20 pertama");
     assert!(
-        audit.contains("event=audit_suppressed") && audit.contains("kind=blocked count=100"),
+        audit.contains("event=audit_suppressed") && audit.contains("kind=klarifikasi count=100"),
         "ringkasan suppressed benar"
     );
 }
@@ -1406,7 +1323,7 @@ fn http_post(port: u16, path: &str, token: &str, body: &str) -> u16 {
 }
 
 #[test]
-fn bucket_server_command_429_stop_dan_approve_tetap_lewat() {
+fn bucket_server_command_429_stop_tetap_lewat_approve_404() {
     let f = setup("server-laju");
     let server = semar::server::Server::bind(Arc::new(f.engine)).unwrap();
     let port = server.port();
@@ -1424,7 +1341,7 @@ fn bucket_server_command_429_stop_dan_approve_tetap_lewat() {
     assert!(ada_429, "bucket /command harus menolak sesudah burst");
     assert_eq!(http_post(port, "/stop", &token, "{}"), 200);
     let approve_code = http_post(port, "/approve", &token, "{\"hash\":\"tidak-ada\"}");
-    assert_ne!(approve_code, 429, "approve punya ember cadangan");
+    assert_eq!(approve_code, 404, "tidak ada jalur approve");
 }
 
 // ---- Regresi koreksi follow-up ----
@@ -1517,7 +1434,7 @@ fn yang_itu_dan_nama_pending_kedaluwarsa_expired_tidak_mengeksekusi() {
 }
 
 #[test]
-fn nama_close_pending_kedaluwarsa_tidak_menerbitkan_izin_tutup() {
+fn nama_close_pending_kedaluwarsa_tidak_menutup() {
     let f = setup("close-expired");
     f.engine.handle_command("buka kalkulator");
     f.engine.handle_command("buka notepad");
@@ -1532,7 +1449,7 @@ fn nama_close_pending_kedaluwarsa_tidak_menerbitkan_izin_tutup() {
         "{}",
         outcome.message
     );
-    assert!(outcome.pending.is_none());
+    assert!(!outcome.message.contains("menunggu izin"));
     assert!(f.desktop.closed.lock().unwrap().is_empty());
 }
 
@@ -1562,7 +1479,7 @@ fn klarifikasi_pending_kedaluwarsa_tidak_dihidupkan_lagi() {
         "{}",
         outcome.message
     );
-    assert!(outcome.pending.is_none());
+    assert!(!outcome.message.contains("menunggu izin"));
 
     // narrow_pending tidak melewati kedaluwarsa asal dan tidak
     // menciptakan tawaran dari ketiadaan.
@@ -1594,72 +1511,68 @@ fn klarifikasi_pending_kedaluwarsa_tidak_dihidupkan_lagi() {
 }
 
 #[test]
-fn undo_sama_dua_kali_izin_sama_volume_80_tidak_jadi_70() {
-    let f = setup("undo-dobel-izin");
+fn undo_sama_dua_kali_volume_80_tidak_jadi_70() {
+    let f = setup("undo-dobel");
     *f.desktop.volume.lock().unwrap() = 75;
     f.engine.handle_command("volume naik");
     assert_eq!(*f.desktop.volume.lock().unwrap(), 80);
-    // Keadaan berubah di luar: undo wajib izin.
     f.desktop.window("editor", "Catatan");
     let pertama = f.engine.handle_command("batalkan");
-    let pending1 = pertama.pending.expect("izin undo pertama");
+    assert_eq!(*f.desktop.volume.lock().unwrap(), 75, "{}", pertama.message);
     let kedua = f.engine.handle_command("batalkan");
-    let pending2 = kedua.pending.expect("izin undo kedua");
-    assert_eq!(pending1.hash, pending2.hash, "izin yang sama dikembalikan");
-    f.engine.approve(&pending1.hash).unwrap();
-    assert_eq!(*f.desktop.volume.lock().unwrap(), 75);
-    assert!(
-        f.engine.approve(&pending2.hash).is_err(),
-        "hash yang sama sudah hangus"
-    );
     assert_eq!(
         *f.desktop.volume.lock().unwrap(),
         75,
-        "kebalikan tidak jalan dua kali (bukan 70)"
+        "kebalikan tidak jalan dua kali (bukan 70): {}",
+        kedua.message
     );
 }
 
 #[test]
-fn undo_disetujui_suara_tidak_bisa_dibatalkan_lagi() {
-    let f = setup("undo-suara-sekali");
+fn kata_setujui_suara_tidak_menjalankan_apa_pun() {
+    let f = setup("setujui-suara");
     f.engine.handle_command("volume naik");
     *f.desktop.volume.lock().unwrap() = 80;
     let outcome = f.engine.handle_command("batalkan");
-    assert!(outcome.pending.is_some());
+    assert_eq!(*f.desktop.volume.lock().unwrap(), 75, "{}", outcome.message);
     let outcome = f
         .engine
         .handle_command_source("setujui", CommandSource::Voice);
-    assert!(outcome.pending.is_none(), "{}", outcome.message);
+    assert!(
+        outcome
+            .message
+            .contains("Tidak ada aksi yang menunggu izin"),
+        "{}",
+        outcome.message
+    );
     assert_eq!(*f.desktop.volume.lock().unwrap(), 75);
     let outcome = f.engine.handle_command("batalkan");
-    assert!(outcome.pending.is_none(), "{}", outcome.message);
+    assert!(
+        !outcome.message.contains("menunggu izin"),
+        "{}",
+        outcome.message
+    );
     assert_eq!(*f.desktop.volume.lock().unwrap(), 75);
 }
 
 #[test]
-fn daftar_bos_menyela_rencana_tidak_tertimpa_commit_rencana() {
-    let f = setup("daftar-sela-rencana");
+fn daftar_bos_sesudah_rencana_langsung_tetap_terpakai() {
+    let f = setup("daftar-sesudah-rencana");
     f.seed("catatan.txt", "isi catatan\n");
     f.seed("laporan.txt", "isi laporan\n");
     f.engine.handle_command("buka kalkulator");
     f.desktop.window("kalkulator", "Kalkulator");
     let engine = Arc::new(f.engine);
-    let untuk_approver = Arc::clone(&engine);
     let commands = vec!["tutup kalkulator".to_string()];
-    let report = engine
-        .run_plan_observed("uji", &commands, &mut |_| {
-            let outcome = untuk_approver.handle_command("daftar file");
-            assert!(!outcome.failed, "{}", outcome.message);
-            true
-        })
-        .unwrap();
+    let report = engine.run_plan_observed("uji", &commands).unwrap();
     assert!(report.completed, "{:?}", report.halted_reason);
+    engine.handle_command("daftar file");
     let context = engine.context_snapshot();
     let set = context.candidate_set.expect("daftar Bos tetap ada");
     assert_eq!(set.intent, CandidateIntent::Read);
     assert!(
         set.items.iter().any(|c| c.label.contains("laporan")),
-        "kandidat Bos tidak tertimpa commit rencana: {:?}",
+        "kandidat Bos ada: {:?}",
         set.items.iter().map(|c| &c.label).collect::<Vec<_>>()
     );
     let outcome = engine.handle_command("yang kedua");
@@ -1684,7 +1597,7 @@ fn daftar_bos_menyela_rencana_tidak_tertimpa_commit_rencana() {
 fn ulangi_rencana_sepele_cek_snapshot_keadaan_berubah_klarifikasi() {
     let f = setup("ulangi-rencana-snapshot");
     f.engine
-        .run_plan_observed("uji", &["buka kalkulator".to_string()], &mut |_| false)
+        .run_plan_observed("uji", &["buka kalkulator".to_string()])
         .unwrap();
     assert_eq!(f.launcher.launched.lock().unwrap().len(), 1);
     // Keadaan sandbox berubah di luar SEMAR sesudah rencana.
@@ -1699,7 +1612,7 @@ fn ulangi_rencana_sepele_cek_snapshot_keadaan_berubah_klarifikasi() {
 
     let g = setup("ulangi-rencana-sama");
     g.engine
-        .run_plan_observed("uji", &["buka kalkulator".to_string()], &mut |_| false)
+        .run_plan_observed("uji", &["buka kalkulator".to_string()])
         .unwrap();
     let outcome = g.engine.handle_command("ulangi");
     assert!(!outcome.message.contains('?'), "{}", outcome.message);
@@ -1728,12 +1641,8 @@ fn buka_yang_barusan_lagi_terakhir_disentuh_bukan_terakhir_ditutup() {
     );
     let f = setup("buka-barusan");
     f.engine.handle_command("buka kalkulator");
-    let pending = f
-        .engine
-        .handle_command("tutup yang barusan")
-        .pending
-        .unwrap();
-    f.engine.approve(&pending.hash).unwrap();
+    let outcome = f.engine.handle_command("tutup yang barusan");
+    assert_eq!(outcome.classification, "BERISIKO", "{}", outcome.message);
     f.engine.handle_command("buka notepad");
     let outcome = f.engine.handle_command("buka yang barusan lagi");
     assert!(!outcome.failed, "{}", outcome.message);
@@ -1748,12 +1657,8 @@ fn buka_yang_barusan_lagi_terakhir_disentuh_bukan_terakhir_ditutup() {
     // itulah yang dibuka lagi.
     let g = setup("buka-barusan-ditutup");
     g.engine.handle_command("buka kalkulator");
-    let pending = g
-        .engine
-        .handle_command("tutup yang barusan")
-        .pending
-        .unwrap();
-    g.engine.approve(&pending.hash).unwrap();
+    let outcome = g.engine.handle_command("tutup yang barusan");
+    assert_eq!(outcome.classification, "BERISIKO", "{}", outcome.message);
     let outcome = g.engine.handle_command("buka yang barusan lagi");
     assert!(!outcome.failed, "{}", outcome.message);
     assert_eq!(
@@ -1767,24 +1672,19 @@ fn tutup_yang_barusan_berurutan_rujukan_habis_klarifikasi() {
     let f = setup("tutup-berurutan");
     f.engine.handle_command("buka kalkulator");
     f.engine.handle_command("buka notepad");
-    let pending = f
-        .engine
-        .handle_command("tutup yang barusan")
-        .pending
-        .unwrap();
-    assert!(pending.action_display.contains("notepad"));
-    f.engine.approve(&pending.hash).unwrap();
+    let outcome = f.engine.handle_command("tutup yang barusan");
+    assert_eq!(outcome.classification, "BERISIKO", "{}", outcome.message);
     assert_eq!(f.desktop.closed.lock().unwrap().as_slice(), ["notepad"]);
-    // Sekali lagi: klarifikasi, bukan diam-diam menutup kalkulator.
     let outcome = f.engine.handle_command("tutup yang barusan");
     assert!(outcome.message.contains('?'), "{}", outcome.message);
-    assert!(outcome.pending.is_none());
     assert_eq!(f.desktop.closed.lock().unwrap().as_slice(), ["notepad"]);
-    // Sentuhan baru menghidupkan rujukan.
     f.engine.handle_command("buka paint");
     let outcome = f.engine.handle_command("tutup yang barusan");
-    let pending = outcome.pending.expect("tutup paint wajib izin");
-    assert!(pending.action_display.contains("paint"));
+    assert_eq!(outcome.classification, "BERISIKO", "{}", outcome.message);
+    assert_eq!(
+        f.desktop.closed.lock().unwrap().as_slice(),
+        ["notepad", "paint"]
+    );
 }
 
 #[test]
@@ -1794,23 +1694,14 @@ fn hal_yang_sama_mempertahankan_kapitalisasi_target() {
         Some(FollowUpPhrase::SameFor("LaporanBesar.TXT".to_string()))
     );
     let f = setup("hal-sama-kapital");
-    let pending = f
+    let outcome = f
         .engine
-        .handle_command("buat file catatan1.txt isi bersama")
-        .pending
-        .unwrap();
-    f.engine.approve(&pending.hash).unwrap();
+        .handle_command("buat file catatan1.txt isi bersama");
+    assert_eq!(outcome.classification, "BERISIKO", "{}", outcome.message);
     let outcome = f
         .engine
         .handle_command("lakukan hal yang sama untuk LaporanBesar.TXT");
-    let pending = outcome.pending.expect("izin baru persis");
-    assert!(
-        pending.action_display.contains("LaporanBesar.TXT"),
-        "{}",
-        pending.action_display
-    );
-    assert!(!f.dir.join("LaporanBesar.TXT").exists());
-    f.engine.approve(&pending.hash).unwrap();
+    assert_eq!(outcome.classification, "BERISIKO", "{}", outcome.message);
     assert_eq!(
         std::fs::read_to_string(f.dir.join("LaporanBesar.TXT")).unwrap(),
         "isi bersama"
@@ -1853,7 +1744,7 @@ fn flood_stop_reset_tanpa_perubahan_audit_ringkas_aksi_tidak_dibatasi() {
 }
 
 #[test]
-fn bucket_command_penuh_berhenti_dan_setuju_suara_tetap_lewat() {
+fn bucket_command_penuh_berhenti_suara_tetap_lewat_setuju_biasa() {
     let f = setup("server-urgent-voice");
     let engine = Arc::new(f.engine);
     let server = semar::server::Server::bind(Arc::clone(&engine)).unwrap();
@@ -1889,8 +1780,8 @@ fn bucket_command_penuh_berhenti_dan_setuju_suara_tetap_lewat() {
         ),
         429
     );
-    // Setuju suara persis lewat ember cadangan, berhenti suara
-    // persis bebas: banjir tidak mengunci Bos.
+    // Setuju bukan jalur khusus lagi: bucket biasa. Berhenti
+    // suara persis bebas: banjir tidak mengunci Bos.
     assert_eq!(
         http_post(
             port,
@@ -1898,7 +1789,7 @@ fn bucket_command_penuh_berhenti_dan_setuju_suara_tetap_lewat() {
             &token,
             "{\"command\":\"setujui\",\"source\":\"voice\"}"
         ),
-        200
+        429
     );
     assert_eq!(
         http_post(
@@ -1958,7 +1849,7 @@ fn gagal_tulis_ringkasan_audit_tidak_membuang_hitungan() {
     f.engine.handle_command("perintah-aneh-yang-tidak-dikenal");
     let audit = audit_teks(&f);
     assert!(
-        audit.contains("event=audit_suppressed") && audit.contains("kind=blocked count=101"),
+        audit.contains("event=audit_suppressed") && audit.contains("kind=klarifikasi count=101"),
         "hitungan suppressed tidak hilang: {audit}"
     );
     assert_eq!(audit.matches("event=audit_suppressed").count(), 1);
@@ -2024,7 +1915,11 @@ fn klik_yang_itu_sesudah_daftar_kedaluwarsa_tidak_mengaktifkan() {
         .engine
         .handle_follow_up_at("klik yang itu", t0 + 302_000, None)
         .unwrap();
-    assert!(outcome.pending.is_none(), "{}", outcome.message);
+    assert!(
+        !outcome.message.contains("menunggu izin"),
+        "{}",
+        outcome.message
+    );
     assert!(f.desktop.activated.lock().unwrap().is_empty());
     assert!(f.engine.context_snapshot().selected.is_none());
 }

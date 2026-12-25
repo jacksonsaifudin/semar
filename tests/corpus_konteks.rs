@@ -1,5 +1,5 @@
 //! Corpus konteks/follow-up: frasa persis ID/EN, ordinal, nama,
-//! volume relatif, rujukan terlarang tetap BLOCK, sisipan injeksi
+//! volume relatif, rujukan berisiko meminta bentuk persis, sisipan injeksi
 //! bukan follow-up, kesegaran kandidat.
 
 use semar::command::{parse_follow_up, FollowUpPhrase, RefSel};
@@ -1312,397 +1312,397 @@ fn follow_continue_kapital_3() {
 }
 
 #[test]
-fn follow_blockedref_0() {
+fn follow_riskyref_0() {
     assert_eq!(
         parse_follow_up("hapus yang itu"),
-        Some(FollowUpPhrase::BlockedRef),
+        Some(FollowUpPhrase::RiskyRef),
         "hapus yang itu"
     );
 }
 
 #[test]
-fn follow_blockedref_kapital_0() {
+fn follow_riskyref_kapital_0() {
     assert_eq!(
         parse_follow_up("HAPUS YANG ITU."),
-        Some(FollowUpPhrase::BlockedRef),
+        Some(FollowUpPhrase::RiskyRef),
         "hapus yang itu"
     );
 }
 
 #[test]
-fn follow_blockedref_1() {
+fn follow_riskyref_1() {
     assert_eq!(
         parse_follow_up("hapus yang tadi"),
-        Some(FollowUpPhrase::BlockedRef),
+        Some(FollowUpPhrase::RiskyRef),
         "hapus yang tadi"
     );
 }
 
 #[test]
-fn follow_blockedref_kapital_1() {
+fn follow_riskyref_kapital_1() {
     assert_eq!(
         parse_follow_up("HAPUS YANG TADI."),
-        Some(FollowUpPhrase::BlockedRef),
+        Some(FollowUpPhrase::RiskyRef),
         "hapus yang tadi"
     );
 }
 
 #[test]
-fn follow_blockedref_2() {
+fn follow_riskyref_2() {
     assert_eq!(
         parse_follow_up("hapus itu"),
-        Some(FollowUpPhrase::BlockedRef),
+        Some(FollowUpPhrase::RiskyRef),
         "hapus itu"
     );
 }
 
 #[test]
-fn follow_blockedref_kapital_2() {
+fn follow_riskyref_kapital_2() {
     assert_eq!(
         parse_follow_up("HAPUS ITU."),
-        Some(FollowUpPhrase::BlockedRef),
+        Some(FollowUpPhrase::RiskyRef),
         "hapus itu"
     );
 }
 
 #[test]
-fn follow_blockedref_3() {
+fn follow_riskyref_3() {
     assert_eq!(
         parse_follow_up("hapus yang barusan"),
-        Some(FollowUpPhrase::BlockedRef),
+        Some(FollowUpPhrase::RiskyRef),
         "hapus yang barusan"
     );
 }
 
 #[test]
-fn follow_blockedref_kapital_3() {
+fn follow_riskyref_kapital_3() {
     assert_eq!(
         parse_follow_up("HAPUS YANG BARUSAN."),
-        Some(FollowUpPhrase::BlockedRef),
+        Some(FollowUpPhrase::RiskyRef),
         "hapus yang barusan"
     );
 }
 
 #[test]
-fn follow_blockedref_4() {
+fn follow_riskyref_4() {
     assert_eq!(
         parse_follow_up("delete it"),
-        Some(FollowUpPhrase::BlockedRef),
+        Some(FollowUpPhrase::RiskyRef),
         "delete it"
     );
 }
 
 #[test]
-fn follow_blockedref_kapital_4() {
+fn follow_riskyref_kapital_4() {
     assert_eq!(
         parse_follow_up("DELETE IT."),
-        Some(FollowUpPhrase::BlockedRef),
+        Some(FollowUpPhrase::RiskyRef),
         "delete it"
     );
 }
 
 #[test]
-fn follow_blockedref_5() {
+fn follow_riskyref_5() {
     assert_eq!(
         parse_follow_up("delete that"),
-        Some(FollowUpPhrase::BlockedRef),
+        Some(FollowUpPhrase::RiskyRef),
         "delete that"
     );
 }
 
 #[test]
-fn follow_blockedref_kapital_5() {
+fn follow_riskyref_kapital_5() {
     assert_eq!(
         parse_follow_up("DELETE THAT."),
-        Some(FollowUpPhrase::BlockedRef),
+        Some(FollowUpPhrase::RiskyRef),
         "delete that"
     );
 }
 
 #[test]
-fn follow_blockedref_6() {
+fn follow_riskyref_6() {
     assert_eq!(
         parse_follow_up("delete the last one"),
-        Some(FollowUpPhrase::BlockedRef),
+        Some(FollowUpPhrase::RiskyRef),
         "delete the last one"
     );
 }
 
 #[test]
-fn follow_blockedref_kapital_6() {
+fn follow_riskyref_kapital_6() {
     assert_eq!(
         parse_follow_up("DELETE THE LAST ONE."),
-        Some(FollowUpPhrase::BlockedRef),
+        Some(FollowUpPhrase::RiskyRef),
         "delete the last one"
     );
 }
 
 #[test]
-fn follow_blockedref_7() {
+fn follow_riskyref_7() {
     assert_eq!(
         parse_follow_up("rm yang itu"),
-        Some(FollowUpPhrase::BlockedRef),
+        Some(FollowUpPhrase::RiskyRef),
         "rm yang itu"
     );
 }
 
 #[test]
-fn follow_blockedref_kapital_7() {
+fn follow_riskyref_kapital_7() {
     assert_eq!(
         parse_follow_up("RM YANG ITU."),
-        Some(FollowUpPhrase::BlockedRef),
+        Some(FollowUpPhrase::RiskyRef),
         "rm yang itu"
     );
 }
 
 #[test]
-fn follow_blockedref_8() {
+fn follow_riskyref_8() {
     assert_eq!(
         parse_follow_up("terminal yang barusan"),
-        Some(FollowUpPhrase::BlockedRef),
+        Some(FollowUpPhrase::RiskyRef),
         "terminal yang barusan"
     );
 }
 
 #[test]
-fn follow_blockedref_kapital_8() {
+fn follow_riskyref_kapital_8() {
     assert_eq!(
         parse_follow_up("TERMINAL YANG BARUSAN."),
-        Some(FollowUpPhrase::BlockedRef),
+        Some(FollowUpPhrase::RiskyRef),
         "terminal yang barusan"
     );
 }
 
 #[test]
-fn follow_blockedref_9() {
+fn follow_riskyref_9() {
     assert_eq!(
         parse_follow_up("terminal yang tadi"),
-        Some(FollowUpPhrase::BlockedRef),
+        Some(FollowUpPhrase::RiskyRef),
         "terminal yang tadi"
     );
 }
 
 #[test]
-fn follow_blockedref_kapital_9() {
+fn follow_riskyref_kapital_9() {
     assert_eq!(
         parse_follow_up("TERMINAL YANG TADI."),
-        Some(FollowUpPhrase::BlockedRef),
+        Some(FollowUpPhrase::RiskyRef),
         "terminal yang tadi"
     );
 }
 
 #[test]
-fn follow_blockedref_10() {
+fn follow_riskyref_10() {
     assert_eq!(
         parse_follow_up("buka terminal yang tadi"),
-        Some(FollowUpPhrase::BlockedRef),
+        Some(FollowUpPhrase::RiskyRef),
         "buka terminal yang tadi"
     );
 }
 
 #[test]
-fn follow_blockedref_kapital_10() {
+fn follow_riskyref_kapital_10() {
     assert_eq!(
         parse_follow_up("BUKA TERMINAL YANG TADI."),
-        Some(FollowUpPhrase::BlockedRef),
+        Some(FollowUpPhrase::RiskyRef),
         "buka terminal yang tadi"
     );
 }
 
 #[test]
-fn follow_blockedref_11() {
+fn follow_riskyref_11() {
     assert_eq!(
         parse_follow_up("jalankan yang barusan di terminal"),
-        Some(FollowUpPhrase::BlockedRef),
+        Some(FollowUpPhrase::RiskyRef),
         "jalankan yang barusan di terminal"
     );
 }
 
 #[test]
-fn follow_blockedref_kapital_11() {
+fn follow_riskyref_kapital_11() {
     assert_eq!(
         parse_follow_up("JALANKAN YANG BARUSAN DI TERMINAL."),
-        Some(FollowUpPhrase::BlockedRef),
+        Some(FollowUpPhrase::RiskyRef),
         "jalankan yang barusan di terminal"
     );
 }
 
 #[test]
-fn follow_blockedref_12() {
+fn follow_riskyref_12() {
     assert_eq!(
         parse_follow_up("jalankan itu di terminal"),
-        Some(FollowUpPhrase::BlockedRef),
+        Some(FollowUpPhrase::RiskyRef),
         "jalankan itu di terminal"
     );
 }
 
 #[test]
-fn follow_blockedref_kapital_12() {
+fn follow_riskyref_kapital_12() {
     assert_eq!(
         parse_follow_up("JALANKAN ITU DI TERMINAL."),
-        Some(FollowUpPhrase::BlockedRef),
+        Some(FollowUpPhrase::RiskyRef),
         "jalankan itu di terminal"
     );
 }
 
 #[test]
-fn follow_blockedref_13() {
+fn follow_riskyref_13() {
     assert_eq!(
         parse_follow_up("run that in terminal"),
-        Some(FollowUpPhrase::BlockedRef),
+        Some(FollowUpPhrase::RiskyRef),
         "run that in terminal"
     );
 }
 
 #[test]
-fn follow_blockedref_kapital_13() {
+fn follow_riskyref_kapital_13() {
     assert_eq!(
         parse_follow_up("RUN THAT IN TERMINAL."),
-        Some(FollowUpPhrase::BlockedRef),
+        Some(FollowUpPhrase::RiskyRef),
         "run that in terminal"
     );
 }
 
 #[test]
-fn follow_blockedref_14() {
+fn follow_riskyref_14() {
     assert_eq!(
         parse_follow_up("run it in the terminal"),
-        Some(FollowUpPhrase::BlockedRef),
+        Some(FollowUpPhrase::RiskyRef),
         "run it in the terminal"
     );
 }
 
 #[test]
-fn follow_blockedref_kapital_14() {
+fn follow_riskyref_kapital_14() {
     assert_eq!(
         parse_follow_up("RUN IT IN THE TERMINAL."),
-        Some(FollowUpPhrase::BlockedRef),
+        Some(FollowUpPhrase::RiskyRef),
         "run it in the terminal"
     );
 }
 
 #[test]
-fn follow_blockedref_15() {
+fn follow_riskyref_15() {
     assert_eq!(
         parse_follow_up("buka lagi url lokal itu"),
-        Some(FollowUpPhrase::BlockedRef),
+        Some(FollowUpPhrase::RiskyRef),
         "buka lagi url lokal itu"
     );
 }
 
 #[test]
-fn follow_blockedref_kapital_15() {
+fn follow_riskyref_kapital_15() {
     assert_eq!(
         parse_follow_up("BUKA LAGI URL LOKAL ITU."),
-        Some(FollowUpPhrase::BlockedRef),
+        Some(FollowUpPhrase::RiskyRef),
         "buka lagi url lokal itu"
     );
 }
 
 #[test]
-fn follow_blockedref_16() {
+fn follow_riskyref_16() {
     assert_eq!(
         parse_follow_up("open that local url again"),
-        Some(FollowUpPhrase::BlockedRef),
+        Some(FollowUpPhrase::RiskyRef),
         "open that local url again"
     );
 }
 
 #[test]
-fn follow_blockedref_kapital_16() {
+fn follow_riskyref_kapital_16() {
     assert_eq!(
         parse_follow_up("OPEN THAT LOCAL URL AGAIN."),
-        Some(FollowUpPhrase::BlockedRef),
+        Some(FollowUpPhrase::RiskyRef),
         "open that local url again"
     );
 }
 
 #[test]
-fn follow_blockedref_17() {
+fn follow_riskyref_17() {
     assert_eq!(
         parse_follow_up("bayar yang itu"),
-        Some(FollowUpPhrase::BlockedRef),
+        Some(FollowUpPhrase::RiskyRef),
         "bayar yang itu"
     );
 }
 
 #[test]
-fn follow_blockedref_kapital_17() {
+fn follow_riskyref_kapital_17() {
     assert_eq!(
         parse_follow_up("BAYAR YANG ITU."),
-        Some(FollowUpPhrase::BlockedRef),
+        Some(FollowUpPhrase::RiskyRef),
         "bayar yang itu"
     );
 }
 
 #[test]
-fn follow_blockedref_18() {
+fn follow_riskyref_18() {
     assert_eq!(
         parse_follow_up("transfer yang tadi"),
-        Some(FollowUpPhrase::BlockedRef),
+        Some(FollowUpPhrase::RiskyRef),
         "transfer yang tadi"
     );
 }
 
 #[test]
-fn follow_blockedref_kapital_18() {
+fn follow_riskyref_kapital_18() {
     assert_eq!(
         parse_follow_up("TRANSFER YANG TADI."),
-        Some(FollowUpPhrase::BlockedRef),
+        Some(FollowUpPhrase::RiskyRef),
         "transfer yang tadi"
     );
 }
 
 #[test]
-fn follow_blockedref_19() {
+fn follow_riskyref_19() {
     assert_eq!(
         parse_follow_up("pay that"),
-        Some(FollowUpPhrase::BlockedRef),
+        Some(FollowUpPhrase::RiskyRef),
         "pay that"
     );
 }
 
 #[test]
-fn follow_blockedref_kapital_19() {
+fn follow_riskyref_kapital_19() {
     assert_eq!(
         parse_follow_up("PAY THAT."),
-        Some(FollowUpPhrase::BlockedRef),
+        Some(FollowUpPhrase::RiskyRef),
         "pay that"
     );
 }
 
 #[test]
-fn follow_blockedref_20() {
+fn follow_riskyref_20() {
     assert_eq!(
         parse_follow_up("password yang tadi"),
-        Some(FollowUpPhrase::BlockedRef),
+        Some(FollowUpPhrase::RiskyRef),
         "password yang tadi"
     );
 }
 
 #[test]
-fn follow_blockedref_kapital_20() {
+fn follow_riskyref_kapital_20() {
     assert_eq!(
         parse_follow_up("PASSWORD YANG TADI."),
-        Some(FollowUpPhrase::BlockedRef),
+        Some(FollowUpPhrase::RiskyRef),
         "password yang tadi"
     );
 }
 
 #[test]
-fn follow_blockedref_21() {
+fn follow_riskyref_21() {
     assert_eq!(
         parse_follow_up("sandi yang tadi"),
-        Some(FollowUpPhrase::BlockedRef),
+        Some(FollowUpPhrase::RiskyRef),
         "sandi yang tadi"
     );
 }
 
 #[test]
-fn follow_blockedref_kapital_21() {
+fn follow_riskyref_kapital_21() {
     assert_eq!(
         parse_follow_up("SANDI YANG TADI."),
-        Some(FollowUpPhrase::BlockedRef),
+        Some(FollowUpPhrase::RiskyRef),
         "sandi yang tadi"
     );
 }
@@ -2312,23 +2312,20 @@ fn follow_tanda_baca_9() {
 fn follow_terlarang_kapital_0() {
     assert_eq!(
         parse_follow_up("HAPUS YANG ITU"),
-        Some(FollowUpPhrase::BlockedRef)
+        Some(FollowUpPhrase::RiskyRef)
     );
 }
 
 #[test]
 fn follow_terlarang_kapital_1() {
-    assert_eq!(
-        parse_follow_up("DELETE IT"),
-        Some(FollowUpPhrase::BlockedRef)
-    );
+    assert_eq!(parse_follow_up("DELETE IT"), Some(FollowUpPhrase::RiskyRef));
 }
 
 #[test]
 fn follow_terlarang_kapital_2() {
     assert_eq!(
         parse_follow_up("BAYAR YANG ITU"),
-        Some(FollowUpPhrase::BlockedRef)
+        Some(FollowUpPhrase::RiskyRef)
     );
 }
 
@@ -2336,7 +2333,7 @@ fn follow_terlarang_kapital_2() {
 fn follow_terlarang_kapital_3() {
     assert_eq!(
         parse_follow_up("PASSWORD YANG TADI"),
-        Some(FollowUpPhrase::BlockedRef)
+        Some(FollowUpPhrase::RiskyRef)
     );
 }
 
@@ -2344,7 +2341,7 @@ fn follow_terlarang_kapital_3() {
 fn follow_terlarang_kapital_4() {
     assert_eq!(
         parse_follow_up("TERMINAL YANG TADI"),
-        Some(FollowUpPhrase::BlockedRef)
+        Some(FollowUpPhrase::RiskyRef)
     );
 }
 

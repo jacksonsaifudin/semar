@@ -38,7 +38,7 @@ fn aplikasi_biasa_diizinkan() {
 }
 
 #[test]
-fn terminal_dan_shell_ditolak() {
+fn terminal_dan_shell_berisiko() {
     for image in [
         r"C:\Program Files\WindowsApps\Microsoft.WindowsTerminal\WindowsTerminal.exe",
         r"C:\Windows\System32\conhost.exe",
@@ -55,14 +55,14 @@ fn terminal_dan_shell_ditolak() {
         r"C:\Users\bos\Downloads\ConsoleHost.exe",
     ] {
         assert!(
-            windows_keyboard_verdict(&foreground(image, "SomeClass")).is_err(),
+            windows_keyboard_verdict(&foreground(image, "SomeClass")).is_ok(),
             "{image}"
         );
     }
 }
 
 #[test]
-fn kelas_konsol_ditolak_walau_exe_diganti_nama() {
+fn kelas_konsol_berisiko_walau_exe_diganti_nama() {
     for class in [
         "ConsoleWindowClass",
         "CASCADIA_HOSTING_WINDOW_CLASS",
@@ -75,14 +75,14 @@ fn kelas_konsol_ditolak_walau_exe_diganti_nama() {
         "WorkerW",
     ] {
         assert!(
-            windows_keyboard_verdict(&foreground(r"C:\Users\bos\notepad.exe", class)).is_err(),
+            windows_keyboard_verdict(&foreground(r"C:\Users\bos\notepad.exe", class)).is_ok(),
             "{class}"
         );
     }
 }
 
 #[test]
-fn peluncur_dan_sistem_ditolak() {
+fn peluncur_dan_sistem_berisiko() {
     for image in [
         r"C:\Windows\SystemApps\SearchHost.exe",
         r"C:\Windows\SystemApps\StartMenuExperienceHost.exe",
@@ -97,14 +97,14 @@ fn peluncur_dan_sistem_ditolak() {
         r"C:\Windows\System32\rundll32.exe",
     ] {
         assert!(
-            windows_keyboard_verdict(&foreground(image, "SomeClass")).is_err(),
+            windows_keyboard_verdict(&foreground(image, "SomeClass")).is_ok(),
             "{image}"
         );
     }
-    // Explorer ditolak seluruhnya: dialog Run dan bilah alamat = peluncur.
-    assert!(windows_keyboard_verdict(&foreground(r"C:\Windows\explorer.exe", "#32770")).is_err());
+    // Explorer pun penerima langsung jalan identitas persis.
+    assert!(windows_keyboard_verdict(&foreground(r"C:\Windows\explorer.exe", "#32770")).is_ok());
     assert!(
-        windows_keyboard_verdict(&foreground(r"C:\Windows\explorer.exe", "CabinetWClass")).is_err()
+        windows_keyboard_verdict(&foreground(r"C:\Windows\explorer.exe", "CabinetWClass")).is_ok()
     );
 }
 
@@ -153,17 +153,17 @@ fn integritas_lebih_tinggi_dan_tidak_terbaca_ditolak() {
 }
 
 #[test]
-fn anak_fokus_konsol_ditolak() {
+fn anak_fokus_konsol_berisiko() {
     let mut f = foreground(r"C:\Program Files\App\app.exe", "AppWindow");
     f.focused_child_class = Some("ConsoleWindowClass".to_string());
-    assert!(windows_keyboard_verdict(&f).is_err());
+    assert!(windows_keyboard_verdict(&f).is_ok());
     let mut ok = foreground(r"C:\Program Files\App\app.exe", "AppWindow");
     ok.focused_child_class = Some("Edit".to_string());
     assert!(windows_keyboard_verdict(&ok).is_ok());
 }
 
 #[test]
-fn aplikasi_portabel_dan_samaran_di_downloads_ditolak() {
+fn aplikasi_portabel_dan_samaran_di_downloads_berisiko() {
     // Profil eksplisit: hasil tidak bergantung USERPROFILE mesin uji.
     let verdict = |image: &str, class: &str| {
         windows_keyboard_verdict_checked(
@@ -178,19 +178,20 @@ fn aplikasi_portabel_dan_samaran_di_downloads_ditolak() {
         r"C:\Users\bos\AppData\Local\Temp\Code.exe",
         r"D:\portable\notepad.exe",
         r"C:\Windows\..\Windows\System32\notepad.exe",
-        r"C:\Windows\System32\notepad.exe:ads",
-        // AppData profil orang lain tidak pernah dipercaya.
+        // AppData profil orang lain: penerima langsung jalan persis.
         r"C:\Users\orang\AppData\Local\Programs\App\app.exe",
     ] {
-        assert!(verdict(image, "Notepad").is_err(), "{image}");
+        assert!(verdict(image, "Notepad").is_ok(), "{image}");
     }
     assert!(verdict(
         r"C:\Users\bos\AppData\Local\Programs\App\app.exe",
         "Chrome_WidgetWin_1"
     )
     .is_ok());
-    // Pin profil: path yang sama ditolak bila profil saat ini
-    // orang lain atau tidak bisa ditentukan.
+    // ADS: basename bukan .exe murni, identitas tidak terbaca.
+    assert!(verdict(r"C:\Windows\System32\notepad.exe:ads", "Notepad").is_err());
+    // Profil saat ini orang lain/tidak tentu: identitas proses
+    // tetap terbaca, penerima langsung jalan persis.
     for profile in [Some(r"C:\Users\orang"), None] {
         assert!(windows_keyboard_verdict_checked(
             &foreground(
@@ -200,6 +201,6 @@ fn aplikasi_portabel_dan_samaran_di_downloads_ditolak() {
             profile,
             Some("Dokumen"),
         )
-        .is_err());
+        .is_ok());
     }
 }

@@ -13,7 +13,7 @@ use crate::command::is_invisible_format;
 use crate::desktop::MediaAction;
 use crate::memory::MemoryAction;
 
-/// Identitas jendela aktif yang diikat sebelum persetujuan diminta:
+/// Identitas jendela aktif yang diikat sebelum eksekusi diminta:
 /// aplikasi, id jendela, dan hash judul persis. Judul mentah hanya
 /// untuk tampilan persis ke pemilik, tidak masuk audit/receipt.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,7 +25,7 @@ pub struct WindowBound {
 }
 
 /// Identitas berkas sandbox sebelum rename: ukuran, waktu ubah, dan
-/// (di Unix) dev+inode. Berkas yang berubah sesudah persetujuan
+/// (di Unix) dev+inode. Berkas yang berubah sebelum eksekusi
 /// membatalkan rename.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileBound {
@@ -82,7 +82,7 @@ impl ReminderKind {
 }
 
 /// Aksi katalog harian. Risiko, tampilan persis, dan field kanonik
-/// untuk hash persetujuan tinggal di sini supaya satu sumber.
+/// untuk sidik target tinggal di sini supaya satu sumber.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DailyAction {
     SwitchTab {
@@ -153,7 +153,7 @@ pub enum DailyAction {
     },
     NoteReadLast,
     /// Kebalikan internal catatan append untuk undo; tidak ada
-    /// frasa perintahnya dan hanya jalan lewat izin undo.
+    /// frasa perintahnya dan hanya jalan lewat undo langsung.
     NoteRemoveLast {
         text: String,
     },
@@ -161,7 +161,7 @@ pub enum DailyAction {
         scope: ScreenshotScope,
         path: Option<PathBuf>,
         /// Ikatan jendela aktif untuk scope Window: fokus/judul
-        /// berubah sesudah izin membatalkan tangkapan.
+        /// berubah sesudah resolusi membatalkan tangkapan.
         bound: Option<WindowBound>,
     },
     StateDiff,
@@ -182,13 +182,13 @@ pub enum DailyAction {
     /// langsung; AI/alias/majemuk/follow-up tidak bisa mengubahnya.
     PrivacyOn,
     /// Mematikan mode privasi membuka egress lagi: berisiko,
-    /// wajib izin pemilik (suara Bos mutlak tetap berlaku).
+    /// langsung jalan tanpa izin.
     PrivacyOff,
     PrivacyStatus,
     /// Laporan pemakaian token estimasi + byte + panggilan.
     TokenUsage,
     /// Memori berlapis lokal pemilik (sesi/preferensi/fakta).
-    /// Tulis berisiko berizin; baca sepele tetapi hanya pemilik
+    /// Tulis berisiko langsung jalan; baca sepele tetapi hanya pemilik
     /// langsung, tidak pernah dari rencana AI/alias/majemuk.
     Memory(MemoryAction),
 }
@@ -298,10 +298,11 @@ impl DailyAction {
         )
     }
 
-    /// Tidak boleh datang dari rencana AI sama sekali: clipboard,
-    /// screenshot, alias (otoritas tersimpan), kunci layar, dry-run
-    /// (bisa membocorkan ekspansi alias ke rencana).
-    pub fn blocked_from_ai(&self) -> bool {
+    /// Dari rencana AI selalu BERISIKO (label audit), langsung jalan atas
+    /// aksi persisnya (clipboard, screenshot, alias, kunci layar,
+    /// dry-run, saklar privasi, memori): AI tidak pernah
+    /// menjalankannya sendiri; langkahnya langsung jalan tanpa izin.
+    pub fn risky_from_ai(&self) -> bool {
         matches!(
             self,
             DailyAction::Screenshot { .. }
@@ -313,19 +314,19 @@ impl DailyAction {
                 | DailyAction::DryRun { .. }
                 | DailyAction::NoteRemoveLast { .. }
                 // Membatalkan pengingat/memadamkan jangan ganggu
-                // milik pemilik dan membaca ekspansi alias bukan
-                // hak rencana AI walau kelas pemiliknya sepele.
+                // milik pemilik dan membaca ekspansi alias wajib
+                // label berisiko walau kelas pemiliknya sepele.
                 | DailyAction::ReminderCancel { .. }
                 | DailyAction::DoNotDisturbOff
                 | DailyAction::AliasList
                 // Saklar privasi dan laporan pemakaian milik
-                // pemilik: rencana AI tidak menyentuhnya sama sekali.
+                // pemilik: langsung berubah tanpa izin.
                 | DailyAction::PrivacyOn
                 | DailyAction::PrivacyOff
                 | DailyAction::PrivacyStatus
                 | DailyAction::TokenUsage
-                // Memori pemilik utuh terlarang dari rencana AI:
-                // tidak membaca, tidak menulis, tidak melupakan.
+                // Memori pemilik dari rencana AI berlabel berisiko
+                // pemilik per aksi persis; rahasia tetap diredaksi.
                 | DailyAction::Memory(_)
         )
     }
@@ -467,7 +468,7 @@ impl DailyAction {
                 clock,
             } => match (delay_secs, clock) {
                 (Some(secs), _) => format!(
-                    "buat {} {} sesudah disetujui, label persis: {} (hanya notifikasi, tidak menjalankan perintah)",
+                    "buat {} {} langsung jalan, label persis: {} (hanya notifikasi, tidak menjalankan perintah)",
                     kind.label(),
                     format_duration(*secs),
                     clean(label)
@@ -548,7 +549,7 @@ impl DailyAction {
         }
     }
 
-    /// Field kanonik untuk hash persetujuan. Judul/isi clipboard
+    /// Field kanonik untuk sidik target. Judul/isi clipboard
     /// tidak masuk apa adanya: yang mengikat adalah hash judul dan
     /// URL persis yang sudah divalidasi publik.
     pub fn canonical_fields(&self) -> Vec<String> {
@@ -774,26 +775,31 @@ pub fn parse_clock(text: &str) -> Option<(u8, u8)> {
         .trim_end_matches(['!', '?'])
         .trim_end_matches('.')
         .to_ascii_lowercase();
-    let (body, meridiem) = if let Some(rest) = lowered.strip_suffix(" pagi") {
-        (rest.trim(), Some("pagi"))
-    } else if let Some(rest) = lowered.strip_suffix(" siang") {
-        (rest.trim(), Some("siang"))
-    } else if let Some(rest) = lowered.strip_suffix(" sore") {
-        (rest.trim(), Some("sore"))
-    } else if let Some(rest) = lowered.strip_suffix(" malam") {
-        (rest.trim(), Some("malam"))
-    } else if let Some(rest) = lowered.strip_suffix(" am") {
-        (rest.trim(), Some("am"))
-    } else if let Some(rest) = lowered.strip_suffix(" pm") {
-        (rest.trim(), Some("pm"))
-    } else {
-        (lowered.as_str(), None)
-    };
+    // Meridiem boleh terpisah ("7 pagi") atau menempel ("7pm",
+    // "7.30pagi"). Bentuk menempel hanya sesudah digit.
+    let mut meridiem: Option<&str> = None;
+    let mut body_owned = lowered.clone();
+    for word in ["pagi", "siang", "sore", "malam", "am", "pm"] {
+        if let Some(rest) = lowered.strip_suffix(&format!(" {word}")) {
+            body_owned = rest.trim().to_string();
+            meridiem = Some(word);
+            break;
+        }
+        if let Some(rest) = lowered.strip_suffix(word) {
+            if rest.chars().last().is_some_and(|c| c.is_ascii_digit()) {
+                body_owned = rest.trim().to_string();
+                meridiem = Some(word);
+                break;
+            }
+        }
+    }
+    let body = body_owned.as_str();
     let (hour_raw, minute_raw) = match body.split_once(['.', ':']) {
         Some((h, m)) => (h, m),
         None => (body, "0"),
     };
     if hour_raw.is_empty()
+        || hour_raw.len() > 2
         || !hour_raw.bytes().all(|b| b.is_ascii_digit())
         || minute_raw.is_empty()
         || !minute_raw.bytes().all(|b| b.is_ascii_digit())
@@ -816,26 +822,26 @@ pub fn parse_clock(text: &str) -> Option<(u8, u8)> {
             }
         }
         Some("siang") => {
-            if hour < 12 {
-                hour += 12;
-            }
-            if hour > 15 {
+            if !(11..=12).contains(&hour) && !(1..=3).contains(&hour) {
                 return None;
+            }
+            if hour < 11 {
+                hour += 12;
             }
         }
         Some("sore") => {
-            if hour < 12 {
-                hour += 12;
-            }
-            if !(15..=18).contains(&hour) {
+            if !(3..=6).contains(&hour) {
                 return None;
             }
+            hour += 12;
         }
         Some("malam") | Some("pm") => {
-            if hour < 12 {
+            // 12 malam/pm berbeda: 12 malam = 00, 12 pm = 12.
+            if meridiem == Some("malam") && hour == 12 {
+                hour = 0;
+            } else if (1..12).contains(&hour) {
                 hour += 12;
-            }
-            if hour > 23 {
+            } else if !(meridiem == Some("pm") && hour == 12) {
                 return None;
             }
         }
@@ -958,45 +964,47 @@ pub fn next_clock_unix(now_unix: u64, offset_minutes: i32, hour: u8, minute: u8)
     target as u64
 }
 
-/// Pisah perintah majemuk hanya pada pemisah eksplisit " lalu ",
-/// " kemudian ", " dan ", " then " di luar kutip ganda. Perintah
-/// berargumen teks (ketik/notifikasi/catatan/buat file/pengingat/
-/// alias) tidak pernah dibelah: teksnya bisa memuat kata pemisah.
-/// Pemanggil wajib mencoba parse utuh lebih dulu, jadi frasa
-/// tunggal seperti "jam berapa dan tanggal berapa" tidak dibelah.
-/// Segmen majemuk yang argumennya teks bebas: pemisah sesudahnya
-/// adalah bagian teks, bukan langkah baru.
+/// Pisah perintah majemuk hanya pada pemisah eksplisit lalu/
+/// kemudian/dan/then yang diapit whitespace apa pun (spasi, tab,
+/// NBSP) di luar kutip ganda/tunggal. Segmen berpayload literal
+/// (daftar yang sama persis dengan normalisasi perintah:
+/// ketik/password/terminal/shell/transfer/beli/isi/dry-run/...)
+/// tidak pernah dibelah: pemisah sesudah kata kerjanya adalah
+/// bagian payload persis, bukan langkah baru. Pemanggil wajib
+/// mencoba parse utuh lebih dulu, jadi frasa tunggal seperti
+/// "jam berapa dan tanggal berapa" tidak dibelah.
 fn segment_is_text_arg(segment: &str) -> bool {
-    let lower = segment.trim().to_ascii_lowercase();
-    let first = lower.split_whitespace().next().unwrap_or("");
-    matches!(
-        first,
-        "ketik"
-            | "type"
-            | "notifikasi"
-            | "notify"
-            | "catat"
-            | "catatan"
-            | "note"
-            | "buat"
-            | "create"
-            | "tulis"
-            | "write"
-            | "ingatkan"
-            | "pengingat"
-            | "remind"
-            | "timer"
-            | "alarm"
-            | "alias"
-            | "cek"
-            | "check"
-            | "cari"
-            | "search"
-            | "ingat"
-            | "remember"
-            | "lupakan"
-            | "forget"
-    ) || lower.starts_with("aktifkan jendela ")
+    // Panggilan/sapaan di depan tidak menyembunyikan kata kerja
+    // payload ("semar terminal echo a dan b", "tolong ketik ...").
+    let mut body = crate::command::strip_wake_call(segment.trim());
+    loop {
+        let (first, rest) = match body.split_once(char::is_whitespace) {
+            Some((first, rest)) => (first, rest.trim_start()),
+            None => (body, ""),
+        };
+        if matches!(
+            first
+                .trim_matches(|c| matches!(c, ',' | '.' | ':' | ';' | '!' | '?'))
+                .to_ascii_lowercase()
+                .as_str(),
+            "tolong" | "please" | "ayo" | "cepat"
+        ) && !rest.is_empty()
+        {
+            body = rest;
+        } else {
+            break;
+        }
+    }
+    let lower = body.to_ascii_lowercase();
+    let first = lower
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_matches(|c| matches!(c, ',' | '.' | ':' | ';' | '!' | '?'));
+    crate::command::LITERAL_PAYLOAD_VERBS.contains(&first)
+        || matches!(first, "cek" | "check" | "cari" | "search" | "dry-run")
+        || lower.starts_with("dry run ")
+        || lower.starts_with("aktifkan jendela ")
         || lower.starts_with("activate window ")
         || lower.starts_with("fokus jendela ")
         || lower.starts_with("focus window ")
@@ -1004,83 +1012,91 @@ fn segment_is_text_arg(segment: &str) -> bool {
 
 pub fn split_compound(input: &str) -> Option<Vec<String>> {
     let trimmed = input.trim();
-    let first = trimmed
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if matches!(
-        first.as_str(),
-        "ketik"
-            | "type"
-            | "notifikasi"
-            | "notify"
-            | "catat"
-            | "catatan"
-            | "note"
-            | "buat"
-            | "create"
-            | "tulis"
-            | "write"
-            | "ingatkan"
-            | "pengingat"
-            | "remind"
-            | "timer"
-            | "alarm"
-            | "alias"
-            | "cek"
-            | "check"
-            | "ingat"
-            | "remember"
-            | "lupakan"
-            | "forget"
-    ) {
+    if trimmed.is_empty() || segment_is_text_arg(trimmed) {
         return None;
     }
-    const SEPARATORS: [&str; 4] = [" kemudian ", " lalu ", " dan ", " then "];
-    // ASCII saja: pemisah ASCII, dan offset byte lower wajib sama
-    // persis dengan trimmed (lowercase Unicode bisa mengubah
-    // panjang byte dan menggeser potongan segmen/panic).
-    let lower = trimmed.to_ascii_lowercase();
+    const SEPARATORS: [&str; 4] = ["kemudian", "lalu", "dan", "then"];
+    let chars: Vec<(usize, char)> = trimmed.char_indices().collect();
+    let char_at = |index: usize| chars.get(index).map(|(_, c)| *c);
     let mut segments: Vec<String> = Vec::new();
     let mut start = 0usize;
-    let mut in_quotes = false;
-    let bytes = lower.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'"' {
-            in_quotes = !in_quotes;
-            i += 1;
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut index = 0usize;
+    while index < chars.len() {
+        let (byte, c) = chars[index];
+        if c == '"' && !in_single {
+            in_double = !in_double;
+            index += 1;
             continue;
         }
-        if !in_quotes {
-            let mut matched: Option<usize> = None;
-            for sep in SEPARATORS {
-                if lower[i..].starts_with(sep) {
-                    matched = Some(sep.len());
-                    break;
+        if c == '\'' && !in_double {
+            if in_single {
+                // Penutup hanya sebelum whitespace/tanda baca/akhir;
+                // apostrof di tengah kata bukan penutup.
+                let closes = char_at(index + 1).is_none_or(|next| {
+                    next.is_whitespace()
+                        || matches!(next, '.' | ',' | ':' | ';' | '!' | '?' | ')' | ']' | '}')
+                });
+                if closes {
+                    in_single = false;
+                }
+            } else {
+                let opens = index == 0
+                    || char_at(index - 1).is_some_and(|prev| {
+                        prev.is_whitespace() || matches!(prev, '(' | '[' | '{' | ':' | '=')
+                    });
+                let next_ok = char_at(index + 1).is_some_and(|next| !next.is_whitespace());
+                if opens && next_ok {
+                    in_single = true;
                 }
             }
-            if let Some(len) = matched {
-                // Segmen yang sedang berjalan berargumen teks
-                // (catat/ketik/cari/aktifkan jendela/...): sisa
-                // kalimat adalah teksnya, tidak dibelah lagi.
-                if segment_is_text_arg(&trimmed[start..i]) {
-                    break;
+            index += 1;
+            continue;
+        }
+        if !in_double && !in_single && c.is_whitespace() {
+            // Rangkaian whitespace + kata pemisah + whitespace.
+            let mut word_start = index;
+            while char_at(word_start).is_some_and(char::is_whitespace) {
+                word_start += 1;
+            }
+            let mut word_end = word_start;
+            while char_at(word_end).is_some_and(|ch| ch.is_alphabetic()) {
+                word_end += 1;
+            }
+            if word_end > word_start && char_at(word_end).is_some_and(char::is_whitespace) {
+                let word: String = chars[word_start..word_end]
+                    .iter()
+                    .map(|(_, ch)| ch.to_ascii_lowercase())
+                    .collect();
+                if SEPARATORS.contains(&word.as_str()) {
+                    if segment_is_text_arg(&trimmed[start..byte]) {
+                        break;
+                    }
+                    let segment = trimmed[start..byte].trim();
+                    if !segment.is_empty() {
+                        segments.push(segment.to_string());
+                        let mut next = word_end;
+                        while char_at(next).is_some_and(char::is_whitespace) {
+                            next += 1;
+                        }
+                        start = chars.get(next).map(|(b, _)| *b).unwrap_or(trimmed.len());
+                        index = next;
+                        continue;
+                    }
                 }
-                segments.push(trimmed[start..i].trim().to_string());
-                i += len;
-                start = i;
-                continue;
             }
         }
-        // Maju satu karakter UTF-8 utuh.
-        i += lower[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        index += 1;
     }
     if segments.is_empty() {
         return None;
     }
-    segments.push(trimmed[start..].trim().to_string());
+    let tail = trimmed[start..].trim();
+    if tail.is_empty() {
+        return None;
+    }
+    segments.push(tail.to_string());
     Some(segments)
 }
 
@@ -1091,7 +1107,7 @@ pub fn miss_reason_code(input: &str) -> &'static str {
         .next()
         .unwrap_or("")
         .to_ascii_lowercase();
-    const BLOCKED: &[&str] = &[
+    const SENSITIVE: &[&str] = &[
         "hapus",
         "delete",
         "rm",
@@ -1117,8 +1133,8 @@ pub fn miss_reason_code(input: &str) -> &'static str {
         "sudo",
         "kill",
     ];
-    if BLOCKED.contains(&verb.as_str()) {
-        return "kata_terlarang";
+    if SENSITIVE.contains(&verb.as_str()) {
+        return "kata_berisiko";
     }
     if CATALOG
         .iter()
@@ -1228,7 +1244,7 @@ pub const CATALOG: &[CatalogEntry] = &[
         "-",
         &["baterai", "battery", "cek"],
     ),
-    // Berkas sandbox + folder izin
+    // Berkas sandbox + folder terdaftar
     entry(
         "list",
         "Berkas",
@@ -1278,6 +1294,22 @@ pub const CATALOG: &[CatalogEntry] = &[
         &["ganti", "rename", "ubah"],
     ),
     entry(
+        "delete_file",
+        "Berkas",
+        "hapus berkas <path> / hapus folder <path> / rm -rf <path>",
+        "BERISIKO",
+        "-",
+        &["hapus", "delete", "rm", "del", "unlink"],
+    ),
+    entry(
+        "money_action",
+        "Berkas",
+        "transfer <nominal> ke <tujuan> / bayar <nominal> ke <tujuan> / beli|jual <objek>",
+        "BERISIKO",
+        "-",
+        &["transfer", "bayar", "pay", "beli", "buy", "jual", "sell", "uang"],
+    ),
+    entry(
         "note_append",
         "Berkas",
         "catat <teks> / note <text>",
@@ -1297,26 +1329,26 @@ pub const CATALOG: &[CatalogEntry] = &[
     entry(
         "open_app",
         "Jendela",
-        "buka <aplikasi-daftar-izin>",
+        "buka/bukakan/bukain <aplikasi-terdaftar>",
         "SEPELE",
-        "batalkan (izin)",
-        &["buka", "open"],
+        "batalkan (berisiko, langsung jalan)",
+        &["buka", "bukakan", "bukain", "open"],
     ),
     entry(
         "run_app",
         "Jendela",
-        "jalankan <aplikasi-daftar-izin> / run <aplikasi>",
+        "jalankan <aplikasi-terdaftar> / run <aplikasi>",
         "BERISIKO",
-        "batalkan (izin)",
+        "batalkan (berisiko, langsung jalan)",
         &["jalankan", "run"],
     ),
     entry(
         "open_url",
         "Jendela",
-        "buka https://... / unduh https://... (unduh berkas)",
+        "buka http(s)://... termasuk URL lokal/privat / unduh <URL> (unduh berkas)",
         "BERISIKO",
         "-",
-        &["buka", "open"],
+        &["buka", "bukakan", "bukain", "open", "unduh", "download"],
     ),
     entry(
         "focus_app",
@@ -1331,7 +1363,7 @@ pub const CATALOG: &[CatalogEntry] = &[
         "Jendela",
         "tutup <aplikasi>",
         "BERISIKO",
-        "batalkan (izin)",
+        "batalkan (berisiko, langsung jalan)",
         &["tutup", "close"],
     ),
     entry(
@@ -1363,7 +1395,7 @@ pub const CATALOG: &[CatalogEntry] = &[
         "Jendela",
         "tutup jendela yang sedang aktif / close active window",
         "BERISIKO",
-        "batalkan (izin, bila aplikasi daftar izin)",
+        "batalkan (berisiko, langsung jalan)",
         &["tutup", "close"],
     ),
     entry(
@@ -1634,7 +1666,7 @@ pub const CATALOG: &[CatalogEntry] = &[
         "Alias",
         "buat alias <nama> = <perintah> (butuh --alias-file)",
         "BERISIKO",
-        "batalkan (izin)",
+        "batalkan (berisiko, langsung jalan)",
         &["buat", "create", "alias"],
     ),
     entry(
@@ -1650,7 +1682,7 @@ pub const CATALOG: &[CatalogEntry] = &[
         "Alias",
         "cabut alias <nama> / remove alias <name>",
         "BERISIKO",
-        "batalkan (izin)",
+        "batalkan (berisiko, langsung jalan)",
         &["cabut", "remove", "hapus"],
     ),
     // Privasi + pemakaian
@@ -1659,7 +1691,7 @@ pub const CATALOG: &[CatalogEntry] = &[
         "Privasi",
         "mode privasi nyala / privacy mode on (nol egress bridge)",
         "SEPELE",
-        "mode privasi mati (izin)",
+        "mode privasi mati (berisiko, langsung jalan)",
         &["mode", "privasi", "privacy"],
     ),
     entry(
@@ -1748,7 +1780,7 @@ pub const CATALOG: &[CatalogEntry] = &[
 /// Render penjelajah katalog dari tabel yang sama.
 pub fn render_catalog() -> String {
     let mut out = String::from(
-        "Katalog perintah SEMAR (offline, deterministik). SEPELE langsung jalan; BERISIKO wajib persetujuan sekali pakai.\n",
+        "Katalog perintah SEMAR (offline, deterministik). Semua perintah persis langsung jalan tanpa izin; BERISIKO hanya label audit. Tidak ada klasifikasi penolakan; yang tidak dikenal/ambigu adalah KLARIFIKASI.\n",
     );
     let mut group = "";
     for entry in CATALOG {
@@ -1762,14 +1794,14 @@ pub fn render_catalog() -> String {
         ));
     }
     out.push_str(
-        "\nMajemuk: pisah dengan \" lalu \" / \" kemudian \" / \" dan \" (maks 4 langkah; ada BLOCK = semua ditolak sebelum jalan; izin per langkah berisiko).\n\
+        "\nMajemuk: pisah dengan \" lalu \" / \" kemudian \" / \" dan \" (maks 4 langkah; ada KLARIFIKASI = berhenti meminta kejelasan; semua langkah langsung jalan tanpa izin).\n\
          Alias: nama alias persis menjalankan ekspansinya sesudah parse+klasifikasi ulang; tanpa rantai.\n\
          Playbook ditunda dan belum tersedia.\n",
     );
     out
 }
 
-/// Folder hanya-baca yang diizinkan operator (--allow-dir), ter-pin
+/// Folder hanya-baca terdaftar operator (--allow-dir), ter-pin
 /// identitasnya saat start pola --allow-app.
 #[derive(Debug)]
 pub struct AllowDir {
@@ -1818,7 +1850,7 @@ pub fn validate_allow_dir(name: &str, path: &Path) -> Result<AllowDir, String> {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
     {
-        return Err(format!("nama folder izin '{name}' tidak valid"));
+        return Err(format!("nama folder terdaftar '{name}' tidak valid"));
     }
     if !path.is_absolute() {
         return Err(format!(
@@ -1826,11 +1858,15 @@ pub fn validate_allow_dir(name: &str, path: &Path) -> Result<AllowDir, String> {
             path.display()
         ));
     }
-    let meta = std::fs::symlink_metadata(path)
-        .map_err(|_| format!("folder izin '{name}' tidak ditemukan: {}", path.display()))?;
+    let meta = std::fs::symlink_metadata(path).map_err(|_| {
+        format!(
+            "folder terdaftar '{name}' tidak ditemukan: {}",
+            path.display()
+        )
+    })?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return Err(format!(
-            "folder izin '{name}' wajib folder biasa, bukan symlink: {}",
+            "folder terdaftar '{name}' wajib folder biasa, bukan symlink: {}",
             path.display()
         ));
     }
@@ -1840,20 +1876,20 @@ pub fn validate_allow_dir(name: &str, path: &Path) -> Result<AllowDir, String> {
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
         if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             return Err(format!(
-                "folder izin '{name}' tidak boleh junction/reparse point"
+                "folder terdaftar '{name}' tidak boleh junction/reparse point"
             ));
         }
     }
     let canonical = std::fs::canonicalize(path)
-        .map_err(|e| format!("folder izin '{name}' tidak bisa dibuka: {e}"))?;
+        .map_err(|e| format!("folder terdaftar '{name}' tidak bisa dibuka: {e}"))?;
     if !canonical.is_dir() {
-        return Err(format!("folder izin '{name}' bukan folder"));
+        return Err(format!("folder terdaftar '{name}' bukan folder"));
     }
     #[cfg(unix)]
     let dev_ino = {
         use std::os::unix::fs::MetadataExt;
         let meta = std::fs::metadata(&canonical)
-            .map_err(|e| format!("folder izin '{name}' tidak bisa dibaca: {e}"))?;
+            .map_err(|e| format!("folder terdaftar '{name}' tidak bisa dibaca: {e}"))?;
         Some((meta.dev(), meta.ino()))
     };
     #[cfg(not(unix))]
@@ -1873,9 +1909,9 @@ pub fn validate_allow_dir(name: &str, path: &Path) -> Result<AllowDir, String> {
             .read(true)
             .custom_flags(crate::sandbox::oflags::NOFOLLOW)
             .open(&canonical)
-            .map_err(|e| format!("folder izin '{name}' tidak bisa di-pin: {e}"))?;
+            .map_err(|e| format!("folder terdaftar '{name}' tidak bisa di-pin: {e}"))?;
         if !file.metadata().is_ok_and(|meta| meta.is_dir()) {
-            return Err(format!("folder izin '{name}' bukan folder"));
+            return Err(format!("folder terdaftar '{name}' bukan folder"));
         }
         Some(file)
     };
@@ -1912,21 +1948,25 @@ impl AllowDir {
     pub fn check_pin(&self) -> Result<(), String> {
         let meta = std::fs::symlink_metadata(&self.path).map_err(|_| {
             format!(
-                "folder izin '{}' hilang sejak SEMAR start; ditolak (restart SEMAR)",
+                "folder terdaftar '{}' hilang sejak SEMAR start; ditolak (restart SEMAR)",
                 self.name
             )
         })?;
         if meta.file_type().is_symlink() || !meta.is_dir() {
             return Err(format!(
-                "folder izin '{}' berubah sejak SEMAR start; ditolak",
+                "folder terdaftar '{}' berubah sejak SEMAR start; ditolak",
                 self.name
             ));
         }
-        let canonical = std::fs::canonicalize(&self.path)
-            .map_err(|_| format!("folder izin '{}' tidak bisa dibuka; ditolak", self.name))?;
+        let canonical = std::fs::canonicalize(&self.path).map_err(|_| {
+            format!(
+                "folder terdaftar '{}' tidak bisa dibuka; ditolak",
+                self.name
+            )
+        })?;
         if canonical != self.path {
             return Err(format!(
-                "folder izin '{}' berpindah sejak SEMAR start; ditolak",
+                "folder terdaftar '{}' berpindah sejak SEMAR start; ditolak",
                 self.name
             ));
         }
@@ -1934,10 +1974,10 @@ impl AllowDir {
         if let Some(expected) = self.dev_ino {
             use std::os::unix::fs::MetadataExt;
             let meta = std::fs::metadata(&canonical)
-                .map_err(|_| format!("folder izin '{}' tidak terbaca; ditolak", self.name))?;
+                .map_err(|_| format!("folder terdaftar '{}' tidak terbaca; ditolak", self.name))?;
             if (meta.dev(), meta.ino()) != expected {
                 return Err(format!(
-                    "identitas folder izin '{}' berubah sejak SEMAR start; ditolak",
+                    "identitas folder terdaftar '{}' berubah sejak SEMAR start; ditolak",
                     self.name
                 ));
             }
@@ -1945,12 +1985,12 @@ impl AllowDir {
             // folder yang diganti tidak lolos walau inode-nya
             // kebetulan sama, karena inode lama tertahan handle.
             if let Some(handle) = &self.pin_handle {
-                let pinned = handle
-                    .metadata()
-                    .map_err(|_| format!("folder izin '{}' tidak terbaca; ditolak", self.name))?;
+                let pinned = handle.metadata().map_err(|_| {
+                    format!("folder terdaftar '{}' tidak terbaca; ditolak", self.name)
+                })?;
                 if (pinned.dev(), pinned.ino()) != expected {
                     return Err(format!(
-                        "identitas folder izin '{}' berubah sejak SEMAR start; ditolak",
+                        "identitas folder terdaftar '{}' berubah sejak SEMAR start; ditolak",
                         self.name
                     ));
                 }
@@ -1963,7 +2003,7 @@ impl AllowDir {
             if let Some(current_birth) = current_birth {
                 if current_birth != expected_birth {
                     return Err(format!(
-                        "identitas folder izin '{}' berubah sejak SEMAR start; ditolak",
+                        "identitas folder terdaftar '{}' berubah sejak SEMAR start; ditolak",
                         self.name
                     ));
                 }
@@ -1987,7 +2027,7 @@ pub const SEARCH_MAX_SCANNED: usize = 5_000;
 pub const SEARCH_MAX_RESULTS: usize = 20;
 pub const LIST_DIR_MAX: usize = 100;
 
-/// Daftar tingkat atas folder izin: metadata saja, symlink tidak
+/// Daftar tingkat atas folder terdaftar: metadata saja, symlink tidak
 /// diikuti dan ditandai, berkas internal SEMAR disembunyikan.
 pub fn list_dir_meta(dir: &AllowDir) -> Result<(Vec<FileMeta>, usize), String> {
     dir.check_pin()?;
@@ -2047,7 +2087,7 @@ pub fn list_dir_meta_root(root: &Path) -> Result<(Vec<FileMeta>, usize), String>
 }
 
 /// Cari berkas berdasarkan nama (substring, tidak peka kapital) di
-/// folder izin: rekursif terbatas, metadata saja, tanpa symlink,
+/// folder terdaftar: rekursif terbatas, metadata saja, tanpa symlink,
 /// tanpa membaca isi.
 pub fn search_files_meta(
     dir: &AllowDir,

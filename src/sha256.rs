@@ -171,7 +171,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
 /// `/dev/urandom`. Windows: `BCryptGenRandom` dengan RNG sistem.
 /// Tidak ada cadangan lemah: bila sumber acak OS tidak tersedia,
 /// proses berhenti (fail-closed) daripada membuat token sesi atau
-/// nonce persetujuan yang bisa ditebak.
+/// nonce yang bisa ditebak.
 pub fn random_bytes(n: usize) -> Vec<u8> {
     let mut buf = vec![0u8; n];
     #[cfg(windows)]

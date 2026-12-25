@@ -3,7 +3,7 @@
 //! ringkasan ucapan, pengaturan TTS, sanitasi teks suara.
 
 use semar::voice::{
-    has_wake_prefix, is_urgent_voice, is_voice_approval, normalize_voice_transcript,
+    has_wake_prefix, is_urgent_voice, is_voice_confirm_word, normalize_voice_transcript,
     prepare_voice_command, sanitize_speech_text, spoken_summary, validate_speech_text,
     voice_cooldown_key, CommandSource, TtsSettings,
 };
@@ -169,100 +169,103 @@ fn bukan_darurat_3() {
 
 #[test]
 fn persetujuan_suara_0() {
-    assert!(is_voice_approval("ya"), "ya");
+    assert!(is_voice_confirm_word("ya"), "ya");
 }
 
 #[test]
 fn persetujuan_suara_1() {
-    assert!(is_voice_approval("iya"), "iya");
+    assert!(is_voice_confirm_word("iya"), "iya");
 }
 
 #[test]
 fn persetujuan_suara_2() {
-    assert!(is_voice_approval("oke"), "oke");
+    assert!(is_voice_confirm_word("oke"), "oke");
 }
 
 #[test]
 fn persetujuan_suara_3() {
-    assert!(is_voice_approval("ok"), "ok");
+    assert!(is_voice_confirm_word("ok"), "ok");
 }
 
 #[test]
 fn persetujuan_suara_4() {
-    assert!(is_voice_approval("yes"), "yes");
+    assert!(is_voice_confirm_word("yes"), "yes");
 }
 
 #[test]
 fn persetujuan_suara_5() {
-    assert!(is_voice_approval("approve"), "approve");
+    assert!(is_voice_confirm_word("approve"), "approve");
 }
 
 #[test]
 fn persetujuan_suara_6() {
-    assert!(is_voice_approval("setujui"), "setujui");
+    assert!(is_voice_confirm_word("setujui"), "setujui");
 }
 
 #[test]
 fn persetujuan_suara_7() {
-    assert!(is_voice_approval("gas"), "gas");
+    assert!(is_voice_confirm_word("gas"), "gas");
 }
 
 #[test]
 fn persetujuan_suara_8() {
-    assert!(is_voice_approval("ya oke"), "ya oke");
+    assert!(is_voice_confirm_word("ya oke"), "ya oke");
 }
 
 #[test]
 fn persetujuan_suara_9() {
-    assert!(is_voice_approval("oke jalankan"), "oke jalankan");
+    assert!(is_voice_confirm_word("oke jalankan"), "oke jalankan");
 }
 
 #[test]
 fn persetujuan_suara_10() {
-    assert!(is_voice_approval("ya, oke"), "ya, oke");
+    assert!(is_voice_confirm_word("ya, oke"), "ya, oke");
 }
 
 #[test]
 fn bukan_persetujuan_0() {
-    assert!(!is_voice_approval("tidak"), "tidak");
+    assert!(!is_voice_confirm_word("tidak"), "tidak");
 }
 
 #[test]
 fn bukan_persetujuan_1() {
-    assert!(!is_voice_approval("batal"), "batal");
+    assert!(!is_voice_confirm_word("batal"), "batal");
 }
 
 #[test]
 fn bukan_persetujuan_2() {
-    assert!(!is_voice_approval("jangan"), "jangan");
+    assert!(!is_voice_confirm_word("jangan"), "jangan");
 }
 
 #[test]
 fn bukan_persetujuan_3() {
-    assert!(!is_voice_approval("lanjutkan"), "lanjutkan");
+    assert!(!is_voice_confirm_word("lanjutkan"), "lanjutkan");
 }
 
 #[test]
 fn bukan_persetujuan_4() {
-    assert!(!is_voice_approval("ya hapus berkas"), "ya hapus berkas");
+    assert!(!is_voice_confirm_word("ya hapus berkas"), "ya hapus berkas");
 }
 
 #[test]
 fn bukan_persetujuan_5() {
-    assert!(!is_voice_approval("oke transfer uang"), "oke transfer uang");
+    assert!(
+        !is_voice_confirm_word("oke transfer uang"),
+        "oke transfer uang"
+    );
 }
 
 #[test]
 fn bukan_persetujuan_6() {
     assert!(
-        !is_voice_approval("setuju sekali dong ya"),
+        !is_voice_confirm_word("setuju sekali dong ya"),
         "setuju sekali dong ya"
     );
 }
 
 #[test]
 fn bukan_persetujuan_7() {
-    assert!(!is_voice_approval(""), "");
+    assert!(!is_voice_confirm_word(""), "");
 }
 
 #[test]
@@ -422,22 +425,23 @@ fn cooldown_sama_5() {
 
 #[test]
 fn ringkasan_ucapan_0() {
-    let summary = spoken_summary("SEPELE", "Status baik.", false);
+    let summary = spoken_summary("SEPELE", "Status baik.");
     assert!(summary.contains("Status baik"), "{summary}");
     assert!(summary.chars().count() <= 240);
 }
 
 #[test]
 fn ringkasan_ucapan_1() {
-    let summary = spoken_summary("BERISIKO", "Status baik.", true);
-    assert!(summary.contains("berisiko"), "{summary}");
+    let summary = spoken_summary("BERISIKO", "Status baik.");
+    assert!(summary.contains("Status baik"), "{summary}");
+    assert!(!summary.contains("setujui"), "{summary}");
     assert!(summary.chars().count() <= 240);
 }
 
 #[test]
 fn ringkasan_ucapan_2() {
-    let summary = spoken_summary("BLOCK", "Status baik.", false);
-    assert!(summary.contains("Ditolak"), "{summary}");
+    let summary = spoken_summary("KLARIFIKASI", "Status baik.");
+    assert!(summary.contains("Belum jalan"), "{summary}");
     assert!(summary.chars().count() <= 240);
 }
 
@@ -687,50 +691,50 @@ fn suara_perintah_kapital_7() {
 
 #[test]
 fn suara_setuju_0() {
-    assert!(is_voice_approval("ya"));
-    assert!(!is_voice_approval("ya hapus berkas"));
+    assert!(is_voice_confirm_word("ya"));
+    assert!(!is_voice_confirm_word("ya hapus berkas"));
 }
 
 #[test]
 fn suara_setuju_1() {
-    assert!(is_voice_approval("iya"));
-    assert!(!is_voice_approval("iya hapus berkas"));
+    assert!(is_voice_confirm_word("iya"));
+    assert!(!is_voice_confirm_word("iya hapus berkas"));
 }
 
 #[test]
 fn suara_setuju_2() {
-    assert!(is_voice_approval("oke"));
-    assert!(!is_voice_approval("oke hapus berkas"));
+    assert!(is_voice_confirm_word("oke"));
+    assert!(!is_voice_confirm_word("oke hapus berkas"));
 }
 
 #[test]
 fn suara_setuju_3() {
-    assert!(is_voice_approval("ok"));
-    assert!(!is_voice_approval("ok hapus berkas"));
+    assert!(is_voice_confirm_word("ok"));
+    assert!(!is_voice_confirm_word("ok hapus berkas"));
 }
 
 #[test]
 fn suara_setuju_4() {
-    assert!(is_voice_approval("yes"));
-    assert!(!is_voice_approval("yes hapus berkas"));
+    assert!(is_voice_confirm_word("yes"));
+    assert!(!is_voice_confirm_word("yes hapus berkas"));
 }
 
 #[test]
 fn suara_setuju_5() {
-    assert!(is_voice_approval("setujui"));
-    assert!(!is_voice_approval("setujui hapus berkas"));
+    assert!(is_voice_confirm_word("setujui"));
+    assert!(!is_voice_confirm_word("setujui hapus berkas"));
 }
 
 #[test]
 fn suara_setuju_6() {
-    assert!(is_voice_approval("gas"));
-    assert!(!is_voice_approval("gas hapus berkas"));
+    assert!(is_voice_confirm_word("gas"));
+    assert!(!is_voice_confirm_word("gas hapus berkas"));
 }
 
 #[test]
 fn suara_setuju_7() {
-    assert!(is_voice_approval("approve"));
-    assert!(!is_voice_approval("approve hapus berkas"));
+    assert!(is_voice_confirm_word("approve"));
+    assert!(!is_voice_confirm_word("approve hapus berkas"));
 }
 
 #[test]

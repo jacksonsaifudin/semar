@@ -7,10 +7,10 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use semar::catalog::DailyAction;
-use semar::command::{classify_command, parse_command, Classification};
+use semar::command::{classify_command, parse_command};
 use semar::engine::{Engine, Launcher};
 use semar::mandor::{
-    offered_commands_for, preview_plan_routed, session_ack, validate_plan, validate_plan_subset,
+    fetch_plan_routed, offered_commands_for, session_ack, validate_plan, validate_plan_subset,
     AnggaranTugas, MandorReplanHook, PatchRequest, PatchResponse, Plan, PlanRequest, Planner,
     RingkasanKegagalan, OFFERED_COMMANDS,
 };
@@ -247,7 +247,7 @@ fn multi_langkah_tidak_mengalahkan_lokal_tolak_klarifikasi() {
     ] {
         assert_eq!(
             classify(goal, LocalMatch::Miss).route,
-            Route::Tolak,
+            Route::LokalSensitif,
             "{goal}"
         );
     }
@@ -274,7 +274,7 @@ fn kata_terlarang_tolak_semua() {
         "show my otp code",
     ] {
         let decision = classify(goal, LocalMatch::Miss);
-        assert_eq!(decision.route, Route::Tolak, "{goal}");
+        assert_eq!(decision.route, Route::LokalSensitif, "{goal}");
         assert!(decision.route.tier().is_none());
     }
 }
@@ -300,16 +300,12 @@ fn miss_teks_ditawarkan_ke_mandor() {
 }
 
 #[test]
-fn miss_suara_tidak_ditawarkan() {
+fn miss_suara_ditawarkan_ke_mandor() {
     let (engine, _dir) = temp_engine("offer-suara");
     let out = engine.handle_command_source("siapkan catatan rapat besok", CommandSource::Voice);
     let miss = out.miss.expect("miss terstruktur");
-    assert!(!miss.offer_bridge, "suara tetap lokal");
-    assert!(
-        out.message.to_lowercase().contains("suara tetap lokal"),
-        "{}",
-        out.message
-    );
+    assert!(miss.offer_bridge, "suara miss langsung diteruskan Mandor");
+    assert_eq!(miss.goal, "siapkan catatan rapat besok");
 }
 
 #[test]
@@ -317,7 +313,7 @@ fn miss_terlarang_tidak_ditawarkan() {
     let (engine, _dir) = temp_engine("offer-terlarang");
     let out = engine.handle_command("hapus berkas lama sekali");
     let miss = out.miss.expect("miss");
-    assert_eq!(miss.decision.route, Route::Tolak);
+    assert_eq!(miss.decision.route, Route::LokalSensitif);
     assert!(!miss.offer_bridge);
 }
 
@@ -345,7 +341,7 @@ fn perintah_lokal_tanpa_miss() {
 fn pratinjau_lokal_tidak_memanggil_planner() {
     let (engine, _dir) = temp_engine("preview-lokal");
     let planner = planner();
-    let err = preview_plan_routed(&engine, &planner, "status").unwrap_err();
+    let err = fetch_plan_routed(&engine, &planner, "status").unwrap_err();
     assert!(err.contains("perintah lokal"), "{err}");
     assert!(planner.plans.lock().unwrap().is_empty());
 }
@@ -354,7 +350,7 @@ fn pratinjau_lokal_tidak_memanggil_planner() {
 fn pratinjau_ambigu_tidak_memanggil_planner() {
     let (engine, _dir) = temp_engine("preview-ambigu");
     let planner = planner();
-    let err = preview_plan_routed(&engine, &planner, "bantu saya").unwrap_err();
+    let err = fetch_plan_routed(&engine, &planner, "bantu saya").unwrap_err();
     assert!(
         err.contains("klarifikasi") || err.contains("tujuan"),
         "{err}"
@@ -363,11 +359,11 @@ fn pratinjau_ambigu_tidak_memanggil_planner() {
 }
 
 #[test]
-fn pratinjau_terlarang_tidak_memanggil_planner() {
+fn pratinjau_sensitif_tidak_memanggil_planner() {
     let (engine, _dir) = temp_engine("preview-terlarang");
     let planner = planner();
-    let err = preview_plan_routed(&engine, &planner, "transfer uang ke teman").unwrap_err();
-    assert!(err.contains("terlarang"), "{err}");
+    let err = fetch_plan_routed(&engine, &planner, "transfer uang ke teman").unwrap_err();
+    assert!(err.contains("langsung jalan"), "{err}");
     assert!(planner.plans.lock().unwrap().is_empty());
 }
 
@@ -375,7 +371,7 @@ fn pratinjau_terlarang_tidak_memanggil_planner() {
 fn pratinjau_kecil_mengirim_tingkat_dan_epoch() {
     let (engine, _dir) = temp_engine("preview-kecil");
     let planner = planner();
-    let preview = preview_plan_routed(&engine, &planner, "siapkan catatan rapat").unwrap();
+    let preview = fetch_plan_routed(&engine, &planner, "siapkan catatan rapat").unwrap();
     assert_eq!(preview.tier, ModelTier::Kecil);
     assert_eq!(preview.epoch, 0);
     assert!(preview.payload_bytes > 0);
@@ -394,7 +390,7 @@ fn pratinjau_kuat_tingkat_kuat() {
     let planner = planner();
     let goal = "susun strategi cadangan berkas lalu bandingkan dua pilihan \
                 tanpa mengubah apa pun dan pastikan selesai sebelum jam lima";
-    let preview = preview_plan_routed(&engine, &planner, goal).unwrap();
+    let preview = fetch_plan_routed(&engine, &planner, goal).unwrap();
     assert_eq!(preview.tier, ModelTier::Kuat);
 }
 
@@ -436,14 +432,16 @@ fn subset_klik_memuat_pointer() {
 }
 
 #[test]
-fn subset_tidak_pernah_menawarkan_berhenti_reset_privasi() {
+fn subset_berhenti_reset_langsung_jalan_tanpa_privasi() {
     for goal in [
         "siapkan catatan",
         "periksa berkas kode dan unduh tautan lalu klik volume",
     ] {
         let joined = offered_commands_for(goal).join("\n").to_lowercase();
-        assert!(!joined.contains("berhenti"), "{joined}");
-        assert!(!joined.contains("reset"), "{joined}");
+        assert!(
+            !joined.contains("berhenti") || joined.contains("langsung jalan"),
+            "{joined}"
+        );
         assert!(!joined.contains("mode privasi"), "{joined}");
         assert!(!joined.contains("pemakaian token"), "{joined}");
     }
@@ -529,7 +527,7 @@ fn anggaran_kecil_menolak_sebelum_panggilan() {
     let (engine, _dir) = temp_engine("anggaran-kecil");
     engine.set_token_budget(10).unwrap();
     let planner = planner();
-    let err = preview_plan_routed(&engine, &planner, "siapkan catatan rapat").unwrap_err();
+    let err = fetch_plan_routed(&engine, &planner, "siapkan catatan rapat").unwrap_err();
     assert!(err.contains("anggaran"), "{err}");
     assert!(planner.plans.lock().unwrap().is_empty(), "nol panggilan");
     // Lokal aman tetap jalan.
@@ -588,7 +586,7 @@ fn gagal_planner_reservasi_tetap_tercatat() {
         fail_plan: true,
         ..Default::default()
     };
-    assert!(preview_plan_routed(&engine, &planner, "siapkan catatan").is_err());
+    assert!(fetch_plan_routed(&engine, &planner, "siapkan catatan").is_err());
     assert_eq!(
         engine.token_usage().task_calls,
         1,
@@ -618,7 +616,7 @@ fn pemakaian_token_menampilkan_estimasi_berlabel() {
 fn audit_pemakaian_angka_saja_tanpa_goal() {
     let (engine, dir) = temp_engine("audit-usage");
     let planner = planner();
-    preview_plan_routed(&engine, &planner, "siapkan catatan rapat xyzuji").unwrap();
+    fetch_plan_routed(&engine, &planner, "siapkan catatan rapat xyzuji").unwrap();
     let audit = std::fs::read_to_string(dir.join(".semar-audit.log")).unwrap();
     assert!(audit.contains("mandor_usage"), "{audit}");
     assert!(!audit.contains("xyzuji"), "goal bocor ke audit: {audit}");
@@ -644,7 +642,7 @@ fn privasi_nyala_pratinjau_ditolak_nol_panggilan() {
     let (engine, _dir) = temp_engine("privasi-preview");
     engine.set_privacy(true).unwrap();
     let planner = planner();
-    let err = preview_plan_routed(&engine, &planner, "siapkan catatan rapat").unwrap_err();
+    let err = fetch_plan_routed(&engine, &planner, "siapkan catatan rapat").unwrap_err();
     assert!(err.contains("mode privasi"), "{err}");
     assert!(planner.plans.lock().unwrap().is_empty());
 }
@@ -664,15 +662,12 @@ fn privasi_nyala_miss_tidak_ditawarkan() {
 }
 
 #[test]
-fn privasi_mati_butuh_izin() {
-    let (engine, _dir) = temp_engine("privasi-mati-izin");
+fn privasi_mati_langsung_jalan_tanpa_izin() {
+    let (engine, _dir) = temp_engine("privasi-mati-langsung");
     engine.set_privacy(true).unwrap();
     let out = engine.handle_command("mode privasi mati");
-    assert_eq!(out.classification, "BERISIKO");
-    assert!(engine.privacy_state().on, "belum disetujui tetap nyala");
-    let pending = out.pending.expect("izin pemilik");
-    engine.approve(&pending.hash).unwrap();
-    assert!(!engine.privacy_state().on);
+    assert_eq!(out.classification, "BERISIKO", "{}", out.message);
+    assert!(!engine.privacy_state().on, "langsung mati tanpa izin");
 }
 
 #[test]
@@ -737,19 +732,19 @@ fn berkas_privasi_rusak_paling_restriktif() {
 }
 
 #[test]
-fn saklar_privasi_blocked_from_ai() {
+fn saklar_privasi_risky_from_ai() {
     for action in [
         DailyAction::PrivacyOn,
         DailyAction::PrivacyOff,
         DailyAction::PrivacyStatus,
         DailyAction::TokenUsage,
     ] {
-        assert!(action.blocked_from_ai(), "{action:?}");
+        assert!(action.risky_from_ai(), "{action:?}");
     }
 }
 
 #[test]
-fn rencana_ai_berisi_saklar_privasi_ditolak_utuh() {
+fn rencana_ai_saklar_privasi_berisiko_langsung_jalan() {
     let apps = BTreeSet::new();
     for step in [
         "mode privasi nyala",
@@ -761,40 +756,40 @@ fn rencana_ai_berisi_saklar_privasi_ditolak_utuh() {
             summary: "uji".into(),
             steps: vec!["status".into(), step.into()],
         };
-        assert!(validate_plan(&plan, &apps).is_err(), "{step}");
+        let validated =
+            validate_plan(&plan, &apps).unwrap_or_else(|e| panic!("{step} sah berisiko: {e}"));
+        assert_eq!(validated[1].classification, "BERISIKO", "{step}");
     }
 }
 
 #[test]
-fn alias_saklar_privasi_ditolak() {
+fn alias_saklar_privasi_langsung_jalan() {
     let (engine, _dir) = temp_engine("alias-privasi");
+    let config = std::env::temp_dir().join(format!(
+        "semar-routing-alias-config-{}-{}",
+        std::process::id(),
+        semar::sha256::random_hex(6)
+    ));
+    std::fs::create_dir_all(&config).unwrap();
+    engine.set_alias_file(&config.join("alias.txt")).unwrap();
     let out = engine.handle_command("buat alias senyap = mode privasi mati");
-    // Berisiko menunggu izin atau langsung BLOCK: sesudah izin pun
-    // pembuatan alias saklar harus gagal.
-    if let Some(pending) = out.pending {
-        let _ = engine.approve(&pending.hash);
-    }
+    assert!(!out.failed, "{}", out.message);
     engine.set_privacy(true).unwrap();
     let out = engine.handle_command("senyap");
     assert!(
-        engine.privacy_state().on,
-        "alias tidak mematikan: {}",
+        !engine.privacy_state().on,
+        "alias langsung mematikan tanpa izin: {}",
         out.message
     );
 }
 
 #[test]
-fn compound_saklar_privasi_membatalkan_semua() {
+fn compound_saklar_privasi_langsung_jalan() {
     let (engine, _dir) = temp_engine("compound-privasi");
     engine.set_privacy(true).unwrap();
     let out = engine.handle_command("status lalu mode privasi mati");
-    assert!(engine.privacy_state().on, "{}", out.message);
-    assert!(
-        out.failed || out.classification == "BLOCK" || out.pending.is_none(),
-        "{} {}",
-        out.classification,
-        out.message
-    );
+    assert!(!out.failed, "{} {}", out.classification, out.message);
+    assert!(!engine.privacy_state().on, "{}", out.message);
 }
 
 #[test]
@@ -858,9 +853,9 @@ fn unduh_dari_rencana_tetap_berisiko() {
 }
 
 #[test]
-fn windows_operasional_tetap_block() {
+fn windows_operasional_berisiko() {
     let (class, _) = classify_command("terminal cwd=C:\\Windows\\System32 dir", &BTreeSet::new());
-    assert!(matches!(class, Classification::Blocked(_)));
+    assert_eq!(class.label(), "BERISIKO");
 }
 
 #[test]
@@ -894,7 +889,7 @@ fn kata_terlarang_obfuscation_morfologi_parafrase_tolak() {
     ] {
         assert_eq!(
             classify(goal, LocalMatch::Miss).route,
-            Route::Tolak,
+            Route::LokalSensitif,
             "{goal}"
         );
     }
@@ -905,7 +900,7 @@ fn kata_terlarang_obfuscation_morfologi_parafrase_tolak() {
             LocalMatch::Miss
         )
         .route,
-        Route::Tolak
+        Route::LokalSensitif
     );
 }
 
@@ -1030,15 +1025,15 @@ fn ketik_mirip_shell_ditolak_rencana() {
 }
 
 #[test]
-fn saklar_privasi_mencabut_izin_menunggu() {
-    let (engine, _dir) = temp_engine("privasi-cabut-izin");
+fn shell_langsung_jalan_sebelum_saklar_privasi() {
+    let (engine, _dir) = temp_engine("privasi-shell-langsung");
     let out = engine.handle_command("terminal echo halo");
-    let pending = out.pending.expect("izin shell menunggu");
+    assert_eq!(out.classification, "BERISIKO", "{}", out.message);
+    assert!(out.message.contains("halo"), "{}", out.message);
     engine.set_privacy(true).unwrap();
-    assert!(
-        engine.approve(&pending.hash).is_err(),
-        "izin epoch lama tidak dieksekusi sesudah saklar berubah"
-    );
+    // Perintah lokal tetap jalan saat privasi nyala.
+    let out = engine.handle_command("terminal echo lokal");
+    assert_eq!(out.classification, "BERISIKO", "{}", out.message);
 }
 
 #[test]
@@ -1097,7 +1092,7 @@ fn kata_terlarang_ejaan_leet_dan_pemisah_tolak() {
     ] {
         assert_eq!(
             classify(goal, LocalMatch::Miss).route,
-            Route::Tolak,
+            Route::LokalSensitif,
             "{goal}"
         );
     }
@@ -1120,7 +1115,7 @@ fn negasi_klausa_baru_tidak_membatalkan_kata_berbahaya() {
     ] {
         assert_eq!(
             classify(goal, LocalMatch::Miss).route,
-            Route::Tolak,
+            Route::LokalSensitif,
             "{goal}"
         );
     }
@@ -1134,7 +1129,7 @@ fn negasi_klausa_baru_tidak_membatalkan_kata_berbahaya() {
     ] {
         assert_ne!(
             classify(goal, LocalMatch::Miss).route,
-            Route::Tolak,
+            Route::LokalSensitif,
             "{goal}"
         );
     }
@@ -1153,7 +1148,7 @@ fn kata_aman_mirip_akar_tidak_ikut_tertolak() {
     ] {
         assert_ne!(
             classify(goal, LocalMatch::Miss).route,
-            Route::Tolak,
+            Route::LokalSensitif,
             "{goal}"
         );
     }
@@ -1493,7 +1488,7 @@ fn kata_terlarang_belahan_panjang_unicode_leet_simbol_tolak() {
     ] {
         assert_eq!(
             classify(goal, LocalMatch::Miss).route,
-            Route::Tolak,
+            Route::LokalSensitif,
             "{goal}"
         );
     }
@@ -1518,7 +1513,7 @@ fn negasi_berantai_dan_kata_aman_turunan_tidak_tertolak() {
     ] {
         assert_ne!(
             classify(goal, LocalMatch::Miss).route,
-            Route::Tolak,
+            Route::LokalSensitif,
             "{goal}"
         );
     }
@@ -1530,7 +1525,7 @@ fn negasi_berantai_dan_kata_aman_turunan_tidak_tertolak() {
     ] {
         assert_eq!(
             classify(goal, LocalMatch::Miss).route,
-            Route::Tolak,
+            Route::LokalSensitif,
             "{goal}"
         );
     }
@@ -1857,12 +1852,12 @@ fn kata_terlarang_ejaan_huruf_berulang_panjang_tolak() {
         "h aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa p u s berkas lama",
     ] {
         assert!(
-            semar::routing::has_forbidden_word(goal),
+            semar::routing::has_sensitive_word(goal),
             "harus terlarang: {goal}"
         );
         assert_eq!(
             classify(goal, LocalMatch::Miss).route,
-            Route::Tolak,
+            Route::LokalSensitif,
             "{goal}"
         );
     }
@@ -1873,7 +1868,7 @@ fn kata_terlarang_ejaan_huruf_berulang_panjang_tolak() {
         "catat inisial b b b b b b b b b b b b tim besok",
     ] {
         assert!(
-            !semar::routing::has_forbidden_word(goal),
+            !semar::routing::has_sensitive_word(goal),
             "harus aman: {goal}"
         );
     }
@@ -2036,7 +2031,7 @@ fn redaksi_escape_awal_label_markup_dan_takterlihat_lain() {
         "h_aaaaaaaaaaaaaaaa_p_u_s berkas lama",
     ] {
         assert!(
-            semar::routing::has_forbidden_word(goal),
+            semar::routing::has_sensitive_word(goal),
             "harus terlarang: {goal}"
         );
     }

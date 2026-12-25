@@ -3,8 +3,11 @@
 //! Bos memanggil "Semar, …" dan SEMAR membuka jendela dengar singkat.
 //! Mesin ini memutuskan transisinya saja dari transkrip + cap waktu:
 //! - Panggilan dikenali di awal ucapan, termasuk varian salah dengar
-//!   pengenalan suara yang wajar ("semmar", "se mar" tidak termasuk:
-//!   terlalu mirip kata lain).
+//!   pengenalan suara yang wajar ("semmar"). Salah dengar
+//!   kontekstual "smart"/"semart" hanya panggilan bila diikuti
+//!   perintah katalog dikenal ("smart buka chrome"); kata Inggris
+//!   biasa ("smart tv", "be smart") dan bentuk ambigu tanpa
+//!   perintah jelas tidak memicu.
 //! - Sesudah panggilan, jendela perintah terbuka terbatas waktu;
 //!   perintah tanpa panggilan hanya diterima di dalam jendela itu.
 //! - Saat SEMAR sendiri bicara, ucapan diabaikan (half-duplex) supaya
@@ -19,21 +22,11 @@ pub const WAKE_WINDOW_MS: u64 = 8_000;
 /// dihitung (menahan gema/transkrip dobel).
 pub const WAKE_COOLDOWN_MS: u64 = 600;
 
-use crate::command::is_invisible_format;
-use crate::voice::{utterance_is_stop, WAKE_GREETINGS};
+use crate::command::{
+    is_invisible_format, normalize_command_text, utterance_is_stop, wake_call_rest,
+};
 
-/// Bentuk panggilan yang diterima. "semar" persis selalu; varian
-/// salah dengar hanya yang tidak bertabrakan dengan kata perintah.
-/// Sapaan sebelum panggilan dan kata sopan sebelum "berhenti"
-/// memakai daftar bersama dari `voice.rs`, supaya jalur wake dan
-/// jalur suara tidak pernah berbeda pendapat soal darurat.
-const WAKE_WORDS: &[&str] = &["semar", "semmar", "semahr", "semarrr"];
-
-/// Tanda baca pemisah di sekitar panggilan: "Semar,status",
-/// ", semar status", "hei, semar: status" semua sah.
-const SEPARATORS: &[char] = &[' ', '\t', '\n', '\r', ',', '.', ':', ';', '!', '?'];
-
-fn has_forbidden_chars(raw: &str) -> bool {
+fn has_unreadable_chars(raw: &str) -> bool {
     raw.chars()
         .any(|c| (c.is_control() && !c.is_whitespace()) || is_invisible_format(c))
 }
@@ -63,7 +56,13 @@ pub enum WakeDecision {
 pub struct WakeWord {
     state: WakeState,
     window_until_ms: u64,
-    last_command_ms: Option<u64>,
+    /// Riwayat kecil perintah terakhir + cap waktunya: cooldown
+    /// menahan pengulangan perintah yang sama (gema transkrip)
+    /// termasuk pola A-B-A, perintah berbeda tetap jalan.
+    recent_commands: Vec<(String, u64)>,
+    /// Cap waktu terbesar yang pernah terlihat: jam yang mundur
+    /// tidak mengunci cooldown/jendela, waktu efektif monotonik.
+    last_seen_ms: u64,
     speaking: bool,
 }
 
@@ -78,7 +77,8 @@ impl WakeWord {
         Self {
             state: WakeState::Armed,
             window_until_ms: 0,
-            last_command_ms: None,
+            recent_commands: Vec::new(),
+            last_seen_ms: 0,
             speaking: false,
         }
     }
@@ -101,7 +101,24 @@ impl WakeWord {
     pub fn reset(&mut self) {
         self.state = WakeState::Armed;
         self.window_until_ms = 0;
-        self.last_command_ms = None;
+        self.recent_commands.clear();
+    }
+
+    /// Apakah perintah ini pengulangan persis perintah terakhir
+    /// di dalam jeda cooldown (gema/transkrip dobel).
+    fn in_cooldown(&self, command: &str, now_ms: u64) -> bool {
+        self.recent_commands.iter().any(|(last, at)| {
+            last.eq_ignore_ascii_case(command) && now_ms.saturating_sub(*at) < WAKE_COOLDOWN_MS
+        })
+    }
+
+    fn record_command(&mut self, command: &str, now_ms: u64) {
+        self.recent_commands
+            .retain(|(_, at)| now_ms.saturating_sub(*at) < WAKE_COOLDOWN_MS);
+        self.recent_commands.push((command.to_string(), now_ms));
+        if self.recent_commands.len() > 8 {
+            self.recent_commands.remove(0);
+        }
     }
 
     /// Pisahkan panggilan dari sisa perintah. Mengembalikan sisa
@@ -110,45 +127,41 @@ impl WakeWord {
     /// ditangani; karakter kontrol/tak terlihat membuat ucapan
     /// bukan panggilan sama sekali.
     pub fn split_wake(raw: &str) -> Option<String> {
-        if has_forbidden_chars(raw) {
+        if has_unreadable_chars(raw) {
             return None;
         }
-        // Baca kata demi kata dari teks asli berbasis char_indices,
-        // supaya sisa perintah mempertahankan kapital/isi persisnya
-        // dan potongan tidak pernah di tengah karakter Unicode.
-        fn next_word(text: &str, from: usize) -> Option<(String, usize)> {
-            let rest = &text[from..];
-            let start = rest.find(|c: char| !SEPARATORS.contains(&c))?;
-            let word_start = from + start;
-            let word_end = text[word_start..]
-                .find(|c: char| SEPARATORS.contains(&c) || c.is_whitespace())
-                .map(|offset| word_start + offset)
-                .unwrap_or(text.len());
-            Some((text[word_start..word_end].to_lowercase(), word_end))
+        // Satu logika panggilan bersama parser perintah: panggilan
+        // persis selalu terlepas (termasuk sendirian -> WakeOnly),
+        // "smart"/"semart" hanya bila diikuti perintah dikenal.
+        // Sisa perintah dinormalisasi helper bersama yang sama
+        // dengan suara/parser: tanda baca akhir dikte dibuang,
+        // payload literal persis.
+        let (rest, _exact) = wake_call_rest(raw)?;
+        if rest.trim().is_empty() {
+            return Some(String::new());
         }
-        let (first, after_first) = next_word(raw, 0)?;
-        let after_wake = if WAKE_GREETINGS.contains(&first.as_str()) {
-            let (second, after_second) = next_word(raw, after_first)?;
-            if !WAKE_WORDS.contains(&second.as_str()) {
-                return None;
-            }
-            after_second
-        } else if WAKE_WORDS.contains(&first.as_str()) {
-            after_first
-        } else {
-            return None;
-        };
-        let rest = raw[after_wake..].trim_start_matches(SEPARATORS);
-        Some(
-            rest.trim()
-                .trim_end_matches(['.', '!', '?', ',', ':', ';'])
-                .trim()
-                .to_string(),
-        )
+        normalize_command_text(rest).ok()
     }
 
     /// Nilai satu transkrip final pada cap waktu ini.
     pub fn hear(&mut self, raw: &str, now_ms: u64) -> WakeDecision {
+        // Jam mundur kecil: waktu efektif monotonik konservatif.
+        // Jam mundur besar (koreksi jam): state timing direset
+        // supaya cooldown/jendela lama tidak mengunci, tetapi
+        // berhenti darurat tidak pernah dibuka oleh jam.
+        let now_ms = if self.last_seen_ms.saturating_sub(now_ms) > 2_000 {
+            self.recent_commands.clear();
+            self.window_until_ms = 0;
+            if self.state == WakeState::Window {
+                self.state = WakeState::Armed;
+            }
+            self.last_seen_ms = now_ms;
+            now_ms
+        } else {
+            let effective = now_ms.max(self.last_seen_ms);
+            self.last_seen_ms = effective;
+            effective
+        };
         // Darurat satu grammar bersama jalur suara dan selalu
         // lolos: dari keadaan mana pun, saat SEMAR bicara, dan
         // walau transkripnya membawa karakter kontrol/tak terlihat.
@@ -158,7 +171,7 @@ impl WakeWord {
         }
         // Selain darurat, ucapan berkarakter kontrol/tak terlihat
         // disaring habis: tidak menjadi panggilan maupun perintah.
-        if has_forbidden_chars(raw) {
+        if has_unreadable_chars(raw) {
             return WakeDecision::Ignore;
         }
         if self.state == WakeState::Stopped || self.speaking {
@@ -170,16 +183,15 @@ impl WakeWord {
             if rest.is_empty() {
                 return WakeDecision::WakeOnly;
             }
-            // Gema/transkrip dobel: perintah kedua dalam jeda
-            // cooldown tidak dijalankan lagi.
-            if let Some(last) = self.last_command_ms {
-                if now_ms.saturating_sub(last) < WAKE_COOLDOWN_MS {
-                    self.state = WakeState::Armed;
-                    self.window_until_ms = 0;
-                    return WakeDecision::Ignore;
-                }
+            // Gema/transkrip dobel: pengulangan perintah yang sama
+            // dalam jeda cooldown tidak dijalankan lagi; perintah
+            // berbeda tetap jalan.
+            if self.in_cooldown(&rest, now_ms) {
+                self.state = WakeState::Armed;
+                self.window_until_ms = 0;
+                return WakeDecision::Ignore;
             }
-            self.last_command_ms = Some(now_ms);
+            self.record_command(&rest, now_ms);
             // Satu perintah per panggilan: jendela langsung tutup
             // supaya ucapan orang lain/TV sesudahnya tidak ikut.
             self.state = WakeState::Armed;
@@ -187,21 +199,13 @@ impl WakeWord {
             return WakeDecision::Command(rest);
         }
         if self.state == WakeState::Window && now_ms <= self.window_until_ms {
-            if let Some(last) = self.last_command_ms {
-                if now_ms.saturating_sub(last) < WAKE_COOLDOWN_MS {
-                    return WakeDecision::Ignore;
-                }
-            }
-            let command = raw
-                .trim()
-                .trim_start_matches(SEPARATORS)
-                .trim_end_matches(['.', '!', '?', ',', ':', ';'])
-                .trim()
-                .to_string();
-            if command.is_empty() {
+            let Ok(command) = normalize_command_text(raw) else {
+                return WakeDecision::Ignore;
+            };
+            if self.in_cooldown(&command, now_ms) {
                 return WakeDecision::Ignore;
             }
-            self.last_command_ms = Some(now_ms);
+            self.record_command(&command, now_ms);
             // Satu perintah per jendela: sesudahnya panggil lagi,
             // supaya percakapan ruangan tidak ikut terproses.
             self.state = WakeState::Armed;

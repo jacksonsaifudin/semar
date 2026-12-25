@@ -4,7 +4,8 @@
 
 use semar::sha256::sha256_hex;
 use semar::voice::{
-    has_wake_prefix, is_urgent_voice, is_voice_approval, normalize_voice_transcript, spoken_summary,
+    has_wake_prefix, is_urgent_voice, is_voice_confirm_word, normalize_voice_transcript,
+    spoken_summary,
 };
 use semar::voiceprint::{VoiceDecision, VoiceGuard, VoiceProfile, FEATURE_DIMS};
 use semar::wake::{WakeDecision, WakeWord};
@@ -325,14 +326,23 @@ fn split_wake_koma_awal_dan_menempel() {
         );
     }
     assert_eq!(WakeWord::split_wake("semarang status"), None);
-    assert_eq!(WakeWord::split_wake("hei halo semar status"), None);
+    // Sapaan beruntun sampai tiga sah; empat bukan panggilan.
+    assert_eq!(
+        WakeWord::split_wake("hei halo semar status").as_deref(),
+        Some("status")
+    );
+    assert_eq!(
+        WakeWord::split_wake("eh hei halo semar status").as_deref(),
+        Some("status")
+    );
+    assert_eq!(WakeWord::split_wake("eh hei halo woi semar status"), None);
 }
 
 #[test]
 fn persetujuan_suara_bertanda_baca() {
-    assert!(is_voice_approval("ya, oke"));
-    assert!(is_voice_approval("setujui!"));
-    assert!(!is_voice_approval("ya, hapus file"));
+    assert!(is_voice_confirm_word("ya, oke"));
+    assert!(is_voice_confirm_word("setujui!"));
+    assert!(!is_voice_confirm_word("ya, hapus file"));
 }
 
 // ---- ringkasan lisan allowlist ----
@@ -369,7 +379,7 @@ fn lisan_baris_berisiko_generik_utuh() {
         ("Nomor 081234567890 dicatat.", "0812"),
     ];
     for (message, must_not) in cases {
-        let spoken = spoken_summary("SEPELE", message, false);
+        let spoken = spoken_summary("SEPELE", message);
         assert!(
             !spoken.contains(must_not),
             "{message} -> {spoken} masih memuat {must_not}"
@@ -391,50 +401,38 @@ fn lisan_pesan_sukses_wajar_tetap_dibacakan() {
         "Scroll 3 klik.",
         "Berhenti darurat aktif. 0 persetujuan menunggu dicabut. Aksi baru diblokir sampai reset.",
     ] {
-        assert_eq!(
-            spoken_summary("SEPELE", message, false),
-            message,
-            "{message}"
-        );
+        assert_eq!(spoken_summary("SEPELE", message), message, "{message}");
     }
 }
 
 #[test]
 fn lisan_generik_dikenal_dan_klasifikasi_asing() {
     assert_eq!(
-        spoken_summary("SEPELE", "Isi sandbox:\nrahasia.txt", false),
+        spoken_summary("SEPELE", "Isi sandbox:\nrahasia.txt"),
         "Daftar berkas sandbox sudah tampil di layar, Bos."
     );
     assert_eq!(
-        spoken_summary(
-            "BERISIKO",
-            "Selesai: file laporan.txt dibuat (10 byte).",
-            false
-        ),
+        spoken_summary("BERISIKO", "Selesai: file laporan.txt dibuat (10 byte).",),
         "Berkas sudah dibuat di sandbox, Bos."
     );
     assert_eq!(
-        spoken_summary("BLOCK", "apa pun rahasia", false),
-        "Ditolak, Bos. Rinciannya di layar."
+        spoken_summary("KLARIFIKASI", "apa pun rahasia"),
+        "Belum jalan, Bos. Perlu disebut lebih persis; rinciannya di layar."
     );
     assert_eq!(
-        spoken_summary("SEPELE", "Gagal: rahasia backend", false),
+        spoken_summary("SEPELE", "Gagal: rahasia backend"),
         "Gagal, Bos. Rinciannya di layar."
     );
     assert_eq!(
-        spoken_summary("ANEH", "Volume dinaikkan.", false),
+        spoken_summary("ANEH", "Volume dinaikkan."),
         "Rinciannya di layar, Bos."
     );
-    assert_eq!(
-        spoken_summary("SEPELE", "", false),
-        "Rinciannya di layar, Bos."
-    );
+    assert_eq!(spoken_summary("SEPELE", ""), "Rinciannya di layar, Bos.");
     // Label volume sah bergaris miring tetap memberi tahu hasil.
     assert_eq!(
         spoken_summary(
             "SEPELE",
             "Volume bisu/nyala. Terverifikasi: keadaan bisu berubah",
-            false
         ),
         "Volume bisu atau nyala diubah, Bos."
     );

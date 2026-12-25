@@ -93,7 +93,7 @@ pub struct Candidate {
     pub label: String,
     /// Kunci pencocokan nama persis ternormalisasi.
     pub name_key: String,
-    /// Nama aplikasi daftar izin, bila kandidat ini aplikasi yang
+    /// Nama aplikasi daftar aplikasi terdaftar, bila kandidat ini aplikasi yang
     /// boleh difokus/dibuka/ditutup.
     pub app: Option<String>,
     /// Identitas elemen persis, untuk kandidat elemen.
@@ -113,7 +113,7 @@ pub struct Candidate {
     pub text: Option<String>,
     /// Kandidat lahir dari konten tak tepercaya (judul jendela,
     /// nama elemen/berkas, run ter-taint): memilihnya untuk aksi
-    /// sepele pun wajib izin pemilik sekali pakai.
+    /// sepele pun berlabel berisiko (audit), langsung jalan.
     pub tainted: bool,
 }
 
@@ -232,7 +232,7 @@ pub struct SelectedRef {
     pub at_ms: u64,
     pub epoch: u64,
     /// Terpilih dari kandidat ter-taint: tindak lanjut sepele
-    /// atasnya tetap wajib izin.
+    /// atasnya berlabel berisiko, langsung jalan.
     pub tainted: bool,
 }
 
@@ -243,7 +243,7 @@ impl SelectedRef {
 }
 
 /// Aplikasi terakhir yang dibuka/difokus/ditutup SEMAR sendiri.
-/// `name` selalu nama daftar izin; label backend tidak masuk sini.
+/// `name` selalu nama daftar aplikasi terdaftar; label backend tidak masuk sini.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppRef {
     pub name: String,

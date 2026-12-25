@@ -4,27 +4,20 @@
 
 use semar::command::{classify_command, Classification};
 use semar::desktop_state::{
-    dangerous_element_name, forbidden_keyboard_class, generic_confirmation_name,
+    dangerous_element_name, generic_confirmation_name, wm_class_unreadable,
 };
 use std::collections::BTreeSet;
 
 #[test]
-fn ctrl_shift_s_debugger_ditolak_ctrl_y_tetap_boleh() {
+fn ctrl_shift_s_debugger_berisiko_ctrl_y_boleh() {
     let apps = BTreeSet::new();
     for combo in [
         "tekan ctrl+shift+s",
         "tekan shift+ctrl+s",
         "tekan alt+shift+i",
     ] {
-        // alt+shift+i bukan combo DevTools standar; yang wajib
-        // ditolak adalah ctrl+shift+s (Debugger Firefox).
         let (class, _) = classify_command(combo, &apps);
-        if combo.contains("ctrl") {
-            assert!(
-                matches!(class, Classification::Blocked(_)),
-                "{combo} harus BLOCK, dapat {class:?}"
-            );
-        }
+        assert_eq!(class.label(), "BERISIKO", "{combo}");
     }
     let (class, action) = classify_command("tekan ctrl+y", &apps);
     assert!(matches!(class, Classification::Risky), "{class:?}");
@@ -32,7 +25,7 @@ fn ctrl_shift_s_debugger_ditolak_ctrl_y_tetap_boleh() {
 }
 
 #[test]
-fn nama_elemen_leet_uang_dan_rahasia_ditolak() {
+fn nama_elemen_leet_uang_dan_rahasia_berlabel_risiko() {
     for name in [
         "h4pus",
         "d3l3t3",
@@ -71,7 +64,7 @@ fn nama_elemen_leet_uang_dan_rahasia_ditolak() {
 }
 
 #[test]
-fn konfirmasi_generik_varian_ditolak() {
+fn konfirmasi_generik_varian_berlabel_risiko() {
     for name in [
         "ijinkan",
         "otorisasi",
@@ -102,22 +95,29 @@ fn konfirmasi_generik_varian_ditolak() {
 }
 
 #[test]
-fn kelas_ide_dan_hud_ditolak_semarang_tidak() {
+fn kelas_ide_terbaca_hud_sendiri_semarang_tidak() {
     for class in [
         "WM_CLASS(STRING) = \"eclipse\", \"Eclipse\"",
         "WM_CLASS(STRING) = \"atom\", \"Atom\"",
         "WM_CLASS(STRING) = \"brackets\", \"Brackets\"",
         "WM_CLASS(STRING) = \"vim\", \"Vim\"",
         "WM_CLASS(STRING) = \"netbeans\", \"NetBeans\"",
+    ] {
+        assert!(!wm_class_unreadable(class), "{class} terbaca berisiko");
+    }
+    for class in [
         "WM_CLASS(STRING) = \"semar-hud\", \"x\"",
         "WM_CLASS(STRING) = \"org.semar.hud\", \"x\"",
     ] {
-        assert!(forbidden_keyboard_class(class), "{class} harus ditolak");
+        assert!(
+            !wm_class_unreadable(class),
+            "{class} terbaca; HUD dijaga judul/proses sendiri"
+        );
     }
-    assert!(!forbidden_keyboard_class(
+    assert!(!wm_class_unreadable(
         "WM_CLASS(STRING) = \"semarang\", \"Semarang\""
     ));
-    assert!(!forbidden_keyboard_class(
+    assert!(!wm_class_unreadable(
         "WM_CLASS(STRING) = \"firefox\", \"Firefox\""
     ));
 }
@@ -131,14 +131,14 @@ fn ringkasan_lisan_tidak_membacakan_teks_ketik_atau_verifikasi() {
         "Verification code sent",
         "Passphrase diterima",
     ] {
-        let spoken = spoken_summary("BERISIKO", message, false);
+        let spoken = spoken_summary("BERISIKO", message);
         assert!(
             !spoken.contains("kuda") && !spoken.contains("verifikasi enam"),
             "{message} bocor jadi {spoken}"
         );
     }
     assert_eq!(
-        spoken_summary("SEPELE", "Volume dinaikkan.", false),
+        spoken_summary("SEPELE", "Volume dinaikkan."),
         "Volume dinaikkan."
     );
 }

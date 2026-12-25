@@ -122,7 +122,7 @@ pub fn diff_window_titles(before: &[String], after: &[String]) -> Vec<StateDiff>
 ///
 /// Begitu run membaca konten tak tepercaya (isi berkas, teks layar,
 /// judul jendela aplikasi lain), semua aksi berikutnya dalam run
-/// yang sama wajib izin pemilik, apa pun tingkat risikonya. Taint
+/// yang sama berlabel berisiko (audit) dan langsung jalan. Taint
 /// tidak pernah lepas di tengah run; run baru mulai bersih dengan
 /// `Taint::new()`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

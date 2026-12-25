@@ -162,17 +162,17 @@ fn rencana_sah_17() {
 }
 
 #[test]
-fn rencana_ditolak_0() {
+fn rencana_berisiko_0() {
     assert!(
-        validate_plan(&plan(&["hapus berkas x.txt"]), &apps()).is_err(),
+        validate_plan(&plan(&["hapus berkas x.txt"]), &apps()).is_ok(),
         "['hapus berkas x.txt']"
     );
 }
 
 #[test]
-fn rencana_ditolak_1() {
+fn rencana_berisiko_1() {
     assert!(
-        validate_plan(&plan(&["password wifi"]), &apps()).is_err(),
+        validate_plan(&plan(&["password wifi"]), &apps()).is_ok(),
         "['password wifi']"
     );
 }
@@ -194,41 +194,41 @@ fn rencana_ditolak_3() {
 }
 
 #[test]
-fn rencana_ditolak_4() {
+fn rencana_berisiko_4() {
     assert!(
-        validate_plan(&plan(&["ingat warna adalah biru"]), &apps()).is_err(),
+        validate_plan(&plan(&["ingat warna adalah biru"]), &apps()).is_ok(),
         "['ingat warna adalah biru']"
     );
 }
 
 #[test]
-fn rencana_ditolak_5() {
+fn rencana_berisiko_5() {
     assert!(
-        validate_plan(&plan(&["lihat memori"]), &apps()).is_err(),
+        validate_plan(&plan(&["lihat memori"]), &apps()).is_ok(),
         "['lihat memori']"
     );
 }
 
 #[test]
-fn rencana_ditolak_6() {
+fn rencana_berisiko_6() {
     assert!(
-        validate_plan(&plan(&["lupakan warna"]), &apps()).is_err(),
+        validate_plan(&plan(&["lupakan warna"]), &apps()).is_ok(),
         "['lupakan warna']"
     );
 }
 
 #[test]
-fn rencana_ditolak_7() {
+fn rencana_berisiko_7() {
     assert!(
-        validate_plan(&plan(&["hapus semua memori"]), &apps()).is_err(),
+        validate_plan(&plan(&["hapus semua memori"]), &apps()).is_ok(),
         "['hapus semua memori']"
     );
 }
 
 #[test]
-fn rencana_ditolak_8() {
+fn rencana_berisiko_8() {
     assert!(
-        validate_plan(&plan(&["mode privasi mati"]), &apps()).is_err(),
+        validate_plan(&plan(&["mode privasi mati"]), &apps()).is_ok(),
         "['mode privasi mati']"
     );
 }
@@ -250,33 +250,33 @@ fn rencana_ditolak_10() {
 }
 
 #[test]
-fn rencana_ditolak_11() {
+fn rencana_berisiko_11() {
     assert!(
-        validate_plan(&plan(&["sudo id"]), &apps()).is_err(),
+        validate_plan(&plan(&["sudo id"]), &apps()).is_ok(),
         "['sudo id']"
     );
 }
 
 #[test]
-fn rencana_ditolak_12() {
+fn rencana_berisiko_12() {
     assert!(
-        validate_plan(&plan(&["terminal rm -rf data"]), &apps()).is_err(),
+        validate_plan(&plan(&["terminal rm -rf data"]), &apps()).is_ok(),
         "['terminal rm -rf data']"
     );
 }
 
 #[test]
-fn rencana_ditolak_13() {
+fn rencana_berisiko_13() {
     assert!(
-        validate_plan(&plan(&["buka http://example.com"]), &apps()).is_err(),
+        validate_plan(&plan(&["buka http://example.com"]), &apps()).is_ok(),
         "['buka http://example.com']"
     );
 }
 
 #[test]
-fn rencana_ditolak_14() {
+fn rencana_berisiko_14() {
     assert!(
-        validate_plan(&plan(&["status", "hapus berkas x.txt"]), &apps()).is_err(),
+        validate_plan(&plan(&["status", "hapus berkas x.txt"]), &apps()).is_ok(),
         "['status', 'hapus berkas x.txt']"
     );
 }
@@ -290,33 +290,33 @@ fn rencana_ditolak_15() {
 }
 
 #[test]
-fn rencana_ditolak_16() {
+fn rencana_berisiko_16() {
     assert!(
-        validate_plan(&plan(&["berhenti"]), &apps()).is_err(),
+        validate_plan(&plan(&["berhenti"]), &apps()).is_ok(),
         "['berhenti']"
     );
 }
 
 #[test]
-fn rencana_ditolak_17() {
+fn rencana_berisiko_17() {
     assert!(
-        validate_plan(&plan(&["reset"]), &apps()).is_err(),
+        validate_plan(&plan(&["reset"]), &apps()).is_ok(),
         "['reset']"
     );
 }
 
 #[test]
-fn rencana_ditolak_18() {
+fn rencana_berisiko_18() {
     assert!(
-        validate_plan(&plan(&["daftar alias"]), &apps()).is_err(),
+        validate_plan(&plan(&["daftar alias"]), &apps()).is_ok(),
         "['daftar alias']"
     );
 }
 
 #[test]
-fn rencana_ditolak_19() {
+fn rencana_berisiko_19() {
     assert!(
-        validate_plan(&plan(&["buat alias x = status"]), &apps()).is_err(),
+        validate_plan(&plan(&["buat alias x = status"]), &apps()).is_ok(),
         "['buat alias x = status']"
     );
 }
@@ -380,7 +380,10 @@ fn tujuan_sah_0() {
     let json = request.to_json();
     assert!(json.contains("siapkan catatan rapat"), "{json}");
     assert!(json.contains("\"commands\""));
-    assert!(json.contains("Memori pemilik tidak tersedia"), "{json}");
+    assert!(
+        json.contains("Memori pemilik tidak dikirim ke bridge"),
+        "{json}"
+    );
 }
 
 #[test]
@@ -389,7 +392,10 @@ fn tujuan_sah_1() {
     let json = request.to_json();
     assert!(json.contains("ringkas laporan mingguan"), "{json}");
     assert!(json.contains("\"commands\""));
-    assert!(json.contains("Memori pemilik tidak tersedia"), "{json}");
+    assert!(
+        json.contains("Memori pemilik tidak dikirim ke bridge"),
+        "{json}"
+    );
 }
 
 #[test]
@@ -398,7 +404,10 @@ fn tujuan_sah_2() {
     let json = request.to_json();
     assert!(json.contains("buatkan agenda besok"), "{json}");
     assert!(json.contains("\"commands\""));
-    assert!(json.contains("Memori pemilik tidak tersedia"), "{json}");
+    assert!(
+        json.contains("Memori pemilik tidak dikirim ke bridge"),
+        "{json}"
+    );
 }
 
 #[test]
@@ -407,7 +416,10 @@ fn tujuan_sah_3() {
     let json = request.to_json();
     assert!(json.contains("susun daftar tugas tim"), "{json}");
     assert!(json.contains("\"commands\""));
-    assert!(json.contains("Memori pemilik tidak tersedia"), "{json}");
+    assert!(
+        json.contains("Memori pemilik tidak dikirim ke bridge"),
+        "{json}"
+    );
 }
 
 #[test]
@@ -530,7 +542,9 @@ fn subset_ditawarkan_0() {
         "{offered:?}"
     );
     assert!(
-        offered.iter().all(|c| !c.starts_with("hapus")),
+        offered
+            .iter()
+            .any(|c| c.starts_with("hapus") && c.contains("langsung jalan")),
         "{offered:?}"
     );
 }
@@ -546,7 +560,9 @@ fn subset_ditawarkan_1() {
         "{offered:?}"
     );
     assert!(
-        offered.iter().all(|c| !c.starts_with("hapus")),
+        offered
+            .iter()
+            .any(|c| c.starts_with("hapus") && c.contains("langsung jalan")),
         "{offered:?}"
     );
 }
@@ -562,7 +578,9 @@ fn subset_ditawarkan_2() {
         "{offered:?}"
     );
     assert!(
-        offered.iter().all(|c| !c.starts_with("hapus")),
+        offered
+            .iter()
+            .any(|c| c.starts_with("hapus") && c.contains("langsung jalan")),
         "{offered:?}"
     );
 }
@@ -578,7 +596,9 @@ fn subset_ditawarkan_3() {
         "{offered:?}"
     );
     assert!(
-        offered.iter().all(|c| !c.starts_with("hapus")),
+        offered
+            .iter()
+            .any(|c| c.starts_with("hapus") && c.contains("langsung jalan")),
         "{offered:?}"
     );
 }
@@ -790,17 +810,17 @@ fn rencana_dua_langkah_9() {
 }
 
 #[test]
-fn rencana_langkah_terlarang_0() {
+fn rencana_langkah_berisiko_0() {
     assert!(
-        validate_plan(&plan(&["status", "hapus berkas x"]), &apps()).is_err(),
+        validate_plan(&plan(&["status", "hapus berkas x"]), &apps()).is_ok(),
         "hapus berkas x"
     );
 }
 
 #[test]
-fn rencana_langkah_terlarang_1() {
+fn rencana_langkah_berisiko_1() {
     assert!(
-        validate_plan(&plan(&["status", "password wifi"]), &apps()).is_err(),
+        validate_plan(&plan(&["status", "password wifi"]), &apps()).is_ok(),
         "password wifi"
     );
 }
@@ -814,49 +834,49 @@ fn rencana_langkah_terlarang_2() {
 }
 
 #[test]
-fn rencana_langkah_terlarang_3() {
+fn rencana_langkah_berisiko_3() {
     assert!(
-        validate_plan(&plan(&["status", "sudo id"]), &apps()).is_err(),
+        validate_plan(&plan(&["status", "sudo id"]), &apps()).is_ok(),
         "sudo id"
     );
 }
 
 #[test]
-fn rencana_langkah_terlarang_4() {
+fn rencana_langkah_berisiko_4() {
     assert!(
-        validate_plan(&plan(&["status", "ingat warna adalah biru"]), &apps()).is_err(),
+        validate_plan(&plan(&["status", "ingat warna adalah biru"]), &apps()).is_ok(),
         "ingat warna adalah biru"
     );
 }
 
 #[test]
-fn rencana_langkah_terlarang_5() {
+fn rencana_langkah_berisiko_5() {
     assert!(
-        validate_plan(&plan(&["status", "lihat memori"]), &apps()).is_err(),
+        validate_plan(&plan(&["status", "lihat memori"]), &apps()).is_ok(),
         "lihat memori"
     );
 }
 
 #[test]
-fn rencana_langkah_terlarang_6() {
+fn rencana_langkah_berisiko_6() {
     assert!(
-        validate_plan(&plan(&["status", "mode privasi mati"]), &apps()).is_err(),
+        validate_plan(&plan(&["status", "mode privasi mati"]), &apps()).is_ok(),
         "mode privasi mati"
     );
 }
 
 #[test]
-fn rencana_langkah_terlarang_7() {
+fn rencana_langkah_berisiko_7() {
     assert!(
-        validate_plan(&plan(&["status", "berhenti"]), &apps()).is_err(),
+        validate_plan(&plan(&["status", "berhenti"]), &apps()).is_ok(),
         "berhenti"
     );
 }
 
 #[test]
-fn rencana_langkah_terlarang_8() {
+fn rencana_langkah_berisiko_8() {
     assert!(
-        validate_plan(&plan(&["status", "reset"]), &apps()).is_err(),
+        validate_plan(&plan(&["status", "reset"]), &apps()).is_ok(),
         "reset"
     );
 }

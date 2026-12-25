@@ -2,14 +2,16 @@
 //!
 //! Routing adalah optimasi biaya, bukan otoritas: keputusan di sini
 //! tidak memuat status izin dan tidak pernah melonggarkan policy.
-//! Semua jalur (lokal, model kecil, model kuat) tetap tunduk gerbang
-//! yang sama: BLOCK tetap BLOCK, aksi berisiko tetap wajib izin
-//! pemilik atas aksi persisnya, dan mode privasi menutup egress
-//! bridge tanpa mematikan perintah lokal.
+//! Semua jalur (lokal, model kecil, model kuat) sama: semua aksi
+//! persis langsung jalan tanpa izin, dan mode privasi menutup
+//! egress bridge tanpa
+//! mematikan perintah lokal. Tujuan berisiko/sensitif (hapus,
+//! sandi, uang, URL lokal, shell) tidak diteruskan diam-diam ke
+//! bridge: ia tetap lokal sensitif atau klarifikasi bentuk persis.
 //!
-//! Prioritas keputusan: BLOCK (kata terlarang) > privasi (di
-//! pemanggil, sebelum egress) > klarifikasi (ambiguitas) > izin
-//! (policy aksi) > jalan. Ambiguitas tidak ditebak AI.
+//! Prioritas keputusan: lokal-sensitif (kata sensitif) > privasi
+//! (di pemanggil, sebelum egress) > klarifikasi (ambiguitas) >
+//! jalan. Ambiguitas tidak ditebak AI.
 
 use std::collections::BTreeMap;
 
@@ -26,8 +28,10 @@ pub enum Route {
     ModelKecil,
     /// Tujuan multi-tujuan/berkendala/perencanaan: model kuat.
     ModelKuat,
-    /// Kata terlarang/kosong: tidak pernah dirouting ke bridge.
-    Tolak,
+    /// Tujuan sensitif/berisiko: tetap lokal sensitif atau
+    /// klarifikasi bentuk persis, tidak diteruskan diam-diam ke
+    /// bridge (perlindungan data, bukan penolakan aksi).
+    LokalSensitif,
 }
 
 impl Route {
@@ -38,7 +42,7 @@ impl Route {
             Route::Klarifikasi => "klarifikasi",
             Route::ModelKecil => "model_kecil",
             Route::ModelKuat => "model_kuat",
-            Route::Tolak => "tolak",
+            Route::LokalSensitif => "lokal_sensitif",
         }
     }
 
@@ -259,7 +263,7 @@ fn fold_decorated_letter(c: char) -> Option<char> {
     }
 }
 
-/// Lipat bentuk yang sering dipakai menyamarkan kata terlarang:
+/// Lipat bentuk yang sering dipakai menyamarkan kata sensitif:
 /// fullwidth, homoglyph Kiril/Yunani yang mirip huruf Latin,
 /// diakritik ("hápus"), huruf hias matematika/lingkaran,
 /// escape persen/HTML/JSON, karakter tak terlihat (dibuang,
@@ -410,7 +414,7 @@ fn words_of(text: &str) -> Vec<String> {
 
 /// Runtuhkan huruf berulang ("haaapus" -> "hapus") untuk cek akar
 /// kata; kata biasa yang memang berhuruf dobel tidak dirugikan
-/// karena hanya dibandingkan ke daftar akar terlarang.
+/// karena hanya dibandingkan ke daftar akar sensitif.
 fn collapse_repeats(word: &str) -> String {
     let mut out = String::with_capacity(word.len());
     for c in word.chars() {
@@ -428,7 +432,7 @@ fn count_in(words: &[String], set: &[&str]) -> usize {
 /// Kata yang tidak pernah dirouting ke bridge: hapus, sandi,
 /// uang, dan kerabat dekatnya. Perintah lokal pemilik yang
 /// ter-parse (mis. cabut alias) tidak lewat sini sebagai Miss.
-const FORBIDDEN: &[&str] = &[
+const SENSITIVE: &[&str] = &[
     "hapus",
     "delete",
     "rm",
@@ -450,7 +454,7 @@ const FORBIDDEN: &[&str] = &[
     "secret",
     "rahasia",
     // Parafrase/morfologi yang sama bahayanya: menghapus/dihapus/
-    // penghapusan tertangkap akar "hapus" di has_forbidden_word;
+    // penghapusan tertangkap akar "hapus" di has_sensitive_word;
     // kata-kata ini akar/kerabatnya sendiri.
     "remove",
     "erase",
@@ -512,9 +516,24 @@ const FORBIDDEN: &[&str] = &[
     "apikey",
     "passkey",
     "privatekey",
+    // Parafrase destruktif/eksternal: kosongkan folder, bunuh
+    // proses, cabut akses, uninstall, kosongkan sampah, shell.
+    "kosongkan",
+    "bunuh",
+    "cabut",
+    "uninstall",
+    "terminate",
+    "trash",
+    "discard",
+    "overwrite",
+    "truncate",
+    "terminal",
+    "shell",
+    "powershell",
+    "sudo",
 ];
 
-/// Kata aman yang kebetulan memuat akar terlarang sebagai
+/// Kata aman yang kebetulan memuat akar sensitif sebagai
 /// substring ("ruang" memuat "uang", "secretary" memuat
 /// "secret", "belimbing" memuat "beli"). Hanya bentuk persis
 /// ini yang dikecualikan; turunannya tetap dinilai normal.
@@ -622,16 +641,16 @@ fn leet_letter(c: char) -> char {
     }
 }
 
-/// Satu kata hasil tokenisasi penilaian kata terlarang, beserta
+/// Satu kata hasil tokenisasi penilaian kata sensitif, beserta
 /// tanda apakah ada batas klausa (tanda baca kalimat) tepat
 /// sebelumnya. Negasi tidak menyeberangi batas klausa:
 /// "jangan. Hapus berkas" tetap instruksi hapus.
-struct ForbiddenWord {
+struct SensitiveWord {
     word: String,
     boundary_before: bool,
 }
 
-fn forbidden_words(text: &str) -> Vec<ForbiddenWord> {
+fn sensitive_words(text: &str) -> Vec<SensitiveWord> {
     // Kontraksi Inggris "don't"/"can't" dinilai bentuk
     // negasinya ("do not"), bukan potongan don+t.
     let expanded = text
@@ -671,7 +690,7 @@ fn forbidden_words(text: &str) -> Vec<ForbiddenWord> {
     let mut current = String::new();
     let mut boundary_before = false;
     let mut next_boundary = false;
-    let flush = |current: &mut String, boundary_before: bool, words: &mut Vec<ForbiddenWord>| {
+    let flush = |current: &mut String, boundary_before: bool, words: &mut Vec<SensitiveWord>| {
         if current.is_empty() {
             return;
         }
@@ -684,7 +703,7 @@ fn forbidden_words(text: &str) -> Vec<ForbiddenWord> {
         } else {
             raw
         };
-        words.push(ForbiddenWord {
+        words.push(SensitiveWord {
             word,
             boundary_before,
         });
@@ -707,10 +726,10 @@ fn forbidden_words(text: &str) -> Vec<ForbiddenWord> {
     words
 }
 
-/// Apakah teks memuat kata terlarang, termasuk bentuk morfologi
+/// Apakah teks memuat kata sensitif, termasuk bentuk morfologi
 /// Indonesia (menghapus, dihapus, penghapusan, membuang),
 /// obfuscation (h4pus, h@pus, homoglyph, tak terlihat, huruf
-/// berulang), dan kata terlarang yang dieja per huruf atau per
+/// berulang), dan kata sensitif yang dieja per huruf atau per
 /// potongan dengan pemisah apa pun ("h 4 p u s", "h-4-p-u-s",
 /// "ha pus", "pass word"). Negasi kendala yang menempel pada
 /// kata berbahaya ("tanpa menghapus", "tidak pernah
@@ -718,8 +737,8 @@ fn forbidden_words(text: &str) -> Vec<ForbiddenWord> {
 /// mengawali klausa lain lalu disusul instruksi aksi ("bukan
 /// cuma baca, hapus juga", "jangan lupa hapus") tetap
 /// terlarang.
-pub fn has_forbidden_word(text: &str) -> bool {
-    let words = forbidden_words(text);
+pub fn has_sensitive_word(text: &str) -> bool {
+    let words = sensitive_words(text);
     let hit = |word: &str| {
         if is_safe_word(word) {
             return false;
@@ -731,7 +750,7 @@ pub fn has_forbidden_word(text: &str) -> bool {
             return false;
         }
         let collapsed = collapse_repeats(&stripped);
-        FORBIDDEN.iter().any(|root| {
+        SENSITIVE.iter().any(|root| {
             stripped == *root
                 || collapsed == *root
                 // Akar di dalam kata turunan: menghapus, dihapus,
@@ -798,17 +817,41 @@ pub fn has_forbidden_word(text: &str) -> bool {
         }
         return true;
     }
-    // Frasa uang dua kata yang akarnya terlalu umum sendiri.
+    // Frasa uang/destruktif dua-tiga kata yang akarnya terlalu
+    // umum sendiri ("bersihkan berkas", "format ulang",
+    // "reset pabrik", "factory reset", "get rid of",
+    // "empty the trash", "jalankan skrip").
     if words.windows(2).enumerate().any(|(index, pair)| {
         !negated(index)
             && ((pair[0].word == "kirim" && pair[1].word == "dana")
-                || (pair[0].word == "cairkan" && pair[1].word == "dana")
-                || (matches!(pair[0].word.as_str(), "tarik" | "setor") && pair[1].word == "tunai"))
+                || (pair[0].word == "cairkan" && matches!(pair[1].word.as_str(), "dana" | "saldo"))
+                || (matches!(pair[0].word.as_str(), "tarik" | "setor") && pair[1].word == "tunai")
+                || (pair[0].word == "bersihkan"
+                    && matches!(
+                        pair[1].word.as_str(),
+                        "semua" | "berkas" | "folder" | "sampah" | "file"
+                    ))
+                || (pair[0].word == "format"
+                    && matches!(
+                        pair[1].word.as_str(),
+                        "ulang" | "diska" | "drive" | "harddisk" | "disk" | "partisi"
+                    ))
+                || (pair[0].word == "reset" && pair[1].word == "pabrik")
+                || (pair[0].word == "factory" && pair[1].word == "reset")
+                || (matches!(pair[0].word.as_str(), "jalankan" | "run")
+                    && matches!(pair[1].word.as_str(), "skrip" | "script")))
+    }) {
+        return true;
+    }
+    if words.windows(3).enumerate().any(|(index, trio)| {
+        !negated(index)
+            && ((trio[0].word == "get" && trio[1].word == "rid" && trio[2].word == "of")
+                || (trio[0].word == "empty" && trio[1].word == "the" && trio[2].word == "trash"))
     }) {
         return true;
     }
     // Ejaan per huruf/per potongan: gabungan potongan berurutan
-    // yang persis membentuk kata terlarang, termasuk belahan
+    // yang persis membentuk kata sensitif, termasuk belahan
     // panjang ("passw ord", "delet e", "p assword") dan token
     // angka leetspeak satu digit. Gabungan harus persis kata
     // terlarang utuh, jadi kalimat biasa tidak membentuknya
@@ -822,11 +865,11 @@ pub fn has_forbidden_word(text: &str) -> bool {
     // bentuk runtuh, bukan mentah: potongan berulang sepanjang apa
     // pun runtuh jadi satu huruf, jadi tidak ada ejaan berulang
     // yang lolos hanya karena melewati batas panjang.
-    let collapsed_roots: Vec<String> = FORBIDDEN
+    let collapsed_roots: Vec<String> = SENSITIVE
         .iter()
         .map(|root| collapse_repeats(root))
         .collect();
-    let max_root_len = FORBIDDEN
+    let max_root_len = SENSITIVE
         .iter()
         .map(|root| root.chars().count())
         .max()
@@ -874,7 +917,7 @@ pub fn has_forbidden_word(text: &str) -> bool {
             }
             if piece_count >= 2
                 && joined.chars().count() >= 2
-                && (FORBIDDEN.contains(&joined.as_str())
+                && (SENSITIVE.contains(&joined.as_str())
                     || collapsed_roots.iter().any(|root| root == &collapsed))
                 && !(piece_count == 2
                     && SAFE_JOINED.iter().any(|safe| {
@@ -1011,6 +1054,7 @@ const ACTION_VERBS: &[&str] = &[
     "buka",
     "membuka",
     "bukakan",
+    "bukain",
     "dibuka",
     "tutup",
     "menutup",
@@ -1415,9 +1459,9 @@ const VAGUE: &[&str] = &[
 
 /// Klasifikasi kesulitan deterministik ID/EN.
 ///
-/// Urutan: kosong -> Tolak; parse lokal kena -> lokal (policy
-/// lokal tetap berlaku, routing tidak mengubahnya); kata
-/// terlarang -> Tolak; ambigu -> Klarifikasi; sisanya model
+/// Urutan: kosong -> Klarifikasi; parse lokal kena -> lokal
+/// (policy lokal tetap berlaku, routing tidak mengubahnya); kata
+/// sensitif -> LokalSensitif; ambigu -> Klarifikasi; sisanya model
 /// kecil/kuat dari fitur struktural (jumlah tujuan, kendala,
 /// ketergantungan, kata perencanaan). Panjang teks hanya sinyal
 /// tambahan, bukan penentu tunggal.
@@ -1428,7 +1472,7 @@ pub fn classify(text: &str, local: LocalMatch) -> RouteDecision {
     let dependencies = count_in(&words, DEPENDENCIES);
     let planning_words = count_in(&words, PLANNING);
     let base = RouteDecision {
-        route: Route::Tolak,
+        route: Route::Klarifikasi,
         reason: "kosong",
         goals,
         constraints,
@@ -1456,10 +1500,10 @@ pub fn classify(text: &str, local: LocalMatch) -> RouteDecision {
         }
         LocalMatch::Miss => {}
     }
-    if has_forbidden_word(text) {
+    if has_sensitive_word(text) {
         return RouteDecision {
-            route: Route::Tolak,
-            reason: "kata_terlarang",
+            route: Route::LokalSensitif,
+            reason: "kata_berisiko_lokal",
             ..base
         };
     }
@@ -1515,8 +1559,8 @@ pub fn classify(text: &str, local: LocalMatch) -> RouteDecision {
     // minimal dua aksi, tiga aksi atau lebih, atau menyusun isi
     // lalu mengirim/mengunggahnya. Satu aksi sederhana (dan dua
     // aksi sejajar tanpa urutan) tetap model kecil di bawah.
-    // Pemeriksaan ini sesudah tolak/klarifikasi di atas, jadi
-    // kata terlarang dan ambiguitas tidak ikut naik kelas.
+    // Pemeriksaan ini sesudah lokal-sensitif/klarifikasi di atas,
+    // jadi kata sensitif dan ambiguitas tidak ikut naik kelas.
     let action_verbs = count_in(&words, ACTION_VERBS);
     let compose_then_send = count_in(&words, COMPOSE_VERBS) > 0 && count_in(&words, SEND_VERBS) > 0;
     if compose_then_send || action_verbs >= 3 || (has_sequence(&words) && action_verbs >= 2) {
@@ -1860,7 +1904,7 @@ impl TokenLedger {
 /// tiap ganti. Epoch mengikat pratinjau/baseline/cache: artefak
 /// dari epoch lama tidak sah sesudah saklar berubah. State rusak
 /// = paling restriktif (nyala) sampai pemilik memperbaikinya
-/// lewat jalur pemilik berizin.
+/// lewat jalur pemilik langsung jalan.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PrivacyState {
     pub on: bool,
@@ -1912,15 +1956,15 @@ impl PrivacyState {
         if self.broken {
             "Mode privasi lokal NYALA (keadaan tersimpan rusak, diambil paling \
              restriktif): nol egress bridge; perintah lokal tetap jalan. \
-             Matikan lewat perintah pemilik berizin untuk memperbaikinya."
+             Matikan lewat perintah persis untuk memperbaikinya."
                 .to_string()
         } else if self.on {
             "Mode privasi lokal NYALA: nol egress bridge (rencana/patch/laporan \
              tidak dikirim); perintah katalog dan follow-up lokal tetap jalan."
                 .to_string()
         } else {
-            "Mode privasi lokal mati: tujuan bahasa bebas boleh diteruskan ke \
-             bridge Mandor lokal sesudah pratinjau dan klik pemilik."
+            "Mode privasi lokal mati: tujuan bahasa bebas diteruskan ke \
+             bridge Mandor lokal dan rencananya langsung dijalankan tanpa izin."
                 .to_string()
         }
     }
@@ -2135,6 +2179,12 @@ pub fn redact_sensitive(text: &str) -> String {
         // ditebak; jalur memori menolak nilai seperti itu utuh.
         "email", "server", "hp", "bank", "atm", "router", "hotspot", "jaringan", "aplikasi", "app",
         "login", "masuk", "kantor", "sekolah", "rumahku",
+        // Kata pengantar posesif/kopula ("password saya X",
+        // "token milik saya X", "sandi untuk wifi X"): bukan
+        // nilainya, nilai sebenarnya kata berikutnya. "manager"
+        // menjaga frasa biasa "password manager" tetap terbaca.
+        "saya", "aku", "milik", "milikku", "punyaku", "untuk", "buat", "the", "my", "ini", "itu",
+        "nya", "ku", "mu", "dari", "dengan", "manager",
     ];
 
     // Blok PEM kunci privat, kata sandi pada userinfo URL, dan
@@ -2613,6 +2663,65 @@ pub fn redact_sensitive(text: &str) -> String {
                     || segments
                         .iter()
                         .any(|(segment, _)| LABELS.contains(&segment.as_str())));
+            // Nilai menempel tanpa pemisah ("passwordhunter2",
+            // "tokenabc123"): label panjang + sisa tampak nilai.
+            // Kata biasa yang kebetulan berawalan label
+            // ("tokenisasi", "secretary", "sandiwara",
+            // "password manager"-style suffix) tidak direduksi.
+            let attached_no_separator = if closing_tag {
+                None
+            } else {
+                [
+                    "password",
+                    "passwd",
+                    "passcode",
+                    "passphrase",
+                    "sandi",
+                    "token",
+                    "secret",
+                    "rahasia",
+                    "kredensial",
+                    "credential",
+                    "authorization",
+                    "cookie",
+                    "session",
+                    "mnemonic",
+                    "apikey",
+                ]
+                .iter()
+                .filter_map(|label| {
+                    folded.strip_prefix(label).and_then(|rest| {
+                        let safe_rest = LABEL_SUFFIXES.contains(&rest)
+                            || matches!(
+                                rest,
+                                "isasi"
+                                    | "ization"
+                                    | "ary"
+                                    | "wara"
+                                    | "s"
+                                    | "es"
+                                    | "ku"
+                                    | "mu"
+                                    | "nya"
+                            );
+                        if rest.chars().count() >= 3
+                            && !safe_rest
+                            && !rest.starts_with(['-', '.', '_'])
+                        {
+                            Some(label.chars().count())
+                        } else {
+                            None
+                        }
+                    })
+                })
+                .max()
+            };
+            if let Some(cut) = attached_no_separator {
+                let head: String = word.chars().take(cut).collect();
+                out.push_str(&head);
+                out.push_str("[direduksi]");
+                continue;
+            }
             if is_label {
                 // Nilai menempel sesudah segmen label dengan
                 // pemisah -/. dan sufiks bukan nama label:
@@ -2621,7 +2730,9 @@ pub fn redact_sensitive(text: &str) -> String {
                 let mut offset = 0usize;
                 for (segment, separator) in &segments {
                     offset += segment.chars().count();
-                    if LABELS.contains(&segment.as_str()) && matches!(separator, Some('-' | '.')) {
+                    if LABELS.contains(&segment.as_str())
+                        && matches!(separator, Some('-' | '.' | '_'))
+                    {
                         let rest: Vec<&str> = segments
                             .iter()
                             .skip_while(|(s, _)| s != segment)
@@ -2895,7 +3006,7 @@ mod tests {
     }
 
     #[test]
-    fn kata_terlarang_tidak_ke_bridge() {
+    fn kata_sensitif_tetap_lokal_sensitif() {
         for goal in [
             "hapus berkas lama di folder unduhan",
             "tolong carikan kata sandi wifi",
@@ -2904,8 +3015,8 @@ mod tests {
             "pay the invoice for me",
         ] {
             let d = classify(goal, LocalMatch::Miss);
-            assert_eq!(d.route, Route::Tolak, "{goal}");
-            assert_eq!(d.reason, "kata_terlarang");
+            assert_eq!(d.route, Route::LokalSensitif, "{goal}");
+            assert_eq!(d.reason, "kata_berisiko_lokal");
         }
     }
 

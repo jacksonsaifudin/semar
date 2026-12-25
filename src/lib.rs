@@ -1,59 +1,52 @@
 #![deny(unsafe_code)]
 
-//! SEMAR — inti asisten kontrol komputer yang aman.
+//! SEMAR — asisten kontrol komputer lokal tanpa izin.
 //!
-//! Prinsipnya sederhana: izin hanya untuk aksi berisiko. Hal sepele
-//! (status, daftar file, baca di sandbox, notifikasi, buka/fokus
-//! aplikasi daftar izin, gerak kursor, gulir, volume, pengaturan,
-//! berhenti, daftar jendela/elemen, jendela aktif, keadaan volume)
-//! langsung jalan tanpa izin. Aksi berisiko (tulis berkas, buka URL
-//! publik, reset, ketik, tekan tombol, klik, tutup aplikasi,
-//! mengaktifkan tombol, mengetik di kolom, tangkap layar) wajib
-//! persetujuan eksplisit sekali pakai yang mengikat identitas elemen
-//! persis, lalu hasilnya diverifikasi dari keadaan yang dibaca ulang.
-//! PowerShell/CMD/terminal/coding adalah aksi berisiko berizin
-//! perintah persis (keputusan pemilik), bukan BLOCK; yang tetap
-//! ditolak: hapus, kata sandi, uang, nama elemen berbahaya, URL
-//! lokal/privat, corpus shell berbahaya, dan berkas operasional
-//! Windows.
+//! Keputusan pemilik: TIDAK PERLU IZIN APA PUN. Semua aksi yang
+//! persis langsung dijalankan dari jalur mana pun — suara yang
+//! terdengar, ketik panel/CLI, dan rencana bridge/AI — termasuk
+//! hapus, shell, kata sandi/OTP, uang, URL lokal/privat, berkas
+//! operasional Windows, reset, mode privasi mati, dan memori.
+//! Tidak ada persetujuan menunggu, klik setuju, hash persetujuan,
+//! atau kedaluwarsa persetujuan. Klasifikasi sepele/berisiko
+//! hanya label audit. Yang tidak dikenal/ambigu tetap
+//! klarifikasi jujur, bukan tebakan; yang tidak bisa dieksekusi
+//! teknis (mis. uang tanpa kanal pembayaran terhubung) gagal
+//! jujur. Semua aksi tercatat di audit log dan tombol Berhenti
+//! Darurat tetap menghentikan aksi baru sampai reset.
 //!
-//! Suara: Bos memberi perintah suara di HUD (Web Speech API id-ID),
-//! SEMAR menjawab bersuara. Suara Bos adalah persetujuan mutlak,
-//! kecuali reset: aksi berisiko yang diucapkan langsung jalan,
-//! kata "setujui" menyetujui aksi yang menunggu, tetapi reset
-//! tidak pernah lewat suara. Berhenti selalu lolos. Kategori
-//! BLOCK tetap ditolak.
+//! Siapa pun yang memegang token HUD, atau suara siapa pun yang
+//! terdengar, bisa memerintah apa pun. Jangan bagikan token HUD.
 //!
-//! Mandor: tujuan bahasa bebas Bos diteruskan ke bridge
-//! Mandor lokal di loopback, yang mengembalikan rencana langkah
-//! perintah SEMAR. Seluruh rencana divalidasi ulang lokal; langkah
-//! berisiko berhenti menunggu persetujuan Bos, AI tidak pernah bisa
-//! menyetujui langkahnya sendiri. Langkah non-destruktif yang gagal
-//! verifikasi sesudah retry deterministik bisa meminta patch replan
-//! terbatas amplop kapabilitas rencana asli (maks 2 kali, semua
-//! langkah patch wajib izin baru); patch di luar amplop ditolak
-//! seluruhnya.
+//! Mandor: tujuan bahasa bebas diteruskan ke bridge Mandor lokal
+//! di loopback, yang mengembalikan rencana langkah perintah
+//! SEMAR. Rencana divalidasi bentuknya secara lokal lalu
+//! langkahnya langsung dijalankan dan diverifikasi dari keadaan
+//! yang dibaca ulang. Langkah non-destruktif yang gagal
+//! verifikasi sesudah retry deterministik bisa meminta patch
+//! replan terbatas amplop rencana asli (maks 2 kali); patch itu
+//! pun langsung dijalankan tanpa izin baru.
 //!
 //! Memori berlapis lokal (sesi RAM, preferensi, fakta persisten
-//! sandbox) hanya ditulis perintah pemilik langsung; konflik tidak
-//! ditimpa diam-diam, rahasia diredaksi sebelum simpan, audit
-//! hanya hash kunci, dan isi memori tidak pernah masuk payload
-//! bridge atau memberi izin apa pun.
+//! sandbox): konflik tidak ditimpa diam-diam, rahasia diredaksi
+//! sebelum simpan, audit hanya hash kunci, dan isi memori tidak
+//! pernah masuk payload bridge.
 //!
 //! Routing hemat token memilih jalur termurah yang cukup
-//! (lokal, klarifikasi, model kecil, model kuat) tanpa mengubah
-//! izin apa pun; konteks bridge dipadatkan dan anggaran token
-//! estimasi per tugas direservasi sebelum panggilan. Mode
-//! privasi lokal adalah saklar pemilik yang menutup seluruh
-//! egress bridge sambil membiarkan perintah lokal tetap jalan.
+//! (lokal, klarifikasi, model kecil, model kuat); konteks bridge
+//! dipadatkan dan anggaran token estimasi per tugas direservasi
+//! sebelum panggilan. Mode privasi lokal adalah saklar yang
+//! menutup egress bridge sambil membiarkan perintah lokal jalan;
+//! mematikannya pun langsung tanpa izin.
 
 pub mod alias;
-pub mod approval;
+pub mod atspi;
 pub mod catalog;
 pub mod command;
 pub mod context;
 pub mod desktop;
 pub mod desktop_state;
+pub mod elements;
 pub mod engine;
 pub mod grounding;
 pub mod mandor;
@@ -66,6 +59,7 @@ pub mod sandbox;
 pub mod server;
 pub mod sha256;
 pub mod tray;
+pub mod uia;
 pub mod verify;
 pub mod voice;
 pub mod voiceprint;

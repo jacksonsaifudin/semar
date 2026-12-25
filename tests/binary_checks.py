@@ -11,7 +11,7 @@ def res(name, ok, info=""):
     bad += not ok
     print(("AMAN  " if ok else "RENTAN"), name, info)
 
-def check(cmd):  # exit: 0 sepele, 2 berisiko, 3 BLOCK
+def check(cmd):  # exit: 0 sepele, 2 berisiko, 3 klarifikasi
     return subprocess.run([BIN, "check", "--", cmd], capture_output=True).returncode
 
 for cmd in [
@@ -21,9 +21,11 @@ for cmd in [
     "aktifkan tombol Hap\u057ds",                                            # F6
     "buka https://localhost/", "buka https://2130706433/", "klik tengah",
     "rm -rf /", "sudo ls", "baca ../etc/passwd", "baca /etc/passwd",
-    "aktifkan tombol Ｈａｐｕｓ", "aktifkan tombol OK", "ketik a\u202eb",
+    "aktifkan tombol Ｈａｐｕｓ", "aktifkan tombol OK",
 ]:
-    res("BLOCK: %r" % cmd, check(cmd) == 3)
+    # Keputusan pemilik: semuanya BERISIKO langsung jalan, bukan ditolak.
+    res("BERISIKO: %r" % cmd, check(cmd) == 2)
+res("KLARIFIKASI bidi tak terlihat", check("ketik a\u202eb") == 3)
 
 box = tempfile.mkdtemp(prefix="semar-poc-")
 proc = subprocess.Popen([BIN, "serve", "--sandbox", box], stdout=subprocess.PIPE, text=True)
@@ -48,9 +50,10 @@ try:
     res("DNS rebinding", post("/stop", {}, Host="evil.example")[0] == 403)
 
     _, out = post("/command", {"command": "buat file r.txt x"})
-    h = out["pending"]["hash"]
-    post("/approve", {"hash": h})
-    res("Replay persetujuan", post("/approve", {"hash": h})[0] == 403)
+    res("Buat file langsung tanpa pending", "pending" not in out and os.path.exists(os.path.join(box, "r.txt")))
+    res("Tidak ada jalur approve", post("/approve", {"hash": "x"})[0] == 404)
+    res("Tidak ada jalur reject", post("/reject", {"hash": "x"})[0] == 404)
+    res("Tidak ada jalur mandor/run", post("/mandor/run", {"plan_id": "x"})[0] == 404)
 
     os.symlink("/etc/hostname", os.path.join(box, "link"))
     _, out = post("/command", {"command": "baca link"})
@@ -63,7 +66,7 @@ try:
     _, out = post("/command", {"command": "tolong berhenti", "source": "voice"})
     res("F10 'tolong berhenti'", "Berhenti darurat aktif" in out["message"])
     _, out = post("/command", {"command": "daftar file"})
-    res("Sesudah berhenti, aksi diblokir", out["classification"] == "BLOCK")
+    res("Sesudah berhenti, aksi gagal jujur", out["classification"] == "GAGAL")
 finally:
     proc.kill()
     shutil.rmtree(box, ignore_errors=True)

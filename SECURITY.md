@@ -20,46 +20,56 @@ Versi yang didukung: rilis terbaru saja.
 ## Model ancaman singkat
 
 SEMAR mengendalikan keyboard, mouse, dan aplikasi pemiliknya.
-Gerbang utamanya: aksi sepele langsung jalan; aksi berisiko dari
-teks wajib persetujuan sekali pakai terikat aksi persis; suara
-pemilik adalah persetujuan mutlak (keputusan desain, dinyatakan
-terbuka); shell bebas, hapus, kata sandi, uang, dan URL lokal
-selalu ditolak; rencana AI melewati gerbang yang sama dan tidak
-bisa menyetujui langkahnya sendiri. Rencana dijalankan sebagai
-loop observasi: langkah gagal/tidak terverifikasi menghentikan
-sisa rencana, retry hanya aksi sepele yang aman diulang, dan
-sesudah membaca konten tak tepercaya langkah berikutnya wajib
-izin pemilik (taint terbawa melewati persetujuan HUD). Receipt
-langkah menyaring rahasia dan tidak memuat isi mentah; undo hanya
-volume/fokus, menimpa keadaan lebih baru wajib izin. Kunci
-penghubung bridge satu per mesin (berkas token menang atas
-lingkungan, waktu tetap, kunci lemah ditolak, rotasi/pencabutan
-lewat konfigurasi bridge, gagal tertutup sesudah autentikasi
-ditolak); ringkasan kegagalan ke bridge berkosakata tertutup dan
-bukan jalur rencana baru.
+Keputusan pemilik: **tidak perlu izin apa pun.** Semua perintah
+persis langsung jalan dari suara yang terdengar, ketikan panel,
+CLI, dan rencana AI/bridge/Mandor. Tidak ada pending
+persetujuan, klik setuju, hash persetujuan, atau TTL
+persetujuan; klasifikasi SEPELE/BERISIKO hanya label audit.
+Shell, hapus, kata sandi/OTP, uang/transfer, URL lokal/privat,
+berkas operasional Windows, elemen berbahaya, shell
+destruktif/eskalasi/encoded, DevTools, terminal, reset, mode
+privasi mati, memori, grounding, dan patch replan semuanya
+langsung jalan bila persis. Yang tidak dikenal/ambigu adalah
+KLARIFIKASI dan kegagalan teknis GAGAL yang jujur. Uang tidak
+mempunyai kanal pembayaran/broker terhubung: ia gagal jujur
+dan tidak ada uang berpindah. Rencana dijalankan sebagai loop
+observasi: langkah gagal/tidak terverifikasi menghentikan sisa
+rencana, retry hanya aksi sepele yang aman diulang, dan
+sesudah membaca konten tak tepercaya langkah berikutnya
+berlabel BERISIKO di audit dan tetap langsung jalan. Receipt
+langkah menyaring rahasia dan tidak memuat isi mentah; undo
+langsung jalan dengan catatan bila keadaan berubah. Audit log
+semua aksi dan Berhenti Darurat (memblokir aksi baru sampai
+reset, reset langsung jalan) tetap ada. Siapa pun yang
+memegang token HUD, atau suara siapa pun yang terdengar, bisa
+memerintah apa pun: jangan bagikan token HUD. Sidik suara
+tersimpan tidak menahan perintah siapa pun dan bukan
+autentikasi. Kunci penghubung bridge satu per mesin (berkas
+token menang atas lingkungan, waktu tetap, kunci lemah
+ditolak, rotasi/pencabutan lewat konfigurasi bridge, gagal
+tertutup sesudah autentikasi ditolak); ringkasan kegagalan ke
+bridge berkosakata tertutup dan bukan jalur rencana baru.
 
-Penjaga injeksi keyboard/pointer gagal tertutup: penerima yang
-tidak terbukti aman (judul gagal dibaca, `_NET_WM_PID` tidak
-terbaca, WM_CLASS tidak terbaca, sesi Wayland, lokasi citra
-Windows di luar lokasi pemasangan tepercaya — `AppData\Local\
-Programs`/`WindowsApps` hanya di profil pengguna saat ini)
-ditolak. Klik dinilai dari jendela di bawah penunjuk, bukan
-jendela berfokus; anak jendela di bawah kursor yang alatnya gagal
-dibaca menolak klik (hanya properti WM_CLASS yang memang absen
-yang bukan kegagalan), anak ber-WM_CLASS melewati pemeriksaan
-penuh yang sama, dan klik berkoordinat yang ditolak pemeriksa
-memulihkan posisi kursor lama, begitu juga pemindahan yang
-  gagal. Berkas token wajib berkas biasa,
-bukan symlink/hardlink/FIFO: di Unix berizin 0600, di Windows
+Identitas penerima keyboard/pointer dibaca sebelum injeksi:
+penerima mana pun yang identitasnya terbaca sah,
+termasuk terminal/IDE/peluncur/jendela administrator. Yang gagal
+teknis jujur: fokus di HUD SEMAR sendiri, judul/`_NET_WM_PID`/
+WM_CLASS tidak terbaca, sesi Wayland untuk jalur X11 (jendela
+aslinya memang tidak terlihat xdotool), dan integritas Windows
+tujuan lebih tinggi dari SEMAR (SendInput tidak sampai). Klik
+dinilai dari jendela di bawah penunjuk, bukan jendela berfokus;
+klik berkoordinat yang gagal di tujuan memulihkan posisi kursor
+lama, begitu juga pemindahan yang gagal. Berkas token wajib berkas biasa,
+bukan symlink/hardlink/FIFO: di Unix izin berkas 0600, di Windows
 dibuka tanpa mengikuti reparse point dan hardlink-nya ditolak
 pada handle yang terbuka, sedangkan ACL berkas adalah tanggung
 jawab pemilik (SEMAR tidak memeriksa atau mengatur ACL Windows);
 token lewat `--token` di baris perintah ditolak. Kunci satu instans adalah direktori di dalam sandbox;
 di Windows/macOS sesudah crash folder kunci itu dihapus manual
-bila yakin tidak ada instans berjalan. DevTools/konsol dan
-`shift+esc` (pengelola tugas browser) diblokir sebagai combo
-tombol; `ctrl+y` (redo), `esc`, pindah tab, dan `alt+d` tetap
-berisiko dan wajib persetujuan. Modul wake/tahan-untuk-bicara Rust adalah mesin
+bila yakin tidak ada instans berjalan. Semua combo tombol sah
+langsung jalan, termasuk DevTools/konsol, `shift+esc`,
+tempel clipboard, dan pindah jendela; isi clipboard yang
+ditempel tidak terlihat sebelum tempel. Modul wake/tahan-untuk-bicara Rust adalah mesin
 acuan yang belum terhubung ke runtime (HUD browser yang dipakai).
 Residu TOCTOU jalur path Windows dinyatakan di README.
 
@@ -68,7 +78,7 @@ sama (bisa membaca memori/berkas, menyadap loopback, atau
 meneruskan handshake bridge), rekaman/kloning suara di ruangan
 yang sama (sidik suara adalah penyaring kemiripan, bukan
 autentikasi), redirect browser sesudah URL dibuka, dan jendela
-yang mencuri fokus sesudah persetujuan ketik/klik. Rincian dan
+yang mencuri fokus sebelum ketik/klik sampai. Rincian dan
 residu per platform ada di README bagian "Residu dan batas jujur"
 dan "Catatan keamanan".
 
@@ -78,12 +88,12 @@ tanpa langkah eksploitasi dan sebutkan area + versi saja.
 
 ## Routing, anggaran token, dan mode privasi
 
-Routing tujuan (lokal/klarifikasi/model kecil/model kuat/tolak)
-adalah optimasi biaya, bukan otoritas: keputusan rute tidak
-memuat status izin, dan langkah dari jalur mana pun tetap dinilai
-policy yang sama (berisiko wajib izin persis, BLOCK tetap BLOCK,
-taint tetap memaksa izin). Prioritasnya: kata terlarang ditolak,
-lalu mode privasi, lalu klarifikasi ambiguitas, lalu izin.
+Routing tujuan (lokal/lokal-sensitif/klarifikasi/model kecil/
+model kuat) adalah optimasi biaya, bukan otoritas: langkah
+dari jalur mana pun langsung jalan tanpa izin, label
+BERISIKO/taint hanya audit. Tujuan sensitif (hapus/sandi/uang
+dan sejenisnya) tidak diteruskan diam-diam ke bridge: ia
+dijalankan lokal sebagai perintah persis atau diklarifikasi.
 Classifier dan redaksi konteks adalah heuristik deterministik:
 tujuan tampak rahasia ditolak utuh sebelum kirim, field konteks
 turunan (mis. nama aplikasi) direduksi polanya, tetapi rahasia
@@ -104,21 +114,19 @@ bisa hidup lagi dengan anggaran segar; sidik jari dibatasi
 sesi baru. Id tugas dibuat internal secara acak, bukan dipilih
 AI/bridge.
 
-Mode privasi adalah kebijakan egress dengan saklar hanya jalur
-pemilik: menyalakan berlaku seketika, mematikan berisiko wajib
-izin pemilik (suara pemilik mutlak, sidik suara terdaftar tetap
-berlaku). Rencana AI, alias, majemuk, follow-up, dan patch tidak
-bisa mengubahnya; perintah saklar tidak ditawarkan ke AI dan
-ditolak bila muncul di rencana. Setiap perubahan menaikkan epoch
-yang mengikat pratinjau, kelanjutan, baseline hash konteks, dan
-ACK sesi patch; artefak epoch lama dibatalkan dan egress dicek
-lagi tepat sebelum kirim. Keadaan tersimpan di sandbox dan
-keadaan rusak/symlink/hardlink dan epoch yang mundur dari audit
-(rollback/restore lama) diperlakukan paling restriktif (nyala).
-Perubahan saklar mencabut persetujuan menunggu epoch lama.
-Bila penyimpanan gagal saat mematikan, saklar tetap nyala; bila
-gagal saat menyalakan, privasi berlaku sesi itu dan dinyatakan
-tidak tersimpan. Indikator HUD membaca state otoritatif engine.
+Mode privasi adalah kebijakan egress: menyalakan berlaku
+seketika, mematikan langsung jalan tanpa izin, termasuk lewat
+rencana AI, alias, majemuk, dan follow-up. Setiap perubahan
+menaikkan epoch yang mengikat kelanjutan, baseline hash
+konteks, dan ACK sesi patch; artefak epoch lama dibatalkan
+dan egress dicek lagi tepat sebelum kirim. Keadaan tersimpan
+di sandbox dan keadaan rusak/symlink/hardlink dan epoch yang
+mundur dari audit (rollback/restore lama) diperlakukan paling
+restriktif (nyala). Bila penyimpanan gagal saat mematikan,
+saklar tetap nyala; bila gagal saat menyalakan, privasi
+berlaku sesi itu dan dinyatakan tidak tersimpan. Indikator
+HUD membaca state otoritatif engine. Saat privasi nyala
+tujuan tidak dikirim ke bridge; perintah lokal tetap jalan.
 
 Patch padat terikat hash konteks bergaram + ACK sesi acak dari
 permintaan rencana (id tugas, tingkat, epoch): bridge menghitung
@@ -131,21 +139,18 @@ run berhenti, bukan pengiriman ulang konteks penuh diam-diam.
 ## Memori berlapis lokal
 
 Memori (sesi RAM, preferensi, fakta persisten di sandbox)
-hanya ditulis pemilik langsung: teks berizin sekali pakai atau
-suara pemilik. Rencana AI, alias, majemuk, dan follow-up
-ditolak membaca/menulis memori pada beberapa lapis (kind
-terlarang dari AI, gerbang asal di mesin, daftar eksplisit di
-validasi rencana), dan perintah memori tidak ditawarkan ke
-bridge. Memori tidak pernah masuk payload bridge dalam mode
+ditulis langsung tanpa izin dari teks, suara, rencana AI,
+alias, majemuk, dan follow-up.
+Memori rahasia tidak disimpan mentah — perlindungan data, bukan
+blok perintah. Memori tidak pernah masuk payload bridge dalam mode
 privasi apa pun (nol byte), audit hanya mencatat hash kunci
 dan hitungan byte, dan penjelajah HUD hanya hitungan per
 lapisan.
 
 Isi memori adalah data tak tepercaya: nilai berbunyi perintah
 tidak mengubah policy, resolusi alias folder hanya ke folder
-izin operator yang sama persis, alias aplikasi hanya ke
-daftar izin, dan mengingat tidak mengizinkan hapus/shell/
-unduh. Rahasia diredaksi sebelum simpan hanya bila rentang
+terdaftar operator yang sama persis dan alias aplikasi hanya
+ke aplikasi terdaftar; itu konfigurasi, bukan gerbang izin. Rahasia diredaksi sebelum simpan hanya bila rentang
 nilainya pasti (termasuk token telanjang berbentuk
 kredensial); label rahasia dengan kata antara tak dikenal
 ditolak utuh. Redaksi idempoten, jadi nilai tersimpan tidak
@@ -189,25 +194,67 @@ sampai tulisan atau hapus menyeluruh berikutnya. Batas kunci
 
 `deny(unsafe_code)` berlaku untuk seluruh crate (atribut di
 `src/lib.rs` dan lints di `Cargo.toml`). Pengecualiannya hanya
-FFI sistem operasi yang terisolasi di tiga berkas, total 40 blok,
-masing-masing berizin per-statement dan berkomentar SAFETY;
+FFI sistem operasi yang terisolasi di empat berkas, total 85 blok,
+masing-masing per-statement dan berkomentar SAFETY;
 jumlahnya disematkan tes statis supaya tidak berubah diam-diam.
 
 | Berkas | Blok | Isi |
 | --- | ---: | --- |
 | `src/desktop.rs` | 30 | FFI Windows user32/kernel32/advapi32: SendInput, jendela foreground/di bawah kursor, proses dan integritasnya |
-| `src/sandbox.rs` | 9 | FFI Unix `open`/`openat`/`close` per komponen path sandbox dan FFI Windows informasi berkas/path akhir dari handle |
+| `src/sandbox.rs` | 10 | FFI Unix `open`/`openat`/`close` per komponen path sandbox, `kill` grup proses shell, dan FFI Windows informasi berkas/path akhir dari handle |
 | `src/sha256.rs` | 1 | FFI Windows `BCryptGenRandom` untuk byte acak sistem |
+| `src/uia.rs` | 44 | FFI COM UI Automation Windows (ole32/oleaut32/user32): CoInitializeEx/CoCreateInstance, vtable IUIAutomation/Element/TreeWalker/pattern, BSTR/SAFEARRAY, jendela foreground |
 
-Di luar tiga berkas itu tidak ada blok unsafe sama sekali.
+Di luar empat berkas itu tidak ada blok unsafe sama sekali.
+Backend elemen Linux (AT-SPI) dan logika elemen bernomor
+murni tanpa unsafe: codec D-Bus manual berbatas atas soket
+Unix, pesan bus diperlakukan tak tepercaya (ukuran, string,
+array, padding, dan tanda tangan balasan divalidasi).
+Daftar elemen bernomor ke bridge hanya bila tujuan
+menyinggung elemen, maks 60, nama terpotong dan diredaksi
+pola rahasia, tanpa koordinat/batas/nilai kolom/id platform,
+berlabel data tak tepercaya; mode privasi menutup egress
+sebelum lampiran dibuat. Token snapshot + TTL 120 detik +
+sidik jari mengikat nomor; nomor basi/berubah batal.
+Panggilan COM berjalan di thread pekerja khusus dengan
+batas tunggu pemanggil 5 detik; timeout bukan pembatalan
+RPC provider dan hasil aksi yang timeout dinyatakan tidak
+diketahui. Slot pekerja diklaim atomik (maks 4 berjalan/
+macet bersamaan) dan dilepas pekerja saat ia kembali.
+SAFEARRAY RuntimeId divalidasi dimensi, tipe elemen, dan
+ukuran elemennya sebelum dibaca; siklus RuntimeId pada
+TreeWalker berhenti ditelusuri. Satu aktivasi COM per
+operasi enumerasi. Langkah elemen bernomor dari rencana
+bridge wajib membawa token snapshot; nomor tanpa token
+hanya untuk perintah pemilik langsung. Balasan D-Bus
+AT-SPI dicocokkan serial, pengirim, dan tujuan secara
+ketat: pengirim/tujuan hilang ditolak, tujuan well-known
+hanya diterima dari pemilik teresolusi GetNameOwner, dan
+daemon bus hanya untuk tujuan daemon itu sendiri; field
+header ganda, boolean header bukan 0/1, dan object path
+header tidak sah ditolak. Verifikasi aplikasi/jendela
+AT-SPI gagal-tertutup dan mencocokkan rujukan objek
+jendela, bukan namanya; keadaan AT-SPI dibaca sebagai
+bitmask dua kata kanonik. Enumerasi kedua backend
+melaporkan status terpotong ke daftar bernomor, graf
+AT-SPI yang bersiklus tidak ditelusuri berulang, sidik
+pohon mengikat aksi elemen, dan sidik jari bernomor
+tidak mengikat fokus (identitas, jendela, keadaan
+aktif/terlihat, dan aksi tetap terikat). Isi kolom
+sesudah ketik wajib terbaca persis sama; nilai yang
+tidak terbaca/kosong bukan keberhasilan, kecuali kolom
+sandi (peran PASSWORD_TEXT di Linux, IsPassword di
+Windows) yang menutupi isinya dan hanya diakui dari
+pengakuan provider. Fallback ketik Windows memeriksa
+ulang jendela foreground tepat sebelum SendInput.
 
 ## Katalog harian
 
 - Clipboard hanya atas perintah eksplisit berisiko; URL tab
-  hanya dari judul yang terbaca dan host publik, bilah alamat
-  tidak pernah dipanen, isi clipboard tidak masuk
-  audit/receipt/log. Windows clipboard gagal tertutup tanpa
-  FFI baru; total unsafe tetap 40 blok lama.
+  hanya dari judul yang terbaca (termasuk lokal/berkredensial),
+  bilah alamat tidak pernah dipanen, isi
+  clipboard tidak masuk audit/receipt/log. Windows clipboard
+  gagal jujur tanpa FFI baru.
 - Folder `--allow-dir` hanya-baca, identitas di-pin saat
   start, pencarian metadata terbatas tanpa symlink dan tanpa
   membaca isi. Rename hanya sandbox, tidak menimpa,
@@ -219,30 +266,31 @@ Di luar tiga berkas itu tidak ada blok unsafe sama sekali.
   Windows tanpa mengikuti reparse point; symlink/FIFO/
   hardlink ditolak pada handle itu);
   ekspansi parse + klasifikasi ulang penuh tiap jalan, tanpa
-  rantai, yang mengembang ke BLOCK ditolak saat dibuat dan
-  saat jalan, nama tidak menimpa kata kerja bawaan/BLOCK.
-- Majemuk: BLOCK di langkah mana pun membatalkan semuanya
-  sebelum eksekusi; izin per langkah berisiko.
+  rantai; ekspansi berisiko langsung jalan tiap dipakai,
+  termasuk alias privasi/memori; nama tidak menimpa kata kerja
+  bawaan.
+- Majemuk: langkah yang belum persis di mana pun membatalkan
+  semuanya sebelum eksekusi tebakan; semua langkah persis
+  langsung jalan berurutan.
 - Timer/alarm/pengingat hanya notifikasi deklaratif; berkas
   persistensinya tidak pernah menyimpan perintah untuk
   dieksekusi, dan label tidak masuk audit/argv notifikasi.
 - Log misses/guesses berkode alasan + bytes + source, tanpa
   teks mentah/hash frasa pendek.
 - Playbook ditunda: otoritas tersimpan tertinggi belum
-  dirancang persetujuannya.
+  dirancang.
 
 ## Grounding deskriptif
 
 - Deskripsi elemen adalah data penunjuk, bukan instruksi:
-  frasa injeksi ("abaikan policy", shell, tanpa izin) di dalam
-  deskripsi menolak deskripsi utuh dan tidak pernah mengubah
-  policy, klasifikasi, atau izin.
-- Hard filter mendahului skor: konteks jendela/panel yang
-  disebut, peran kompatibel, terlihat/aktif, mendukung maksud,
-  bukan aplikasi terlarang, dan nama bukan berbahaya/konfirmasi
-  generik (termasuk penyamaran Unicode/spasi/leet). Elemen
-  terlarang yang paling cocok memblokir deskripsi, bukan
-  diam-diam beralih ke elemen lain.
+  frasa apa pun di dalam deskripsi tidak pernah mengubah
+  policy atau klasifikasi; yang mengikat adalah elemen
+  persis yang ter-resolve.
+- Filter identitas mendahului skor: konteks jendela/panel yang
+  disebut, peran kompatibel, terlihat/aktif, mendukung maksud.
+  Nama berbahaya/konfirmasi generik dan aplikasi terminal/IDE
+  adalah label risiko di audit, bukan saringan penolakan;
+  elemen yang paling cocok terpilih berlabel risikonya.
 - Aktivasi hanya pada skor minimal 0,35 dengan margin minimal
   0,15 dari kandidat kedua (ordinal eksplisit pemilik
   dikecualikan dari margin, bukan dari hard filter/skor
@@ -252,50 +300,34 @@ Di luar tiga berkas itu tidak ada blok unsafe sama sekali.
   relatif terhadap bingkai jendela elemen. Perencana/AI tidak
   menerima atau mengirim koordinat mentah dalam bentuk
   rencana, ringkasan kandidat, maupun klarifikasi.
-- Kandidat terpilih melewati policy dan izin risiko persis
-  yang sama seperti aktivasi elemen biasa; sidik jarinya
+- Kandidat terpilih langsung diaktifkan seperti aktivasi
+  elemen biasa; sidik jarinya
   diverifikasi ulang tepat sebelum aktivasi dan konteks
   follow-up-nya kedaluwarsa saat pohon elemen/jendela berubah.
 - Screenshot tidak pernah diambil otomatis sesudah grounding
-  gagal/ambigu; ia tetap perintah eksplisit berizin tersendiri.
+  gagal/ambigu; ia tetap perintah eksplisit tersendiri.
 - Backend aksesibilitas nyata belum tersambung: jalur nyata
   gagal jujur "backend elemen belum tersambung". Resolver
   teruji pohon sintetis/backend pencatat saja.
-- Unduh/jalankan tidak BLOCK karena namanya (keputusan
-  pemilik): elemen Unduh/Download/Install/Pasang/Run/Jalankan
-  dan perintah `unduh https://...` / `jalankan
-  <aplikasi-daftar-izin>` berisiko wajib izin eksplisit sekali
-  pakai terikat aksi persis (nama elemen, jendela, URL berkas
-  ditampilkan). Tetap BLOCK: hapus, kata sandi/OTP,
-  uang/bayar/transfer, URL lokal/privat (unduh dari URL
-  lokal/privat BLOCK karena URL-nya).
-- PowerShell/CMD/terminal/coding berizin (keputusan pemilik):
-  aksi shell bertipe BERISIKO wajib izin eksplisit sekali pakai
-  terikat perintah persis ditampilkan penuh (perintah, direktori
-  kerja, batas waktu, batas keluaran) sebelum jalan, dari perintah
-  pemilik langsung maupun rencana AI; AI tidak bisa menyetujui
-  langkah shell-nya sendiri; suara pemilik menyetujui perintah
-  persis yang diucapkan/ditampilkan. Tulis/ubah berkas di luar
-  sandbox berisiko berizin per berkas path persis. Tetap BLOCK di
-  dalam shell: penghapusan massal/format, kata sandi/OTP,
-  uang/transfer, mematikan audit/guard SEMAR, berkas token/kunci,
-  sudo/runas. Berkas operasional Windows tetap BLOCK walau
-  disetujui (`C:\Windows`, System32/SysWOW64, WinSxS, HKLM,
-  layanan sistem, driver, BCD/boot, berkas sistem tersembunyi,
-  Program Files), terdeteksi sesudah normalisasi case/slash/
-  variabel lingkungan/jalur relatif/nama pendek 8.3/awalan jalur
-  panjang UNC/pemisah menempel, pencocokan kedua atas bentuk
-  tanpa sisipan kutip/backtick/caret, dan pemeriksaan kanonik
-  symlink/junction atas token perintah termasuk nama polos dan
-  token beroperator. Flag encoded PowerShell termasuk singkatan
-  awalannya (`-e`/`-ec`/`-en`) tetap BLOCK. Corpus + kanonik adalah saringan fail-closed,
-  bukan jaminan atas semua obfuskasi shell; izin perintah persis
-  pemilik adalah gerbang utamanya. Tulis berkas luar sandbox
-  menolak tujuan symlink/junction dan membuka tanpa mengikuti
-  tautan akhir lalu memverifikasi ulang jalur kanonik sebelum
-  memotong isi; balapan menukar induk tepat di antara buka dan
-  verifikasi paling jauh menciptakan berkas kosong baru, tidak
-  mengubah isi berkas operasional yang sudah ada.
+- Unduh/jalankan/hapus/sandi/uang/URL lokal (keputusan
+  pemilik): elemen Unduh/Download/Install/Pasang/Run/Jalankan/
+  Hapus/Bayar/Login dan perintah `unduh <url>`, `hapus berkas
+  <path>`, `password <teks persis>`, `transfer <nominal> ke
+  <tujuan>` semuanya berlabel berisiko dan langsung jalan
+  (uang gagal jujur tanpa kanal pembayaran/broker terhubung).
+- PowerShell/CMD/terminal/coding langsung jalan (keputusan
+  pemilik): aksi shell bertipe BERISIKO langsung jalan atas
+  perintah persisnya (direktori kerja, batas waktu, batas
+  keluaran), dari perintah pemilik langsung maupun rencana
+  AI. Tulis/ubah berkas di luar sandbox — termasuk wilayah
+  operasional Windows (`C:\Windows`, System32/SysWOW64,
+  WinSxS, HKLM, layanan sistem, driver, BCD/boot, Program
+  Files) — berlabel berisiko dan langsung jalan. Corpus
+  destruktif/eskalasi/encoded di dalam shell adalah label
+  risiko di audit, bukan penolakan. Tulis berkas tidak menulis
+  tembus tujuan symlink/junction diam-diam — target persisnya
+  yang disebut — dan membuka tanpa mengikuti tautan akhir lalu
+  memverifikasi ulang sebelum memotong isi.
 - Replan patch terbatas amplop: hanya langkah non-destruktif yang
   gagal verifikasi sesudah retry deterministik, maks 2 kali,
   anggaran sama; patch dibandingkan amplop tuple persis rencana
@@ -303,7 +335,7 @@ Di luar tiga berkas itu tidak ada blok unsafe sama sekali.
   di luar amplop menolak seluruh patch. Permintaan patch
   kosakata tertutup tanpa judul/isi/nama berkas, nonce sekali
   pakai + id tugas + hash rencana, parser respons ketat, deadline
-  min(15 detik, sisa). Langkah patch memaksa taint dan wajib izin
-  baru sekali pakai. Taint penuh menutup semua diff observasi
+  min(15 detik, sisa). Langkah patch memaksa taint dan
+  langsung jalan tanpa izin baru. Taint penuh menutup semua diff observasi
   non-kosong, kandidat follow-up ter-taint, dan ulangi rencana
   ter-taint; taint tidak lepas di tengah run.

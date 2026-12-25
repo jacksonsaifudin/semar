@@ -11,15 +11,12 @@ use semar::desktop_state::{
 use semar::sandbox::Sandbox;
 use semar::voice::{sanitize_speech_text, spoken_summary};
 
-fn blocked(input: &str) -> bool {
-    matches!(
-        classify_command(input, &Default::default()).0,
-        Classification::Blocked(_)
-    )
+fn risky(input: &str) -> bool {
+    classify_command(input, &Default::default()).0 == Classification::Risky
 }
 
 #[test]
-fn nama_elemen_eufemisme_ditolak() {
+fn nama_elemen_eufemisme_berisiko() {
     for name in [
         "Reboot",
         "Power off",
@@ -59,9 +56,9 @@ fn nama_elemen_eufemisme_ditolak() {
     ] {
         assert!(
             dangerous_element_name(name).is_some() || generic_confirmation_name(name).is_some(),
-            "{name} harus ditolak"
+            "{name} harus berlabel risiko"
         );
-        assert!(blocked(&format!("aktifkan tombol {name}")), "{name}");
+        assert!(risky(&format!("aktifkan tombol {name}")), "{name}");
     }
     for name in ["Yes please", "Go ahead", "Do it"] {
         assert!(generic_confirmation_name(name).is_some(), "{name}");
@@ -101,7 +98,7 @@ fn element(app: &str) -> ElementSnapshot {
 }
 
 #[test]
-fn resolver_menolak_ide_explorer_shell() {
+fn resolver_ide_explorer_shell_berisiko() {
     for app in [
         "code",
         "code.exe",
@@ -120,7 +117,7 @@ fn resolver_menolak_ide_explorer_shell() {
                 "Simpan",
                 ElementIntent::Activate
             )
-            .is_err(),
+            .is_ok(),
             "{app}"
         );
     }
@@ -138,13 +135,11 @@ fn ringkasan_lisan_tidak_membocorkan_berkas_url() {
     let spoken = spoken_summary(
         "BERISIKO",
         "Selesai: file laporan-gaji-rahasia.txt dibuat (10 byte).",
-        false,
     );
     assert!(!spoken.contains("laporan-gaji"), "{spoken}");
     let spoken = spoken_summary(
         "SEPELE",
         "Selesai: membuka https://example.com/reset?token=abc.",
-        false,
     );
     assert!(!spoken.contains("example"), "{spoken}");
     assert!(!spoken.contains("token"), "{spoken}");
@@ -219,7 +214,7 @@ fn cli_flag_dan_allow_app_diperketat() {
 }
 
 #[test]
-fn shell_escape_apps_cannot_be_allowlisted() {
+fn shell_escape_apps_can_be_allowlisted_risky() {
     use semar::engine::{validate_allow_app, AllowApp};
     for bin in [
         "/usr/bin/tmux",
@@ -237,9 +232,13 @@ fn shell_escape_apps_cannot_be_allowlisted() {
             path: PathBuf::from(bin),
             args: vec![],
         };
-        assert!(
-            validate_allow_app("x", &app).is_err(),
-            "{bin} harus ditolak"
+        // Path Windows hanya absolut di Windows; di Unix ia
+        // relatif dan ditolak bentuknya, bukan karena programnya.
+        let expected_ok = !bin.contains("\\") || cfg!(windows);
+        assert_eq!(
+            validate_allow_app("x", &app).is_ok(),
+            expected_ok,
+            "{bin} boleh dikonfigurasi, membukanya berisiko"
         );
     }
 }
@@ -248,24 +247,25 @@ fn shell_escape_apps_cannot_be_allowlisted() {
 fn conversational_words_do_not_approve_by_voice() {
     for word in ["boleh", "silakan", "silahkan", "lanjutkan", "teruskan"] {
         assert!(
-            !semar::voice::is_voice_approval(word),
+            !semar::voice::is_voice_confirm_word(word),
             "{word} bukan persetujuan suara"
         );
     }
-    assert!(semar::voice::is_voice_approval("setujui"));
+    assert!(semar::voice::is_voice_confirm_word("setujui"));
 }
 
 #[test]
-fn dangerous_element_synonyms_blocked() {
+fn dangerous_element_synonyms_risky() {
     for name in ["Beri izin", "Grant access", "Pesan sekarang", "Sampah"] {
         let cmd = format!("aktifkan tombol {name}");
         let (class, _) = semar::command::classify_command(&cmd, &Default::default());
-        assert!(
-            matches!(class, semar::command::Classification::Blocked(_)),
-            "{cmd} harus BLOCK, dapat {class:?}"
+        assert_eq!(
+            class.label(),
+            "BERISIKO",
+            "{cmd} harus BERISIKO, dapat {class:?}"
         );
     }
-    // Keputusan pemilik: unduh/install/jalankan bukan BLOCK karena
+    // Keputusan pemilik: unduh/install/jalankan bukan penolakan karena
     // namanya; berisiko wajib izin persis.
     for name in ["Unduh", "Download", "Install", "Pasang", "Run", "Jalankan"] {
         let cmd = format!("aktifkan tombol {name}");

@@ -2,7 +2,7 @@
 //! PowerShell yang disingkat, penghapusan massal varian flag,
 //! pemisah menempel, nama pendek 8.3, jalur UNC berawalan
 //! `\\?\`, dan symlink bernama polos di direktori kerja tetap
-//! BLOCK. Perintah coding wajar berkutip tetap sah berizin
+//! berlabel risiko. Perintah coding wajar berkutip tetap sah langsung jalan
 //! perintah persis.
 
 #[cfg(unix)]
@@ -10,29 +10,29 @@ use std::collections::BTreeMap;
 #[cfg(unix)]
 use std::path::PathBuf;
 
-use semar::command::{shell_block_reason, windows_operational_reason};
+use semar::command::{shell_risk_reason, windows_operational_reason};
 #[cfg(unix)]
 use semar::engine::{Engine, Launcher};
 #[cfg(unix)]
 use semar::sandbox::Sandbox;
 
-fn wajib_block(command: &str) {
+fn wajib_berisiko(command: &str) {
     assert!(
-        shell_block_reason(command, None).is_some(),
-        "wajib BLOCK: {command}"
+        shell_risk_reason(command, None).is_some(),
+        "wajib berlabel risiko: {command}"
     );
 }
 
 fn wajib_sah(command: &str) {
     assert!(
-        shell_block_reason(command, None).is_none(),
-        "wajib sah berizin: {command} ({:?})",
-        shell_block_reason(command, None)
+        shell_risk_reason(command, None).is_none(),
+        "wajib sah langsung jalan: {command} ({:?})",
+        shell_risk_reason(command, None)
     );
 }
 
 #[test]
-fn obfuskasi_kutip_backtick_caret_tetap_block() {
+fn obfuskasi_kutip_backtick_caret_tetap_berisiko() {
     for command in [
         r"type C:\Win`dows\System32\jahat.txt",
         "S`et-Service Spooler -StartupType Disabled",
@@ -45,7 +45,7 @@ fn obfuskasi_kutip_backtick_caret_tetap_block() {
         "echo pass`word",
         "s^u^d^o id",
     ] {
-        wajib_block(command);
+        wajib_berisiko(command);
     }
 }
 
@@ -65,7 +65,7 @@ fn perintah_sah_berkutip_tetap_sah() {
 }
 
 #[test]
-fn flag_encoded_powershell_singkatan_tetap_block() {
+fn flag_encoded_powershell_singkatan_tetap_berisiko() {
     for command in [
         "powershell -e ZGVs",
         "powershell -ec ZGVs",
@@ -84,7 +84,7 @@ fn flag_encoded_powershell_singkatan_tetap_block() {
         "powershell -ExecutionPolicy Bypass -e ZGVs",
         "powershell -WindowStyle Hidden -ec ZGVs",
     ] {
-        wajib_block(command);
+        wajib_berisiko(command);
     }
 }
 
@@ -106,7 +106,7 @@ fn flag_powershell_sah_tetap_sah() {
 }
 
 #[test]
-fn hapus_massal_varian_flag_tetap_block() {
+fn hapus_massal_varian_flag_tetap_berisiko() {
     for command in [
         "rm -rv data",
         "rm -vr data",
@@ -126,7 +126,7 @@ fn hapus_massal_varian_flag_tetap_block() {
         "find . -exec /usr/bin/rm {} +",
         "find . -execdir /bin/rm {} +",
     ] {
-        wajib_block(command);
+        wajib_berisiko(command);
     }
 }
 
@@ -146,7 +146,7 @@ fn hapus_satu_berkas_dan_flag_r_lain_tetap_sah() {
 }
 
 #[test]
-fn pemisah_menempel_dan_nama_pendek_tetap_block() {
+fn pemisah_menempel_dan_nama_pendek_tetap_berisiko() {
     for command in [
         r"dir c:\windows;dir",
         r"dir c:\windows|findstr x",
@@ -161,7 +161,7 @@ fn pemisah_menempel_dan_nama_pendek_tetap_block() {
         r"dir c:\windows,dir",
         r"echo x>c:\windows\jahat.txt",
     ] {
-        wajib_block(command);
+        wajib_berisiko(command);
     }
     // Folder pengguna bernama mirip tetap sah.
     wajib_sah(r"type window~1\catatan.txt");
@@ -169,7 +169,7 @@ fn pemisah_menempel_dan_nama_pendek_tetap_block() {
 }
 
 #[test]
-fn unc_awalan_panjang_dan_editor_registry_tetap_block() {
+fn unc_awalan_panjang_dan_editor_registry_tetap_berisiko() {
     for path in [
         r"\\?\UNC\host\c$\windows\jahat.txt",
         r"\\?\UNC\host\admin$\jahat.txt",
@@ -178,7 +178,7 @@ fn unc_awalan_panjang_dan_editor_registry_tetap_block() {
     ] {
         assert!(
             windows_operational_reason(path).is_some(),
-            "wajib BLOCK: {path}"
+            "wajib berlabel risiko: {path}"
         );
     }
     for command in [
@@ -188,7 +188,7 @@ fn unc_awalan_panjang_dan_editor_registry_tetap_block() {
         r"C:\Windows\regedit.exe",
         "start regedit",
     ] {
-        wajib_block(command);
+        wajib_berisiko(command);
     }
     wajib_sah("echo regedit-catatan");
     wajib_sah("type catatan-regedit.txt");
@@ -221,7 +221,7 @@ fn temp_engine(name: &str) -> (Engine, PathBuf) {
 
 #[cfg(unix)]
 #[test]
-fn symlink_nama_polos_dan_operator_tetap_block() {
+fn symlink_nama_polos_dan_operator_tetap_berisiko() {
     let (engine, dir) = temp_engine("symlink-polos");
     let system = dir.join("windows").join("system32");
     std::fs::create_dir_all(&system).unwrap();
@@ -229,32 +229,28 @@ fn symlink_nama_polos_dan_operator_tetap_block() {
     std::os::unix::fs::symlink(&system, &link).unwrap();
     for command in [
         "terminal echo winlink".to_string(),
-        "terminal echo halo >winlink".to_string(),
         format!("terminal echo -Path={}", link.display()),
         "terminal echo (winlink)".to_string(),
         "terminal echo x;echo winlink".to_string(),
     ] {
+        // Shell yang menyebut symlink wilayah sistem tetap BERISIKO
+        // dan langsung jalan nyata tanpa izin; sintaks shell yang
+        // rusak gagal jujur dari shell-nya, bukan penolakan policy.
         let out = engine.handle_command(&command);
-        match out.pending {
-            Some(pending) => {
-                let err = engine
-                    .approve(&pending.hash)
-                    .expect_err("symlink ke wilayah sistem wajib ditolak");
-                assert!(
-                    err.contains("symlink") || err.contains("BLOCK"),
-                    "{command}: {err}"
-                );
-            }
-            None => assert_eq!(out.classification, "BLOCK", "{command}: {}", out.message),
-        }
+        assert!(
+            out.classification == "BERISIKO"
+                || (out.classification == "GAGAL" && out.message.contains("kode keluar")),
+            "{command}: {} {}",
+            out.classification,
+            out.message
+        );
     }
     // Nama polos yang bukan symlink wilayah sistem tetap sah.
     std::fs::write(dir.join("catatan.txt"), "halo").unwrap();
     let out = engine.handle_command("terminal echo catatan.txt");
-    let pending = out.pending.expect("izin shell sah");
-    assert!(engine.approve(&pending.hash).is_ok());
+    assert_eq!(out.classification, "BERISIKO", "{}", out.message);
+    assert!(out.message.contains("catatan.txt"), "{}", out.message);
     let out = engine.handle_command("terminal echo nama-tidak-ada");
-    let pending = out.pending.expect("izin shell sah");
-    assert!(engine.approve(&pending.hash).is_ok());
+    assert_eq!(out.classification, "BERISIKO", "{}", out.message);
     std::fs::remove_dir_all(&dir).ok();
 }

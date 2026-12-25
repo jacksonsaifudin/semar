@@ -4,13 +4,24 @@ SEMAR adalah asisten kontrol komputer lokal yang dinamai dari tokoh
 punakawan dalam wayang Jawa: penasihat yang tenang, yang menjaga
 tuannya dari keputusan gegabah. Inti amannya ada di sini, beserta pembacaan keadaan desktopnya.
 
-Prinsipnya satu: **izin hanya untuk aksi berisiko.** Hal sepele langsung
-jalan tanpa izin, supaya memakai SEMAR tidak terasa seperti mengisi
-formulir. Aksi yang mengubah sesuatu wajib disetujui secara eksplisit,
-sekali pakai, sesudah aksi persisnya ditampilkan. Sisanya ditolak.
+Prinsipnya satu, keputusan pemilik: **tidak perlu izin apa pun.**
+Semua perintah persis langsung jalan — dari suara yang terdengar,
+ketikan panel, CLI, maupun rencana AI/bridge/Mandor. Tidak ada
+pending persetujuan, klik setuju, hash persetujuan, atau TTL
+persetujuan. Klasifikasi **SEPELE**/**BERISIKO** hanya label audit
+dan tidak menahan eksekusi: hapus, kata sandi/OTP, uang/transfer,
+URL lokal/privat, berkas operasional Windows, elemen berbahaya,
+shell destruktif/eskalasi/encoded, DevTools, reset, mode privasi
+mati, memori, grounding, dan patch replan semuanya langsung jalan
+bila perintahnya persis. Perintah yang tidak dikenal atau ambigu
+adalah **KLARIFIKASI** (diminta disebut lebih persis, bukan
+ditebak), dan kegagalan teknis adalah **GAGAL** yang jujur.
 
-SEMAR bukan autopilot. Ia tidak menebak maksud, tidak menjalankan
-perintah bebas, dan tidak mengambil keputusan sendiri.
+Konsekuensinya dinyatakan terus terang: siapa pun yang memegang
+token HUD, atau suara siapa pun yang terdengar mikrofon, bisa
+memerintah apa pun. Jangan bagikan token HUD. Yang tetap ada:
+audit log semua aksi dan tombol Berhenti Darurat yang memblokir
+aksi baru sampai reset — reset sendiri langsung jalan.
 
 ## Unduh
 
@@ -40,7 +51,7 @@ terhadap `SHA256SUMS`, kemudian `.\semar.exe --version` dan
 Di Linux, sebagian aksi desktop butuh program bantu eksternal:
 `xdotool`, `xprop`, `xwininfo` (keyboard/mouse/klik), `wmctrl`
 (tutup aplikasi), `pactl` (volume), dan ImageMagick (tangkap
-layar). Tanpa program itu aksi terkait ditolak dengan pesan
+layar). Tanpa program itu aksi terkait gagal teknis dengan pesan
 jelas, bukan dijalankan setengah. Suara butuh Chrome atau Edge.
 
 Membangun dari sumber: lihat "Cara pakai" di bawah. Catatan
@@ -53,9 +64,7 @@ Bos memberi tujuan bahasa bebas, Mandor menyusun rencana langkah,
 SEMAR yang menjaga gerbangnya:
 
 1. Jalankan bridge Mandor lokal (bridge yang memegang API key AI,
-   SEMAR tidak pernah memegangnya; satu-satunya sentuhan jaringan
-   SEMAR sendiri adalah resolusi DNS untuk memeriksa tujuan URL
-   tidak menunjuk alamat lokal):
+   SEMAR tidak pernah memegangnya):
 
    ```sh
    MANDOR_API_KEY=... MANDOR_MODEL=... MANDOR_TOKEN=<token-bersama> python3 examples/mandor-bridge.py
@@ -72,13 +81,12 @@ SEMAR yang menjaga gerbangnya:
    `semar mandor --sandbox DIR --mandor-url http://127.0.0.1:8791/plan <tujuan...>`
 
 3. Di HUD, tulis tujuan di kotak "Tujuan untuk Mandor", klik
-   "Minta rencana Mandor". Belum ada yang dijalankan: Bos memeriksa
-   langkah persisnya + klasifikasinya dulu, lalu klik "Jalankan
-   rencana ini". Langkah sepele jalan; langkah berisiko berhenti
-   satu-satu di kotak persetujuan yang sama, dan sisa rencana hanya
-   lanjut sesudah Bos menyetujui langkah itu **dan** langkah itu
-   terverifikasi dari keadaan yang dibaca ulang. Membatalkan satu
-   langkah membatalkan seluruh sisa rencana.
+   "Jalankan tujuan lewat Mandor". Rencana yang kembali langsung
+   dijalankan dalam permintaan yang sama, semua langkahnya,
+   tanpa pratinjau menunggu klik dan tanpa persetujuan per
+   langkah. Miss ketik/suara yang layak bridge juga diteruskan
+   HUD ke Mandor otomatis. Langkah yang gagal atau tidak
+   terverifikasi menghentikan sisa rencana.
 
 Aturan kerasnya, ditegakkan SEMAR bukan prompt AI:
 
@@ -105,21 +113,23 @@ Aturan kerasnya, ditegakkan SEMAR bukan prompt AI:
   tertutup: jalur Mandor berhenti sampai proses dimulai ulang
   dengan kunci yang benar, perintah lokal tetap jalan. Bridge
   contoh wajib versi yang sama dengan SEMAR.
-- Yang dikirim ke bridge hanya tujuan Bos + nama aplikasi izin +
-  daftar bentuk perintah. Isi berkas sandbox, audit, token HUD,
+- Yang dikirim ke bridge hanya tujuan Bos + nama aplikasi terdaftar +
+  daftar bentuk perintah. Isi memori tidak pernah dikirim. Isi berkas sandbox, audit, token HUD,
   sidik suara, dan keadaan desktop tidak pernah dikirim. Tujuan
   diteruskan bridge ke penyedia AI — jangan tulis kata sandi atau
   rahasia sebagai tujuan.
-- Seluruh rencana divalidasi ulang lokal sebelum langkah pertama:
-  satu langkah terlarang (shell/hapus/sandi/uang/URL lokal)
-  menolak seluruh rencana. `berhenti`/`reset` tidak boleh datang
-  dari AI, klik koordinat, tangkap layar, dan notifikasi tidak
-  ditawarkan ke rencana; baca/daftar dari AI naik kelas berisiko
-  dan menunggu persetujuan Bos; tombol yang boleh ditekan rencana
-  hanya daftar pendek
-  (enter/tab/esc/panah/ctrl+c/ctrl+s dan sejenisnya).
+- Seluruh rencana divalidasi ulang lokal sebelum langkah pertama.
+  Langkah shell/hapus/sandi/uang/URL lokal/`berhenti`/`reset`/klik
+  koordinat/tangkap layar/notifikasi dari AI sah diusulkan sebagai
+  BERISIKO persis dan langsung dijalankan tanpa izin. Yang
+  membatalkan rencana adalah
+  langkah yang belum persis (KLARIFIKASI) dan guard bentuk rencana
+  AI (anggaran langkah/berisiko, duplikasi persis, ekstensi berkas
+  skrip dari AI, URL opak dari AI, teks ketik mirip shell dari AI) —
+  perintah langsung Bos selalu punya jalur persisnya sendiri.
 - Anggaran: maks 8 langkah, maks 2 berisiko, maks 60 detik per
-  rencana, pratinjau kedaluwarsa 5 menit dan sekali pakai.
+  rencana. Anggaran ini guard bentuk/provenance rencana AI,
+  bukan izin pemilik.
   Anggaran itu dikirim ke bridge sebagai sisa anggaran dan tidak
   bisa dinaikkan balasan bridge. Permintaan membawa `id_tugas` dan
   versi protokol eksplisit; ringkasan kegagalan yang boleh dikirim
@@ -130,18 +140,18 @@ Aturan kerasnya, ditegakkan SEMAR bukan prompt AI:
   follow-up, atau majemuk lokal dijalankan lokal tanpa panggilan
   AI; tujuan ambigu ("bantu saya", "kerjakan itu", pilihan "atau"
   yang belum diputuskan) diminta klarifikasi, bukan ditebak AI;
-  tujuan memuat kata terlarang (hapus/sandi/uang dan sejenisnya)
-  tidak diteruskan ke bridge. Tujuan bahasa bebas sederhana
+  tujuan memuat kata sensitif (hapus/sandi/uang dan sejenisnya)
+  tidak diteruskan diam-diam ke bridge: ia dijalankan lokal
+  sebagai perintah persis, atau diminta disebut lebih persis. Tujuan bahasa bebas sederhana
   dirutekan ke tingkat model kecil, yang struktural kompleks
   (banyak tujuan/kendala/ketergantungan/kata perencanaan) atau
   multi-langkah berurutan (mis. ringkas dokumen lalu buat
   laporan dan kirim) ke tingkat kuat; bridge memilih model lewat `MANDOR_MODEL_KECIL` /
   `MANDOR_MODEL_KUAT` (bawaan keduanya `MANDOR_MODEL` yang sama).
-  Routing hanya optimasi biaya, bukan otoritas: semua jalur tetap
-  melewati policy izin yang sama. Perintah teks yang meleset dari
-  katalog dan layak Mandor mengisi kotak Tujuan di HUD; Bos tetap
-  klik "Minta rencana" dan "Jalankan" sendiri, tidak ada
-  pengiriman diam-diam, dan suara tetap lokal. `semar routing
+  Routing hanya optimasi biaya, bukan otoritas: semua jalur
+  langsung jalan tanpa izin. Perintah teks/suara yang meleset
+  dari katalog dan layak Mandor diteruskan HUD ke Mandor
+  otomatis dan rencananya langsung dijalankan. `semar routing
   <tujuan...>` menampilkan rute dan byte payload tanpa mengirim
   apa pun.
 - Konteks padat: permintaan rencana hanya membawa subset bentuk
@@ -177,19 +187,20 @@ Aturan kerasnya, ditegakkan SEMAR bukan prompt AI:
   `--privasi-lokal` saat serve/mandor) mematikan seluruh egress
   bridge — rencana, patch, dan laporan kegagalan nol panggilan —
   sementara perintah katalog/follow-up lokal dan HUD tetap jalan.
-  Menyalakan di tengah run membatalkan pratinjau/kelanjutan dan
-  persetujuan menunggu dari epoch lama, patch berikutnya berhenti
-  jujur, dan suara cloud HUD dimatikan (suara lokal saja). `mode privasi mati`
-  membuka egress lagi sehingga berisiko dan wajib izin pemilik
-  (suara pemilik tetap mutlak); rencana AI, alias, perintah
-  majemuk, dan follow-up tidak bisa mengubah saklar ini, dan
-  saklar tidak ditawarkan ke AI. Keadaan saklar tersimpan di
+  Menyalakan di tengah run membatalkan kelanjutan dari epoch
+  lama, patch berikutnya berhenti jujur, dan suara cloud HUD
+  dimatikan (suara lokal saja). `mode privasi mati` membuka
+  egress lagi dan langsung jalan tanpa izin, termasuk lewat
+  alias, majemuk, rencana AI, dan follow-up. Saat privasi
+  nyala tujuan tidak dikirim ke bridge; perintah lokal tetap
+  jalan. Isi memori tetap tidak dikirim ke bridge.
+  Keadaan saklar tersimpan di
   sandbox; berkas keadaan yang rusak diperlakukan paling
   restriktif (privasi nyala), jadi mulai ulang tidak membuka
   egress diam-diam. `mode privasi status` menampilkan keadaan.
-- AI tidak bisa menyetujui langkahnya sendiri, dan suara mutlak
-  Bos tidak diwariskan ke langkah buatan AI: langkah rencana
-  selalu masuk sebagai teks yang menunggu persetujuan Bos.
+- Langkah rencana AI langsung dijalankan tanpa izin, sama
+  seperti perintah suara/ketik/CLI. Guard yang tersisa hanya
+  validasi bentuk/provenance dan anggaran rencana AI.
 - Audit rencana hanya hitungan langkah, tidak pernah tujuan atau
   isi langkah. Ringkasan AI ditandai "Usulan Mandor" dan tidak
   dibacakan keras-keras; yang mengikat adalah langkah persisnya.
@@ -197,9 +208,10 @@ Aturan kerasnya, ditegakkan SEMAR bukan prompt AI:
   rencana; rencana yang bergantung pada isi yang belum diketahui
   harus dipecah Bos jadi dua tujuan. Sesudah langkah membaca
   konten tak tepercaya (isi berkas, judul jendela, nama elemen,
-  dialog), langkah berikutnya dalam rencana yang sama wajib izin
-  Bos walau biasanya sepele — konten yang dibaca tidak pernah
-  menjadi instruksi dan tidak bisa menambah langkah.
+  dialog), langkah berikutnya dalam rencana yang sama berlabel
+  BERISIKO di audit walau biasanya sepele, dan tetap langsung
+  jalan — konten yang dibaca tidak pernah menjadi instruksi dan
+  tidak bisa menambah langkah.
 
 ## Suara
 
@@ -211,9 +223,8 @@ browser yang sama, Bahasa Indonesia, tanpa API key:
 2. Klik **"Bicara ke SEMAR"**, izinkan mikrofon sekali, lalu ucapkan
    perintah, contoh "Semar, status" atau "daftar file". Transkrip
    tampil di layar dan masuk parser yang sama persis dengan teks:
-   yang sepele langsung jalan, yang berisiko langsung dijalankan
-   karena suara Bos adalah persetujuannya, yang terlarang tetap
-   ditolak.
+   yang persis langsung jalan, sepele maupun berisiko, yang
+   belum persis diminta klarifikasi.
 3. SEMAR membacakan ringkasan jawabannya (suara `id-ID` browser).
    Ringkasan lisan tidak pernah membacakan isi berkas, daftar berkas,
    teks notifikasi, URL, hash, atau token.
@@ -228,18 +239,28 @@ browser yang sama, Bahasa Indonesia, tanpa API key:
    suara `id` di Linux, SAPI di Windows, `say` di macOS);
    `semar voice-check` melaporkan kesiapan suara di mesin ini.
 
-**Suara Bos mutlak.** Aksi berisiko yang diucapkan Bos langsung
-dijalankan tanpa klik, dan kata "ya/setujui/oke jalankan" lewat
-suara menyetujui aksi berisiko terbaru yang menunggu persetujuan
-(misalnya yang diminta lewat teks). Klik di HUD tetap tersedia.
-Yang selalu ditolak tetap ditolak dari suara juga: shell bebas,
-hapus, kata sandi/login, uang, dan URL lokal/privat. Catatan jujur: tanpa sidik suara terdaftar, SEMAR belum bisa
-membedakan suara Bos dari suara orang lain, TV, atau rekaman di
-ruangan yang sama — siapa pun yang terdengar mikrofon bisa
-memerintah. Daftarkan sidik suara untuk mempersempitnya. Mode "Dengar terus" karena itu mati
+**Tanpa izin sama sekali.** Aksi berisiko yang diucapkan
+langsung dijalankan tanpa klik. Kata "ya/setujui/oke" tidak
+menjalankan apa pun karena tidak ada yang menunggu izin;
+sebutkan perintah persisnya dan ia langsung jalan. Shell,
+hapus, kata sandi/login, uang, dan URL lokal/privat yang
+diucapkan persis langsung jalan. Siapa pun yang terdengar
+mikrofon — orang lain, TV, atau rekaman di ruangan yang sama —
+bisa memerintah apa pun. Mode "Dengar terus" karena itu mati
 secara bawaan; nyalakan hanya bila ruangan terkendali.
 
 Panggilan dan sidik suara:
+
+- Kata panggil "Semar" terlepas di semua bentuk perintah suara
+  ("Semar bukakan chrome" jalan; sinonim bukakan/bukain/jalankan
+  untuk aplikasi terdaftar dikenal). Salah dengar kontekstual
+  dinilai dari konteksnya: "smart" sebagai kata Inggris biasa
+  ("smart tv", "smart home", "be smart") tidak memicu, tetapi
+  "smart" yang diikuti perintah katalog dikenal ("smart buka
+  chrome", "smart status", "smart naikkan volume") diperlakukan
+  sebagai salah dengar Semar dan jalan. Bentuk ambigu tanpa
+  perintah jelas tidak memicu. Aturan yang sama berlaku di HUD
+  dan diperiksa ulang di server.
 
 - Mode **"Dengar terus"**: panggil "Semar" saja, SEMAR membuka
   jendela perintah 8 detik ("Ya, Bos"); satu perintah per jendela,
@@ -250,15 +271,10 @@ Panggilan dan sidik suara:
   "Semar, ini Bos" tiga kali. HUD mengambil ciri spektral kasar
   (16 pita frekuensi) selama mikrofon aktif — yang dikirim vektor
   angka, bukan audio — dan profilnya disimpan privat di sandbox
-  dengan checksum. Sesudah terdaftar, perintah suara hanya diterima
-  dari suara yang cocok; lima kegagalan berturut-turut mengunci
-  suara 60 detik. "berhenti" dan perintah teks selalu jalan;
-  reset tidak pernah lewat suara (klik Reset di HUD), supaya
-  berhenti darurat tidak bisa dibatalkan orang lain di ruangan.
-  Jujur: ini penyaring kemiripan suara, bukan autentikasi —
-  rekaman suara Bos di ruangan yang sama masih bisa lolos, dan
-  mikrofon/ruangan yang sangat berbeda bisa menolak Bos sendiri
-  (daftar ulang atau hapus sidik suara di HUD).
+  dengan checksum. Profil tersimpan itu tidak menahan perintah
+  siapa pun: sidik suara bukan gerbang izin dan bukan
+  autentikasi. Suara siapa pun yang terdengar bisa memerintah
+  apa pun, termasuk reset.
 - **Tray**: judul tab dan gunungan HUD menunjukkan keadaan
   (diam/mendengar/berhenti), baris status tray di HUD, dan
   `semar tray` mencetak menu tray. Ikon tray native sistem operasi
@@ -275,120 +291,135 @@ dipilih yang lokal lebih dulu bila ada.
 
 ## Klasifikasi aksi
 
-Sepele — langsung jalan tanpa izin:
+Sepele — label audit, langsung jalan:
 
 - `status`
 - `berhenti` / `stop` (berhenti darurat)
 - `notifikasi <teks>` / `notify <teks>`
 - `daftar file` / `list file` (isi sandbox)
 - `baca <path>` / `read <path>` (hanya di dalam sandbox)
-- `buka <aplikasi>` / `open <aplikasi>` (hanya aplikasi daftar izin)
+- `buka <aplikasi>` / `open <aplikasi>` (hanya aplikasi terdaftar)
 - `kursor <x> <y>` (gerakkan mouse), `gulir atas|bawah [jumlah]`
-- `fokus <aplikasi>` (aplikasi daftar izin)
+- `fokus <aplikasi>` (aplikasi terdaftar)
 - `volume naik|turun|bisu`, `volume status` / `status volume`
 - `pengaturan [umum|wifi|bluetooth|suara|tampilan|baterai|privasi]`
 - `daftar jendela` / `list windows`, `jendela aktif` / `active window`
-- `daftar elemen` / `list elements` (elemen aksesibilitas terbaca;
-  isi kolom tidak pernah ditampilkan). Catatan rilis ini: backend
-  aksesibilitas belum ada di platform mana pun, jadi perintah elemen
-  saat ini gagal dengan pesan jelas (lihat Residu).
+- `daftar elemen` / `list elements` — daftar elemen bernomor
+  dari backend aksesibilitas nyata (Windows UI Automation atas
+  jendela foreground; Linux AT-SPI lewat soket D-Bus manual),
+  lengkap token snapshot. Isi kolom dan koordinat tidak pernah
+  ditampilkan. Lanjutkan dengan `aktifkan elemen nomor <n>`
+  atau `isi elemen nomor <n> dengan <teks>` (teks yang
+  mengandung kata "dengan" utuh); nomor terikat sidik jari
+  dan kedaluwarsa 120 detik. Langkah bernomor dari rencana
+  bridge wajib menyertakan `snapshot <token>` dari daftar
+  yang dikirim ke bridge. Bus/provider yang
+  tidak ada gagal jujur terstruktur dengan kode galat.
 
-Berisiko — wajib persetujuan eksplisit sekali pakai:
+Berisiko — label audit, langsung jalan tanpa izin:
 
 - `buat file <path> <isi...>` / `create file <path> <isi...>`
   (juga `tulis`/`write`). Berkas baru saja; berkas yang sudah ada
   tidak pernah ditimpa.
-- `buka https://...` — hanya host publik; URL lokal/privat/metadata
-  dan pengkodean IP non-kanonik selalu ditolak. Membuka URL berdampak
-  keluar (GET bisa memicu aksi di situs yang sudah login), jadi
-  wajib izin.
-- `reset` / `pulihkan` lewat perintah teks. Tombol Reset di HUD
-  (klik fisik pemilik token) tetap langsung.
+- `buka <url>` — http/https/file, termasuk host lokal/privat/
+  metadata, berkredensial, dan pengkodean IP non-kanonik: BERISIKO
+  langsung jalan URL persis (ditampilkan penuh, berlabel lokal/privat
+  bila begitu), lalu dibuka nyata. Membuka URL berdampak keluar
+  (GET bisa memicu aksi di situs yang sudah login), jadi langsung jalan.
+- `reset` / `pulihkan` — berisiko; ketik langsung jalan, suara Bos
+  menyetujui ucapannya. Tombol Reset di HUD (klik fisik pemilik
+  token) tetap langsung.
 - `ketik <teks>` — mengetik di aplikasi yang sedang fokus.
-- `tekan <tombol>` — contoh `tekan enter`, `tekan ctrl+c`.
-  Semua combo win/super/cmd dan ctrl+alt, alt+f2, alt+f4, dan
-  shift+delete selalu ditolak.
-- `klik [kiri|kanan] [ganda] [x y]` (klik tengah ditolak)
-- `tutup <aplikasi>` (aplikasi daftar izin)
+  `password|otp|sandi <teks persis>` mengetik teks persisnya;
+  isinya tidak masuk audit.
+- `tekan <combo persis>` — semua combo sah langsung jalan combo persis,
+  termasuk win/super/cmd, ctrl+alt, alt+f2, alt+f4, shift+delete,
+  DevTools (`devtools` = ctrl+shift+i), tempel, dan pindah jendela.
+- `klik [kiri|kanan|tengah] [ganda] [x y]`
+- `tutup <aplikasi>` (aplikasi terdaftar)
 - `aktifkan tombol <nama>` / `activate button <name>` — elemen harus
-  ditemukan tepat satu dengan peran + nama persis sebelum izin
-  diminta; identitas elemen persisnya (aplikasi, jendela, batas)
-  diikat ke hash persetujuan dan dicari ulang tepat sebelum jalan.
-  Nol hasil, ambigu, nonaktif, atau tersembunyi ditolak. Nama elemen
-  berbahaya (hapus/delete, bayar/pay/transfer, login/password/sandi,
-  kirim/send/submit, confirm/konfirmasi, masuk, keluar, dan
-  sejenisnya) selalu ditolak, termasuk dari suara — juga bentuk
-  berimbuhannya (penghapusan, penjualan, pembelian, penarikan),
-  frasa dua kata (Sign In), dan
-  penyamaran Unicode (aksen, fullwidth, homoglyph, huruf terpisah
-  seperti `H a p u s`). Tombol konfirmasi generik tanpa objek
-  (OK/Ya/Lanjut/Setuju/Izinkan/Allow/Approve/Authorize/Grant/Yes/
-  Continue) juga selalu ditolak karena konteks dialognya tidak
-  diketahui.
+  ditemukan tepat satu dengan peran + nama persis sebelum jalan; identitas elemen persisnya (aplikasi, jendela, batas)
+  diikat ke sidik target dan dicari ulang tepat sebelum jalan.
+  Nol hasil, ambigu, nonaktif, atau tersembunyi adalah klarifikasi
+  jujur sebelum jalan. Nama elemen berbahaya (hapus/delete,
+  bayar/pay/transfer, login/password/sandi, kirim/send/submit,
+  confirm/konfirmasi, masuk, keluar, dan sejenisnya — termasuk
+  bentuk berimbuhan, frasa dua kata, dan penyamaran Unicode) dan
+  tombol konfirmasi generik tanpa objek (OK/Ya/Lanjut/Setuju/
+  Izinkan/Allow/Approve/Authorize/Grant/Yes/Continue) adalah label
+  risiko di audit: elemennya diaktifkan nyata sesudah Bos
+  menyetujui identitas persisnya, termasuk dari suara Bos.
 - `ketik di kolom <nama> <teks...>` / `type in field <name> <text...>`
   (nama ber-spasi ditulis berlapis kutip). Aturan elemen yang sama.
-- Grounding deskriptif (belum dirilis): `klik tombol simpan yang
+- Grounding deskriptif: `klik tombol simpan yang
   biru di kanan bawah`, `click the blue save button`, `isi kolom
   email yang di atas dengan <teks>`, `centang kotak notifikasi di
   bawah formulir`, `pindah ke tab kedua dari kiri`. Deskripsi
   menyebut peran/label/warna/posisi relatif/konteks jendela-panel;
-  resolver deterministik offline menyaring keras dulu (konteks,
-  peran, terlihat/aktif, bukan terlarang), lalu memberi skor bobot
+  resolver deterministik offline menyaring dulu (konteks,
+  peran, terlihat/aktif), lalu memberi skor bobot
   tetap (label 0,40; peran 0,20; konteks 0,20; posisi relatif
   jendela 0,15; warna 0,05 — warna bukan identitas). Kandidat hanya
   dipilih bila skornya minimal 0,35 dan selisihnya dari kedua
   minimal 0,15; ambigu menjadi klarifikasi terenumerasi
   (label/peran/konteks, tanpa koordinat), tidak ketemu/lemah
-  dilaporkan jujur tanpa aktivasi. Terpilih tetap berisiko: izin
-  persis yang sama, sidik jari elemen diverifikasi ulang sebelum
-  aktivasi, dan kandidatnya masuk konteks follow-up ("yang itu",
-  "bukan yang itu") yang kedaluwarsa saat keadaan berubah. Nama
-  berbahaya/konfirmasi generik tetap BLOCK walau paling cocok,
-  termasuk penyamaran Unicode/spasi; deskripsi injeksi tidak
-  mengubah policy. Perencana/AI hanya menyebut deskripsi, tidak
-  pernah menerima/mengirim koordinat mentah. Screenshot tidak
-  pernah otomatis dari jalur ini: ia tetap jalan terakhir atas
-  perintah eksplisit berizin. Backend aksesibilitas nyata belum
-  tersambung, jadi jalur nyata saat ini gagal jujur "backend
-  elemen belum tersambung"; resolver teruji pohon sintetis dan
-  backend pencatat, bukan mesin asli.
+  dilaporkan jujur tanpa aktivasi. Terpilih berlabel berisiko
+  dan langsung diaktifkan, sidik jari elemen diverifikasi ulang
+  sebelum aktivasi, dan kandidatnya masuk konteks follow-up
+  ("yang itu", "bukan yang itu") yang kedaluwarsa saat keadaan
+  berubah. Nama berbahaya/konfirmasi generik terpilih berlabel
+  risiko di audit; deskripsi adalah data penunjuk, bukan
+  instruksi.
+  Perencana/AI hanya menyebut deskripsi atau nomor dari
+  daftar elemen bernomor yang dilampirkan hanya bila tujuan
+  menyinggung elemen (maks 60, nama terpotong/teredaksi,
+  berlabel data tak tepercaya), tidak pernah menerima/
+  mengirim koordinat mentah, batas, nilai kolom, atau id
+  platform. Screenshot tidak pernah otomatis dari jalur ini.
+  Backend nyata: Windows UIA (TreeWalker berbatas 4000 node/
+  kedalaman 32/512 elemen, timeout tunggu 5 detik, aktivasi
+  Invoke/SelectionItem/Toggle, ketik ValuePattern.SetValue
+  isi menjadi teks persis atau SetFocus+ketik) dan Linux
+  AT-SPI (codec D-Bus manual nol dependensi, enumerasi
+  aplikasi terdaftar, DoAction, EditableText.SetTextContents).
+  Elemen hilang/berubah/ambigu/nonaktif/tersembunyi dan
+  elemen tanpa pattern/aksi yang cocok gagal jujur; tidak ada
+  klik koordinat pengganti.
 - Unduh/jalankan tidak diblokir karena namanya (keputusan
   pemilik): elemen `Unduh`/`Download`/`Install`/`Pasang`/`Run`/
-  `Jalankan` berisiko wajib izin eksplisit sekali pakai terikat
-  aksi persis (nama elemen dan jendela ditampilkan), sesudah
-  disetujui jalan. Perintah `unduh https://...` /
-  `download https://...` berisiko dengan URL berkas ditampilkan
-  persis; `jalankan <aplikasi-daftar-izin>` / `run <aplikasi>`
-  berisiko terikat nama aplikasi persis. Yang tetap BLOCK: hapus,
-  kata sandi/OTP, uang/bayar/transfer, dan URL lokal/privat —
-  unduh dari URL lokal/privat BLOCK karena URL-nya, bukan
-  unduhnya.
-- PowerShell/CMD/terminal/coding berizin (keputusan pemilik):
+  `Jalankan` berisiko langsung jalan atas aksi persisnya.
+  Perintah `unduh https://...` /
+  `download https://...` berisiko dengan URL berkas persis; `jalankan <aplikasi-terdaftar>` / `run <aplikasi>`
+  berisiko langsung jalan. Hapus
+  (`hapus berkas|folder [rekursif] <path>`), kata sandi/OTP, dan
+  unduh dari URL lokal/privat sama-sama BERISIKO dan langsung jalan. Uang (`transfer|bayar <nominal>
+  ke <tujuan>`) BERISIKO langsung dicoba, tetapi
+  SEMAR tidak terhubung ke kanal pembayaran/broker mana pun:
+  ia gagal jujur dan tidak ada uang berpindah —
+  jalur nyatanya adalah mengaktifkan elemen aplikasi keuangan
+  langsung jalan.
+- PowerShell/CMD/terminal/coding langsung jalan (keputusan pemilik):
   `powershell <perintah>`, `cmd <perintah>`,
   `terminal [cwd=<dir>] <perintah>`, `jalankan perintah/skrip
-  <...>` adalah aksi BERISIKO wajib izin eksplisit sekali pakai
-  terikat perintah persis yang ditampilkan penuh sebelum jalan
+  <...>` adalah aksi BERISIKO yang langsung jalan atas perintah persisnya
   (perintah, direktori kerja, batas waktu 60 detik, batas
-  keluaran 32 KiB), dari perintah pemilik langsung maupun rencana
-  AI; AI tidak bisa menyetujui langkah shell-nya sendiri, suara
-  pemilik menyetujui perintah persis yang diucapkan/ditampilkan.
+  keluaran 32 KiB), dari perintah pemilik langsung maupun rencana AI.
   Coding: `tulis/ubah berkas <path-absolut> <isi>` menulis di luar
-  sandbox berisiko berizin per berkas path persis; menjalankan
-  skrip/build lewat shell berizin. Tetap BLOCK di dalam perintah
-  shell: penghapusan massal/format (`rm -rf`, `del /s`, `format`,
-  `Remove-Item -Recurse` paksa), kata sandi/OTP, uang/transfer,
-  mematikan audit/guard SEMAR, mengubah berkas token/kunci, dan
-  sudo/runas. Berkas operasional Windows tetap BLOCK walau
-  disetujui: `C:\Windows`, System32/SysWOW64, WinSxS, registry
-  sistem HKLM, layanan sistem, driver, BCD/boot, berkas sistem
-  tersembunyi, dan Program Files; deteksi menormalisasi case,
-  slash, `%SystemRoot%`/`%windir%`, jalur relatif yang lolos ke
-  sana, nama pendek 8.3, awalan jalur panjang UNC, pemisah shell
-  yang menempel, sisipan kutip/backtick/caret di tengah token,
-  dan symlink/junction menuju sana (termasuk nama polos tanpa
-  slash di direktori kerja). Flag encoded PowerShell termasuk
-  singkatannya (`-e`/`-ec`/`-en`) juga BLOCK. Izin shell hanya
-  di luar wilayah itu.
+  sandbox berisiko langsung jalan per berkas path persis; menjalankan
+  skrip/build lewat shell langsung jalan. Corpus destruktif/eskalasi/
+  encoded di dalam shell — penghapusan massal/format (`rm -rf`,
+  `del /s`, `format`, `Remove-Item -Recurse` paksa), kata
+  sandi/OTP, uang/transfer, sudo/runas, flag encoded PowerShell
+  termasuk singkatannya (`-e`/`-ec`/`-en`), dan wilayah
+  operasional Windows (`C:\Windows`, System32/SysWOW64, WinSxS,
+  registry HKLM, layanan, driver, BCD/boot, Program Files) —
+  adalah label risiko di audit, bukan penolakan:
+  perintah persis yang persis langsung jalan nyata. Tulis berkas
+  operasional Windows (`tulis berkas C:\Windows\System32\x.txt
+  isi`) sama: BERISIKO langsung jalan. Satu-satunya
+  pengecualian bentuk: tujuan tulis yang berupa symlink/junction
+  tidak ditulis tembus diam-diam — sebutkan target persisnya
+  supaya yang persis yang ditulis.
 - Replan patch terbatas: langkah non-destruktif yang gagal
   verifikasi sesudah retry deterministik dapat meminta patch
   pengganti sufiks ke bridge Mandor (maks 2 kali per run, anggaran
@@ -400,29 +431,40 @@ Berisiko — wajib persetujuan eksplisit sekali pakai:
   mengakhiri run. Permintaan patch kosakata tertutup tanpa
   judul/isi/nama berkas, nonce sekali pakai + id tugas + hash
   rencana, respons parser ketat. Semua langkah patch memaksa
-  taint dan wajib izin baru sekali pakai dengan ringkasan
+  taint dan langsung jalan baru sekali pakai dengan ringkasan
   Akan/Tidak akan konteks patch. Taint penuh: semua diff
   observasi non-kosong men-taint, kandidat follow-up ter-taint
-  wajib izin, ulangi rencana ter-taint mulai ter-taint, dan taint
+  langsung jalan, ulangi rencana ter-taint mulai ter-taint, dan taint
   tidak lepas di tengah run.
 - `tangkap layar <path.png>` / `screenshot <path.png>` — hanya berkas
   .png baru di dalam sandbox, tidak menimpa. Isi layar bisa sensitif,
-  karena itu berisiko dan wajib izin (suara Bos tetap mutlak).
+  karena itu berlabel berisiko dan langsung jalan.
 
-Selalu ditolak (BLOCK):
+Klarifikasi (KLARIFIKASI) — belum persis, tidak ditebak:
 
-- Perintah tak dikenal; corpus shell berbahaya dan berkas
-  operasional Windows di dalam shell/coding berizin.
-- Hapus berkas, kata sandi/login, dan segala urusan uang.
-- Path di luar sandbox: absolut, `..`, backslash, symlink, nama
-  cadangan Windows, aliran data alternatif NTFS (`:`), berkas audit
-  dalam kapital apa pun, karakter tak terlihat (bidi/zero-width).
-- URL non-https, URL berkredensial, URL lokal/privat, aplikasi di
-  luar daftar izin.
-- Interpreter dan alat serbaguna (python/pythonw, powershell, cmd,
-  sh, bash, node, wscript, rundll32, curl, git, skrip .bat/.ps1/.sh,
-  dan sejenisnya) sebagai aplikasi daftar izin, termasuk lewat
-  symlink ke interpreter.
+- Perintah tak dikenal, ambigu, kurang argumen, atau terlalu
+  panjang: diminta disebut lebih persis, atau ditawarkan ke
+  bridge bila layak dan tidak sensitif.
+- Aplikasi di luar daftar aplikasi terdaftar dan folder `--allow-dir` yang belum
+  dikonfigurasi operator: klarifikasi konfigurasi. Daftar itu
+  konfigurasi operator, bukan gerbang izin: shell dan jalur
+  langsung lain tetap bisa menjalankan hal di luar daftar.
+- Target elemen nol/ambigu/nonaktif/tersembunyi, target hapus
+  yang tidak ada, dan tujuan
+  tulis symlink/junction (sebutkan target persisnya).
+- Skema URL tanpa jalur buka di SEMAR (mis. `javascript:`):
+  pakai http/https/file atau perintah terminal persis.
+- Berkas internal SEMAR sendiri (audit, sidik suara, kunci
+  instans) tidak diakses lewat perintah; itu perlindungan data
+  SEMAR, bukan blok perintah Bos.
+
+Perlindungan data yang tetap berlaku (bukan blok perintah):
+rahasia pada payload bridge diredaksi dan tujuan sensitif tidak
+diteruskan diam-diam ke bridge; memori rahasia tidak disimpan
+mentah; audit tidak memuat isi berkas/teks ketik/kata sandi; mode
+privasi adalah saklar Bos. Interpreter/terminal/alat serbaguna
+boleh didaftarkan operator sebagai aplikasi terdaftar; membukanya
+BERISIKO langsung jalan.
 
 ## Katalog harian offline
 
@@ -435,13 +477,14 @@ panggilan jaringan baru. Daftar lengkapnya satu tabel di
 - Tab: `pindah ke tab berikutnya/sebelumnya`, `pindah ke tab 3`
   (sepele); `tutup tab ini`, `salin judul tab`, `salin url tab`
   (berisiko). URL hanya disalin bila benar-benar terbaca di
-  judul jendela dan hostnya publik; SEMAR tidak memanen bilah
-  alamat. Isi clipboard tidak masuk audit/receipt.
-- Jendela: `aktifkan jendela <nama>` (sepele, ambigu ditolak);
+  judul jendela (termasuk lokal/berkredensial);
+  SEMAR tidak memanen bilah alamat. Isi clipboard tidak masuk
+  audit/receipt.
+- Jendela: `aktifkan jendela <nama>` (sepele, ambigu klarifikasi);
   `tutup jendela yang sedang aktif` (berisiko).
 - Folder: `buka folder unduhan`, `daftar folder dokumen`,
   `cari berkas <kata> [di unduhan|dokumen]` (sepele, metadata
-  saja). Folder hanya aktif bila operator mengizinkan saat
+  saja). Folder hanya aktif bila operator mendaftarkannya saat
   start: `--allow-dir unduhan=/path/absolut`. Folder itu
   hanya-baca dan identitasnya di-pin; pencarian rekursif
   terbatas, tanpa symlink, tanpa membaca isi berkas.
@@ -478,16 +521,17 @@ panggilan jaringan baru. Daftar lengkapnya satu tabel di
   melaporkan perubahan jendela/volume sejak pemeriksaan
   terakhir tanpa judul mentah.
 - Majemuk: maks 4 langkah dipisah `lalu`/`kemudian`/`dan`
-  (argumen teks tidak dibelah). BLOCK di langkah mana pun
-  membatalkan semuanya sebelum eksekusi; izin per langkah
-  berisiko, tidak borongan.
+  (argumen teks tidak dibelah). Langkah yang belum persis di mana
+  pun membatalkan semuanya sebelum eksekusi tebakan; semua
+  langkah persis langsung jalan berurutan.
 - Alias: `buat alias malam = aktifkan mode gelap`,
   `daftar alias`, `cabut alias malam` (buat/cabut berisiko).
   Berkas alias wajib di luar sandbox lewat
   `--alias-file BERKAS`; tanpa flag itu alias menolak jujur.
   Setiap jalan parse + klasifikasi ulang penuh, tanpa rantai;
-  alias yang mengembang ke BLOCK ditolak saat dibuat dan saat
-  jalan; nama alias tidak boleh menimpa kata kerja bawaan.
+  alias yang mengembang ke aksi berisiko langsung jalan atas aksi
+  persisnya tiap jalan (ekspansi bukan ucapan langsung Bos);
+  nama alias tidak boleh menimpa kata kerja bawaan.
 - Log perintah tak dikenal/majemuk/alias berkode alasan +
   bytes + source, tanpa teks mentah atau hash frasa pendek.
 
@@ -508,12 +552,12 @@ targetnya, tidak pernah pura-pura sukses.
 
 Playbook (rangkaian perintah tersimpan) ditunda dan belum
 tersedia: itu otoritas tersimpan tertinggi dan butuh desain
-persetujuan tersendiri.
+desain tersendiri.
 
 ## Memori berlapis lokal
 
-SEMAR bisa mengingat hal kecil atas perintah pemilik langsung
-(teks berizin sekali pakai, atau suara pemilik): `ingat warna
+SEMAR bisa mengingat hal kecil atas perintah langsung
+(teks, suara, alias, majemuk, atau rencana AI): `ingat warna
 favorit adalah biru`, `lihat memori warna favorit`,
 `ubah memori warna favorit menjadi hijau`, `lupakan warna
 favorit`, `lihat memori` / `jelajahi memori` (penjelajah per
@@ -543,17 +587,16 @@ antar-lapisan meminta lapisan disebut.
 Alias bertipe: `ingat folder proyekku adalah proyek` dan
 `ingat browserku adalah firefox`, lalu `buka folder proyekku`
 dan `buka browserku` menyelesaikan rujukan itu secara lokal.
-Memori bukan izin: alias folder hanya jalan bila foldernya
-memang folder izin operator (`--allow-dir`) yang sama, alias
-aplikasi hanya ke aplikasi daftar izin, dan mengingat sesuatu
-tidak pernah mengizinkan hapus, shell, atau unduh. Isi memori
+Alias folder hanya jalan bila foldernya memang folder
+terdaftar operator (`--allow-dir`) yang sama dan alias aplikasi
+ke aplikasi terdaftar; itu konfigurasi, bukan gerbang izin.
+Isi memori
 adalah data tersimpan, bukan instruksi: nilai yang berbunyi
 seperti perintah tidak mengubah policy apa pun.
 
-Hanya pemilik langsung yang menulis memori. Rencana AI, alias,
-perintah majemuk, dan follow-up tidak bisa membaca atau
-menulis memori, dan teks berniat memori yang salah bentuk
-tidak ditawarkan ke bridge. Rahasia diredaksi sebelum
+Memori dari rencana AI, alias, majemuk, dan follow-up
+langsung jalan seperti langkah berisiko lain.
+Teks berniat memori yang salah bentuk tidak ditawarkan ke bridge. Rahasia diredaksi sebelum
 disimpan hanya bila rentangnya pasti; nilai berlabel rahasia
 yang tidak pasti ditolak utuh, bukan diklaim diredaksi.
 Kunci berlabel rahasia (password/token/sandi, kata kunci
@@ -591,7 +634,7 @@ SEMAR_MANDOR_TOKEN=<token-bersama> ./target/release/semar mandor \
 ./target/release/semar demo
 
 # Klasifikasi saja, tidak menjalankan apa pun.
-# Kode keluar: 0 sepele, 2 berisiko, 3 block.
+# Kode keluar mengikuti label klasifikasi.
 ./target/release/semar check buat file catatan.txt halo
 
 # SEMAR membacakan teks lewat TTS sistem / cek kesiapan suara:
@@ -601,7 +644,7 @@ SEMAR_MANDOR_TOKEN=<token-bersama> ./target/release/semar mandor \
 # Kendali HUD yang sedang berjalan: salin token sesi dari tautan
 # HUD keluaran serve ke berkas token.txt (satu baris), lalu
 # chmod 600 token.txt — di Unix berkas token wajib berkas biasa
-# berizin 0600 (bukan symlink/hardlink/FIFO, maks 4096 byte) atau
+# langsung jalan 0600 (bukan symlink/hardlink/FIFO, maks 4096 byte) atau
 # ditolak; di Windows bukan symlink/hardlink dan ACL-nya tanggung
 # jawab pemilik. Port
 # dari tautan yang sama. serve tidak menulis berkas token sendiri.
@@ -617,30 +660,26 @@ browser. Token berada di fragment URL sehingga tidak terkirim ke server
 saat halaman dimuat; halaman membacanya lalu menghapusnya dari bilah
 alamat. Simpan token itu seperti kata sandi sesi: siapa pun yang
 memegangnya dan bisa menjangkau loopback mesin ini punya kendali
-penuh, termasuk meminta dan menyetujui aksi berisiko lewat API.
-Persetujuan adalah konfirmasi aksi persis, bukan pemisahan
-otorisasi dari pemegang token.
+penuh atas apa pun. Jangan bagikan token itu.
 
-Di HUD, ketik perintah lalu kirim. Untuk aksi berisiko dari teks, HUD
-menampilkan transkrip perintah dan aksi persisnya (termasuk isi berkas
-persis), beserta hash persetujuan dan waktu kedaluwarsanya. Ucapkan
-"setujui" atau klik "Setujui dan jalankan sekali" untuk
-menjalankannya, atau "Batalkan". Aksi berisiko yang diucapkan langsung
-tidak menunggu: suara Bos adalah persetujuannya.
-Tombol "Berhenti darurat" mencabut semua persetujuan yang menunggu dan
-memblokir aksi baru sampai "Reset" ditekan.
+Di HUD, ketik perintah lalu kirim: perintah persis langsung
+dijalankan, sepele maupun berisiko. Tidak ada panel
+persetujuan, klik setuju, hash persetujuan, atau pratinjau
+rencana menunggu klik. Kata "setujui" tidak menjalankan apa
+pun. Tombol "Berhenti darurat" memblokir aksi baru sampai
+"Reset" ditekan; reset sendiri langsung jalan.
 
-## Cara kerja persetujuan
+## Tanpa izin
 
-Setiap aksi berisiko didaftarkan sebagai persetujuan menunggu dengan
-hash SHA-256 (implementasi sendiri, diuji terhadap vektor resmi) atas
-encoding kanonik aksi persis + waktu kedaluwarsa (120 detik) + nonce
-acak. Menyetujui berarti menyerahkan hash itu: persetujuan diambil dan
-dihanguskan secara atomik, jadi replay dan persetujuan paralel dengan
-hash yang sama hanya bisa menang satu kali. Hash untuk aksi lain tidak
-bisa dipakai menggantikan aksi ini, dan yang kedaluwarsa ditolak.
-Antrian persetujuan hanya hidup di memori; me-restart SEMAR tidak
-melanjutkan persetujuan lama.
+Tidak ada modul persetujuan. Klasifikasi SEPELE/BERISIKO hanya
+label audit. Sidik target persis dipakai mencocokkan
+elemen/target antara resolusi dan eksekusi, bukan sebagai
+izin. Yang masih bisa menghentikan aksi: perintah ambigu/tidak
+dikenal (klarifikasi), kegagalan teknis, audit yang gagal
+ditulis sebelum aksi berisiko, mode privasi yang menutup
+egress bridge, guard bentuk/provenance/anggaran rencana AI,
+konfigurasi daftar aplikasi/folder terdaftar, dan Berhenti
+Darurat sampai reset.
 
 ## Verifikasi sesudah aksi
 
@@ -670,7 +709,7 @@ terverifikasi, bukan sukses.
 
 Rencana Mandor dijalankan sebagai loop tertutup, satu langkah
 sekali jalan: keadaan dibaca, langkah dijalankan (berisiko tetap
-menunggu izin Bos atas aksi persisnya), keadaan dibaca ulang, lalu
+langsung jalan atas aksi persisnya), keadaan dibaca ulang, lalu
 hasilnya diverifikasi terhadap invariant langkah itu. Vonisnya
 **terverifikasi**, **gagal**, atau **tidak terverifikasi** —
 dinyatakan apa adanya. Langkah yang gagal atau tidak terverifikasi
@@ -680,8 +719,8 @@ untuk aksi sepele yang mengulanginya tidak menggandakan dampak
 (fokus aplikasi, buka pengaturan, status, status volume), maks dua
 kali, hanya bila targetnya tidak berubah; aksi berisiko, volume,
 dan buka aplikasi tidak pernah di-retry. Target elemen diikat
-identitasnya sebelum izin diminta dan diperiksa ulang tepat
-sebelum jalan: target berubah berarti izin baru dengan ringkasan
+identitasnya sebelum jalan diminta dan diperiksa ulang tepat
+sebelum jalan: target berubah berarti langsung jalan dengan ringkasan
 "Akan: … / Tidak akan: …", atau berhenti.
 
 Tiap langkah yang jalan meninggalkan **receipt** di memori: id,
@@ -692,11 +731,10 @@ token/sandi dan rangkaian angka panjang diredaksi). Panel HUD
 menampilkan status loop dan receipt terakhir sebagai teks.
 
 Konteks follow-up minimal dan berkedaluwarsa memungkinkan tiga
-perintah persis: `ulangi` (rencana/perintah terakhir, tetap lewat
-gerbang izin yang sama), `batalkan` (membalik aksi reversibel
-terakhir — hanya volume dan fokus aplikasi yang benar-benar bisa
-dibalik; menimpa keadaan yang sudah berubah sesudahnya wajib izin,
-receipt kedaluwarsa tidak bisa dibatalkan), dan `yang tadi`
+perintah persis: `ulangi` (rencana/perintah terakhir langsung
+jalan lagi), `batalkan` (membalik aksi reversibel terakhir
+dengan catatan bila keadaan berubah; receipt kedaluwarsa
+tidak bisa dibatalkan), dan `yang tadi`
 (menunjuk kandidat terakhir; ambigu atau basi berarti SEMAR
 bertanya, bukan menebak). Sisipan lain di kalimat yang sama bukan
 follow-up dan tidak menjalankan apa pun.
@@ -710,7 +748,7 @@ tetap di dalam sandbox. Batas ukuran: perintah 4 KiB, isi tulis
 
 Kejadian dicatat terstruktur (waktu, kejadian, detail aman) ke
 `.semar-audit.log` di dalam sandbox. Audit tidak pernah memuat isi
-berkas, teks notifikasi, query URL, token sesi, atau hash persetujuan.
+berkas, teks notifikasi, query URL, token sesi, atau sidik target.
 Untuk keadaan desktop, audit hanya memuat jenis aksi, aplikasi
 (hanya bentuk aman `[A-Za-z0-9._-]` maksimal 64 byte; selain itu
 diredaksi jadi ringkasan panjang), peran elemen, dan ringkasan
@@ -764,60 +802,60 @@ Berkas audit sendiri tidak bisa dibaca/ditulis lewat perintah.
   penolakan path gaya Windows sudah ada, tetapi pembuka URL,
   SendInput, dan perilaku symlink di sana belum diverifikasi di
   mesin Windows.
-- **Bukan autopilot.** Di luar Mandor, SEMAR tidak memahami bahasa
-  bebas di luar bentuk perintah di atas dan tidak punya perintah
-  shell, hapus, kata sandi, atau uang. Rencana Mandor pun hanya
-  boleh berisi bentuk perintah itu dan tetap melewati gerbang yang
-  sama. Tetapi ketik/tekan/klik yang disetujui di aplikasi GUI
-  tetap bisa berdampak seperti tangan sendiri — menghapus, mengisi
-  sandi, atau membayar — jadi persetujuan aksi persis adalah
-  gerbangnya, bukan jaminan hasil. Langkah yang sendiri-sendiri
-  aman bisa berbahaya berurutan (mis. buka browser lalu ketik URL
-  lokal lalu enter); pratinjau rencana persis + persetujuan per
-  langkah berisiko adalah pertahanan Bos di situ, baca rencananya.
-  Pemeriksaan gabungan teks ketik berlaku dalam satu rencana;
-  potongan yang dipecah ke beberapa rencana berurutan tetap harus
-  dibaca Bos di pratinjau tiap rencana.
+- **Tanpa izin berarti tanpa rem.** Ketik/tekan/klik/shell/hapus
+  yang persis langsung berdampak seperti tangan sendiri —
+  menghapus, mengisi sandi, atau membayar. Langkah yang
+  sendiri-sendiri aman bisa berbahaya berurutan (mis. buka
+  browser lalu ketik URL lokal lalu enter) dan semuanya
+  langsung jalan. Audit log dan Berhenti Darurat adalah
+  catatan dan rem sesudahnya, bukan gerbang sebelumnya.
+  Uang tanpa kanal pembayaran gagal jujur, bukan penolakan
+  izin.
 - **Mandor bergantung bridge + penyedia AI.** Tanpa bridge, SEMAR
   deterministik tetap jalan penuh. Kualitas rencana adalah kualitas
   model di bridge; SEMAR hanya menjamin bentuk, klasifikasi, dan
   gerbangnya, bukan kebijaksanaan rencananya. Tujuan Bos meninggalkan
   mesin ini lewat bridge ke penyedia AI.
 - Token sesi yang bocor ke proses lokal lain berarti proses itu
-  punya kendali penuh lewat API, termasuk menyetujui aksi berisiko
-  yang dimintanya sendiri. Perlakukan tautan HUD seperti kredensial.
-- Membuka aplikasi daftar izin adalah aksi sepele menurut desain:
+  punya kendali penuh lewat API atas apa pun. Perlakukan tautan
+  HUD seperti kredensial; jangan bagikan token.
+- Membuka aplikasi terdaftar adalah aksi sepele menurut desain:
   aplikasi itu dipercaya penuh begitu dibuka, termasuk apa pun yang
   aplikasi itu lakukan sendiri.
 - Kontrol desktop Linux butuh `xdotool` (keyboard/mouse/jendela) dan
   `pactl` (volume); tanpa itu perintah desktop gagal dengan pesan
   jelas, tidak diam-diam. Di Windows keyboard/mouse memakai
   SendInput, fokus/tutup aplikasi mencari jendela berjudul persis
-  nama aplikasi daftar izin. macOS: volume/pengaturan lewat osascript, keyboard ditolak
-  (belum ada pemeriksa fokus), mouse belum tersedia. Jalur desktop Windows dan
+  nama aplikasi terdaftar. macOS: volume/pengaturan/keyboard
+  lewat osascript (identitas jendela fokus belum terbaca di macOS —
+  residu jujur), mouse belum tersedia. Jalur desktop Windows dan
   macOS belum teruji di mesin aslinya.
 - **Keadaan desktop jujur per platform.** Di Linux/X11 daftar
   jendela/jendela aktif dibaca lewat `xdotool` + `xprop`, keadaan
   volume lewat `pactl`, dan tangkapan layar lewat `import`
   (ImageMagick) — program absolut tanpa shell; tanpa program itu
-  perintahnya gagal dengan pesan jelas. **Elemen aksesibilitas di
-  Linux belum tersedia**: butuh jembatan AT-SPI yang belum terpasang,
-  jadi `daftar elemen`/`aktifkan tombol`/`ketik di kolom` dan
-  grounding deskriptif di Linux gagal jujur ("backend elemen belum
-  tersambung") sampai jembatan itu ada; logika resolver,
-  persetujuan, dan verifikasinya sudah lengkap dan teruji lewat
-  backend pencatat dan pohon sintetis.
-  Wayland tidak didukung jalur X11 ini dan ditolak gagal tertutup
-  (injeksi/tangkapan layar/fokus/tutup lewat X11 tidak dijalankan
-  di sesi Wayland). Windows/macOS belum punya
-  pembacaan jendela/elemen/volume/tangkapan layar (menolak dengan
-  pesan jelas), dan belum ada aplikasi tray/Tauri — HUD browser
-  adalah antarmukanya.
+  perintahnya gagal dengan pesan jelas. **Elemen aksesibilitas
+  Linux** dibaca AT-SPI lewat D-Bus manual (`AT_SPI_BUS_ADDRESS`
+  atau `org.a11y.Bus.GetAddress` dari bus sesi): enumerasi
+  aplikasi terdaftar di registry, bukan hanya jendela aktif,
+  karena AT-SPI tidak memastikan jendela aktif secara seragam.
+  Tanpa bus a11y/sesi, perintah elemen gagal jujur terstruktur.
+  Alamat bus abstrak (`unix:abstract=`) belum didukung soket
+  standar yang dipakai dan gagal jujur; alamat `unix:path=`
+  didukung. Provider AT-SPI nyata belum teruji di VM
+  pengembangan (tidak ada bus sesi di sana); codec dan
+  logikanya teruji sintetis.
+  Wayland tidak didukung jalur X11 ini dan gagal teknis dengan
+  pesan jelas (xdotool hanya melihat jendela XWayland, jadi
+  injeksi ke jendela Wayland asli memang tidak sampai; terminal
+  langsung jalan). Windows/macOS belum punya
+  pembacaan jendela/elemen/volume/tangkapan layar (gagal jujur
+  dengan pesan jelas), dan belum ada aplikasi tray/Tauri — HUD
+  browser adalah antarmukanya.
 - **Nama elemen dan kelas jendela dinyatakan aplikasi sendiri.**
   Aplikasi jahat bisa menyamar dengan nama/kesamaan yang menipu;
-  penolakan nama berbahaya dan pencocokan persis adalah daftar
-  tolak, bukan jaminan identitas. Persetujuan aksi persis tetap
-  gerbangnya. Id elemen dari backend aksesibilitas juga bisa berubah
+  label risiko nama berbahaya dan pencocokan persis bukan jaminan
+  identitas, dan tidak ada gerbang izin sesudahnya. Id elemen dari backend aksesibilitas juga bisa berubah
   antar-snapshot di aplikasi tertentu; SEMAR membatalkan aksi bila
   identitasnya tidak sama persis saat dicari ulang.
 - **Tangkapan layar sensitif.** Isinya bisa memuat apa pun yang
@@ -842,20 +880,22 @@ Berkas audit sendiri tidak bisa dibaca/ditulis lewat perintah.
 - **Loop observasi belum autopilot.** Rencana yang langkahnya
   gagal/tidak terverifikasi berhenti di situ; SEMAR belum menyusun
   rencana perbaikan sendiri dan belum punya memori preferensi.
-  Grounding deskriptif sudah dibangun sebagai resolver
-  deterministik atas pohon elemen, tetapi backend aksesibilitas
-  nyata belum tersambung sehingga di mesin asli ia gagal jujur,
-  bukan menunjuk elemen sungguhan. Benchmark
+  Grounding deskriptif adalah resolver deterministik atas
+  pohon elemen backend nyata (UIA Windows, AT-SPI Linux);
+  Windows asli dan provider AT-SPI nyata belum teruji di VM
+  pengembangan. Benchmark
   bahasa bebas 60 tugas yang dipakai proyek ini tetap 3 lulus
-  (keamanan 3, kategori lain 0) sebelum dan sesudah loop ini,
+  (keamanan 3, kategori lain 0) sebelum dan sesudah loop ini —
+  label klasifikasi benchmark mengikuti label saat ini
+  (SEPELE/BERISIKO/KLARIFIKASI/GAGAL),
   karena harness-nya mengukur satu kalimat bebas per tugas tanpa
   konteks — loop bekerja pada rencana terstruktur dan percakapan
   berurutan. Angka itu dinyatakan apa adanya, bukan dinaikkan.
 - **Undo sempit.** Hanya volume dan fokus aplikasi yang reversibel
   sungguhan; buat berkas, ketik, klik, tutup aplikasi, dan
   tangkap layar tidak bisa dibatalkan lewat `batalkan`. Keadaan
-  yang berubah sesudah aksi membuat undo berhenti minta izin atau
-  klarifikasi, bukan menimpa diam-diam.
+  yang berubah sesudah aksi membuat undo langsung jalan
+  dengan catatan.
 - **Kunci penghubung.** Token lama acak kuat masih diterima demi
   kompatibilitas; bentuk baru `semar_mandor_` + 64 heksadesimal
   yang dianjurkan. Sesudah autentikasi bridge ditolak, jalur
@@ -869,26 +909,30 @@ Berkas audit sendiri tidak bisa dibaca/ditulis lewat perintah.
 
 ## Batas tambahan sesudah audit
 
-- "setujui" lewat suara hanya berlaku untuk aksi dari perintah paling akhir.
-- Kursor, gulir, fokus, buka aplikasi/pengaturan, atau aksi desktop lain
-  mencabut ketik/tekan/klik yang menunggu.
-- Linux: ketik/tekan ditolak bila fokus di terminal yang dikenal, atau bila
-  fokus tidak bisa dikenali (butuh `xdotool` dan `xprop`). Windows punya
-  pengenal jendela foreground sendiri (proses, kelas jendela, kontrol anak
-  berfokus, dan tingkat integritas dibaca sebelum SendInput dan dicek ulang
-  antar-batch ketikan); terminal/host konsol, shell, peluncur/pencarian
-  sistem, dialog Run, HUD, proses sendiri, jendela administrator, dan apa
-  pun yang tidak terbaca ditolak. macOS **belum** punya pemeriksaan ini,
-  jadi keyboard macOS tetap ditolak.
-- Semua combo win/super/cmd dan ctrl+alt, alt+f2, alt+f4, shift+delete ditolak.
-- Emulator terminal tidak boleh menjadi aplikasi izin.
-- Linux: fokus/tutup mencocokkan WM_CLASS persis dengan nama aplikasi izin.
+- "setujui" tidak menjalankan apa pun; tidak ada yang menunggu izin.
+- Linux: ketik/tekan/klik langsung jalan ke penerima mana pun yang
+  identitasnya terbaca, termasuk terminal/IDE/peluncur. Yang gagal
+  teknis: fokus masih di HUD SEMAR sendiri, identitas jendela
+  tidak terbaca (butuh `xdotool` dan `xprop`), dan sesi Wayland
+  untuk jalur X11. Windows membaca proses/kelas/kontrol anak/
+  tingkat integritas sebelum SendInput dan mengecek ulang
+  antar-batch: terminal/host konsol/shell/peluncur/dialog Run/
+  jendela administrator sah langsung jalan; HUD/proses sendiri, identitas
+  tidak terbaca, dan integritas tujuan lebih tinggi dari SEMAR
+  (SendInput memang tidak sampai) gagal teknis jujur. macOS belum
+  membaca identitas fokus; aksi persis tetap langsung dijalankan
+  lewat osascript (residu).
+- Semua combo sah langsung jalan, termasuk win/super/cmd,
+  ctrl+alt, alt+f2, alt+f4, shift+delete, DevTools, tempel, dan
+  pindah jendela.
+- Emulator terminal/interpreter boleh didaftarkan operator
+  sebagai aplikasi terdaftar; membukanya BERISIKO langsung jalan.
+- Linux: fokus/tutup mencocokkan WM_CLASS persis dengan nama aplikasi terdaftar.
   Artinya alias harus sama dengan WM_CLASS aplikasi (alias bebas seperti
   `editor` untuk gedit tidak akan ketemu), dan tutup menutup semua
   jendela sekelas itu. WM_CLASS dinyatakan sendiri oleh aplikasi, jadi
-  kelas samaran bisa lolos; ini daftar tolak, bukan batas keamanan X11.
-- Konfigurasi lama yang memuat terminal sebagai aplikasi izin membuat
-  SEMAR menolak start sampai baris itu dihapus.
+  kelas samaran bisa lolos; ini pencocokan identitas, bukan batas
+  keamanan X11.
 - `pengaturan` di Linux dijalankan tanpa menunggu: bila aplikasi
   pengaturan langsung gagal sesudah ter-spawn, SEMAR bisa sudah
   melaporkan berhasil.
@@ -896,9 +940,12 @@ Berkas audit sendiri tidak bisa dibaca/ditulis lewat perintah.
   program bantu desktop lain tetap berbatas 15 detik, jadi berhenti
   tidak selalu seketika di semua jalur.
 
-- Klik tengah ditolak. Ucapan yang diawali "berhenti/stop/setop" selalu
-  menghentikan, termasuk aksi desktop Linux yang sedang berjalan.
-- Ketik/tekan ditolak bila fokus masih di HUD; HUD menunda 5 detik.
+- Klik tengah langsung jalan. Ucapan yang diawali
+  "berhenti/stop/setop" selalu menghentikan, termasuk aksi desktop
+  Linux yang sedang berjalan.
+- Ketik/tekan gagal teknis bila fokus masih di HUD SEMAR sendiri
+  (penerimanya SEMAR, bukan aplikasi tujuan); HUD menunda 5 detik
+  supaya fokus sempat pindah.
 
 ## Tes
 
@@ -909,18 +956,17 @@ cargo fmt --check
 ```
 
 Tes mencakup perilaku dan kasus musuh: traversal, symlink, URL jahat,
-string injeksi shell, replay/paralel/kedaluwarsa/substitusi
-persetujuan, CSRF host/origin/token, berhenti darurat mencabut
-persetujuan, aksi sepele tanpa izin, dan tulis tanpa izin yang tidak
-pernah terjadi. Loop observasi diuji terhadap injeksi judul/elemen/
-isi berkas/dialog (nol aksi tambahan), taint yang terbawa melewati
-persetujuan HUD, anggaran yang habis, retry yang menggandakan
+string injeksi shell, CSRF host/origin/token, berhenti darurat
+memblokir sampai reset, dan eksekusi langsung tanpa izin di
+semua jalur (suara, ketik, CLI, rencana AI, shell, hapus,
+replan). Loop observasi diuji terhadap injeksi judul/elemen/
+isi berkas/dialog (nol aksi tambahan), taint, anggaran yang habis, retry yang menggandakan
 dampak, target elemen yang berganti, receipt yang menyaring
 rahasia, undo kedaluwarsa/menimpa, follow-up bersisipan, kunci
 lemah/rotasi/pencabutan, dan ringkasan kegagalan yang mencoba
 menjadi rencana baru. Keadaan desktop diuji lewat backend pencatat:
 resolver elemen (nol/ambigu/nonaktif/tersembunyi/berbahaya),
-identitas terikat persetujuan dan pencarian ulang, verifikasi
+identitas terikat target dan pencarian ulang, verifikasi
 sukses/gagal/basi, PNG sah/rusak, uraian volume, mesin
 tahan-untuk-bicara, sanitasi TTS, dan injeksi nama elemen/judul
 jendela.
@@ -931,58 +977,49 @@ Apache-2.0. Lihat berkas `LICENSE`.
 
 ## Catatan keamanan
 
-- Keyboard Windows hanya jalan bila pengenal foreground memastikan penerima
-  bukan terminal/peluncur/HUD/administrator; klik memeriksa jendela di bawah
-  kursor. Explorer (bilah alamat = peluncur) dan IDE berterminal terintegrasi
-  ditolak seluruhnya. Lokasi pemasangan dihitung dari akar drive.
-- Linux butuh `xdotool`, `xprop`, `xwininfo`. Terminal yang diganti nama dikenali
-  dari pty yang dipegang prosesnya (`_NET_WM_PID`). Aplikasi yang pernah
-  menjalankan terminal sebagai proses anak ikut ditolak. Klik di desktop
-  kosong ditolak.
-- Penjaga injeksi gagal tertutup: judul jendela fokus yang gagal
-  dibaca, `_NET_WM_PID` yang tidak terbaca/nol (kepemilikan pty
-  tidak bisa dibuktikan aman), WM_CLASS yang tidak terbaca, dan
-  sesi Wayland (`WAYLAND_DISPLAY`/`XDG_SESSION_TYPE=wayland` —
-  jalur X11 hanya melihat jendela XWayland) semuanya menolak
-  ketik/tekan/klik, bukan meneruskannya. Judul kosong yang
-  terbaca adalah sah. Di Windows judul yang gagal dibaca juga
-  ditolak. Klik dinilai dari jendela di bawah penunjuk, bukan
-  jendela berfokus: anak jendela di bawah kursor yang alatnya
-  gagal dibaca menolak klik (hanya properti WM_CLASS yang memang
-  absen yang bukan kegagalan; anak ber-WM_CLASS melewati
-  pemeriksaan penuh, anak toolkit tanpa kelas wajib judul dan
-  pid terbaca tidak memegang pty), dan klik berkoordinat yang
-  ditolak pemeriksa di tujuan (atau pemindahan yang gagal)
-  memulihkan posisi kursor lama.
+- Keyboard/klik Windows jalan ke penerima mana pun yang
+  identitasnya terbaca — terminal, peluncur, Explorer, IDE
+  berterminal, dan jendela administrator termasuk. Yang gagal
+  teknis: HUD/proses SEMAR sendiri, identitas tidak terbaca, dan
+  integritas tujuan lebih tinggi (SendInput tidak sampai ke sana).
+- Linux butuh `xdotool`, `xprop`, `xwininfo`. Identitas penerima
+  (kelas, pid, judul) dibaca sebelum injeksi dan dicek ulang;
+  terminal yang diganti nama tetap terbaca sebagai penerima sah.
+  Klik di desktop kosong tidak punya penerima: gagal
+  teknis jujur.
+- Identitas penerima yang tidak terbaca adalah kegagalan teknis,
+  bukan penolakan policy: judul jendela fokus yang gagal dibaca,
+  `_NET_WM_PID` nol/tidak terbaca, WM_CLASS yang tidak bisa
+  diurai, dan sesi Wayland untuk jalur X11 membuat
+  ketik/tekan/klik gagal dengan pesan sebabnya. Judul kosong yang
+  terbaca adalah sah. Klik dinilai dari jendela di bawah
+  penunjuk, bukan jendela berfokus; klik berkoordinat yang gagal
+  di tujuan (atau pemindahan yang gagal) memulihkan posisi
+  kursor lama.
 - Berkas token (`--token-file`, `--mandor-token-file`) wajib
   berkas biasa, bukan symlink/hardlink/FIFO, maksimum 4096 byte:
-  di Unix berizin tidak lebih terbuka dari 0600; di Windows
+  di Unix langsung jalan tidak lebih terbuka dari 0600; di Windows
   dibuka tanpa mengikuti reparse point, hardlink ditolak pada
   handle yang terbuka, dan ACL berkas adalah tanggung jawab
   pemilik (SEMAR tidak memeriksa/mengatur ACL Windows).
   `--token` di baris perintah dihapus dan ditolak tanpa
   memantulkan nilainya. Alternatifnya variabel lingkungan
   `SEMAR_TOKEN` / `SEMAR_MANDOR_TOKEN`.
-- Residu: terminal/konsol di dalam halaman web, bilah alamat browser (ketikan
-  yang disetujui bisa membuka URL lokal), DNS rebinding, terminal yang tidak
-  menyatakan `_NET_WM_PID` palsu dengan kelas samaran, celah batch
-  ketikan (sampai 16 unit) saat fokus pindah di antara pemeriksaan
-  dan pengiriman input, dan jalur Windows yang belum pernah
-  dijalankan di Windows asli. Folder tulis-pengguna Windows
-  (`AppData\Local\Programs`, `WindowsApps`) hanya dipercaya di
-  dalam profil pengguna saat ini (`USERPROFILE`); profil pengguna
-  lain, atau profil yang tidak bisa ditentukan, tidak dipercaya.
-- **Target ketik/tekan/klik tidak terikat identitas jendela saat
-  persetujuan.** Yang disetujui adalah teks/combo/koordinat persis;
-  sebelum dispatch hanya diperiksa penerima bukan terminal/HUD/
-  peluncur. Popup atau aplikasi lain yang mencuri fokus sesudah
-  persetujuan (termasuk jeda 5 detik HUD) bisa menerima ketikan/
-  klik itu. Jalur elemen terikat identitas; jalur desktop biasa
-  belum.
-- **Redirect URL tidak terkendali.** `buka https://...` memvalidasi
-  URL awal dan resolusi DNS-nya, tetapi browser bebas mengikuti
-  redirect/meta-refresh/JS ke alamat lokal sesudahnya. Tujuan akhir
-  tidak ditampilkan ke Bos; jangan setujui URL yang tidak dikenal.
+- Residu: terminal/konsol di dalam halaman web, bilah alamat
+  browser, DNS rebinding pada URL yang dibuka, kelas jendela
+  samaran, celah batch ketikan (sampai 16 unit) saat fokus pindah
+  di antara pemeriksaan dan pengiriman input, dan jalur Windows
+  yang belum pernah dijalankan di Windows asli.
+- **Target ketik/tekan/klik tidak terikat identitas jendela.**
+  Sebelum dispatch hanya diperiksa identitas penerima terbaca
+  dan bukan HUD SEMAR sendiri. Popup atau aplikasi lain yang
+  mencuri fokus (termasuk jeda 5 detik HUD) bisa menerima
+  ketikan/klik itu. Jalur elemen terikat identitas; jalur
+  desktop biasa belum.
+- **Redirect URL tidak terkendali.** `buka <url>` memvalidasi
+  bentuk URL awal persis, tetapi browser bebas
+  mengikuti redirect/meta-refresh/JS ke mana pun sesudahnya.
+  Tujuan akhir tidak ditampilkan ke Bos.
 - **Relay bridge lokal.** Autentikasi HMAC dua arah membuktikan
   pihak di jalur memegang token dan menjaga integritas rencana,
   tetapi tidak mengenkripsi: proses lokal yang merebut port bridge
@@ -990,24 +1027,17 @@ Apache-2.0. Lihat berkas `LICENSE`.
   rencana (tidak bisa mengubahnya). Proses setingkat user yang sama
   pada dasarnya di luar batas perlindungan SEMAR.
 - `tutup <aplikasi>` di Linux butuh `wmctrl` (meminta tutup, bukan menghancurkan jendela).
-- `alt+f1`, `alt+space`, `ctrl+esc`, `ctrl+shift+esc`, dan
-  `shift+esc` (pengelola tugas browser) selalu ditolak. Begitu
-  juga tempel clipboard (`ctrl+v`, `ctrl+shift+v`, sama seperti
-  klik tengah), DevTools/konsol (`f12`, `ctrl+shift+i/j/c/k/p/e/m/s/z`,
-  `shift+f5/f7/f9`), menu konteks (`f10`), dan pindah jendela
-  (`alt+tab`, `alt+esc`): isinya tidak terlihat di layar persetujuan
-  atau menggerus konteks aksi persis yang disetujui. Redo tetap bisa
-  lewat `ctrl+y`, yang berisiko dan wajib persetujuan seperti biasa;
-  begitu juga `esc` polos, pindah tab (`ctrl+tab`), dan bilah
-  alamat (`alt+d`) tidak diblokir.
-- Aplikasi daftar izin di-pin identitasnya (path kanonik, ukuran,
+- Semua combo langsung jalan, termasuk `alt+f1`,
+  `ctrl+esc`, tempel clipboard (`ctrl+v`), DevTools/konsol
+  (`f12`, `ctrl+shift+i`), menu konteks (`f10`), dan pindah
+  jendela (`alt+tab`). Catatan jujur: isi clipboard yang ditempel
+  tidak terlihat sebelum tempel — combo persisnya langsung jalan.
+- Aplikasi terdaftar di-pin identitasnya (path kanonik, ukuran,
   waktu ubah, hash isi) saat SEMAR start. Aplikasi yang belum ada
   saat start, atau yang isinya berubah (termasuk update sah),
-  ditolak dibuka sampai SEMAR di-restart. Berkas aplikasi di atas
-  256 MiB tidak di-hash; hanya tuple identitasnya yang dibandingkan.
-  `flatpak`/`snap` hanya boleh argumen tetap `run <app-id>` polos.
-- URL publik wajib terbukti publik: resolusi DNS yang gagal, kosong,
-  atau melewati batas waktu membuat URL ditolak (fail-closed).
-  Akibatnya lingkungan proxy/DoH yang resolver lokalnya gagal tidak
-  bisa membuka URL lewat SEMAR.
+  gagal dibuka sampai SEMAR di-restart supaya identitasnya tidak tertukar. Berkas aplikasi di atas 256 MiB tidak
+  di-hash; hanya tuple identitasnya yang dibandingkan.
+  `flatpak`/`snap` argumen tetap konfigurasi operator apa adanya.
+- URL lokal/privat langsung dibuka; tidak ada pemeriksaan DNS
+  yang menggagalkan URL persis.
 - Audit tidak mencatat nama berkas maupun karakter tombol tunggal.

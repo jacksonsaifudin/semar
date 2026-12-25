@@ -1,5 +1,11 @@
-//! Mesin SEMAR: menjalankan aksi sepele langsung, menahan aksi berisiko
-//! sampai ada persetujuan eksplisit, dan menolak sisanya.
+//! Mesin SEMAR: semua aksi yang persis langsung dijalankan,
+//! apa pun kelas risikonya dan dari jalur mana pun (suara, ketik,
+//! CLI, rencana bridge/AI). Keputusan pemilik: tidak ada izin,
+//! persetujuan, atau klik setuju di jalur mana pun. Klasifikasi
+//! sepele/berisiko hanya label audit. Yang belum persis/ambigu
+//! adalah klarifikasi jujur, bukan tebakan. Berhenti darurat
+//! tetap menghentikan aksi baru sampai reset, dan semua aksi
+//! tercatat di audit log.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
@@ -9,10 +15,6 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::approval::{
-    approval_matches_target, approval_summary, target_fingerprint, ApprovalSource, ApprovalStore,
-    VoiceApproval, DEFAULT_TTL_SECS,
-};
 use crate::catalog::{
     format_clock_date, format_date_short, format_size, list_dir_meta, miss_reason_code,
     next_clock_unix, render_catalog, search_files_meta, search_files_root, split_compound,
@@ -21,8 +23,8 @@ use crate::catalog::{
 };
 use crate::command::{
     classify_action, classify_command_with_context, is_destructive_or_external, normalize_ref_name,
-    parse_command, parse_follow_up, reads_untrusted_content, target_label, url_host,
-    url_resolves_locally, validate_https_url, Action, Classification, FollowUpPhrase, RefSel,
+    parse_command, parse_follow_up, reads_untrusted_content, target_label, url_host, validate_url,
+    Action, Classification, FollowUpPhrase, RefSel,
 };
 use crate::context::{
     compare_snapshot, AppRef, Candidate, CandidateIntent, CandidateKind, ContextState, FileRef,
@@ -33,8 +35,9 @@ use crate::desktop_state::{
     desktop_snapshot_digest, re_resolve_element, resolve_element, validate_png, ElementIntent,
     ElementRole, MAX_SCREENSHOT_BYTES,
 };
+use crate::elements::{goal_mentions_elements, ElementTreeCache, NumberedSnapshot};
 use crate::grounding::{
-    resolve as resolve_grounding, verify_approved_fingerprint, ElementDescription, GroundingIntent,
+    resolve as resolve_grounding, verify_bound_fingerprint, ElementDescription, GroundingIntent,
     GroundingOutcome, ScoredCandidate,
 };
 use crate::memory::{MemoryAction, MemoryKind, MemoryLayer, MemoryStore};
@@ -51,8 +54,8 @@ use crate::verify::{
     verify_step_invariant, verify_typed_transition, verify_volume, with_freshness, Invariant,
     ObservedState, Verification,
 };
-use crate::voice::{is_voice_approval, prepare_voice_command, spoken_summary, CommandSource};
-use crate::voiceprint::{VoiceDecision, VoiceGuard, VoiceProfile};
+use crate::voice::{is_voice_confirm_word, prepare_voice_command, spoken_summary, CommandSource};
+use crate::voiceprint::{VoiceGuard, VoiceProfile};
 
 /// Aplikasi yang boleh dibuka: nama -> path absolut + argumen tetap.
 /// Pengguna tidak pernah bisa menambah argumen sendiri.
@@ -62,10 +65,9 @@ pub struct AllowApp {
     pub args: Vec<String>,
 }
 
-/// Program yang tidak boleh menjadi aplikasi izin: interpreter,
-/// pembuka generik, dan alat serbaguna yang bisa menjalankan perintah
-/// lain. Daftar ini pertahanan berlapis; konfigurasi operator tetap
-/// sumber kepercayaan utamanya.
+/// Program serbaguna (interpreter, terminal, pembuka generik):
+/// boleh dikonfigurasi operator sebagai aplikasi terdaftar, tetapi
+/// membukanya BERISIKO (label audit), langsung jalan, bukan sepele.
 const INTERPRETERS: &[&str] = &[
     "python",
     "pythonw",
@@ -303,7 +305,7 @@ const INTERPRETERS: &[&str] = &[
     "dism",
 ];
 
-/// Ekstensi skrip: berkas seperti ini tidak pernah aplikasi izin,
+/// Ekstensi skrip: berkas seperti ini tidak pernah aplikasi terdaftar,
 /// apa pun nama depannya.
 const SCRIPT_EXTENSIONS: &[&str] = &[
     "bat",
@@ -401,6 +403,15 @@ fn interpreter_basename(base: &str) -> bool {
     })
 }
 
+/// Membuka aplikasi terminal/interpreter/alat serbaguna yang
+/// didaftarkan operator naik kelas BERISIKO (label audit) langsung jalan nama persis.
+/// Satu definisi untuk dispatch, dry-run, dan `semar check`.
+pub fn app_path_is_sensitive(path: &Path) -> bool {
+    path.file_name()
+        .map(|base| interpreter_basename(&base.to_string_lossy()))
+        .unwrap_or(false)
+}
+
 pub fn validate_allow_app(name: &str, app: &AllowApp) -> Result<(), String> {
     if name.is_empty()
         || !name
@@ -423,45 +434,15 @@ pub fn validate_allow_app(name: &str, app: &AllowApp) -> Result<(), String> {
     {
         return Err(format!("argumen tetap aplikasi '{name}' tidak valid"));
     }
-    let base = app
-        .path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    if interpreter_basename(&base) {
-        return Err(format!(
-            "aplikasi '{name}' adalah interpreter/alat serbaguna ({base}), ditolak sebagai aplikasi izin"
-        ));
-    }
-    // flatpak/snap adalah cara sah membuka app GUI, tetapi hanya
-    // bentuk run polos: --command/--env/--filesystem dan subcommand
-    // lain adalah jalur shell bebas.
-    let stem_lower = base.to_ascii_lowercase();
-    let stem_plain = stem_lower
-        .strip_suffix(".exe")
-        .unwrap_or(stem_lower.as_str());
-    if stem_plain == "flatpak" || stem_plain == "snap" {
-        let args_ok = app.args.first().map(|a| a == "run").unwrap_or(false)
-            && app.args.len() == 2
-            && !app.args[1].starts_with('-');
-        if !args_ok {
-            return Err(format!(
-                "aplikasi '{name}' ({base}) hanya boleh argumen tetap 'run <app-id>' polos, ditolak"
-            ));
-        }
-    }
-    // Bila target ada, periksa nama akhir sesudah symlink diselesaikan:
-    // tautan bernama "editor" ke python tetap ditolak.
+    // Terminal/interpreter/alat serbaguna boleh dikonfigurasi
+    // operator; membukanya naik kelas BERISIKO di engine.
+    // Bila target ada, target wajib berkas biasa.
     if let Ok(canonical) = std::fs::canonicalize(&app.path) {
         let target_base = canonical
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        if interpreter_basename(&target_base) {
-            return Err(format!(
-                "aplikasi '{name}' menunjuk ke interpreter ({target_base}), ditolak"
-            ));
-        }
+        let _ = target_base;
         if !canonical.is_file() {
             return Err(format!("aplikasi '{name}' bukan berkas biasa"));
         }
@@ -516,13 +497,6 @@ impl Launcher for SystemLauncher {
 }
 
 #[derive(Debug, Clone)]
-pub struct PendingInfo {
-    pub hash: String,
-    pub expiry_unix: u64,
-    pub action_display: String,
-}
-
-#[derive(Debug, Clone)]
 pub struct Outcome {
     /// Perintah persis seperti diterima (transkrip).
     pub transcript: String,
@@ -533,20 +507,16 @@ pub struct Outcome {
     pub failed: bool,
     /// Ringkasan aman untuk dibacakan keras-keras oleh HUD/TTS.
     pub speak: String,
-    pub pending: Option<PendingInfo>,
-    /// Penolakan sidik suara eksplisit: server memakai ini untuk
-    /// membatalkan cooldown transkrip, bukan menebak dari pesan.
-    pub voice_rejected: bool,
-    /// Miss lokal terstruktur: server menawarkan pratinjau bridge
-    /// dari field ini, bukan menebak teks pesan. None bila perintah
-    /// ter-parse lokal atau miss tidak boleh ditawarkan.
+    /// Miss lokal terstruktur: server meneruskan tujuan ini ke
+    /// bridge dari field ini, bukan menebak teks pesan. None bila
+    /// perintah ter-parse lokal atau miss tidak diteruskan.
     pub miss: Option<MissInfo>,
 }
 
 /// Miss parse lokal + keputusan routingnya. `offer_bridge` hanya
 /// true untuk teks pemilik langsung, rute model, privasi mati;
-/// Bos tetap harus memeriksa pratinjau dan klik Jalankan sendiri,
-/// tidak ada pengiriman diam-diam. Suara tidak pernah ditawarkan.
+/// tujuan diteruskan ke bridge dan rencananya langsung dijalankan
+/// tanpa izin/pratinjau. Suara tidak pernah ditawarkan.
 #[derive(Debug, Clone)]
 pub struct MissInfo {
     pub decision: RouteDecision,
@@ -555,27 +525,31 @@ pub struct MissInfo {
 }
 
 impl Outcome {
-    fn new(
-        transcript: String,
-        classification: String,
-        message: String,
-        pending: Option<PendingInfo>,
-    ) -> Self {
-        let speak = spoken_summary(&classification, &message, pending.is_some());
-        // Satu titik penentuan gagal di dalam mesin: BLOCK selalu
-        // gagal, dan execute_trivial menandai kegagalannya "Gagal:".
-        let failed = classification == "BLOCK" || message.starts_with("Gagal:");
+    fn new(transcript: String, classification: String, message: String) -> Self {
+        let speak = spoken_summary(&classification, &message);
+        // Satu titik penentuan gagal di dalam mesin: GAGAL dan
+        // KLARIFIKASI tidak menjalankan apa pun, dan
+        // execute_trivial menandai kegagalannya "Gagal:".
+        let failed = classification == "GAGAL"
+            || classification == "KLARIFIKASI"
+            || message.starts_with("Gagal:");
         Self {
             transcript,
             classification,
             message,
             failed,
             speak,
-            pending,
-            voice_rejected: false,
             miss: None,
         }
     }
+}
+
+/// Sidik target persis satu aksi: hash encoding kanoniknya.
+/// Dipakai memeriksa elemen/target yang sama persis antara
+/// resolusi dan eksekusi langkah rencana (bukan izin: tidak ada
+/// yang menunggu klarifikasi).
+pub fn target_fingerprint(action: &Action) -> String {
+    crate::sha256::sha256_hex(&action.canonical_bytes(b"semar-target", 0))
 }
 
 pub fn now_unix() -> u64 {
@@ -587,7 +561,7 @@ pub fn now_unix() -> u64 {
 
 /// Escape karakter kontrol/format dari isi berkas/nama berkas sebelum
 /// ditampilkan, supaya escape ANSI/bidi dari berkas tidak menipu
-/// terminal atau layar persetujuan. Baris baru dan tab dipertahankan.
+/// terminal atau layar. Baris baru dan tab dipertahankan.
 pub fn sanitize_display(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
@@ -623,13 +597,6 @@ pub fn audit_app_label(app: &str) -> String {
     } else {
         format!("redacted-{}b", app.len())
     }
-}
-
-fn check_url_target_with(url: &str, resolves_locally: fn(&str) -> bool) -> Result<(), String> {
-    if resolves_locally(url) {
-        return Err("host URL mengarah ke jaringan lokal/privat".to_string());
-    }
-    Ok(())
 }
 
 /// Combo untuk audit: karakter tunggal disamarkan, supaya teks yang
@@ -730,18 +697,12 @@ pub struct Engine {
     /// Epoch berhenti: naik tiap preempt/reset. Rencana AI menangkap
     /// epoch awal dan berhenti bila berubah di tengah jalan.
     stop_epoch: std::sync::atomic::AtomicU64,
-    approvals: ApprovalStore,
     stopped: Arc<Mutex<bool>>,
-    /// Persetujuan yang dicabut `preempt` sebelum gerbang didapat.
-    preempted: std::sync::atomic::AtomicUsize,
-    /// Gerbang serial: berhenti darurat dan persetujuan tidak balapan.
+    /// Gerbang serial: perintah tidak balapan satu sama lain.
     gate: Mutex<()>,
     notifications: Arc<Mutex<Vec<String>>>,
     launcher: Box<dyn Launcher>,
     desktop: Arc<dyn Desktop>,
-    /// Pemeriksa tujuan URL; bawaan resolusi DNS nyata. Bisa diganti
-    /// penanam/tes supaya tidak bergantung jaringan mesin.
-    url_resolves_locally: fn(&str) -> bool,
     /// Sidik suara Bos: bila terdaftar, perintah suara wajib cocok.
     voice_guard: Mutex<VoiceGuard>,
     /// Receipt tiap aksi yang benar-benar terjadi (maks 50, undo).
@@ -762,22 +723,11 @@ pub struct Engine {
     /// Penghitung audit repetitif yang di-coalesce supaya flood
     /// token tidak menggeser bukti kritis keluar dari log.
     audit_coalesce: Mutex<AuditCoalesce>,
-    /// Persetujuan menunggu yang berasal dari permintaan undo.
-    /// Satu receipt hanya punya satu izin undo yang hidup:
-    /// permintaan ulang mengembalikan izin yang sama, dan memakai
-    /// satu izin mencabut hash lain untuk receipt itu. Rujukan
-    /// undo hanya dibuang sesudah izin diberikan dan eksekusi
-    /// dicoba; penolakan izin mempertahankannya selama umur
-    /// receipt.
-    pending_undo_approvals: Mutex<Vec<PendingUndoApproval>>,
     /// Event stop episode berhenti yang sedang berjalan sudah
     /// tercatat utuh: stop berikutnya yang tidak mengubah keadaan
     /// di-coalesce jadi ringkasan audit, aksinya tidak dibatasi.
     stop_audit_recorded: Mutex<bool>,
-    /// Ringkasan aman aksi terakhir yang menunggu izin, untuk
-    /// menjawab "lanjutkan" tanpa menyetujui apa pun.
-    last_pending_summary: Mutex<Option<String>>,
-    /// Folder hanya-baca izin operator (--allow-dir), ter-pin.
+    /// Folder hanya-baca terdaftar operator (--allow-dir), ter-pin.
     allow_dirs: Mutex<BTreeMap<String, AllowDir>>,
     /// Berkas alias operator di luar sandbox (--alias-file).
     alias_file: Mutex<Option<PathBuf>>,
@@ -797,10 +747,10 @@ pub struct Engine {
     reminder_threads_alive: Arc<std::sync::atomic::AtomicUsize>,
     /// Jangan ganggu: kedaluwarsa unix + token generasi thread.
     dnd_until: Arc<Mutex<Option<u64>>>,
+    /// Satu worker kedaluwarsa DND per engine: aktivasi berulang
+    /// tidak menumpuk thread tidur (DoS thread per aktivasi).
+    dnd_worker: Arc<std::sync::atomic::AtomicBool>,
     dnd_token: Arc<std::sync::atomic::AtomicU64>,
-    /// Sisa langkah majemuk yang menunggu izin langkah berisiko,
-    /// terikat hash persetujuan langkah itu persis.
-    compound_pending: Mutex<BTreeMap<String, Vec<String>>>,
     /// Snapshot keadaan jendela terakhir untuk state diff:
     /// (id, aplikasi, hash judul, fokus) + volume persen.
     last_state_snapshot: Mutex<Option<StateSnapshot>>,
@@ -814,6 +764,13 @@ pub struct Engine {
     token_ledger: Mutex<TokenLedger>,
     /// Memori berlapis lokal pemilik (sesi RAM + persisten sandbox).
     memory: Mutex<MemoryStore>,
+    /// Daftar elemen bernomor terakhir (kontrak bridge/pemilik):
+    /// nomor+token mengikat identitas+sidik jari lokal, tanpa
+    /// koordinat. Gugur bersama berhenti/reset dan kedaluwarsa.
+    numbered_elements: Mutex<Option<NumberedSnapshot>>,
+    /// Cache pohon elemen 300 ms untuk daftar/bridge
+    /// beruntun; aksi tidak pernah memakai cache ini.
+    element_tree_cache: Mutex<Option<ElementTreeCache>>,
 }
 
 /// Satu timer/alarm/pengingat deklaratif: hanya notifikasi lokal
@@ -882,17 +839,6 @@ impl Drop for ReminderThreadGuard {
 
 /// Snapshot state diff: (id, aplikasi, hash judul, fokus) + volume.
 type StateSnapshot = (Vec<(String, String, String, bool)>, Option<u16>);
-
-/// Izin undo yang sedang menggantung untuk satu receipt, beserta
-/// tampilan persisnya supaya permintaan ulang bisa mengembalikan
-/// izin yang sama persis.
-#[derive(Debug, Clone)]
-struct PendingUndoApproval {
-    hash: String,
-    receipt_id: u64,
-    expiry_unix: u64,
-    action_display: String,
-}
 
 /// Satu entri undo: aksi kebalikan untuk satu receipt.
 #[derive(Debug, Clone)]
@@ -1045,7 +991,7 @@ fn now_ms() -> u64 {
 }
 
 /// Berkas pengingat persisten di sandbox (privat, bukan perintah).
-/// Ringkasan judul jendela untuk ikatan persetujuan/state diff:
+/// Ringkasan judul jendela untuk ikatan target/state diff:
 /// hash, bukan judul mentah, yang masuk canonical/audit.
 fn title_digest(title: &str) -> String {
     crate::sha256::sha256_hex(title.as_bytes())[..16].to_string()
@@ -1795,22 +1741,7 @@ impl Engine {
         apps: BTreeMap<String, AllowApp>,
         launcher: Box<dyn Launcher>,
     ) -> Result<Self, String> {
-        Self::with_ttl(sandbox, apps, launcher, DEFAULT_TTL_SECS)
-    }
-
-    pub fn with_ttl(
-        sandbox: Sandbox,
-        apps: BTreeMap<String, AllowApp>,
-        launcher: Box<dyn Launcher>,
-        approval_ttl_secs: u64,
-    ) -> Result<Self, String> {
-        Self::with_desktop(
-            sandbox,
-            apps,
-            launcher,
-            Box::new(SystemDesktop),
-            approval_ttl_secs,
-        )
+        Self::with_desktop(sandbox, apps, launcher, Box::new(SystemDesktop))
     }
 
     pub fn with_desktop(
@@ -1818,7 +1749,6 @@ impl Engine {
         apps: BTreeMap<String, AllowApp>,
         launcher: Box<dyn Launcher>,
         desktop: Box<dyn Desktop>,
-        approval_ttl_secs: u64,
     ) -> Result<Self, String> {
         for (name, app) in &apps {
             validate_allow_app(name, app)?;
@@ -1844,16 +1774,13 @@ impl Engine {
             sandbox,
             apps,
             pinned,
-            approvals: ApprovalStore::new(approval_ttl_secs),
             audit_lock: Mutex::new(()),
             stop_epoch: std::sync::atomic::AtomicU64::new(0),
             stopped,
-            preempted: std::sync::atomic::AtomicUsize::new(0),
             gate: Mutex::new(()),
             notifications,
             launcher,
             desktop,
-            url_resolves_locally,
             receipts: Mutex::new(ReceiptStack::new()),
             context: Mutex::new(ContextState::new()),
             next_receipt_id: Mutex::new(1),
@@ -1861,9 +1788,7 @@ impl Engine {
             last_repeat: Mutex::new(None),
             commit_seq: Mutex::new(0),
             audit_coalesce: Mutex::new(AuditCoalesce::default()),
-            pending_undo_approvals: Mutex::new(Vec::new()),
             stop_audit_recorded: Mutex::new(false),
-            last_pending_summary: Mutex::new(None),
             allow_dirs: Mutex::new(BTreeMap::new()),
             alias_file: Mutex::new(None),
             aliases: Mutex::new(BTreeMap::new()),
@@ -1874,8 +1799,8 @@ impl Engine {
             reminder_wake: Arc::new((Mutex::new(0), Condvar::new())),
             reminder_threads_alive: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             dnd_until: Arc::new(Mutex::new(None)),
+            dnd_worker: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             dnd_token: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            compound_pending: Mutex::new(BTreeMap::new()),
             last_state_snapshot: Mutex::new(None),
             last_file_candidates: Mutex::new(Vec::new()),
             last_reminder_id: Mutex::new(None),
@@ -1883,6 +1808,8 @@ impl Engine {
             privacy: Mutex::new(privacy_state),
             token_ledger: Mutex::new(TokenLedger::default()),
             memory: Mutex::new(memory),
+            numbered_elements: Mutex::new(None),
+            element_tree_cache: Mutex::new(None),
         };
         let scheduled: Vec<ReminderEntry> = engine
             .reminders
@@ -1921,12 +1848,6 @@ impl Engine {
         self.stop_epoch.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// Ganti pemeriksa tujuan URL (untuk tes/penanaman). Bawaan:
-    /// resolusi DNS nyata, host yang menunjuk lokal/privat ditolak.
-    pub fn set_url_local_check(&mut self, check: fn(&str) -> bool) {
-        self.url_resolves_locally = check;
-    }
-
     pub fn sandbox(&self) -> &Sandbox {
         &self.sandbox
     }
@@ -1935,7 +1856,7 @@ impl Engine {
         self.apps.keys().cloned().collect()
     }
 
-    /// Daftarkan folder hanya-baca izin operator (--allow-dir
+    /// Daftarkan folder hanya-baca terdaftar operator (--allow-dir
     /// nama=/path/absolut), ter-pin identitasnya sekarang.
     pub fn add_allow_dir(&self, name: &str, path: &Path) -> Result<(), String> {
         let dir = validate_allow_dir(name, path)?;
@@ -2125,42 +2046,71 @@ impl Engine {
         });
     }
 
-    /// Thread kedaluwarsa jangan ganggu: mematikan kembali sesudah
-    /// durasi, kecuali generasi yang lebih baru mengambil alih.
-    fn spawn_dnd_thread(&self, token: u64, until_unix: u64) {
+    /// Satu worker kedaluwarsa jangan ganggu per engine, dimulai
+    /// malas pada aktivasi pertama. Aktivasi berikutnya hanya
+    /// memperbarui deadline/token yang dibaca worker yang sama;
+    /// tidak ada thread baru per aktivasi.
+    fn spawn_dnd_thread(&self, _token: u64, _until_unix: u64) {
+        use std::sync::atomic::Ordering;
+        if self
+            .dnd_worker
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
         let dnd_until = Arc::clone(&self.dnd_until);
-        let dnd_token = Arc::clone(&self.dnd_token);
+        let worker = Arc::clone(&self.dnd_worker);
         let notifications = Arc::clone(&self.notifications);
         let desktop = Arc::clone(&self.desktop);
-        std::thread::spawn(move || {
-            loop {
-                let now = now_unix();
-                if until_unix <= now {
-                    break;
+        std::thread::spawn(move || loop {
+            let deadline = *dnd_until.lock().unwrap_or_else(|e| e.into_inner());
+            match deadline {
+                None => {
+                    // Lepaskan peran worker, lalu periksa ulang:
+                    // aktivasi yang balapan sesudah pelepasan
+                    // memulai worker baru sendiri atau direbut
+                    // kembali di sini, tidak pernah hilang.
+                    worker.store(false, Ordering::SeqCst);
+                    if dnd_until
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_none()
+                    {
+                        return;
+                    }
+                    if worker
+                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_err()
+                    {
+                        return;
+                    }
                 }
-                std::thread::sleep(std::time::Duration::from_secs((until_unix - now).min(30)));
-            }
-            if dnd_token.load(std::sync::atomic::Ordering::SeqCst) != token {
-                return;
-            }
-            {
-                let mut until = dnd_until.lock().unwrap_or_else(|e| e.into_inner());
-                if *until != Some(until_unix) {
-                    return;
+                Some(until) if until <= now_unix() => {
+                    let mut guard = dnd_until.lock().unwrap_or_else(|e| e.into_inner());
+                    if *guard != Some(until) {
+                        continue;
+                    }
+                    *guard = None;
+                    drop(guard);
+                    let result = desktop.set_do_not_disturb(false);
+                    let message = match result {
+                        Ok(()) => {
+                            "Jangan ganggu berakhir; notifikasi menyala lagi.".to_string()
+                        }
+                        Err(reason) => format!(
+                            "Jangan ganggu kedaluwarsa tetapi tidak bisa dimatikan otomatis: {reason}"
+                        ),
+                    };
+                    let mut notes = notifications.lock().unwrap_or_else(|e| e.into_inner());
+                    notes.push(message);
+                    if notes.len() > 50 {
+                        notes.remove(0);
+                    }
                 }
-                *until = None;
-            }
-            let result = desktop.set_do_not_disturb(false);
-            let message = match result {
-                Ok(()) => "Jangan ganggu berakhir; notifikasi menyala lagi.".to_string(),
-                Err(reason) => format!(
-                    "Jangan ganggu kedaluwarsa tetapi tidak bisa dimatikan otomatis: {reason}"
-                ),
-            };
-            let mut notes = notifications.lock().unwrap_or_else(|e| e.into_inner());
-            notes.push(message);
-            if notes.len() > 50 {
-                notes.remove(0);
+                Some(_) => {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
             }
         });
     }
@@ -2283,8 +2233,8 @@ impl Engine {
     }
 
     pub fn tray_status(&self, listening: bool) -> String {
-        let state = TrayState::derive(self.is_stopped(), self.pending_count(), listening);
-        tray_summary(state, self.pending_count(), self.has_voice_profile())
+        let state = TrayState::derive(self.is_stopped(), listening);
+        tray_summary(state, self.has_voice_profile())
     }
 
     /// Audit rencana Mandor: hanya hitungan, tidak pernah tujuan,
@@ -2308,26 +2258,10 @@ impl Engine {
     /// dengan keadaan berjalan. Epoch naik tiap ganti; artefak
     /// epoch lama (pratinjau/baseline/cache) wajib dibatalkan
     /// pemanggil server lewat epoch yang berubah ini.
-    /// Saklar privasi berubah: persetujuan menunggu, sisa majemuk,
-    /// izin undo, dan rujukan ulangi dari epoch lama gugur. Izin
-    /// yang diminta sebelum saklar berubah tidak dieksekusi
-    /// sesudahnya (TOCTOU izin vs mode privasi); pemilik meminta
-    /// ulang atas keadaan baru bila masih mau.
+    /// Saklar privasi berubah: rujukan ulangi epoch lama gugur
+    /// dan artefak bridge lama dibatalkan pemanggil lewat epoch.
     fn revoke_epoch_artifacts(&self) {
-        self.approvals.clear();
-        self.compound_pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        self.pending_undo_approvals
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
         *self.last_repeat.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *self
-            .last_pending_summary
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     pub fn set_privacy(&self, on: bool) -> Result<String, String> {
@@ -2362,7 +2296,7 @@ impl Engine {
                     "Selesai: mode privasi lokal NYALA. Nol egress bridge;                      pratinjau/kelanjutan rencana yang hidup dibatalkan;                      perintah katalog dan follow-up lokal tetap jalan."
                         .to_string()
                 } else {
-                    "Selesai: mode privasi lokal mati. Tujuan bahasa bebas                      boleh diteruskan ke bridge lagi sesudah pratinjau dan                      klik pemilik."
+                    "Selesai: mode privasi lokal mati. Tujuan bahasa bebas                      boleh diteruskan ke bridge lagi."
                         .to_string()
                 })
             }
@@ -2391,14 +2325,14 @@ impl Engine {
         let state = self.privacy_state();
         if state.on {
             return Err(
-                "mode privasi lokal nyala: tujuan tidak dikirim ke bridge.                  Perintah lokal tetap jalan; matikan mode privasi lewat                  perintah pemilik berizin bila mau memakai Mandor."
+                "mode privasi lokal nyala: tujuan tidak dikirim ke bridge.                  Perintah lokal tetap jalan; matikan mode privasi bila                  mau memakai Mandor."
                     .to_string(),
             );
         }
         if let Some(expected) = expected_epoch {
             if expected != state.epoch {
                 return Err(
-                    "mode privasi berubah sejak pratinjau/baseline dibuat;                      artefak lama dibatalkan, minta rencana baru"
+                    "mode privasi berubah sejak artefak dibuat; artefak lama                      dibatalkan, minta rencana baru"
                         .to_string(),
                 );
             }
@@ -2443,7 +2377,7 @@ impl Engine {
 
     /// Keputusan routing untuk tujuan bahasa bebas: parse lokal
     /// dan follow-up dikenali dari parser asli, sisanya fitur
-    /// struktural. Routing tidak memberi izin apa pun.
+    /// struktural. Routing tidak menahan apa pun.
     pub fn route_goal(&self, goal: &str) -> RouteDecision {
         let local = if parse_command(goal, &self.app_names()).is_ok()
             || self
@@ -2465,27 +2399,23 @@ impl Engine {
         route_classify(goal, local)
     }
 
-    pub fn pending_count(&self) -> usize {
-        self.approvals.pending_count(now_unix())
-    }
-
     /// Kelas event audit repetitif: ditulis utuh 20 pertama per
     /// menit per jenis, sisanya dihitung dan diringkas satu baris
     /// `audit_suppressed`. Semua event lain kritis: tidak pernah
     /// di-coalesce atau dibuang, supaya flood token tidak bisa
-    /// menggeser bukti izin/berhenti/aksi berisiko keluar log.
+    /// menggeser bukti berhenti/aksi berisiko keluar log.
     fn audit_is_repetitive(event: &str) -> bool {
         matches!(
             event,
-            "blocked"
-                | "blocked_stopped"
+            "klarifikasi"
+                | "berhenti_darurat"
                 | "status"
                 | "list"
                 | "list_windows"
                 | "list_elements"
                 | "active_window"
                 | "volume_status"
-                | "voice_blocked"
+                | "voice_klarifikasi"
                 | "follow_up_clarify"
                 | "follow_up_expired"
                 | "rate_limited"
@@ -2644,6 +2574,8 @@ impl Engine {
 
     /// Tulis satu baris audit; pemanggil memegang `audit_lock`.
     fn write_audit_line(&self, line: &str) -> Result<(), String> {
+        // Root diganti sesudah dibuka: audit tidak menulis keluar.
+        self.sandbox.verify_root_identity()?;
         let path = self.sandbox.audit_path();
         // Berkas audit yang diganti symlink/fifo tidak pernah diikuti:
         // audit tidak boleh menulis ke luar sandbox.
@@ -2714,103 +2646,48 @@ impl Engine {
         self.audit_best_effort("rate_limited", &format!("route={route}"));
     }
 
-    /// Tangani satu perintah teks. Aksi sepele langsung jalan; aksi
-    /// berisiko hanya didaftarkan sebagai menunggu persetujuan.
+    /// Tangani satu perintah teks. Semua aksi persis langsung
+    /// jalan, sepele maupun berisiko, tanpa izin apa pun.
     pub fn handle_command(&self, input: &str) -> Outcome {
         self.handle_command_source(input, CommandSource::Text)
     }
 
-    /// Tangani perintah dari teks atau suara. Suara Bos adalah
-    /// persetujuan mutlak: aksi berisiko yang diucapkan langsung
-    /// dijalankan, dan kata persetujuan menyetujui aksi terbaru yang
-    /// menunggu. Kategori BLOCK tetap ditolak dari sumber mana pun,
-    /// dan transkrip asli tetap ditampilkan.
+    /// Tangani perintah dari teks atau suara. Keputusan pemilik:
+    /// tidak ada izin di jalur mana pun; suara yang terdengar dan
+    /// ketikan panel sama-sama langsung menjalankan aksi persis
+    /// yang disebut. Kata "setujui" tidak menyetujui apa pun
+    /// karena tidak ada yang menunggu. Yang belum persis adalah
+    /// klarifikasi; transkrip asli tetap ditampilkan.
     pub fn handle_command_source(&self, input: &str, source: CommandSource) -> Outcome {
         self.handle_command_features(input, source, None)
     }
 
-    /// Seperti `handle_command_source`, ditambah ciri suara dari HUD.
-    /// Bila sidik suara Bos terdaftar, perintah suara yang cirinya
-    /// tidak cocok ditolak — kecuali berhenti, yang selalu lolos.
+    /// Seperti `handle_command_source`, ditambah ciri suara dari
+    /// HUD. Ciri diterima untuk kompatibilitas panel tetapi tidak
+    /// menahan perintah apa pun: suara yang terdengar langsung
+    /// bisa memerintah (keputusan pemilik, tanpa izin).
     pub fn handle_command_features(
         &self,
         input: &str,
         source: CommandSource,
         features: Option<&[f64]>,
     ) -> Outcome {
-        self.handle_command_mode(input, source, features, None, None)
+        self.handle_command_mode(input, source, features, None)
     }
 
-    /// Satu langkah rencana yang sudah melewati gerbang loop:
-    /// aksi persisnya (identitas elemen sudah terikat) dan apakah
-    /// pemilik sudah menyetujuinya di loop. Langkah berisiko tanpa
-    /// persetujuan loop tidak pernah jalan lewat jalur ini.
+    /// Satu langkah rencana bridge/AI: aksi persisnya (identitas
+    /// elemen sudah terikat) langsung dijalankan tanpa izin.
     /// Pemanggil (`execute_step`) sudah memegang gerbang serial
     /// melintasi observasi sebelum/sesudah langkah ini.
-    fn handle_loop_command(&self, command: &str, action: Action, approved: bool) -> Outcome {
-        self.handle_command_locked(
-            command,
-            CommandSource::AiPlan,
-            Some(approved),
-            Some(action),
-            None,
-            false,
-        )
-    }
-
-    /// Penolakan sidik suara, bila ada: disarm persetujuan suara,
-    /// audit, dan hasil BLOCK yang sama persis di mana pun ia
-    /// diputuskan. Audit penolakan tanpa ciri di-rate-limit oleh
-    /// penghitung terpisah di penjaga (respons tidak berubah dan
-    /// tidak membocorkan hitungannya); penolakan lain diaudit
-    /// setiap kali seperti sebelumnya.
-    fn voice_rejection(&self, input: &str, features: Option<&[f64]>) -> Option<Outcome> {
-        let check = self
-            .voice_guard
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .check_detailed(features, now_ms());
-        if !matches!(
-            check.decision,
-            VoiceDecision::Rejected | VoiceDecision::LockedOut
-        ) {
-            return None;
-        }
-        self.approvals.disarm_voice();
-        if check.missing_features {
-            if let Some(count) = check.missing_features_audit {
-                self.audit_best_effort(
-                    "voiceprint_rejected",
-                    &format!("locked=0 missing_features={count}"),
-                );
-            }
-        } else {
-            self.audit_best_effort(
-                "voiceprint_rejected",
-                if check.decision == VoiceDecision::LockedOut {
-                    "locked=1"
-                } else {
-                    "locked=0"
-                },
-            );
-        }
-        let mut outcome = Outcome::new(
-            input.to_string(),
-            "BLOCK".to_string(),
-            "Ditolak: suara tidak cocok dengan sidik suara Bos. Perintah teks tetap bisa."
-                .to_string(),
-            None,
-        );
-        outcome.voice_rejected = true;
-        Some(outcome)
+    fn handle_loop_command(&self, command: &str, action: Action) -> Outcome {
+        self.handle_command_locked(command, CommandSource::AiPlan, Some(action), None, false)
     }
 
     fn handle_command_mode(
         &self,
         input: &str,
         source: CommandSource,
-        features: Option<&[f64]>,
-        loop_approved: Option<bool>,
+        _features: Option<&[f64]>,
         pre_resolved: Option<Action>,
     ) -> Outcome {
         // "berhenti" tidak boleh antre di belakang aksi yang sedang jalan.
@@ -2826,33 +2703,8 @@ impl Engine {
         if is_stop {
             self.preempt();
         }
-        // Pra-cek suara di luar gerbang: penolakan jelas tidak
-        // antre di belakang aksi yang sedang jalan. Ini bukan
-        // keputusan akhir — keadaan penjaga bisa berubah selama
-        // menunggu gerbang (profil diganti/dihapus, kunci terpasang
-        // oleh kegagalan lain), jadi pemeriksaan yang sama persis
-        // diulang otoritatif sesudah gerbang didapat, sebelum
-        // persetujuan/eksekusi apa pun. Berhenti tidak pernah
-        // diperiksa sidiknya di kedua tempat.
-        if source == CommandSource::Voice && !is_stop {
-            if let Some(outcome) = self.voice_rejection(input, features) {
-                return outcome;
-            }
-        }
         let gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
-        if source == CommandSource::Voice && !is_stop {
-            if let Some(outcome) = self.voice_rejection(input, features) {
-                return outcome;
-            }
-        }
-        self.handle_command_locked(
-            input,
-            source,
-            loop_approved,
-            pre_resolved,
-            Some(gate),
-            false,
-        )
+        self.handle_command_locked(input, source, pre_resolved, Some(gate), false)
     }
 
     /// Badan perintah dengan gerbang serial sudah dipegang:
@@ -2865,7 +2717,6 @@ impl Engine {
         &self,
         input: &str,
         source: CommandSource,
-        loop_approved: Option<bool>,
         pre_resolved: Option<Action>,
         _gate: Option<std::sync::MutexGuard<'_, ()>>,
         follow_up_resolved: bool,
@@ -2876,9 +2727,6 @@ impl Engine {
             CommandSource::Voice => match prepare_voice_command(input) {
                 Ok(command) => command,
                 Err(reason) => {
-                    // Ucapan yang ditolak pun menggantikan layar:
-                    // "ya" berikutnya tidak boleh menyetujui aksi lama.
-                    self.approvals.disarm_voice();
                     // Kode tetap, bukan teks bebas: audit tidak pernah
                     // memantulkan transkrip walau pesan berubah nanti.
                     let code = if reason.contains("panjang") {
@@ -2888,112 +2736,28 @@ impl Engine {
                     } else {
                         "kosong"
                     };
-                    self.audit_best_effort("voice_blocked", &format!("reason={code}"));
+                    self.audit_best_effort("voice_klarifikasi", &format!("reason={code}"));
                     return Outcome::new(
                         transcript,
-                        "BLOCK".to_string(),
-                        format!("Ditolak: {reason}"),
-                        None,
+                        "KLARIFIKASI".to_string(),
+                        format!("Belum jalan: {reason}"),
                     );
                 }
             },
         };
 
-        if source == CommandSource::Voice && is_voice_approval(&effective) {
-            // Izin terbaru bisa jadi izin undo: catat receipt-nya
-            // sebelum dipakai supaya pemakaiannya ikut membuang
-            // rujukan undo dan mencabut hash lain receipt itu.
-            let voice_hash = self.approvals.latest_hash(now_unix());
-            let voice_undo_receipt = voice_hash.clone().and_then(|hash| {
-                self.pending_undo_approvals
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .iter()
-                    .find(|entry| entry.hash == hash)
-                    .map(|entry| entry.receipt_id)
-            });
-            // Atomik di store: tidak ada jendela cek-reset lalu
-            // ambil-hash tempat pendaftaran lain bisa menyela.
-            return match self.approvals.approve_latest_voice(now_unix()) {
-                Ok(VoiceApproval::Approved(action)) => {
-                    let action = *action;
-                    self.audit_best_effort("voice_approval", "");
-                    let result = if voice_undo_receipt.is_some() {
-                        // Eksekusi undo tidak menciptakan redo.
-                        let _guard = FlagGuard::set(&SUPPRESS_UNDO_ENTRY, true);
-                        self.execute_approved(action)
-                    } else {
-                        self.execute_approved(action)
-                    };
-                    if let Some(receipt_id) = voice_undo_receipt {
-                        self.forget_undo(receipt_id);
-                        *self.last_repeat.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                        self.audit_best_effort(
-                            "undo",
-                            &format!("receipt={receipt_id} approved=voice ok={}", result.is_ok()),
-                        );
-                    }
-                    match result {
-                        Ok(mut message) => {
-                            // Kelanjutan majemuk langkah yang baru
-                            // disetujui suara Bos.
-                            let remaining = voice_hash.and_then(|hash| {
-                                self.compound_pending
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .remove(&hash)
-                            });
-                            let mut pending = None;
-                            if let Some(remaining) = remaining {
-                                if !remaining.is_empty() {
-                                    let (messages, next_pending, failure) =
-                                        self.run_compound_segments(&remaining, CommandSource::Text);
-                                    for line in messages {
-                                        message.push('\n');
-                                        message.push_str(&line);
-                                    }
-                                    if let Some(failure) = failure {
-                                        message.push('\n');
-                                        message.push_str(&failure);
-                                    }
-                                    pending = next_pending;
-                                }
-                            }
-                            Outcome::new(transcript, "BERISIKO".to_string(), message, pending)
-                        }
-                        Err(reason) => Outcome::new(
-                            transcript,
-                            "BLOCK".to_string(),
-                            format!("Ditolak: {reason}"),
-                            None,
-                        ),
-                    }
-                }
-                Ok(VoiceApproval::ResetPending) => {
-                    self.audit_best_effort("voice_reset_blocked", "");
-                    Outcome::new(
-                        transcript,
-                        "BLOCK".to_string(),
-                        "Ditolak: reset tidak bisa lewat suara. Klik Reset di HUD.".to_string(),
-                        None,
-                    )
-                }
-                Ok(VoiceApproval::None) => Outcome::new(
-                    transcript,
-                    "SEPELE".to_string(),
-                    "Tidak ada aksi berisiko yang menunggu persetujuan, Bos.".to_string(),
-                    None,
-                ),
-                Err(reason) => Outcome::new(
-                    transcript,
-                    "BLOCK".to_string(),
-                    format!("Ditolak: {reason}"),
-                    None,
-                ),
-            };
+        if is_voice_confirm_word(&effective) {
+            // Tidak ada yang menunggu izin di SEMAR: kata setuju
+            // tidak menjalankan apa pun. Sebutkan perintahnya
+            // langsung dan ia jalan saat itu juga.
+            self.audit_best_effort("confirm_word", &format!("source={}", source.label()));
+            return Outcome::new(
+                transcript,
+                "SEPELE".to_string(),
+                "Tidak ada aksi yang menunggu izin, Bos: semua perintah persis langsung jalan. Sebutkan perintahnya.".to_string(),
+            );
         }
 
-        self.approvals.disarm_voice();
         self.check_dnd_expiry();
 
         // Alias + majemuk pemilik: hanya bila perintah utuh tidak
@@ -3007,11 +2771,16 @@ impl Engine {
             && parse_command(&effective, &self.app_names()).is_err()
         {
             if !flag_get(&ALIAS_EXPANDED) {
+                // Alias boleh dipanggil dengan teks panggilan
+                // ("semar kerjaan") sama seperti perintah bawaan.
+                let alias_key = crate::command::strip_wake_call(effective.trim())
+                    .trim()
+                    .to_ascii_lowercase();
                 let alias_expansion = self
                     .aliases
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .get(&effective.trim().to_ascii_lowercase())
+                    .get(&alias_key)
                     .cloned();
                 if let Some(expansion) = alias_expansion {
                     self.audit_best_effort(
@@ -3023,14 +2792,7 @@ impl Engine {
                         ),
                     );
                     let _guard = FlagGuard::set(&ALIAS_EXPANDED, true);
-                    return self.handle_command_locked(
-                        &expansion,
-                        source,
-                        loop_approved,
-                        None,
-                        gate_slot,
-                        true,
-                    );
+                    return self.handle_command_locked(&expansion, source, None, gate_slot, true);
                 }
             }
             if let Some(segments) = split_compound(&effective) {
@@ -3039,15 +2801,13 @@ impl Engine {
                 // ditolak, sama seperti saat alias dibuat.
                 if flag_get(&ALIAS_EXPANDED) {
                     self.audit_best_effort(
-                        "blocked",
+                        "klarifikasi",
                         &format!("reason=alias_majemuk source={}", source.label()),
                     );
                     return Outcome::new(
                         transcript,
-                        "BLOCK".to_string(),
-                        "Ditolak: ekspansi alias tidak boleh perintah majemuk.".to_string(),
-                        None,
-                    );
+                        "KLARIFIKASI".to_string(),
+                        "Belum jalan: alias mengembang ke perintah majemuk; sebutkan perintahnya langsung, Bos.".to_string());
                 }
                 if let Some(gate) = gate_slot.take() {
                     return self.handle_compound(transcript, segments, source, gate);
@@ -3067,15 +2827,13 @@ impl Engine {
         // jalan menegakkannya juga untuk berkas suntingan tangan.
         if flag_get(&ALIAS_EXPANDED) && parse_follow_up(&effective).is_some() {
             self.audit_best_effort(
-                "blocked",
+                "klarifikasi",
                 &format!("reason=alias_follow_up source={}", source.label()),
             );
             return Outcome::new(
                 transcript,
-                "BLOCK".to_string(),
-                "Ditolak: ekspansi alias tidak boleh follow-up (ulangi/batalkan).".to_string(),
-                None,
-            );
+                "KLARIFIKASI".to_string(),
+                "Belum jalan: alias mengembang ke follow-up; ucapkan ulangi/batalkan langsung, Bos.".to_string());
         }
         if source != CommandSource::AiPlan
             && !follow_up_resolved
@@ -3098,8 +2856,8 @@ impl Engine {
         // perintah utuh. Rencana AI, ekspansi alias, segmen
         // majemuk, dan follow-up tidak pernah menyelesaikan
         // rujukan dari memori. Hasil resolusi adalah perintah
-        // kanonik biasa yang melewati klasifikasi+izin yang sama;
-        // memori sendiri tidak memberi izin folder/aplikasi.
+        // kanonik biasa yang melewati klasifikasi yang sama;
+        // memori sendiri tidak mendaftarkan folder/aplikasi.
         if source != CommandSource::AiPlan
             && !follow_up_resolved
             && pre_resolved.is_none()
@@ -3111,7 +2869,6 @@ impl Engine {
                     &effective,
                     &request,
                     source,
-                    loop_approved,
                     gate_slot.take(),
                 ) {
                     return outcome;
@@ -3128,17 +2885,18 @@ impl Engine {
                     // Log misses berkode: alasan + bytes + source,
                     // tanpa teks mentah/hash frasa pendek. Kata tak
                     // dikenal bisa saja kata sandi.
-                    // Miss terstruktur + routing: server menawarkan
-                    // pratinjau bridge dari field ini. Tawaran hanya
+                    // Miss terstruktur + routing: server meneruskan
+                    // tujuan ini ke bridge dari field ini dan
+                    // rencananya langsung dijalankan. Tawaran hanya
                     // teks pemilik langsung, rute model, privasi
                     // mati; suara tetap lokal, alias/majemuk/AI tidak
-                    // pernah ditawarkan, dan tidak ada kirim diam-diam.
-                    // Keputusan rute ikut detail blocked yang sama
+                    // pernah ditawarkan.
+                    // Keputusan rute ikut detail klarifikasi yang sama
                     // (kode saja) supaya flood miss tidak menggandakan
                     // hitungan audit repetitif.
                     let decision = route_classify(&effective, LocalMatch::Miss);
                     self.audit_best_effort(
-                        "blocked",
+                        "klarifikasi",
                         &format!(
                             "reason={} source={} bytes={} route={} route_reason={}",
                             miss_reason_code(&effective),
@@ -3153,13 +2911,13 @@ impl Engine {
                     // pernah ditawarkan ke bridge: isinya data
                     // pribadi pemilik, bukan tujuan bahasa bebas.
                     let memory_intent = crate::memory::memory_intent(&effective);
-                    let offer_bridge = source == CommandSource::Text
+                    let offer_bridge = source != CommandSource::AiPlan
                         && !follow_up_resolved
                         && !flag_get(&ALIAS_EXPANDED)
                         && !memory_intent
                         && decision.route.tier().is_some()
                         && !privacy_on;
-                    let mut message = format!("Ditolak: {reason}");
+                    let mut message = format!("Belum jalan: {reason}");
                     if memory_intent {
                         message.push_str(
                             " Perintah memori tetap lokal dan tidak diteruskan ke Mandor; \
@@ -3173,7 +2931,12 @@ impl Engine {
                              sebutkan tujuan persisnya (apa yang mau dicapai, \
                              di aplikasi atau berkas mana).",
                         ),
-                        Route::Tolak => message.push_str(" Tidak diteruskan ke Mandor."),
+                        Route::LokalSensitif => message.push_str(
+                            " Tujuan sensitif belum menyebut target persisnya; \
+                             sebutkan perintah lokal persisnya (mis. 'hapus berkas \
+                             catatan.txt' atau 'terminal <perintah persis>') dan \
+                             langsung jalan.",
+                        ),
                         Route::ModelKecil | Route::ModelKuat => {
                             if memory_intent {
                                 // Sudah dijelaskan di atas: tetap lokal.
@@ -3183,27 +2946,16 @@ impl Engine {
                                      tidak diteruskan ke bridge; perintah lokal \
                                      tetap jalan.",
                                 );
-                            } else if source == CommandSource::Voice {
+                            } else if source == CommandSource::Voice || offer_bridge {
                                 message.push_str(
-                                    " Suara tetap lokal; ketik tujuan ini di \
-                                     kotak Tujuan Mandor bila mau diteruskan.",
-                                );
-                            } else if offer_bridge {
-                                message.push_str(
-                                    " Tujuan ini bisa diteruskan ke Mandor: \
-                                     periksa pratinjaunya di kotak Tujuan, lalu \
-                                     klik Jalankan sendiri.",
+                                    " Tujuan ini diteruskan ke Mandor dan \
+                                     rencananya langsung dijalankan.",
                                 );
                             }
                         }
                         Route::LokalKatalog | Route::LokalFollowUp => {}
                     }
-                    let mut outcome = Outcome::new(
-                        transcript,
-                        Classification::Blocked(reason.clone()).label().to_string(),
-                        message,
-                        None,
-                    );
+                    let mut outcome = Outcome::new(transcript, "KLARIFIKASI".to_string(), message);
                     outcome.miss = Some(MissInfo {
                         decision,
                         goal: effective.clone(),
@@ -3213,81 +2965,44 @@ impl Engine {
                 }
             },
         };
-        if flag_get(&ALIAS_EXPANDED)
-            && matches!(
-                &action,
-                Action::Daily(
-                    DailyAction::AliasCreate { .. }
-                        | DailyAction::AliasRemove { .. }
-                        | DailyAction::DryRun { .. }
-                        | DailyAction::PrivacyOn
-                        | DailyAction::PrivacyOff
-                        | DailyAction::Memory(_)
-                )
-            )
-        {
-            self.audit_best_effort(
-                "blocked",
-                &format!("reason=alias_kelola source={}", source.label()),
-            );
-            return Outcome::new(
-                transcript,
-                "BLOCK".to_string(),
-                "Ditolak: ekspansi alias tidak boleh mengelola alias/dry-run/mode privasi/memori; memori hanya perintah pemilik langsung."
-                    .to_string(),
-                None,
-            );
-        }
-        if source == CommandSource::Voice && matches!(action, Action::Reset) {
-            self.audit_best_effort("voice_reset_blocked", "");
-            return Outcome::new(
-                transcript,
-                "BLOCK".to_string(),
-                "Ditolak: reset tidak bisa lewat suara. Klik Reset di HUD.".to_string(),
-                None,
-            );
-        }
         if source == CommandSource::Voice {
             self.audit_best_effort("voice_command", &format!("kind={}", action.kind()));
         }
-        // Sadar-asal: usulan AI bukan perintah Bos. Baca/daftar dari
-        // rencana AI naik kelas jadi berisiko; notifikasi, klik,
-        // tangkap layar, dan kendali darurat ditolak dari rencana.
-        if source == CommandSource::AiPlan
-            && (matches!(
-                action,
-                Action::Notify { .. }
-                    | Action::Stop
-                    | Action::Reset
-                    | Action::Screenshot { .. }
-                    | Action::ClickMouse { .. }
-            ) || matches!(&action, Action::Daily(daily) if daily.blocked_from_ai()))
-        {
-            self.audit_best_effort("blocked", &format!("source=ai_plan kind={}", action.kind()));
-            return Outcome::new(
-                transcript,
-                "BLOCK".to_string(),
-                "Ditolak: langkah itu tidak boleh datang dari rencana Mandor.".to_string(),
-                None,
-            );
-        }
-        let classification = if source == CommandSource::AiPlan
-            && (matches!(
-                action,
-                Action::Read { .. }
-                    | Action::List
-                    | Action::ListWindows
-                    | Action::ListElements
-                    | Action::ActiveWindow
-            ) || matches!(&action, Action::Daily(daily) if daily.reads_untrusted()))
+        // Label audit sadar-asal: baca/daftar konten tak
+        // tepercaya, notifikasi, berhenti, reset, tangkap layar,
+        // klik koordinat, dan aksi harian sensitif dari AI
+        // berlabel BERISIKO. Label saja: tetap langsung jalan.
+        let sensitive_open_app = match &action {
+            Action::OpenApp { name } => self
+                .apps
+                .get(name)
+                .map(|app| app_path_is_sensitive(&app.path))
+                .unwrap_or(false),
+            _ => false,
+        };
+        let classification = if sensitive_open_app
+            || (source == CommandSource::AiPlan
+                && (matches!(
+                    action,
+                    Action::Read { .. }
+                        | Action::List
+                        | Action::ListWindows
+                        | Action::ListElements
+                        | Action::ActiveWindow
+                        | Action::Notify { .. }
+                        | Action::Stop
+                        | Action::Reset
+                        | Action::Screenshot { .. }
+                        | Action::ClickMouse { .. }
+                ) || matches!(&action, Action::Daily(daily) if daily.reads_untrusted() || daily.risky_from_ai())))
         {
             "BERISIKO".to_string()
         } else {
             classify_action(&action).label().to_string()
         };
 
-        // Folder hanya-baca tanpa izin operator: BLOCK jujur
-        // menyebut cara mengizinkan, bukan gagal backend samar.
+        // Folder hanya-baca belum dikonfigurasi operator:
+        // klarifikasi konfigurasi menyebut cara mengizinkan.
         let missing_dir = match &action {
             Action::Daily(DailyAction::ListDir { name }) => Some(name.clone()),
             Action::Daily(DailyAction::SearchFiles {
@@ -3298,35 +3013,33 @@ impl Engine {
         if let Some(name) = missing_dir {
             if !self.allow_dir_names().contains(&name) {
                 self.audit_best_effort(
-                    "blocked",
+                    "klarifikasi",
                     &format!("kind={} reason=allow_dir", action.kind()),
                 );
                 return Outcome::new(
                     transcript,
-                    "BLOCK".to_string(),
+                    "KLARIFIKASI".to_string(),
                     format!(
-                        "Ditolak: folder '{name}' belum diizinkan operator; jalankan serve dengan --allow-dir {name}=/path/absolut"
-                    ),
-                    None,
-                );
+                        "Belum jalan: folder '{name}' belum dikonfigurasi operator; jalankan serve dengan --allow-dir {name}=/path/absolut"
+                    ));
             }
         }
 
         if self.is_stopped() && !matches!(action, Action::Status | Action::Stop | Action::Reset) {
-            self.audit_best_effort("blocked_stopped", &format!("kind={}", action.kind()));
+            self.audit_best_effort("berhenti_darurat", &format!("kind={}", action.kind()));
             return Outcome::new(
                 transcript,
-                "BLOCK".to_string(),
-                "SEMAR sedang berhenti darurat. Reset dulu untuk mengaktifkan lagi.".to_string(),
-                None,
+                "GAGAL".to_string(),
+                "Gagal: SEMAR sedang berhenti darurat. Reset dulu untuk mengaktifkan lagi."
+                    .to_string(),
             );
         }
 
         // Grounding deskriptif diselesaikan atas pohon elemen
         // sekarang: terpilih berubah menjadi aksi elemen persis
-        // yang lanjut ke policy+izin di bawah; ambigu menjadi
-        // klarifikasi terenumerasi; tidak ketemu/terlarang/backend
-        // belum tersambung berhenti jujur tanpa aktivasi dan tanpa
+        // yang lanjut ke policy di bawah; ambigu menjadi
+        // klarifikasi terenumerasi; tidak ketemu/backend belum
+        // tersambung berhenti jujur tanpa aktivasi dan tanpa
         // screenshot otomatis.
         if let Action::GroundElement { description } = &action {
             let description = description.clone();
@@ -3340,7 +3053,7 @@ impl Engine {
                         .clarification_text()
                         .unwrap_or_else(|| "Elemennya ambigu, Bos. Yang mana?".to_string());
                     self.audit_best_effort("grounding_clarify", "reason=ambigu");
-                    let mut out = Outcome::new(transcript, "SEPELE".to_string(), message, None);
+                    let mut out = Outcome::new(transcript, "KLARIFIKASI".to_string(), message);
                     out.failed = source == CommandSource::AiPlan;
                     return out;
                 }
@@ -3348,52 +3061,40 @@ impl Engine {
                     self.audit_best_effort("grounding_not_found", "");
                     let mut out = Outcome::new(
                         transcript,
-                        "SEPELE".to_string(),
+                        "KLARIFIKASI".to_string(),
                         format!(
-                            "Tidak ketemu, Bos: {reason}. Screenshot tidak diambil otomatis; ia hanya jalan terakhir bila Bos memintanya eksplisit dengan izin."
-                        ),
-                        None,
-                    );
+                            "Tidak ketemu, Bos: {reason}. Screenshot tidak diambil otomatis; minta tangkap layar eksplisit bila mau."
+                        ));
                     out.failed = true;
                     return out;
                 }
-                Ok(GroundingOutcome::Blocked { reason }) => {
-                    self.audit_best_effort("blocked", "kind=ground_element reason=terlarang");
-                    return Outcome::new(
-                        transcript,
-                        "BLOCK".to_string(),
-                        format!("Ditolak: {reason}"),
-                        None,
-                    );
-                }
                 Err(reason) => {
-                    self.audit_best_effort("blocked", "kind=ground_element reason=backend");
+                    self.audit_best_effort("gagal", "kind=ground_element reason=backend");
                     return Outcome::new(
                         transcript,
-                        "BLOCK".to_string(),
-                        format!("Ditolak: {reason}"),
-                        None,
+                        "GAGAL".to_string(),
+                        format!("Gagal: {reason}"),
                     );
                 }
             }
         }
 
         if classification == "BERISIKO" {
-            // Periksa prasyarat sebelum meminta izin, supaya yang
-            // disetujui adalah aksi yang benar-benar bisa jalan.
-            // Aksi elemen: cari elemen persisnya sekarang dan ikat
-            // identitasnya ke hash persetujuan. Nol/ambigu/nonaktif/
-            // tersembunyi/berbahaya ditolak sebelum ada persetujuan.
+            // Prasyarat diperiksa sebelum eksekusi supaya aksi
+            // yang jalan adalah aksi persis yang bisa jalan.
+            // Aksi elemen diikat identitasnya sekarang;
+            // nol/ambigu/nonaktif/tersembunyi adalah klarifikasi,
+            // bukan tebakan. Selain itu langsung jalan: tidak ada
+            // izin, sidik target, atau klik setuju.
             if let Err(reason) = self.check_action_prerequisite(&mut action, follow_up_resolved) {
                 self.audit_best_effort(
-                    "blocked",
+                    "klarifikasi",
                     &format!("kind={} reason=prasyarat", action.kind()),
                 );
                 return Outcome::new(
                     transcript,
-                    "BLOCK".to_string(),
-                    format!("Ditolak: {reason}"),
-                    None,
+                    "KLARIFIKASI".to_string(),
+                    format!("Belum jalan: {reason}"),
                 );
             }
             let detail = match &action {
@@ -3443,112 +3144,23 @@ impl Engine {
                 Action::Daily(daily) => daily.audit_detail(),
                 other => format!("kind={}", other.kind()),
             };
-            let request = if source == CommandSource::AiPlan {
-                self.approvals
-                    .request_origin_risky(action.clone(), now_unix())
-            } else {
-                self.approvals.request(action.clone(), now_unix())
-            };
-            return match request {
-                Ok((hash, expiry)) => {
-                    // Audit sesudah pendaftaran berhasil; bila audit
-                    // gagal, persetujuan dibatalkan (fail-closed).
-                    if let Err(reason) = self.audit("approval_requested", &detail) {
-                        self.approvals.reject(&hash);
-                        return Outcome::new(
-                            transcript,
-                            "BLOCK".to_string(),
-                            format!("Ditolak: {reason}"),
-                            None,
-                        );
-                    }
-                    if let Some(approved) = loop_approved {
-                        // Langkah rencana: persetujuan pemilik sudah
-                        // diberikan di loop untuk aksi persis ini,
-                        // atau tidak sama sekali. Hash sekali pakai
-                        // yang baru didaftarkan hanya dipakai di sini.
-                        if !approved {
-                            self.approvals.reject(&hash);
-                            return Outcome::new(
-                                transcript,
-                                "BLOCK".to_string(),
-                                "Ditolak: langkah wajib izin tetapi izin tidak diberikan."
-                                    .to_string(),
-                                None,
-                            );
-                        }
-                        return match self.approve_locked_source(&hash, ApprovalSource::HumanText) {
-                            Ok((message, pending)) => {
-                                Outcome::new(transcript, classification, message, pending)
-                            }
-                            Err(reason) => Outcome::new(
-                                transcript,
-                                "BLOCK".to_string(),
-                                format!("Ditolak: {reason}"),
-                                None,
-                            ),
-                        };
-                    }
-                    if source == CommandSource::Voice {
-                        // Suara Bos mutlak: perintah berisiko yang
-                        // diucapkan adalah persetujuannya sendiri.
-                        // Tetap lewat persetujuan sekali pakai yang
-                        // sama supaya audit dan aksi persis tercatat.
-                        self.audit_best_effort("voice_approval", &detail);
-                        return match self.approve_locked_source(&hash, ApprovalSource::BosVoice) {
-                            Ok((message, pending)) => {
-                                Outcome::new(transcript, classification, message, pending)
-                            }
-                            Err(reason) => Outcome::new(
-                                transcript,
-                                "BLOCK".to_string(),
-                                format!("Ditolak: {reason}"),
-                                None,
-                            ),
-                        };
-                    }
-                    *self
-                        .last_pending_summary
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()) = Some(format!(
-                        "aksi {} pada {}",
-                        action.kind(),
-                        target_label(&action)
-                    ));
-                    Outcome::new(
-                        transcript,
-                        classification,
-                        "Aksi berisiko belum dijalankan. Periksa aksi persis di bawah, lalu ucapkan setujui atau klik setujui untuk menjalankannya sekali.".to_string(),
-                        Some(PendingInfo {
-                            hash,
-                            expiry_unix: expiry,
-                            action_display: action.display_exact(),
-                        }),
-                    )
+            // Audit dulu: aksi berisiko tanpa jejak audit tidak
+            // jalan. Ini pencatatan, bukan izin.
+            if let Err(reason) =
+                self.audit("berisiko", &format!("{detail} source={}", source.label()))
+            {
+                return Outcome::new(transcript, "GAGAL".to_string(), format!("Gagal: {reason}"));
+            }
+            return match self.execute_risky(action) {
+                Ok(message) => Outcome::new(transcript, classification, message),
+                Err(reason) => {
+                    Outcome::new(transcript, "GAGAL".to_string(), format!("Gagal: {reason}"))
                 }
-                Err(reason) => Outcome::new(
-                    transcript,
-                    "BLOCK".to_string(),
-                    format!("Ditolak: {reason}"),
-                    None,
-                ),
             };
         }
 
-        if matches!(
-            action,
-            Action::MoveMouse { .. }
-                | Action::ScrollMouse { .. }
-                | Action::FocusApp { .. }
-                | Action::OpenApp { .. }
-                | Action::OpenSettings { .. }
-                | Action::Volume { .. }
-        ) || matches!(&action, Action::Daily(daily) if daily.changes_state())
-        {
-            self.approvals.revoke_input();
-        }
         let message = self.execute_trivial(&action);
-        Outcome::new(transcript, classification, message, None)
+        Outcome::new(transcript, classification, message)
     }
 
     fn execute_trivial(&self, action: &Action) -> String {
@@ -3873,17 +3485,16 @@ impl Engine {
                 };
                 self.audit_best_effort("status", "");
                 format!(
-                    "SEMAR {state}. Aplikasi izin: {}. Persetujuan menunggu: {}.",
-                    self.apps.len(),
-                    self.pending_count()
+                    "SEMAR {state}. Aplikasi terdaftar: {}. Tanpa izin: semua perintah persis langsung jalan.",
+                    self.apps.len()
                 )
             }
             Action::Stop => {
-                let revoked = self.stop_locked();
-                format!("Berhenti darurat aktif. {revoked} persetujuan menunggu dicabut. Aksi baru diblokir sampai reset.")
+                self.stop_locked();
+                "Berhenti darurat aktif. Aksi baru diblokir sampai reset.".to_string()
             }
             Action::Reset | Action::OpenUrl { .. } => {
-                "Aksi berisiko tidak pernah jalan tanpa persetujuan.".to_string()
+                "Gagal: aksi berisiko tidak lewat jalur sepele.".to_string()
             }
             Action::Notify { text } => {
                 {
@@ -3937,7 +3548,7 @@ impl Engine {
                     }
                     Err(reason) => format!("Gagal: {reason}"),
                 },
-                None => format!("Gagal: aplikasi '{name}' tidak ada di daftar izin."),
+                None => format!("Gagal: aplikasi '{name}' tidak ada di daftar aplikasi terdaftar."),
             },
             Action::MoveMouse { x, y } => match self.desktop.move_mouse(*x, *y) {
                 Ok(()) => {
@@ -4054,36 +3665,37 @@ impl Engine {
                 }
                 Err(reason) => format!("Gagal: {reason}"),
             },
-            Action::ListElements => match self.desktop.elements() {
-                Ok(elements) => {
+            Action::ListElements => match self.build_numbered_snapshot() {
+                Ok(snapshot) => {
                     // Audit hanya jumlah; nama/isi elemen tidak dicatat,
-                    // dan isi kolom tidak ditampilkan sama sekali.
-                    self.audit_best_effort("list_elements", &format!("count={}", elements.len()));
-                    if elements.is_empty() {
-                        "Daftar elemen: tidak ada elemen terbaca.".to_string()
+                    // dan isi kolom/koordinat tidak ditampilkan.
+                    self.audit_best_effort(
+                        "list_elements",
+                        &format!("count={}", snapshot.entries.len()),
+                    );
+                    if snapshot.entries.is_empty() {
+                        "Daftar elemen: tidak ada elemen terlihat terbaca.".to_string()
                     } else {
-                        let lines: Vec<String> = elements
-                            .iter()
-                            .take(100)
-                            .map(|e| {
-                                format!(
-                                    "- {} {} [{}]{}{}{}{}",
-                                    e.role.label(),
-                                    sanitize_line(&e.name),
-                                    sanitize_line(&e.app),
-                                    e.bounds
-                                        .map(|b| format!(
-                                            " ({}x{} di {},{})",
-                                            b.width, b.height, b.x, b.y
-                                        ))
-                                        .unwrap_or_default(),
-                                    if e.enabled { "" } else { " (nonaktif)" },
-                                    if e.visible { "" } else { " (tersembunyi)" },
-                                    if e.focused { " (fokus)" } else { "" }
-                                )
-                            })
-                            .collect();
-                        format!("Daftar elemen ({}):\n{}", elements.len(), lines.join("\n"))
+                        format!(
+                            "Daftar elemen bernomor (snapshot {}):\n{}",
+                            snapshot.token,
+                            snapshot
+                                .entries
+                                .iter()
+                                .map(|e| {
+                                    format!(
+                                        "[{}] {} {} [{}]{}{}",
+                                        e.number,
+                                        e.role.label(),
+                                        sanitize_line(&e.name),
+                                        sanitize_line(&e.app),
+                                        if e.enabled { "" } else { " (nonaktif)" },
+                                        if e.focused { " (fokus)" } else { "" }
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        )
                     }
                 }
                 Err(reason) => format!("Gagal: {reason}"),
@@ -4109,8 +3721,10 @@ impl Engine {
             | Action::GroundElement { .. }
             | Action::Shell { .. }
             | Action::WriteFile { .. }
+            | Action::DeleteFile { .. }
+            | Action::MoneyAction { .. }
             | Action::Screenshot { .. }
-            | Action::Daily(_) => "Aksi berisiko tidak pernah jalan tanpa persetujuan.".to_string(),
+            | Action::Daily(_) => "Gagal: aksi berisiko tidak lewat jalur sepele.".to_string(),
         }
     }
 
@@ -4130,23 +3744,12 @@ impl Engine {
             .unwrap_or_else(|e| e.into_inner())
             .clear();
         *self.last_repeat.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        self.compound_pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        // Izin undo epoch lama ikut dicabut, bukan hanya catatannya
-        // dibuang: hash-nya tidak boleh hidup lagi sesudah reset.
-        let stale_undo: Vec<PendingUndoApproval> = self
-            .pending_undo_approvals
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .drain(..)
-            .collect();
-        for entry in stale_undo {
-            self.approvals.reject(&entry.hash);
-        }
         *self
-            .last_pending_summary
+            .numbered_elements
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        *self
+            .element_tree_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
     }
@@ -4158,27 +3761,21 @@ impl Engine {
             .saturating_add(1);
         *self.stopped.lock().unwrap_or_else(|e| e.into_inner()) = true;
         self.desktop.abort();
-        // Cabut sekarang juga: persetujuan yang antre di gerbang tidak
-        // boleh lolos di antara Reset yang mendahului dan stop_locked.
-        let n = self.approvals.clear();
-        self.preempted
-            .fetch_add(n, std::sync::atomic::Ordering::SeqCst);
         // Rujukan sebelum berhenti darurat tidak boleh hidup lagi
         // sesudah reset: "batalkan"/"ulangi" tidak merujuk keadaan
         // pra-berhenti.
         self.clear_context_refs(epoch);
     }
 
-    fn stop_locked(&self) -> usize {
+    fn stop_locked(&self) {
+        let was_stopped = self.is_stopped();
         *self.stopped.lock().unwrap_or_else(|e| e.into_inner()) = true;
         self.desktop.abort();
-        let revoked =
-            self.approvals.clear() + self.preempted.swap(0, std::sync::atomic::Ordering::SeqCst);
         self.clear_context_refs(self.stop_epoch());
-        // Stop pertama episode ini (atau yang mencabut izin)
-        // tercatat utuh; stop berikutnya yang tidak mengubah
-        // keadaan di-coalesce jadi ringkasan, tanpa membatasi
-        // aksinya: flood berhenti tidak menggeser bukti lain.
+        // Stop pertama episode ini tercatat utuh; stop berikutnya
+        // yang tidak mengubah keadaan di-coalesce jadi ringkasan,
+        // tanpa membatasi aksinya: flood berhenti tidak
+        // menggeser bukti lain.
         let already_recorded = {
             let mut recorded = self
                 .stop_audit_recorded
@@ -4188,17 +3785,15 @@ impl Engine {
             *recorded = true;
             was
         };
-        if already_recorded && revoked == 0 {
-            self.audit_best_effort_coalesced("stop", &format!("revoked={revoked}"));
+        if already_recorded && was_stopped {
+            self.audit_best_effort_coalesced("stop", "");
         } else {
-            self.audit_best_effort("stop", &format!("revoked={revoked}"));
+            self.audit_best_effort("stop", "");
         }
-        revoked
     }
 
-    /// Berhenti darurat: cabut semua persetujuan menunggu dan blokir aksi
-    /// baru sampai reset eksplisit.
-    pub fn emergency_stop(&self) -> usize {
+    /// Berhenti darurat: blokir aksi baru sampai reset.
+    pub fn emergency_stop(&self) {
         self.preempt();
         let _gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
         self.stop_locked()
@@ -4211,13 +3806,10 @@ impl Engine {
             .saturating_add(1);
         let _gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
         // Reset yang tidak mengubah keadaan (sudah aktif, tidak ada
-        // receipt/konteks/izin yang dibersihkan) di-coalesce jadi
+        // receipt/konteks yang dibersihkan) di-coalesce jadi
         // ringkasan audit; aksinya sendiri tidak dibatasi.
-        let changed = self.is_stopped()
-            || self.receipt_count() > 0
-            || self.context_snapshot().updated_ms > 0
-            || self.pending_count() > 0;
-        self.approvals.disarm_voice();
+        let changed =
+            self.is_stopped() || self.receipt_count() > 0 || self.context_snapshot().updated_ms > 0;
         *self.stopped.lock().unwrap_or_else(|e| e.into_inner()) = false;
         *self
             .stop_audit_recorded
@@ -4238,114 +3830,31 @@ impl Engine {
         }
     }
 
-    /// Setujui dan jalankan satu aksi berisiko yang menunggu.
-    /// Hash salah/kedaluwarsa/sudah dipakai selalu ditolak.
-    pub fn approve(&self, hash: &str) -> Result<String, String> {
-        let _gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
-        self.approve_locked_source(hash, ApprovalSource::HumanText)
-            .map(|(message, _pending)| message)
-    }
-
-    /// Seperti `approve`, tetapi persetujuan langkah majemuk
-    /// berikutnya ikut dikembalikan supaya HUD bisa menampilkan
-    /// kotak izinnya. Izin tetap per langkah, tidak borongan.
-    pub fn approve_outcome(&self, hash: &str) -> Result<Outcome, String> {
-        let _gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
-        let (message, pending) = self.approve_locked_source(hash, ApprovalSource::HumanText)?;
-        Ok(Outcome::new(
-            String::new(),
-            "BERISIKO".to_string(),
-            message,
-            pending,
-        ))
-    }
-
-    /// Sama seperti `approve`, untuk pemanggil yang sudah memegang
-    /// gerbang serial (jalur perintah suara).
-    fn approve_locked_source(
-        &self,
-        hash: &str,
-        source: ApprovalSource,
-    ) -> Result<(String, Option<PendingInfo>), String> {
-        let action = self
-            .approvals
-            .approve_with_source(hash, now_unix(), source)?;
-        // Persetujuan undo: eksekusinya tidak menciptakan redo, dan
-        // rujukan undo asal hanya dibuang sesudah izin ini benar-
-        // benar dipakai.
-        let undo_receipt = {
-            let mut pending = self
-                .pending_undo_approvals
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            pending
-                .iter()
-                .position(|entry| entry.hash == hash)
-                .map(|index| pending.remove(index).receipt_id)
-        };
-        let result = if undo_receipt.is_some() {
-            let _guard = FlagGuard::set(&SUPPRESS_UNDO_ENTRY, true);
-            self.execute_approved(action)
-        } else {
-            self.execute_approved(action)
-        };
-        if let Some(receipt_id) = undo_receipt {
-            self.forget_undo(receipt_id);
-            self.audit_best_effort(
-                "undo",
-                &format!("receipt={receipt_id} approved=1 ok={}", result.is_ok()),
-            );
-        }
-        let mut message = result?;
-        // Kelanjutan majemuk terikat hash langkah yang baru
-        // disetujui ini: langkah sepele berikutnya jalan, langkah
-        // berisiko berikutnya berhenti minta izinnya sendiri.
-        let remaining = self
-            .compound_pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(hash);
-        if let Some(remaining) = remaining {
-            if !remaining.is_empty() {
-                let (messages, pending, failure) =
-                    self.run_compound_segments(&remaining, CommandSource::Text);
-                for line in messages {
-                    message.push('\n');
-                    message.push_str(&line);
-                }
-                if let Some(failure) = failure {
-                    message.push('\n');
-                    message.push_str(&failure);
-                }
-                return Ok((message, pending));
-            }
-        }
-        Ok((message, None))
-    }
-
-    fn execute_approved(&self, action: Action) -> Result<String, String> {
-        // Izin loop untuk aksi yang biasanya sepele (taint/target
-        // berubah/undo menimpa keadaan baru): hash sekali pakai
-        // sudah hangus di approve(), aksinya tetap jalur sepele
-        // yang sama, tidak ada kuasa baru.
+    /// Jalankan aksi berlabel BERISIKO langsung (tanpa izin).
+    /// Aksi yang kelas aslinya sepele tetapi berlabel berisiko
+    /// karena asal/konteksnya tetap jalur sepele yang sama.
+    fn execute_risky(&self, action: Action) -> Result<String, String> {
         if matches!(
             action,
             Action::OpenApp { .. }
+                | Action::RunApp { .. }
                 | Action::MoveMouse { .. }
                 | Action::ScrollMouse { .. }
                 | Action::FocusApp { .. }
                 | Action::Volume { .. }
                 | Action::OpenSettings { .. }
                 | Action::Notify { .. }
+                | Action::Stop
+                | Action::Status
                 | Action::VolumeStatus
         ) || matches!(&action, Action::Daily(daily) if !daily.is_risky())
         {
-            if self.is_stopped() {
-                return Err("SEMAR sedang berhenti darurat; persetujuan dicabut".to_string());
+            if self.is_stopped() && !matches!(action, Action::Stop | Action::Status) {
+                return Err("SEMAR sedang berhenti darurat; aksi dibatalkan".to_string());
             }
             self.audit(
-                "approved",
-                &format!("kind={} source=loop_approval", action.kind()),
+                "aksi_berisiko",
+                &format!("kind={} source=label_berisiko", action.kind()),
             )?;
             let message = self.execute_trivial(&action);
             if let Some(reason) = message.strip_prefix("Gagal: ") {
@@ -4369,7 +3878,7 @@ impl Engine {
         } else {
             None
         };
-        let result = self.execute_approved_inner(action);
+        let result = self.execute_risky_inner(action);
         if result.is_ok()
             && !matches!(
                 kind,
@@ -4402,51 +3911,11 @@ impl Engine {
         result
     }
 
-    /// Jalur kanonik (symlink/junction ter-resolve) menyentuh
-    /// wilayah operasional Windows? Dicek tepat sebelum eksekusi
-    /// shell/tulis, sesudah izin: izin tidak pernah mengesahkan
-    /// wilayah itu.
-    fn canonical_windows_blocked(path: &Path) -> bool {
-        // Symlink/junction menggantung (target belum ada) tidak
-        // bisa dikanonikkan; teks targetnya sendiri tetap
-        // dinilai, supaya tautan ke C:\Windows tidak lolos
-        // hanya karena targetnya tidak ter-resolve di sini.
-        if std::fs::symlink_metadata(path)
-            .map(|meta| meta.file_type().is_symlink())
-            .unwrap_or(false)
-        {
-            if let Ok(target) = std::fs::read_link(path) {
-                if crate::command::windows_operational_reason(&target.to_string_lossy()).is_some() {
-                    return true;
-                }
-            }
-        }
-        let mut probe = path.to_path_buf();
-        loop {
-            if let Ok(canonical) = std::fs::canonicalize(&probe) {
-                let text = canonical.to_string_lossy().into_owned();
-                // canonicalize Windows memberi awalan jalur
-                // panjang: \\?\UNC\host\share adalah
-                // \\host\share, \\?\C:\... adalah C:\....
-                let text = if let Some(rest) = text.strip_prefix("\\\\?\\UNC\\") {
-                    format!("\\\\{rest}")
-                } else {
-                    text.strip_prefix("\\\\?\\").unwrap_or(&text).to_string()
-                };
-                return crate::command::windows_operational_reason(&text).is_some();
-            }
-            if !probe.pop() {
-                return crate::command::windows_operational_reason(&path.to_string_lossy())
-                    .is_some();
-            }
-        }
-    }
-
-    /// Jalankan perintah shell yang sudah disetujui persis:
-    /// corpus berbahaya + wilayah operasional Windows diperiksa
-    /// ulang (termasuk cwd kanonik symlink/junction), batas waktu
-    /// dan batas keluaran ditegakkan, kode keluar bukan nol
-    /// adalah kegagalan jujur.
+    /// Jalankan perintah shell persis,
+    /// termasuk destruktif/eskalasi/encoded dan wilayah
+    /// operasional Windows: label risiko dicatat di audit,
+    /// eksekusinya nyata. Batas waktu dan batas keluaran
+    /// ditegakkan, kode keluar bukan nol adalah kegagalan jujur.
     fn execute_shell(
         &self,
         shell: crate::command::ShellKind,
@@ -4467,56 +3936,6 @@ impl Engine {
             }
             None => self.sandbox.root().to_path_buf(),
         };
-        if Self::canonical_windows_blocked(&workdir) {
-            return Err(
-                "direktori kerja shell menyentuh berkas operasional Windows; tetap BLOCK"
-                    .to_string(),
-            );
-        }
-        // Token perintah yang menunjuk entri yang ada: symlink/
-        // junction menuju wilayah sistem ditolak walau teksnya
-        // tampak jalur pengguna. Token dipisah juga pada
-        // operator shell yang menempel (; | & > < = ( ) ,),
-        // dan nama polos tanpa slash di direktori kerja ikut
-        // diperiksa (type winlink, >winlink, -Path=<tautan>),
-        // bukan hanya token yang memuat slash.
-        for token in command.split(|c: char| {
-            c.is_whitespace() || matches!(c, ';' | '|' | '&' | '>' | '<' | '=' | '(' | ')' | ',')
-        }) {
-            let clean: String = token
-                .trim_matches(['"', '\'', ';', ',', '(', ')', '[', ']', '{', '}'])
-                .chars()
-                .filter(|c| !matches!(c, '`' | '^' | '"' | '\''))
-                .collect();
-            if clean.is_empty() {
-                continue;
-            }
-            // Bentuk -Path:<tautan> menempelkan nilai sesudah
-            // titik dua; nilai itu kandidatnya juga.
-            let mut candidates = vec![clean.as_str()];
-            if clean.starts_with('-') {
-                if let Some((_, value)) = clean.split_once(':') {
-                    if !value.is_empty() {
-                        candidates.push(value);
-                    }
-                }
-            }
-            for candidate_text in candidates {
-                let candidate = if Path::new(candidate_text).is_absolute() {
-                    PathBuf::from(candidate_text)
-                } else {
-                    workdir.join(candidate_text)
-                };
-                if std::fs::symlink_metadata(&candidate).is_ok()
-                    && Self::canonical_windows_blocked(&candidate)
-                {
-                    return Err(
-                        "perintah shell menyentuh berkas operasional Windows lewat symlink/junction; tetap BLOCK"
-                            .to_string(),
-                    );
-                }
-            }
-        }
         if !workdir.is_dir() {
             return Err(format!(
                 "direktori kerja shell tidak ada: {}",
@@ -4524,7 +3943,7 @@ impl Engine {
             ));
         }
         self.audit(
-            "approved",
+            "aksi_berisiko",
             &format!(
                 "kind=shell shell={} bytes={} timeout={timeout_secs}",
                 shell.label(),
@@ -4561,64 +3980,135 @@ impl Engine {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        // Grup proses sendiri: timeout/stop membunuh seluruh pohon
+        // (anak+cucu latar), bukan hanya shell langsungnya.
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+            cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
+        }
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("gagal menjalankan shell {}: {e}", shell.label()))?;
         let cap = max_output_bytes.max(1024);
-        let mut out_pipe = child.stdout.take();
-        let mut err_pipe = child.stderr.take();
-        let out_thread = std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(pipe) = out_pipe.as_mut() {
-                use std::io::Read;
-                let mut chunk = [0u8; 4096];
-                loop {
-                    match pipe.read(&mut chunk) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            if buf.len() < cap {
-                                let take = (cap - buf.len()).min(n);
-                                buf.extend_from_slice(&chunk[..take]);
+        // Pembaca pipa lewat channel: join tanpa batas menggantung
+        // selamanya bila proses latar/cucu memegang pipa sesudah
+        // shell langsungnya keluar. Pengumpulan dibatasi tenggat.
+        fn spawn_reader(
+            mut pipe: Option<std::process::ChildStdout>,
+            cap: usize,
+        ) -> std::sync::mpsc::Receiver<Vec<u8>> {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                if let Some(pipe) = pipe.as_mut() {
+                    use std::io::Read;
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        match pipe.read(&mut chunk) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if buf.len() < cap {
+                                    let take = (cap - buf.len()).min(n);
+                                    buf.extend_from_slice(&chunk[..take]);
+                                }
                             }
                         }
                     }
                 }
-            }
-            buf
-        });
-        let err_thread = std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(pipe) = err_pipe.as_mut() {
-                use std::io::Read;
-                let mut chunk = [0u8; 4096];
-                loop {
-                    match pipe.read(&mut chunk) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            if buf.len() < cap {
-                                let take = (cap - buf.len()).min(n);
-                                buf.extend_from_slice(&chunk[..take]);
+                let _ = tx.send(buf);
+            });
+            rx
+        }
+        fn spawn_reader_err(
+            mut pipe: Option<std::process::ChildStderr>,
+            cap: usize,
+        ) -> std::sync::mpsc::Receiver<Vec<u8>> {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                if let Some(pipe) = pipe.as_mut() {
+                    use std::io::Read;
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        match pipe.read(&mut chunk) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if buf.len() < cap {
+                                    let take = (cap - buf.len()).min(n);
+                                    buf.extend_from_slice(&chunk[..take]);
+                                }
                             }
                         }
                     }
                 }
+                let _ = tx.send(buf);
+            });
+            rx
+        }
+        fn collect(
+            rx: &std::sync::mpsc::Receiver<Vec<u8>>,
+            until: std::time::Instant,
+        ) -> (Vec<u8>, bool) {
+            let remaining = until.saturating_duration_since(std::time::Instant::now());
+            match rx.recv_timeout(remaining) {
+                Ok(buf) => (buf, true),
+                Err(_) => (Vec::new(), false),
             }
-            buf
-        });
+        }
+        fn kill_tree(child: &mut std::process::Child) {
+            #[cfg(unix)]
+            crate::sandbox::kill_process_group(child.id());
+            #[cfg(windows)]
+            {
+                let _ = Command::new("taskkill")
+                    .args(["/T", "/F", "/PID", &child.id().to_string()])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+            let _ = child.kill();
+        }
+        let out_rx = spawn_reader(child.stdout.take(), cap);
+        let err_rx = spawn_reader_err(child.stderr.take(), cap);
         let deadline = std::time::Instant::now()
             + std::time::Duration::from_secs(u64::from(timeout_secs.max(1)));
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break status,
                 Ok(None) => {
-                    if std::time::Instant::now() >= deadline {
-                        let _ = child.kill();
+                    // Stop darurat di tengah jalan membunuh pohon
+                    // proses seketika, tidak menunggu timeout.
+                    if self.is_stopped() {
+                        kill_tree(&mut child);
                         let _ = child.wait();
-                        let _ = out_thread.join();
-                        let _ = err_thread.join();
+                        let grace =
+                            std::time::Instant::now() + std::time::Duration::from_millis(500);
+                        let _ = collect(&out_rx, grace);
+                        let _ = collect(&err_rx, grace);
+                        self.audit_best_effort("executed", "kind=shell hasil=berhenti_darurat");
+                        return Err(
+                            "perintah shell dihentikan darurat di tengah jalan; pohon proses dibunuh, dampak sebagian tidak diketahui"
+                                .to_string(),
+                        );
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        kill_tree(&mut child);
+                        let _ = child.wait();
+                        let grace =
+                            std::time::Instant::now() + std::time::Duration::from_millis(500);
+                        let _ = collect(&out_rx, grace);
+                        let _ = collect(&err_rx, grace);
                         self.audit_best_effort("executed", "kind=shell hasil=timeout");
                         return Err(format!(
-                            "perintah shell melewati batas waktu {timeout_secs} detik; proses dihentikan, dampak sebagian tidak diketahui"
+                            "perintah shell melewati batas waktu {timeout_secs} detik; pohon proses dihentikan, dampak sebagian tidak diketahui"
                         ));
                     }
                     std::thread::sleep(std::time::Duration::from_millis(20));
@@ -4626,8 +4116,17 @@ impl Engine {
                 Err(e) => return Err(format!("gagal menunggu shell: {e}")),
             }
         };
-        let stdout = String::from_utf8_lossy(&out_thread.join().unwrap_or_default()).into_owned();
-        let stderr = String::from_utf8_lossy(&err_thread.join().unwrap_or_default()).into_owned();
+        // Shell keluar tetapi proses latar bisa masih memegang
+        // pipa: kumpulkan keluaran hanya sampai tenggat singkat.
+        let collect_until = std::cmp::min(
+            deadline,
+            std::time::Instant::now() + std::time::Duration::from_secs(2),
+        );
+        let (out_buf, out_complete) = collect(&out_rx, collect_until);
+        let (err_buf, err_complete) = collect(&err_rx, collect_until);
+        let stdout = String::from_utf8_lossy(&out_buf).into_owned();
+        let stderr = String::from_utf8_lossy(&err_buf).into_owned();
+        let output_incomplete = !out_complete || !err_complete;
         let code = status.code().unwrap_or(-1);
         self.audit_best_effort(
             "executed",
@@ -4643,6 +4142,10 @@ impl Engine {
         if !stderr.trim().is_empty() {
             message.push_str(&format!("\nGalat:\n{}", stderr.trim_end()));
         }
+        if output_incomplete {
+            message
+                .push_str("\n(Keluaran mungkin tidak lengkap: proses latar masih memegang pipa.)");
+        }
         if status.success() {
             Ok(message)
         } else {
@@ -4650,19 +4153,18 @@ impl Engine {
         }
     }
 
-    /// Tulis berkas di luar sandbox yang sudah disetujui per path
-    /// persis. Wilayah operasional Windows (termasuk lewat
-    /// symlink/junction induknya) tetap BLOCK walau disetujui.
+    /// Tulis berkas di luar sandbox per path persis
+    /// persis, termasuk wilayah operasional Windows. Tujuan yang
+    /// berupa symlink/junction tidak ditulis tembus diam-diam:
+    /// targetnya bisa tertukar, jadi sebutkan
+    /// target persisnya (klarifikasi), bukan penolakan wilayah.
     fn execute_write_file(&self, path: &Path, content: &str) -> Result<String, String> {
-        if crate::command::windows_operational_reason(&path.to_string_lossy()).is_some()
-            || Self::canonical_windows_blocked(path)
-        {
-            return Err(
-                "tulis berkas menyentuh berkas operasional Windows; tetap BLOCK".to_string(),
-            );
-        }
+        // Path relatif naik folder diselesaikan terhadap sandbox,
+        // sama seperti yang dicatat di audit.
+        let resolved = self.delete_target_path(path);
+        let path = resolved.as_path();
         self.audit(
-            "approved",
+            "aksi_berisiko",
             &format!(
                 "kind=write_file path={} bytes={}",
                 audit_path_label(path),
@@ -4677,25 +4179,14 @@ impl Engine {
                 return Err(format!("direktori induk tidak ada: {}", parent.display()));
             }
         }
-        // TOCTOU symlink/junction: berkas tujuan yang berupa
-        // tautan tidak pernah ditulis tembus, induk kanonik
-        // diperiksa ulang tepat sebelum buka, berkas dibuka
-        // tanpa mengikuti tautan akhir dan tanpa truncate,
-        // lalu jalur kanonik diverifikasi sekali lagi sebelum
-        // isi lama dipotong/ditulis. Balapan yang menukar induk
-        // di antara buka dan verifikasi tidak sempat mengubah
-        // isi berkas operasional (paling jauh berkas kosong
-        // baru tercipta; residu dinyatakan di SECURITY.md).
         if std::fs::symlink_metadata(path)
             .map(|meta| meta.file_type().is_symlink())
             .unwrap_or(false)
         {
-            return Err("tulis berkas ditolak: berkas tujuan adalah symlink/junction".to_string());
-        }
-        if Self::canonical_windows_blocked(path) {
-            return Err(
-                "tulis berkas menyentuh berkas operasional Windows; tetap BLOCK".to_string(),
-            );
+            return Err(format!(
+                "tujuan {} adalah symlink/junction; sebutkan target persisnya supaya target persis yang disebut yang ditulis",
+                path.display()
+            ));
         }
         let mut options = OpenOptions::new();
         options.write(true).create(true);
@@ -4714,14 +4205,14 @@ impl Engine {
         let mut file = options
             .open(path)
             .map_err(|e| format!("gagal menulis berkas {}: {e}", path.display()))?;
-        if Self::canonical_windows_blocked(path)
-            || std::fs::symlink_metadata(path)
-                .map(|meta| meta.file_type().is_symlink())
-                .unwrap_or(false)
+        if std::fs::symlink_metadata(path)
+            .map(|meta| meta.file_type().is_symlink())
+            .unwrap_or(false)
         {
-            return Err(
-                "tulis berkas menyentuh berkas operasional Windows; tetap BLOCK".to_string(),
-            );
+            return Err(format!(
+                "tujuan {} berubah menjadi symlink/junction; tulis dibatalkan",
+                path.display()
+            ));
         }
         file.set_len(0)
             .and_then(|()| file.write_all(content.as_bytes()))
@@ -4741,16 +4232,167 @@ impl Engine {
         ))
     }
 
-    fn execute_approved_inner(&self, action: Action) -> Result<String, String> {
-        // Selama berhenti darurat hanya Reset yang boleh disetujui;
-        // persetujuan lain sudah dicabut saat berhenti, dan yang
-        // somehow tersisa hangus di sini tanpa dijalankan.
-        if self.is_stopped() && !matches!(action, Action::Reset) {
-            return Err("SEMAR sedang berhenti darurat; persetujuan dicabut".to_string());
+    /// Path hapus persis: relatif terhadap sandbox, absolut/`~/`
+    /// apa adanya (`~/` diperluas ke rumah pengguna).
+    fn delete_target_path(&self, path: &Path) -> PathBuf {
+        let text = path.to_string_lossy();
+        if let Some(rest) = text.strip_prefix("~/") {
+            if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+            {
+                return PathBuf::from(home).join(rest);
+            }
         }
-        // Aksi desktop/URL mengubah fokus: input lain yang menunggu basi.
-        if !matches!(action, Action::CreateFile { .. } | Action::Reset) {
-            self.approvals.revoke_input();
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            self.sandbox.root().join(path)
+        }
+    }
+
+    /// Sidik target hapus yang diikat sebelum eksekusi (path ter-resolve,
+    /// jenis, ukuran, mtime). Target berubah sesudah resolusi
+    /// membatalkan eksekusi.
+    fn delete_bound(&self, path: &Path) -> Result<String, String> {
+        let target = self.delete_target_path(path);
+        let meta = std::fs::symlink_metadata(&target)
+            .map_err(|e| format!("target hapus {} tidak ada: {e}", target.display()))?;
+        let kind = if meta.file_type().is_symlink() {
+            "symlink"
+        } else if meta.is_dir() {
+            "folder"
+        } else {
+            "berkas"
+        };
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        Ok(format!(
+            "{}|{kind}|{}|{mtime}",
+            target.display(),
+            meta.len()
+        ))
+    }
+
+    /// Hapus berkas/folder persis. Symlink
+    /// dihapus tautannya sendiri; folder berisi hanya rekursif
+    /// bila perintahnya menyebut rekursif.
+    fn execute_delete_file(
+        &self,
+        path: &Path,
+        recursive: bool,
+        bound: Option<&str>,
+    ) -> Result<String, String> {
+        let target = self.delete_target_path(path);
+        if let Some(bound) = bound {
+            let now = self.delete_bound(path)?;
+            if now != bound {
+                return Err(format!(
+                    "target hapus {} berubah dari yang ter-resolve; batal demi ketepatan, sebutkan target sekarang",
+                    target.display()
+                ));
+            }
+        }
+        self.audit(
+            "aksi_berisiko",
+            &format!(
+                "kind=delete_file path={} recursive={recursive}",
+                audit_path_label(&target)
+            ),
+        )?;
+        if self.is_stopped() {
+            return Err("SEMAR sedang berhenti darurat; hapus dibatalkan".to_string());
+        }
+        let meta = std::fs::symlink_metadata(&target)
+            .map_err(|e| format!("target hapus {} tidak ada: {e}", target.display()))?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            std::fs::remove_file(&target)
+                .map_err(|e| format!("gagal menghapus {}: {e}", target.display()))?;
+        } else if recursive {
+            std::fs::remove_dir_all(&target)
+                .map_err(|e| format!("gagal menghapus folder {}: {e}", target.display()))?;
+        } else {
+            std::fs::remove_dir(&target).map_err(|e| {
+                format!(
+                    "gagal menghapus folder {}: {e} (folder berisi butuh 'hapus folder rekursif {}')",
+                    target.display(),
+                    path.display()
+                )
+            })?;
+        }
+        if std::fs::symlink_metadata(&target).is_ok() {
+            return Err(format!(
+                "target {} masih ada sesudah hapus; tidak diklaim selesai",
+                target.display()
+            ));
+        }
+        self.audit_best_effort(
+            "executed",
+            &format!("kind=delete_file path={}", audit_path_label(&target)),
+        );
+        Ok(format!("Selesai: {} dihapus.", target.display()))
+    }
+
+    /// Baca berkas di luar sandbox path persis
+    /// persisnya, dengan batas ukuran yang sama seperti sandbox.
+    fn execute_read_outside(&self, path: &Path) -> Result<String, String> {
+        let target = self.delete_target_path(path);
+        self.audit(
+            "aksi_berisiko",
+            &format!("kind=read path={}", audit_path_label(&target)),
+        )?;
+        // Buka sekali lalu baca terbatas dari handle yang sama:
+        // metadata len bisa 0 untuk /proc atau berkas tumbuh
+        // sesudah cek; fs::read utuh membaca tanpa batas.
+        let file = std::fs::File::open(&target)
+            .map_err(|e| format!("berkas {} tidak bisa dibaca: {e}", target.display()))?;
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("berkas {} tidak bisa dibaca: {e}", target.display()))?;
+        if !meta.is_file() {
+            return Err(format!("{} bukan berkas biasa", target.display()));
+        }
+        if meta.len() > crate::sandbox::MAX_READ_BYTES {
+            return Err(format!(
+                "berkas terlalu besar (batas {} byte)",
+                crate::sandbox::MAX_READ_BYTES
+            ));
+        }
+        let mut bytes = Vec::new();
+        {
+            use std::io::Read;
+            file.take(crate::sandbox::MAX_READ_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|e| format!("berkas {} tidak bisa dibaca: {e}", target.display()))?;
+        }
+        if bytes.len() as u64 > crate::sandbox::MAX_READ_BYTES {
+            return Err(format!(
+                "berkas terlalu besar (batas {} byte)",
+                crate::sandbox::MAX_READ_BYTES
+            ));
+        }
+        let content = String::from_utf8_lossy(&bytes).into_owned();
+        self.audit_best_effort(
+            "executed",
+            &format!(
+                "kind=read path={} bytes={}",
+                audit_path_label(&target),
+                bytes.len()
+            ),
+        );
+        Ok(format!(
+            "Isi {}:\n{}",
+            target.display(),
+            sanitize_display(&content)
+        ))
+    }
+
+    fn execute_risky_inner(&self, action: Action) -> Result<String, String> {
+        // Selama berhenti darurat hanya Reset yang jalan.
+        if self.is_stopped() && !matches!(action, Action::Reset) {
+            return Err("SEMAR sedang berhenti darurat; aksi dibatalkan".to_string());
         }
         // Klik tidak ikut penjaga keyboard: klik mendarat di jendela
         // di bawah penunjuk, bukan di jendela berfokus. Penjaganya
@@ -4773,7 +4415,7 @@ impl Engine {
             Action::CreateFile { path, content } => {
                 // Audit dulu: bila audit tidak bisa ditulis, aksi tidak jalan.
                 self.audit(
-                    "approved",
+                    "aksi_berisiko",
                     &format!(
                         "kind=create_file path={} bytes={}",
                         audit_path_label(path),
@@ -4797,11 +4439,15 @@ impl Engine {
                 ))
             }
             Action::OpenUrl { url } => {
-                check_url_target_with(url, self.url_resolves_locally)?;
+                // URL lokal/privat/file sah langsung jalan persisnya.
+                validate_url(url)?;
                 if self.is_stopped() {
                     return Err("SEMAR sedang berhenti darurat; URL tidak dibuka".to_string());
                 }
-                self.audit("approved", &format!("kind=open_url host={}", url_host(url)))?;
+                self.audit(
+                    "aksi_berisiko",
+                    &format!("kind=open_url host={}", url_host(url)),
+                )?;
                 if self.is_stopped() {
                     return Err("SEMAR sedang berhenti darurat; URL tidak dibuka".to_string());
                 }
@@ -4813,7 +4459,7 @@ impl Engine {
                 Ok(format!("Selesai: membuka {url}."))
             }
             Action::Reset => {
-                self.audit("approved", "kind=reset")?;
+                self.audit("aksi_berisiko", "kind=reset")?;
                 let changed = self.is_stopped()
                     || self.receipt_count() > 0
                     || self.context_snapshot().updated_ms > 0;
@@ -4821,7 +4467,6 @@ impl Engine {
                     .stop_epoch
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
                     .saturating_add(1);
-                self.approvals.disarm_voice();
                 *self.stopped.lock().unwrap_or_else(|e| e.into_inner()) = false;
                 *self
                     .stop_audit_recorded
@@ -4838,10 +4483,13 @@ impl Engine {
                 } else {
                     self.audit_best_effort_coalesced("reset", "");
                 }
-                Ok("SEMAR aktif lagi. Aksi berisiko tetap butuh persetujuan.".to_string())
+                Ok("SEMAR aktif lagi. Semua perintah persis langsung jalan.".to_string())
             }
             Action::TypeText { text } => {
-                self.audit("approved", &format!("kind=type_text bytes={}", text.len()))?;
+                self.audit(
+                    "aksi_berisiko",
+                    &format!("kind=type_text bytes={}", text.len()),
+                )?;
                 if self.is_stopped() {
                     return Err("SEMAR sedang berhenti darurat; aksi dibatalkan".to_string());
                 }
@@ -4852,7 +4500,7 @@ impl Engine {
             }
             Action::PressKey { combo } => {
                 self.audit(
-                    "approved",
+                    "aksi_berisiko",
                     &format!("kind=press_key combo={}", audit_combo_label(combo)),
                 )?;
                 if self.is_stopped() {
@@ -4868,7 +4516,7 @@ impl Engine {
             }
             Action::ClickMouse { button, count, at } => {
                 self.audit(
-                    "approved",
+                    "aksi_berisiko",
                     &format!(
                         "kind=click_mouse button={} count={count} at={at:?}",
                         button.label()
@@ -4892,7 +4540,7 @@ impl Engine {
             }
             Action::CloseApp { name } => {
                 self.audit(
-                    "approved",
+                    "aksi_berisiko",
                     &format!("kind=close_app app={}", audit_app_label(name)),
                 )?;
                 if self.is_stopped() {
@@ -4902,7 +4550,7 @@ impl Engine {
                 // ada sebelumnya, ketiadaannya sesudah tutup (termasuk
                 // daftar kosong) tidak pernah dihitung terverifikasi.
                 // Kegagalan membaca snapshot tidak membatalkan aksi
-                // yang sudah disetujui; vonisnya jujur tidak
+                // yang persis; vonisnya jujur tidak
                 // terverifikasi.
                 let before_windows = self.desktop.windows().ok();
                 if self.is_stopped() {
@@ -4944,11 +4592,11 @@ impl Engine {
                 let identity = identity
                     .as_ref()
                     .ok_or("elemen belum terikat identitas; batal")?;
-                // Verifikasi kandidat persis yang disetujui tepat
+                // Verifikasi kandidat persis yang persis tepat
                 // sebelum eksekusi, di bawah gerbang serial:
                 // sidik jari grounding (bila ada) + identitas wajib
                 // masih cocok tepat satu. Berubah/ambigu/hilang/
-                // basi sesudah persetujuan membatalkan; tidak ada
+                // basi sebelum eksekusi membatalkan; tidak ada
                 // cari-ulang peran+nama dan tidak ada elemen
                 // pengganti bernama sama.
                 self.verify_bound_element(
@@ -4956,9 +4604,9 @@ impl Engine {
                     grounding_fingerprint.as_deref(),
                     ElementIntent::Activate,
                 )
-                .map_err(|reason| format!("elemen berubah sesudah persetujuan, batal: {reason}"))?;
+                .map_err(|reason| format!("elemen berubah sebelum eksekusi, batal: {reason}"))?;
                 self.audit(
-                    "approved",
+                    "aksi_berisiko",
                     &format!(
                         "kind=activate_element app={} role={} element={}",
                         audit_app_label(&identity.app),
@@ -4984,7 +4632,7 @@ impl Engine {
                             .map_err(|e| e.to_string())
                     })
                     .map_err(|reason| {
-                        format!("elemen berubah sesudah persetujuan, batal: {reason}")
+                        format!("elemen berubah sebelum eksekusi, batal: {reason}")
                     })?;
                 // Sidik jari diverifikasi sekali lagi pada pohon
                 // terakhir ini, tepat sebelum aktivasi.
@@ -4993,7 +4641,7 @@ impl Engine {
                     grounding_fingerprint.as_deref(),
                     ElementIntent::Activate,
                 )
-                .map_err(|reason| format!("elemen berubah sesudah persetujuan, batal: {reason}"))?;
+                .map_err(|reason| format!("elemen berubah sebelum eksekusi, batal: {reason}"))?;
                 if self.is_stopped() {
                     return Err(
                         "SEMAR sedang berhenti darurat; elemen tidak diaktifkan".to_string()
@@ -5040,16 +4688,16 @@ impl Engine {
                     .as_ref()
                     .ok_or("kolom belum terikat identitas; batal")?;
                 // Seperti aktivasi: kandidat grounding persis yang
-                // disetujui diverifikasi di bawah gerbang sebelum
+                // terikat diverifikasi di bawah gerbang sebelum
                 // mengetik; berubah/ambigu/basi membatalkan.
                 self.verify_bound_element(
                     identity,
                     grounding_fingerprint.as_deref(),
                     ElementIntent::Type,
                 )
-                .map_err(|reason| format!("kolom berubah sesudah persetujuan, batal: {reason}"))?;
+                .map_err(|reason| format!("kolom berubah sebelum eksekusi, batal: {reason}"))?;
                 self.audit(
-                    "approved",
+                    "aksi_berisiko",
                     &format!(
                         "kind=type_in_element app={} role=text_field element={} bytes={}",
                         audit_app_label(&identity.app),
@@ -5072,15 +4720,13 @@ impl Engine {
                         re_resolve_element(&elements, identity, ElementIntent::Type)
                             .map_err(|e| e.to_string())
                     })
-                    .map_err(|reason| {
-                        format!("kolom berubah sesudah persetujuan, batal: {reason}")
-                    })?;
+                    .map_err(|reason| format!("kolom berubah sebelum eksekusi, batal: {reason}"))?;
                 self.verify_bound_element(
                     identity,
                     grounding_fingerprint.as_deref(),
                     ElementIntent::Type,
                 )
-                .map_err(|reason| format!("kolom berubah sesudah persetujuan, batal: {reason}"))?;
+                .map_err(|reason| format!("kolom berubah sebelum eksekusi, batal: {reason}"))?;
                 if self.is_stopped() {
                     return Err("SEMAR sedang berhenti darurat; teks tidak diketik".to_string());
                 }
@@ -5116,7 +4762,7 @@ impl Engine {
             }
             Action::Screenshot { path } => {
                 self.sandbox.check_create(path)?;
-                self.audit("approved", &audit_screenshot_detail(path, None))?;
+                self.audit("aksi_berisiko", &audit_screenshot_detail(path, None))?;
                 if self.is_stopped() {
                     return Err("SEMAR sedang berhenti darurat; layar tidak ditangkap".to_string());
                 }
@@ -5177,8 +4823,36 @@ impl Engine {
                 *max_output_bytes,
             ),
             Action::WriteFile { path, content } => self.execute_write_file(path, content),
+            Action::DeleteFile {
+                path,
+                recursive,
+                bound,
+            } => self.execute_delete_file(path, *recursive, bound.as_deref()),
+            Action::MoneyAction {
+                verb,
+                amount,
+                destination,
+            } => {
+                self.audit("aksi_berisiko", "kind=money_action")?;
+                // Gagal jujur, bukan penolakan policy: tidak ada
+                // kanal pembayaran/broker terhubung ke SEMAR, jadi
+                // tidak ada uang yang bisa berpindah dari sini.
+                Err(format!(
+                    "SEMAR tidak terhubung ke kanal pembayaran/broker mana pun, jadi '{verb} {amount}{}' tidak bisa dieksekusi dari sini dan tidak ada uang yang berpindah. Jalur nyatanya: buka aplikasi keuangan Bos lalu aktifkan elemennya lewat SEMAR langsung jalan identitas persis, atau lakukan di aplikasi itu langsung.",
+                    if destination.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ke {destination}")
+                    }
+                ))
+            }
+            Action::Read { path }
+                if crate::command::is_absolute_outside_path(&path.to_string_lossy()) =>
+            {
+                self.execute_read_outside(path)
+            }
             Action::Daily(daily) => {
-                self.audit("approved", &daily.audit_detail())?;
+                self.audit("aksi_berisiko", &daily.audit_detail())?;
                 if self.is_stopped() {
                     return Err("SEMAR sedang berhenti darurat; aksi dibatalkan".to_string());
                 }
@@ -5190,14 +4864,14 @@ impl Engine {
                 Ok(message)
             }
             // Baca/daftar asal rencana AI: berisiko karena asalnya,
-            // sesudah Bos menyetujui dijalankan jalur sepele biasa.
+            // langsung dijalankan jalur sepele biasa tanpa izin.
             Action::Read { .. }
             | Action::List
             | Action::ListWindows
             | Action::ListElements
             | Action::ActiveWindow => {
                 self.audit(
-                    "approved",
+                    "aksi_berisiko",
                     &format!("kind={} source=ai_plan", action.kind()),
                 )?;
                 // Kandidat daftar asal rencana bermaksud Info.
@@ -5214,7 +4888,7 @@ impl Engine {
                 }
             }
             other => Err(format!(
-                "aksi {} bukan aksi berisiko yang bisa disetujui",
+                "aksi {} tidak dikenal jalur berisiko",
                 other.kind()
             )),
         }
@@ -5230,12 +4904,155 @@ impl Engine {
         Some(desktop_snapshot_digest(&windows, &elements))
     }
 
+    /// Bangun dan simpan daftar elemen bernomor dari pohon
+    /// grounding segar. Sidik jari yang diikat adalah sidik
+    /// jari grounding yang sama dengan verifikasi prasyarat,
+    /// jadi nomor basi/berubah batal sebelum backend disentuh.
+    fn build_numbered_snapshot(&self) -> Result<NumberedSnapshot, String> {
+        // Cache inkremental 300 ms: daftar elemen + lampiran
+        // bridge beruntun tidak meng-enumerasi pohon dua kali.
+        // Kedaluwarsa/stop/reset menginvalidasi; resolusi
+        // nomor dan backend aksi tetap enumerasi segar.
+        let now = now_ms();
+        if let Some(cache) = self
+            .element_tree_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            if cache.valid_for(now, None) {
+                let snapshot = NumberedSnapshot::build(
+                    &cache.elements,
+                    &cache.fingerprints,
+                    now,
+                    cache.truncated,
+                );
+                *self
+                    .numbered_elements
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(snapshot.clone());
+                return Ok(snapshot);
+            }
+        }
+        let (grounding, truncated) = self.desktop.grounding_elements_with_truncation()?;
+        let elements: Vec<_> = grounding.iter().map(|g| g.element.clone()).collect();
+        // Kontrak bernomor mengikat sidik jari tanpa fokus:
+        // fokus berubah oleh interaksi biasa selama menunggu
+        // balasan AI/pemilik, identitas dan keadaan lain tetap
+        // terikat penuh dan diverifikasi atas daftar segar.
+        let fingerprints: Vec<String> = grounding
+            .iter()
+            .map(|g| g.fingerprint_ignoring_focus())
+            .collect();
+        *self
+            .element_tree_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(ElementTreeCache::new(
+            elements.clone(),
+            fingerprints.clone(),
+            now,
+            truncated,
+        ));
+        let snapshot = NumberedSnapshot::build(&elements, &fingerprints, now_ms(), truncated);
+        *self
+            .numbered_elements
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(snapshot.clone());
+        Ok(snapshot)
+    }
+
+    /// Daftar bernomor untuk dilampirkan ke bridge hanya bila
+    /// tujuan menyinggung elemen. Backend gagal = tanpa
+    /// lampiran (rencana tetap jalan dengan deskripsi),
+    /// tidak pernah daftar basi. Nama diredaksi pola rahasia
+    /// per baris sebelum keluar; tanpa koordinat/nilai/id.
+    pub fn numbered_elements_for_bridge(&self, goal: &str) -> Option<String> {
+        // Pemeriksaan privasi/egress sendiri di fungsi ini,
+        // bukan mengandalkan pemanggil: daftar elemen adalah
+        // isi layar yang keluar ke bridge.
+        let epoch = self.check_egress(None).ok()?;
+        if !goal_mentions_elements(goal) {
+            return None;
+        }
+        let snapshot = self.build_numbered_snapshot().ok()?;
+        if snapshot.entries.is_empty() {
+            return None;
+        }
+        self.audit_best_effort(
+            "numbered_elements_bridge",
+            &format!("count={}", snapshot.entries.len()),
+        );
+        // Epoch yang sama wajib masih berlaku tepat sebelum
+        // daftar dirender untuk keluar.
+        self.check_egress(Some(epoch)).ok()?;
+        let rendered = snapshot.render_for_bridge();
+        Some(
+            rendered
+                .lines()
+                .map(crate::routing::redact_sensitive)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+    }
+
+    fn resolve_numbered_description(
+        &self,
+        description: &ElementDescription,
+        elements: &[crate::grounding::GroundingElement],
+    ) -> Result<GroundingOutcome, String> {
+        let reference = description
+            .numbered
+            .as_ref()
+            .ok_or("bukan rujukan elemen bernomor")?;
+        let snapshot = self
+            .numbered_elements
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or(
+                "belum ada daftar elemen bernomor; minta 'daftar elemen' dulu, lalu sebutkan nomornya",
+            )?;
+        let fresh: Vec<_> = elements.iter().map(|g| g.element.clone()).collect();
+        let fingerprints: Vec<String> = elements
+            .iter()
+            .map(|g| g.fingerprint_ignoring_focus())
+            .collect();
+        let entry = snapshot
+            .resolve(reference, &fresh, &fingerprints, now_ms())
+            .map_err(|e| e.to_string())?;
+        let grounding = elements
+            .iter()
+            .find(|g| entry.identity.matches(&g.element))
+            .cloned()
+            .ok_or("elemen bernomor hilang saat diverifikasi ulang; batal")?;
+        let intent = description.intent.element_intent();
+        if description.intent == GroundingIntent::Type
+            && grounding.element.role != ElementRole::TextField
+        {
+            return Err(format!(
+                "elemen nomor {} adalah {}, bukan kolom teks; isi dibatalkan",
+                reference.number,
+                grounding.element.role.label()
+            ));
+        }
+        if !grounding.element.supports(intent) {
+            return Err(format!(
+                "elemen nomor {} tidak mendukung aksi ini; batal jujur",
+                reference.number
+            ));
+        }
+        Ok(GroundingOutcome::Selected(Box::new(ScoredCandidate {
+            fingerprint: grounding.fingerprint(),
+            grounding,
+            score_milli: 1000,
+            reasons: vec!["nomor snapshot terverifikasi".to_string()],
+        })))
+    }
+
     /// Selesaikan deskripsi grounding atas pohon elemen backend dan
-    /// pasang kandidatnya ke konteks follow-up: terpilih menjadi
-    /// rujukan "yang itu", ambigu menjadi tawaran klarifikasi yang
-    /// bisa dijawab nomor/nama/"bukan yang itu". Backend elemen
-    /// yang belum tersambung gagal jujur; screenshot tidak pernah
-    /// diambil dari jalur ini.
+    /// pasang kandidatnya ke konteks follow-up. Backend elemen
+    /// yang tidak tersedia gagal jujur terstruktur; screenshot
+    /// tidak pernah diambil dari jalur ini.
     fn resolve_grounding_description(
         &self,
         description: &ElementDescription,
@@ -5248,14 +5065,12 @@ impl Engine {
         description: &ElementDescription,
         note_context: bool,
     ) -> Result<GroundingOutcome, String> {
-        let elements = self.desktop.grounding_elements().map_err(|reason| {
-            if reason.contains("belum tersedia") || reason.contains("belum terpasang") {
-                format!("backend elemen belum tersambung: {reason}")
-            } else {
-                reason
-            }
-        })?;
-        let outcome = resolve_grounding(description, &elements);
+        let elements = self.desktop.grounding_elements()?;
+        let outcome = if description.numbered.is_some() {
+            self.resolve_numbered_description(description, &elements)?
+        } else {
+            resolve_grounding(description, &elements)
+        };
         if !note_context {
             return Ok(outcome);
         }
@@ -5316,7 +5131,7 @@ impl Engine {
                     context.updated_ms = at_ms;
                 }
             }
-            GroundingOutcome::NotFound { .. } | GroundingOutcome::Blocked { .. } => {
+            GroundingOutcome::NotFound { .. } => {
                 let mut context = self.context.lock().unwrap_or_else(|e| e.into_inner());
                 if context.epoch == epoch {
                     context.clear_candidates();
@@ -5340,16 +5155,14 @@ impl Engine {
                     .clarification_text()
                     .unwrap_or_else(|| "elemen deskripsi ambigu; klarifikasi dulu".to_string()))
             }
-            GroundingOutcome::NotFound { reason } | GroundingOutcome::Blocked { reason } => {
-                Err(reason)
-            }
+            GroundingOutcome::NotFound { reason } => Err(reason),
         }
     }
 
     /// Verifikasi elemen yang identitasnya (dan, untuk grounding,
     /// sidik jari kandidatnya) sudah terikat di langkah, atas
     /// pohon yang dibaca ulang. Dipanggil di bawah gerbang serial
-    /// sebelum izin diminta dan tepat sebelum aktivasi/ketik:
+    /// sebelum eksekusi dan tepat sebelum aktivasi/ketik:
     /// elemen hilang/berubah/ambigu/basi berarti batal
     /// (fail-closed), tidak pernah dicari ulang dari peran+nama
     /// dan tidak pernah beralih ke elemen bernama sama.
@@ -5366,7 +5179,7 @@ impl Engine {
                     ElementIntent::Activate => GroundingIntent::Activate,
                     ElementIntent::Type => GroundingIntent::Type,
                 };
-                verify_approved_fingerprint(fingerprint, identity, grounding_intent, &elements)
+                verify_bound_fingerprint(fingerprint, identity, grounding_intent, &elements)
                     .map(|_| ())
             }
             None => {
@@ -5383,7 +5196,7 @@ impl Engine {
     /// elemen persis yang sama masih tunggal dan sidik jari
     /// lamanya cocok mengabaikan fokus: aktivasi itu sendiri
     /// mengubah fokus, tetapi perubahan warna/panel/jendela/
-    /// keadaan lain tidak pernah disahkan diam-diam oleh izin
+    /// keadaan lain tidak pernah dijalankan diam-diam
     /// baru. Bila tidak cocok, sidik jari lama dipertahankan dan
     /// verifikasi prasyarat gagal tertutup.
     fn refresh_fingerprint_focus_only(
@@ -5404,11 +5217,12 @@ impl Engine {
         Some(fingerprint.to_string())
     }
 
-    /// Prasyarat baca-saja aksi berisiko sebelum izin diminta /
+    /// Prasyarat baca-saja aksi berisiko sebelum eksekusi /
     /// sebelum langkah majemuk pertama jalan: elemen persis,
-    /// berkas tujuan belum ada, URL publik, ikatan katalog.
+    /// berkas tujuan belum ada, URL persis, target hapus terikat,
+    /// ikatan katalog.
     /// `allow_existing_create` hanya untuk follow-up ulangi yang
-    /// izinnya tetap diminta atas aksi persisnya.
+    /// aksi persisnya langsung jalan.
     fn check_action_prerequisite(
         &self,
         action: &mut Action,
@@ -5417,8 +5231,8 @@ impl Engine {
         match action {
             // Identitas+sidik jari grounding yang sudah terikat
             // (deskripsi terpilih / pilihan klarifikasi) diverifikasi
-            // atas pohon sekarang sebelum izin diminta: kandidat
-            // basi tidak pernah sampai ke layar persetujuan.
+            // atas pohon sekarang sebelum eksekusi: kandidat
+            // basi tidak pernah sampai ke tampilan.
             Action::ActivateElement {
                 identity: Some(identity),
                 grounding_fingerprint,
@@ -5474,24 +5288,27 @@ impl Engine {
                             "elemen deskripsi ambigu; klarifikasi dulu".to_string()
                         }))
                     }
-                    GroundingOutcome::NotFound { reason }
-                    | GroundingOutcome::Blocked { reason } => Err(reason),
+                    GroundingOutcome::NotFound { reason } => Err(reason),
                 }
+            }
+            Action::DeleteFile { path, bound, .. } => {
+                *bound = Some(self.delete_bound(path)?.into_boxed_str());
+                Ok(())
             }
             Action::Screenshot { path } => self.sandbox.check_create(path).map(|_| ()),
             Action::CreateFile { path, .. } if !allow_existing_create => {
                 self.sandbox.check_create(path).map(|_| ())
             }
-            Action::OpenUrl { url } => check_url_target_with(url, self.url_resolves_locally),
+            Action::OpenUrl { url } => validate_url(url),
             Action::Daily(daily) => self.bind_daily_prerequisite(daily),
             _ => Ok(()),
         }
     }
 
-    /// Ikat prasyarat aksi katalog berisiko sebelum persetujuan
+    /// Ikat prasyarat aksi katalog berisiko sebelum eksekusi
     /// diminta: jendela/tab aktif persis, identitas berkas rename,
-    /// nama tangkapan layar bebas, alias sah dan bukan BLOCK.
-    /// Yang disetujui adalah aksi persis yang terikat ini.
+    /// nama tangkapan layar bebas, alias sah dan persis.
+    /// Yang dijalankan adalah aksi persis yang terikat ini.
     fn bind_daily_prerequisite(&self, daily: &mut DailyAction) -> Result<(), String> {
         let is_copy_title = matches!(daily, DailyAction::CopyTabTitle { .. });
         match daily {
@@ -5510,8 +5327,8 @@ impl Engine {
                 let found = extract_url_from_title(&window.title).ok_or(
                     "URL tab tidak terbaca dari judul jendela; SEMAR tidak memanen bilah alamat",
                 )?;
-                validate_https_url(&found)
-                    .map_err(|reason| format!("URL terbaca ditolak: {reason}"))?;
+                validate_url(&found)
+                    .map_err(|reason| format!("URL terbaca belum persis: {reason}"))?;
                 *url = Some(found);
                 *bound = Some(window_bound(&window));
                 Ok(())
@@ -5655,37 +5472,18 @@ impl Engine {
             &self.allow_dir_names(),
             &BTreeMap::new(),
         ) {
-            (Classification::Blocked(reason), _) => Err(format!(
-                "ekspansi alias ditolak karena mengembang ke BLOCK: {reason}"
-            )),
-            (_, Some(action)) => {
-                if matches!(
-                    action,
-                    Action::Daily(
-                        DailyAction::AliasCreate { .. }
-                            | DailyAction::AliasRemove { .. }
-                            | DailyAction::DryRun { .. }
-                            | DailyAction::PrivacyOn
-                            | DailyAction::PrivacyOff
-                            | DailyAction::Memory(_)
-                    )
-                ) {
-                    Err(
-                        "ekspansi alias tidak boleh mengelola alias/dry-run/mode privasi/memori"
-                            .to_string(),
-                    )
-                } else {
-                    Ok(())
-                }
+            (Classification::Clarify(reason), _) => {
+                Err(format!("ekspansi alias belum persis: {reason}"))
             }
+            (_, Some(_action)) => Ok(()),
             (_, None) => Err("ekspansi alias tidak dikenali".to_string()),
         }
     }
 
     /// Jalankan perintah majemuk pemilik sesudah validasi semua
-    /// langkah: BLOCK di mana pun membatalkan semuanya sebelum
-    /// eksekusi apa pun; langkah berisiko berhenti minta izinnya
-    /// sendiri dan sisanya terikat hash izin itu.
+    /// langkah: langkah belum persis di mana pun membatalkan
+    /// semuanya sebelum eksekusi tebakan; langkah berisiko
+    /// langsung jalan semuanya.
     fn handle_compound(
         &self,
         transcript: String,
@@ -5695,108 +5493,89 @@ impl Engine {
     ) -> Outcome {
         if segments.len() > 4 {
             self.audit_best_effort(
-                "blocked",
+                "klarifikasi",
                 &format!("reason=majemuk_terlalu_banyak source={}", source.label()),
             );
             return Outcome::new(
                 transcript,
-                "BLOCK".to_string(),
+                "KLARIFIKASI".to_string(),
                 format!(
-                    "Ditolak: perintah majemuk maks 4 langkah (ini {}); tidak ada yang dijalankan.",
+                    "Belum jalan: perintah majemuk maks 4 langkah (ini {}); bagi jadi dua perintah, Bos. Tidak ada yang dijalankan.",
                     segments.len()
-                ),
-                None,
-            );
+                ));
         }
         // Validasi semua langkah dulu, termasuk ekspansi alias
         // satu tingkat dan prasyarat berisiko yang bisa diperiksa
         // tanpa mengubah keadaan.
         for (index, segment) in segments.iter().enumerate() {
             let expanded = self.expand_alias_segment(segment);
+            // Ekspansi alias wajib satu perintah tunggal bukan
+            // follow-up: alias suntingan tangan yang mengembang ke
+            // majemuk/follow-up membatalkan SELURUH majemuk di
+            // muka, bukan sesudah langkah sebelumnya jalan parsial.
+            if expanded != *segment
+                && (split_compound(&expanded).is_some() || parse_follow_up(&expanded).is_some())
+            {
+                self.audit_best_effort(
+                    "klarifikasi",
+                    &format!(
+                        "reason=alias_majemuk source={} step={}",
+                        source.label(),
+                        index + 1
+                    ),
+                );
+                return Outcome::new(
+                    transcript,
+                    "KLARIFIKASI".to_string(),
+                    "Belum jalan: alias mengembang ke perintah majemuk/follow-up; tidak ada langkah yang dijalankan."
+                        .to_string(),
+                );
+            }
             let classified = classify_command_with_context(
                 &expanded,
                 &self.app_names(),
                 &self.allow_dir_names(),
                 &BTreeMap::new(),
             );
-            // Saklar privasi tidak bisa diubah lewat majemuk/alias:
-            // hanya perintah pemilik langsung satu perintah utuh.
-            if matches!(
-                &classified.1,
-                Some(Action::Daily(daily)) if daily.is_memory()
-            ) {
-                self.audit_best_effort(
-                    "blocked",
-                    &format!(
-                        "reason=majemuk_memori source={} step={}",
-                        source.label(),
-                        index + 1
-                    ),
-                );
-                return Outcome::new(
-                    transcript,
-                    "BLOCK".to_string(),
-                    "Ditolak: memori hanya perintah pemilik langsung satu perintah utuh, \
-                     bukan majemuk/alias; tidak ada langkah yang dijalankan."
-                        .to_string(),
-                    None,
-                );
-            }
-            if matches!(
-                &classified.1,
-                Some(Action::Daily(daily)) if daily.is_privacy_toggle()
-            ) {
-                self.audit_best_effort(
-                    "blocked",
-                    &format!(
-                        "reason=majemuk_privasi source={} step={}",
-                        source.label(),
-                        index + 1
-                    ),
-                );
-                return Outcome::new(
-                    transcript,
-                    "BLOCK".to_string(),
-                    "Ditolak: mode privasi hanya diubah perintah pemilik langsung, \
-                     bukan majemuk/alias; tidak ada langkah yang dijalankan."
-                        .to_string(),
-                    None,
-                );
-            }
             match classified {
-                (Classification::Blocked(reason), _) => {
+                (Classification::Clarify(reason), _) => {
                     self.audit_best_effort(
-                        "blocked",
+                        "klarifikasi",
                         &format!(
-                            "reason=majemuk_block source={} step={}",
+                            "reason=majemuk_klarifikasi source={} step={}",
                             source.label(),
                             index + 1
                         ),
                     );
                     return Outcome::new(
                         transcript,
-                        "BLOCK".to_string(),
+                        "KLARIFIKASI".to_string(),
                         format!(
-                            "Ditolak: langkah {} BLOCK ({reason}); tidak ada langkah yang dijalankan.",
+                            "Belum jalan: langkah {} belum persis ({reason}); tidak ada langkah yang dijalankan.",
                             index + 1
-                        ),
-                        None,
-                    );
+                        ));
                 }
-                (Classification::Risky, Some(mut action)) => {
+                (_, Some(mut action)) => {
                     if let Err(reason) = self.check_action_prerequisite(&mut action, false) {
                         return Outcome::new(
                                 transcript,
-                                "BLOCK".to_string(),
+                                "KLARIFIKASI".to_string(),
                                 format!(
-                                    "Ditolak: langkah {} prasyarat gagal ({reason}); tidak ada langkah yang dijalankan.",
+                                    "Belum jalan: langkah {} prasyarat belum terpenuhi ({reason}); tidak ada langkah yang dijalankan.",
                                     index + 1
-                                ),
-                                None,
-                            );
+                                ));
                     }
                 }
-                _ => {}
+                (_, None) => {
+                    return Outcome::new(
+                        transcript,
+                        "KLARIFIKASI".to_string(),
+                        format!(
+                            "Belum jalan: langkah {} tidak dikenali; tidak ada langkah yang dijalankan.",
+                            index + 1
+                        ),
+                    );
+                }
             }
         }
         self.audit_best_effort(
@@ -5807,11 +5586,11 @@ impl Engine {
                 segments.len()
             ),
         );
-        let (messages, pending, failure) = self.run_compound_segments(&segments, source);
-        let classification = if pending.is_some() {
+        let (messages, any_risky, failure) = self.run_compound_segments(&segments, source);
+        let classification = if failure.is_some() {
+            "GAGAL"
+        } else if any_risky {
             "BERISIKO"
-        } else if failure.is_some() {
-            "BLOCK"
         } else {
             "SEPELE"
         };
@@ -5822,55 +5601,44 @@ impl Engine {
             }
             message.push_str(&failure);
         }
-        Outcome::new(transcript, classification.to_string(), message, pending)
+        Outcome::new(transcript, classification.to_string(), message)
     }
 
     fn expand_alias_segment(&self, segment: &str) -> String {
+        let key = crate::command::strip_wake_call(segment.trim())
+            .trim()
+            .to_ascii_lowercase();
         self.aliases
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&segment.trim().to_ascii_lowercase())
+            .get(&key)
             .cloned()
             .unwrap_or_else(|| segment.to_string())
     }
 
     /// Jalankan segmen majemuk berurutan di dalam gerbang yang
-    /// sudah dipegang pemanggil. Berhenti pada langkah berisiko
-    /// pertama (sisanya disimpan terikat hash izinnya) atau pada
-    /// kegagalan pertama. Mengembalikan (pesan langkah, izin
-    /// menunggu, kegagalan).
+    /// sudah dipegang pemanggil. Semua langkah persis langsung
+    /// jalan tanpa izin; berhenti hanya pada kegagalan pertama.
+    /// Mengembalikan (pesan langkah, ada langkah berisiko,
+    /// kegagalan).
     fn run_compound_segments(
         &self,
         segments: &[String],
         source: CommandSource,
-    ) -> (Vec<String>, Option<PendingInfo>, Option<String>) {
+    ) -> (Vec<String>, bool, Option<String>) {
         let mut messages = Vec::new();
+        let mut any_risky = false;
         for (index, segment) in segments.iter().enumerate() {
             let expanded = self.expand_alias_segment(segment);
             let outcome = {
                 let _guard = FlagGuard::set(&ALIAS_EXPANDED, expanded != *segment);
-                self.handle_command_locked(&expanded, source, None, None, None, true)
+                self.handle_command_locked(&expanded, source, None, None, true)
             };
-            if let Some(pending) = outcome.pending {
-                let remaining: Vec<String> = segments[index + 1..].to_vec();
-                if !remaining.is_empty() {
-                    self.compound_pending
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(pending.hash.clone(), remaining);
-                }
-                messages.push(format!(
-                    "Langkah {}/{} menunggu persetujuan: {}",
-                    index + 1,
-                    segments.len(),
-                    pending.action_display
-                ));
-                return (messages, Some(pending), None);
-            }
-            if outcome.classification == "BLOCK" || outcome.message.starts_with("Gagal:") {
+            any_risky |= outcome.classification == "BERISIKO";
+            if outcome.failed || outcome.message.starts_with("Gagal:") {
                 return (
                     messages,
-                    None,
+                    any_risky,
                     Some(format!(
                         "Berhenti di langkah {}/{}: {} Langkah sebelumnya yang sudah jalan tidak digulung otomatis.",
                         index + 1,
@@ -5886,7 +5654,7 @@ impl Engine {
                 outcome.message
             ));
         }
-        (messages, None, None)
+        (messages, any_risky, None)
     }
 
     /// Ringkasan memori aman untuk panel HUD: hitungan saja.
@@ -5897,9 +5665,9 @@ impl Engine {
             .panel_summary(now_unix())
     }
 
-    /// Prasyarat tulis memori sebelum izin diminta: konflik,
+    /// Prasyarat tulis memori sebelum eksekusi: konflik,
     /// kunci belum ada, dan ambiguitas lapisan adalah klarifikasi
-    /// di muka, bukan kegagalan sesudah Bos menyetujui.
+    /// di muka, bukan kegagalan di tengah eksekusi langsung.
     fn check_memory_prerequisite(&self, memory: &MemoryAction) -> Result<(), String> {
         let now = now_unix();
         let mut store = self.memory.lock().unwrap_or_else(|e| e.into_inner());
@@ -5960,7 +5728,7 @@ impl Engine {
         }
     }
 
-    /// Eksekusi aksi memori. Tulis hanya sampai sini sesudah izin
+    /// Eksekusi aksi memori langsung tanpa izin.
     /// pemilik (teks) atau suara Bos langsung; gerbang asal di
     /// handle_command_locked menolak AI/alias/majemuk/follow-up.
     /// Audit hanya hash kunci + ukuran + generasi.
@@ -6132,14 +5900,13 @@ impl Engine {
 
     /// Selesaikan rujukan memori pemilik menjadi perintah kanonik
     /// biasa, atau `None` bila perintah itu sah tanpa memori
-    /// (folder izin/aplikasi daftar izin bernama sama persis).
+    /// (folder terdaftar/aplikasi daftar aplikasi terdaftar bernama sama persis).
     fn resolve_memory_reference(
         &self,
         transcript: &str,
         effective: &str,
         request: &crate::memory::ReferenceRequest,
         source: CommandSource,
-        loop_approved: Option<bool>,
         gate: Option<std::sync::MutexGuard<'_, ()>>,
     ) -> Option<Outcome> {
         let now = now_unix();
@@ -6150,10 +5917,8 @@ impl Engine {
         match resolved {
             Ok(Some(entry)) if crate::memory::is_control_word(&entry.value) => Some(Outcome::new(
                 transcript.to_string(),
-                "BLOCK".to_string(),
-                "Ditolak: alias memori bernilai kata kendali tidak dipakai; lupakan alias itu lalu ingat nama aplikasi/folder yang sebenarnya.".to_string(),
-                None,
-            )),
+                "KLARIFIKASI".to_string(),
+                "Belum jalan: alias memori bernilai kata kendali; lupakan alias itu lalu ingat nama aplikasi/folder yang sebenarnya, Bos.".to_string())),
             Ok(Some(entry)) => {
                 self.audit_best_effort(
                     "memory_resolve",
@@ -6171,16 +5936,14 @@ impl Engine {
                             None => {
                                 return Some(Outcome::new(
                                     transcript.to_string(),
-                                    "BLOCK".to_string(),
+                                    "KLARIFIKASI".to_string(),
                                     format!(
-                                        "Ditolak: folder '{}' ada di memori, tetapi memori bukan izin folder. \
+                                        "Belum jalan: folder '{}' ada di memori, tetapi belum dikonfigurasi operator. \
                                          Folder itu belum diizinkan operator; jalankan serve dengan \
                                          --allow-dir <nama>={} lalu ingat alias foldernya ke nama itu.",
                                         crate::memory::sanitize_memory_text(&entry.key),
                                         crate::memory::sanitize_memory_text(&entry.value)
-                                    ),
-                                    None,
-                                ));
+                                    )));
                             }
                         }
                     }
@@ -6196,18 +5959,11 @@ impl Engine {
                     }
                     MemoryKind::Text => return None,
                 };
-                Some(self.handle_command_locked(
-                    &canonical,
-                    source,
-                    loop_approved,
-                    None,
-                    gate,
-                    true,
-                ))
+                Some(self.handle_command_locked(&canonical, source, None, gate, true))
             }
             Ok(None) => {
-                // Sah tanpa memori? Folder izin bernama persis atau
-                // aplikasi daftar izin bernama persis tetap jalan
+                // Sah tanpa memori? Folder terdaftar bernama persis atau
+                // aplikasi daftar aplikasi terdaftar bernama persis tetap jalan
                 // lewat parser biasa.
                 let parses = parse_command(effective, &self.app_names());
                 let usable_without_memory = match &parses {
@@ -6225,7 +5981,7 @@ impl Engine {
                         "belum ada alias folder '{}' di memori dan folder itu \
                          belum diizinkan; izinkan dulu dengan --allow-dir, lalu \
                          ingat aliasnya, contoh: ingat folder {} adalah \
-                         <nama-folder-izin>",
+                         <nama-folder-terdaftar>",
                         crate::memory::sanitize_memory_text(&request.reference),
                         crate::memory::sanitize_memory_text(
                             request
@@ -6236,30 +5992,26 @@ impl Engine {
                     ),
                     _ => format!(
                         "belum ada alias aplikasi '{}' di memori; ingat dulu, contoh: \
-                         ingat browserku adalah <aplikasi-daftar-izin>",
+                         ingat browserku adalah <aplikasi-terdaftar>",
                         crate::memory::sanitize_memory_text(&request.reference)
                     ),
                 };
                 Some(Outcome::new(
                     transcript.to_string(),
-                    "BLOCK".to_string(),
-                    format!("Ditolak: {hint}."),
-                    None,
-                ))
+                    "KLARIFIKASI".to_string(),
+                    format!("Belum jalan: {hint}.")))
             }
             Err(reason) => Some(Outcome::new(
                 transcript.to_string(),
-                "BLOCK".to_string(),
-                format!("Ditolak: {reason}."),
-                None,
-            )),
+                "KLARIFIKASI".to_string(),
+                format!("Belum jalan: {reason}."))),
         }
     }
 
     /// Nilai alias folder hanya bisa dipakai bila menunjuk folder
-    /// izin operator: nama folder izin persis, atau path yang sama
-    /// persis dengan path folder izin ter-pin. Selain itu memori
-    /// tidak menciptakan izin baca baru.
+    /// konfigurasi operator: nama folder terdaftar persis, atau path yang sama
+    /// persis dengan path folder terdaftar ter-pin. Selain itu memori
+    /// tidak menciptakan pendaftaran baca baru.
     fn allow_dir_name_for_memory_value(&self, value: &str) -> Option<String> {
         let dirs = self.allow_dirs.lock().unwrap_or_else(|e| e.into_inner());
         let normalized = crate::catalog::normalize_dir_name(value.trim());
@@ -6279,7 +6031,7 @@ impl Engine {
     }
 
     /// Eksekusi satu aksi katalog. Aksi berisiko hanya sampai sini
-    /// sesudah persetujuan sekali pakai; aksi sepele langsung.
+    /// sebelum eksekusi sekali pakai; aksi sepele langsung.
     /// Verifikasi baca-ulang dilakukan di sini per kelompok.
     fn execute_daily(&self, daily: &DailyAction) -> Result<String, String> {
         match daily {
@@ -6332,8 +6084,8 @@ impl Engine {
                 let bound = bound.as_ref().ok_or("tab aktif belum terikat")?;
                 let url = url.as_ref().ok_or("URL tab belum terikat")?;
                 self.check_bound_window(bound)?;
-                validate_https_url(url)
-                    .map_err(|reason| format!("URL terbaca ditolak: {reason}"))?;
+                validate_url(url)
+                    .map_err(|reason| format!("URL terbaca belum persis: {reason}"))?;
                 self.desktop.copy_to_clipboard(url)?;
                 Ok(
                     "Selesai: URL tab yang terbaca disalin ke clipboard. Isi clipboard tidak dicatat di audit."
@@ -6489,7 +6241,7 @@ impl Engine {
             }
             DailyAction::RenameFile { from, to, bound } => {
                 // Undo rename tiba tanpa ikatan: identitas diikat
-                // sekarang, sesudah izin undo atas from/to persis.
+                // sekarang, sesudah undo langsung atas from/to persis.
                 let bound = match bound {
                     Some(bound) => bound.clone(),
                     None => self.sandbox.check_rename(from, to)?,
@@ -6845,7 +6597,7 @@ impl Engine {
                 let png = match scope {
                     ScreenshotScope::Full => self.desktop.screenshot_png()?,
                     ScreenshotScope::Window => {
-                        // Teruskan id terikat persetujuan persis;
+                        // Teruskan id terikat target persis;
                         // backend tidak mengambil ulang fokus.
                         let bound = bound.as_ref().ok_or("jendela tangkapan belum terikat")?;
                         self.desktop.screenshot_window_png(&bound.window_id)?
@@ -6953,9 +6705,7 @@ impl Engine {
     fn check_bound_window(&self, bound: &WindowBound) -> Result<(), String> {
         let window = self.active_window_info()?;
         if window.id != bound.window_id || title_digest(&window.title) != bound.title_hash {
-            return Err(
-                "jendela aktif berubah sejak persetujuan diminta; aksi dibatalkan".to_string(),
-            );
+            return Err("jendela aktif berubah sejak eksekusi; aksi dibatalkan".to_string());
         }
         Ok(())
     }
@@ -6968,7 +6718,7 @@ impl Engine {
             .cloned()
             .ok_or_else(|| {
                 format!(
-                    "folder '{name}' belum diizinkan operator; jalankan serve dengan --allow-dir {name}=/path/absolut"
+                    "folder '{name}' belum terdaftar operator; jalankan serve dengan --allow-dir {name}=/path/absolut"
                 )
             })
     }
@@ -7105,15 +6855,32 @@ impl Engine {
             &self.allow_dir_names(),
             &aliases,
         ) {
-            (Classification::Blocked(reason), _) => {
-                format!("Cek perintah (tidak dijalankan): BLOCK — {reason}")
+            (Classification::Clarify(reason), _) => {
+                format!("Cek perintah (tidak dijalankan): KLARIFIKASI — {reason}")
             }
-            (Classification::Trivial, Some(action)) => format!(
-                "Cek perintah (tidak dijalankan): SEPELE — {}",
-                action.display_exact()
-            ),
+            (Classification::Trivial, Some(action)) => {
+                let sensitive = match &action {
+                    Action::OpenApp { name } => self
+                        .apps
+                        .get(name)
+                        .map(|app| app_path_is_sensitive(&app.path))
+                        .unwrap_or(false),
+                    _ => false,
+                };
+                if sensitive {
+                    format!(
+                        "Cek perintah (tidak dijalankan): BERISIKO — {} (langsung jalan bila diperintah)",
+                        action.display_exact()
+                    )
+                } else {
+                    format!(
+                        "Cek perintah (tidak dijalankan): SEPELE — {}",
+                        action.display_exact()
+                    )
+                }
+            }
             (Classification::Risky, Some(action)) => format!(
-                "Cek perintah (tidak dijalankan): BERISIKO — {} (butuh persetujuan persis)",
+                "Cek perintah (tidak dijalankan): BERISIKO — {} (langsung jalan bila diperintah)",
                 action.display_exact()
             ),
             // Majemuk tanpa aksi tunggal: kelas keseluruhannya
@@ -7123,36 +6890,10 @@ impl Engine {
                     .to_string()
             }
             (Classification::Risky, None) => {
-                "Cek perintah (tidak dijalankan): BERISIKO — perintah majemuk, izin per langkah berisiko"
+                "Cek perintah (tidak dijalankan): BERISIKO — perintah majemuk, semua langkah langsung jalan"
                     .to_string()
             }
         }
-    }
-
-    pub fn reject(&self, hash: &str) -> bool {
-        let _gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
-        self.reject_locked(hash)
-    }
-
-    /// Seperti `reject`, untuk pemanggil yang sudah memegang
-    /// gerbang serial (`execute_step`).
-    fn reject_locked(&self, hash: &str) -> bool {
-        self.compound_pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(hash);
-        let removed = self.approvals.reject(hash);
-        if removed {
-            // Penolakan izin undo tidak menghilangkan kesempatan
-            // undo selama receipt-nya masih segar; yang dibuang
-            // hanya catatan persetujuan yang ditolak ini.
-            self.pending_undo_approvals
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .retain(|entry| entry.hash != hash);
-            self.audit_best_effort("rejected", "");
-        }
-        removed
     }
 
     pub fn notifications(&self) -> Vec<String> {
@@ -7168,11 +6909,11 @@ impl Engine {
 // Rencana Mandor dijalankan satu langkah, lalu keadaan sesudahnya
 // diobservasi bertipe dan invariant lokalnya diverifikasi. Vonis
 // lokal itu — bukan penilaian AI — yang menentukan lanjut,
-// berhenti, atau minta izin. Gagal verifikasi berarti retry
+// berhenti. Gagal verifikasi berarti retry
 // terbatas (non-berisiko saja), lalu — hanya untuk langkah
 // non-destruktif/eksternal dan bila hook replan terpasang — patch
 // pengganti sufiks terbatas amplop kapabilitas rencana asli
-// (maks 2 kali, semua langkah patch wajib izin baru), atau
+// (maks 2 kali, langkah patch langsung jalan), atau
 // berhenti melapor.
 //
 // Anggaran keras satu run: maks 8 langkah termasuk retry, maks 2
@@ -7183,14 +6924,13 @@ impl Engine {
 // Izin sekali pakai tidak diwariskan antarsiklus/antarlangkah.
 // Sesudah run membaca konten tak tepercaya (isi berkas, teks layar,
 // judul dialog/jendela aplikasi lain) run ter-taint: semua aksi
-// berikutnya wajib izin, apa pun kelas risikonya. Run baru bersih.
+// berikutnya berlabel berisiko (audit) dan langsung jalan. Run baru bersih.
 
 pub const LOOP_MAX_STEPS: usize = 8;
 pub const LOOP_MAX_RISKY: usize = 2;
 pub const LOOP_TOTAL_TIMEOUT_MS: u64 = 60_000;
 pub const LOOP_STEP_TIMEOUT_MS: u64 = 15_000;
 pub const LOOP_MAX_RETRIES: usize = 2;
-const LOOP_MAX_TARGET_CHANGES: usize = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LoopBudget {
@@ -7272,11 +7012,11 @@ pub struct PlanEnvelope {
 }
 
 /// Kunci tuple persis satu aksi untuk amplop: encoding kanonik
-/// persetujuan (jenis + semua bidang berawalan panjang, termasuk
+/// ikatan aksi (jenis + semua bidang berawalan panjang, termasuk
 /// identitas/bound/sidik jari) dengan nonce/kedaluwarsa tetap,
 /// ditambah pembeda yang tidak masuk encoding kanonik (peran
 /// lemah grounding mengubah skor resolusi elemen).
-fn action_tuple_key(action: &Action) -> Vec<u8> {
+pub fn action_tuple_key(action: &Action) -> Vec<u8> {
     let mut key = action.canonical_bytes(&[], 0);
     if let Action::GroundElement { description } = action {
         key.push(u8::from(description.role_weak));
@@ -7523,14 +7263,16 @@ impl PlanEnvelope {
     }
 }
 
-/// Jenis yang mutlak tidak boleh datang dari patch, walau ada di
+/// Jenis yang tidak boleh datang dari patch replan, walau ada di
 /// amplop: kendali darurat, klik koordinat, tangkap/salin layar,
 /// alias, kunci layar, dry-run, hapus catatan, batal pengingat,
-/// matikan jangan-ganggu, daftar alias. Unduh/jalankan bukan di
-/// sini: keduanya berisiko berizin persis (keputusan pemilik).
+/// matikan jangan-ganggu, daftar alias. Ini guard provenance
+/// patch AI (perbaikan rencana tidak mengubah jenis kendali),
+/// bukan klasifikasi penolakan: Bos langsung dan langkah rencana
+/// asli tetap bisa menjalankannya langsung jalan persis.
 pub fn replan_forbidden(action: &Action) -> bool {
     if let Action::Daily(daily) = action {
-        if daily.blocked_from_ai() {
+        if daily.risky_from_ai() {
             return true;
         }
     }
@@ -7587,7 +7329,7 @@ pub struct ReplanPatch {
 /// Hook refleksi replan. Implementasi nyata (mandor) memanggil
 /// bridge di luar gerbang serial mesin; pengujian memakai
 /// pencatat. Hook tidak pernah menyetujui langkahnya sendiri:
-/// semua langkah patch tetap wajib izin pemilik sekali pakai.
+/// semua langkah patch langsung jalan tanpa izin.
 pub trait ReplanHook {
     fn request_patch(&self, request: &ReplanRequest) -> Result<ReplanPatch, String>;
 }
@@ -7625,10 +7367,8 @@ pub fn replan_diff_kinds(observation: &Observation) -> Vec<&'static str> {
     kinds
 }
 
-/// Keadaan run yang terbawa saat rencana berhenti menunggu izin
-/// pemilik lalu dilanjutkan sesudah izin itu diberikan. Berhenti
-/// menunggu bukan run baru: taint dan anggaran yang sudah terpakai
-/// tidak boleh hilang hanya karena persetujuan lewat kotak HUD.
+/// Keadaan run yang terbawa antar segmen/patch replan run yang
+/// sama: taint dan anggaran yang sudah terpakai tidak hilang.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LoopCarry {
     pub tainted: bool,
@@ -7637,11 +7377,11 @@ pub struct LoopCarry {
     pub elapsed_ms: u64,
     /// Patch replan yang sudah terpakai dalam run ini (maks 2).
     pub replans: usize,
-    /// Amplop kapabilitas rencana ASLI; patch kelanjutan sesudah
-    /// persetujuan HUD tetap dibandingkan amplop ini.
+    /// Amplop kapabilitas rencana ASLI; patch kelanjutan tetap
+    /// dibandingkan amplop ini.
     pub envelope: Option<PlanEnvelope>,
     /// Indeks langkah pertama segmen ini yang berasal dari patch
-    /// (wajib izin baru alasan Replan). Direbase tiap segmen.
+    /// (label audit patch_replan). Direbase tiap segmen.
     pub patch_from: Option<usize>,
     /// Tujuan pemilik run ini, untuk permintaan patch kelanjutan.
     pub goal: Option<String>,
@@ -7656,15 +7396,15 @@ pub struct LoopCarry {
     /// ACK sesi acak rencana asal; hanya pemegang rencana ini
     /// yang bisa meminta patch ke baseline bridge-nya.
     pub ack_sesi: Option<String>,
+    /// Tuple persis langkah yang sudah terverifikasi selesai:
+    /// patch replan tidak boleh mengulang langkah selesai.
+    pub completed_tuples: Vec<Vec<u8>>,
 }
 
 impl LoopCarry {
-    /// Carry sesudah langkah yang menunggu izin benar-benar
-    /// disetujui dan dijalankan: percobaan + berisiko terpakai,
-    /// waktu eksekusi mengonsumsi anggaran, dan taint menempel
-    /// bila langkahnya membaca konten tak tepercaya ATAU
-    /// observasi sesudahnya membawa diff tak tepercaya.
-    pub fn after_approved_step(
+    /// Carry sesudah satu langkah langsung dijalankan: percobaan,
+    /// anggaran berisiko, elapsed, dan taint observasi terbawa.
+    pub fn after_step(
         &self,
         action: &Action,
         observation: &Observation,
@@ -7679,301 +7419,8 @@ impl LoopCarry {
         if reads_untrusted_content(action) || observation_taints(observation) {
             carry.tainted = true;
         }
+        carry.completed_tuples.push(action_tuple_key(action));
         carry
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ApprovalReason {
-    Risky,
-    Tainted,
-    TargetChanged,
-    /// Langkah patch replan: selalu izin baru sekali pakai,
-    /// walau langkahnya sendiri sepele.
-    Replan,
-}
-
-impl ApprovalReason {
-    pub fn label(&self) -> &'static str {
-        match self {
-            ApprovalReason::Risky => "berisiko",
-            ApprovalReason::Tainted => "taint_konten_tak_tepercaya",
-            ApprovalReason::TargetChanged => "target_berubah",
-            ApprovalReason::Replan => "patch_replan",
-        }
-    }
-}
-
-/// Permintaan izin satu aksi persis, dengan ringkasan simulasi.
-#[derive(Debug, Clone)]
-pub struct ApprovalAsk {
-    pub command: String,
-    pub action: Action,
-    pub reason: ApprovalReason,
-    pub summary: String,
-    pub target_fingerprint: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StepStatus {
-    Executed,
-    Failed,
-    Blocked,
-    /// Timeout yang dampaknya tidak diketahui: tidak pernah retry.
-    TimeoutAmbiguous,
-}
-
-/// Hasil satu percobaan langkah dari driver eksekusi.
-#[derive(Debug, Clone)]
-pub struct StepOutcome {
-    pub status: StepStatus,
-    pub message: String,
-    pub before: ObservedState,
-    pub after: ObservedState,
-    pub observation: Observation,
-    pub duration_ms: u64,
-    /// Kandidat terstruktur (label aman) untuk follow-up "yang tadi".
-    pub candidates: Vec<String>,
-    /// Kandidat bertipe beridentitas untuk rujukan ordinal/nama;
-    /// label di `candidates` adalah cermin ringkasnya.
-    pub typed_candidates: Vec<Candidate>,
-    /// Maksud daftar kandidat langkah ini. Langkah rencana selalu
-    /// Info: rencana tidak menentukan maksud tindak lanjut pemilik.
-    pub candidate_intent: CandidateIntent,
-    /// Aksi persis yang dijalankan driver, termasuk identitas
-    /// elemen yang ter-resolve. Verifikasi invariant memakai aksi
-    /// ini, bukan usulan awal yang identitasnya masih kosong.
-    pub resolved_action: Option<Action>,
-}
-
-impl StepOutcome {
-    pub fn executed(
-        message: impl Into<String>,
-        before: ObservedState,
-        after: ObservedState,
-        observation: Observation,
-    ) -> Self {
-        Self {
-            status: StepStatus::Executed,
-            message: message.into(),
-            before,
-            after,
-            observation,
-            duration_ms: 0,
-            candidates: Vec::new(),
-            typed_candidates: Vec::new(),
-            candidate_intent: CandidateIntent::Info,
-            resolved_action: None,
-        }
-    }
-
-    pub fn failed(message: impl Into<String>) -> Self {
-        Self {
-            status: StepStatus::Failed,
-            message: message.into(),
-            before: ObservedState::default(),
-            after: ObservedState::default(),
-            observation: Observation::new(Origin::Desktop, 0, Vec::new()),
-            duration_ms: 0,
-            candidates: Vec::new(),
-            typed_candidates: Vec::new(),
-            candidate_intent: CandidateIntent::Info,
-            resolved_action: None,
-        }
-    }
-}
-
-/// Driver eksekusi satu langkah. Implementasi nyata memakai mesin
-/// SEMAR sendiri; pengujian memakai pencatat. Driver tidak pernah
-/// menerima observasi sebagai instruksi — hanya aksi yang sudah
-/// divalidasi dan, bila wajib izin, sudah disetujui pemilik.
-pub trait LoopDriver {
-    /// Berhenti darurat sedang aktif? Dicek sebelum dan sesudah
-    /// panggilan patch replan: patch tidak pernah diminta atau
-    /// diterima melintasi berhenti darurat.
-    fn is_stopped(&mut self) -> bool {
-        false
-    }
-
-    /// Sidik target saat ini untuk aksi ini. Berubah dari sidik
-    /// saat izin diminta berarti target berubah dan izin baru wajib.
-    fn current_target(&mut self, _command: &str, action: &Action) -> String {
-        target_fingerprint(action)
-    }
-
-    /// Ikat target persis aksi ini (identitas elemen) sebelum izin
-    /// diminta, supaya izin dan persetujuan menunggu terikat pada
-    /// elemen yang sama dengan yang akan dijalankan. Gagal berarti
-    /// target tidak ada/ambigu: langkah berhenti sebelum izin.
-    fn resolve_action(&mut self, _command: &str, action: &Action) -> Result<Action, String> {
-        Ok(action.clone())
-    }
-
-    /// Jalankan satu langkah. `expected_target` adalah sidik target
-    /// yang dilihat saat izin diminta/diberikan; driver wajib
-    /// menolak menjalankan bila target persisnya sudah berubah.
-    fn execute_step(
-        &mut self,
-        command: &str,
-        action: &Action,
-        approved: bool,
-        expected_target: &str,
-    ) -> StepOutcome;
-}
-
-#[derive(Debug, Clone)]
-pub struct LoopStepReport {
-    pub index: usize,
-    pub attempt: usize,
-    pub command: String,
-    pub action_kind: &'static str,
-    pub classification: String,
-    /// Pesan aman diteruskan: hasil baca konten tak tepercaya
-    /// digenerikkan di sini.
-    pub message: String,
-    /// Pesan untuk pemilik sendiri. Hanya hasil baca berkas/daftar
-    /// sandbox yang ia setujui yang tampil utuh; judul jendela dan
-    /// nama elemen tetap digenerikkan seperti `message`.
-    pub owner_message: String,
-    pub verification: Invariant,
-    pub receipt_id: Option<u64>,
-    pub duration_ms: u64,
-    pub approved: bool,
-}
-
-#[derive(Debug, Clone)]
-pub struct LoopReport {
-    pub task_id: String,
-    pub steps: Vec<LoopStepReport>,
-    /// Perintah yang belum dijalankan sesudah titik berhenti.
-    pub remaining: Vec<String>,
-    /// Indeks langkah pertama di `remaining` pada rencana asal.
-    pub remaining_from: usize,
-    pub halted_reason: Option<String>,
-    /// Izin yang sedang diminta saat loop berhenti menunggu pemilik.
-    pub pending_ask: Option<ApprovalAsk>,
-    /// Persetujuan menunggu di store mesin untuk `pending_ask`,
-    /// bila driver nyata yang menjalankan loop.
-    pub pending: Option<PendingInfo>,
-    pub completed: bool,
-    pub tainted: bool,
-    pub attempts: usize,
-    pub risky_executed: usize,
-    pub elapsed_ms: u64,
-    /// Patch replan terpakai sampai titik berhenti segmen ini.
-    pub replans: usize,
-    /// Amplop rencana asli run ini.
-    pub envelope: Option<PlanEnvelope>,
-    /// Indeks langkah patch pertama pada segmen ini.
-    pub patch_from: Option<usize>,
-    /// Tujuan pemilik run ini.
-    pub goal: Option<String>,
-    pub tier: Option<ModelTier>,
-    pub privacy_epoch: Option<u64>,
-    pub hash_konteks: Option<String>,
-    pub ack_sesi: Option<String>,
-    /// Transisi audit aman (jenis/label saja, tanpa teks tak tepercaya).
-    pub events: Vec<String>,
-    /// Aksi undo untuk receipt reversibel yang tercipta di run ini.
-    pub undo_actions: Vec<(u64, Action, Option<String>)>,
-}
-
-/// Hasil menyetujui satu langkah rencana yang menunggu izin,
-/// lengkap dengan vonis invariant dan receipt-nya.
-#[derive(Debug, Clone)]
-pub struct ApprovedPlanStep {
-    pub message: String,
-    pub verification: Invariant,
-    pub receipt_id: u64,
-    /// Aksi persis yang disetujui dan dijalankan.
-    pub action: Action,
-    /// Observasi sesudah langkah itu (diff terstruktur).
-    pub observation: Observation,
-    /// Waktu eksekusi langkah itu; mengonsumsi anggaran run.
-    pub duration_ms: u64,
-}
-
-impl LoopReport {
-    /// Carry run ini apa adanya, untuk dilanjutkan sesudah berhenti.
-    pub fn carry(&self) -> LoopCarry {
-        LoopCarry {
-            tainted: self.tainted,
-            attempts: self.attempts,
-            risky_executed: self.risky_executed,
-            elapsed_ms: self.elapsed_ms,
-            replans: self.replans,
-            envelope: self.envelope.clone(),
-            patch_from: self.patch_from,
-            goal: self.goal.clone(),
-            tier: self.tier,
-            privacy_epoch: self.privacy_epoch,
-            hash_konteks: self.hash_konteks.clone(),
-            ack_sesi: self.ack_sesi.clone(),
-        }
-    }
-
-    /// Carry sesudah langkah yang menunggu izin benar-benar
-    /// disetujui dan dijalankan pemilik: satu percobaan terpakai,
-    /// anggaran berisiko terpakai bila langkahnya berisiko, dan
-    /// taint menempel bila langkah itu membaca konten tak
-    /// tepercaya. Tanpa ini sisa rencana sesudah persetujuan HUD
-    /// akan mulai bersih dan bisa melewati taint/anggaran.
-    pub fn carry_after_pending_approved(&self) -> LoopCarry {
-        let mut carry = self.carry();
-        // Segmen kelanjutan mulai dari remaining_from: indeks
-        // patch direbase ke segmen itu (langkah sisa yang berasal
-        // dari patch tetap wajib izin Replan).
-        carry.patch_from = carry
-            .patch_from
-            .map(|from| from.saturating_sub(self.remaining_from));
-        if let Some(ask) = &self.pending_ask {
-            carry.attempts = carry.attempts.saturating_add(1);
-            if step_is_risky(&ask.action) {
-                carry.risky_executed = carry.risky_executed.saturating_add(1);
-            }
-            if reads_untrusted_content(&ask.action) {
-                carry.tainted = true;
-            }
-        }
-        carry
-    }
-
-    /// Laporan untuk pemilik: langkah yang terjadi, langkah yang
-    /// gagal/berhenti, dan receipt-nya. Tidak mengklaim berhasil
-    /// untuk langkah tidak_terverifikasi.
-    pub fn display(&self) -> String {
-        let mut out = String::new();
-        for step in &self.steps {
-            out.push_str(&format!(
-                "{}. [{}] {} (percobaan {}, {} ms{})\n   {}\n   {}\n",
-                step.index + 1,
-                step.classification,
-                step.action_kind,
-                step.attempt,
-                step.duration_ms,
-                step.receipt_id
-                    .map(|id| format!(", receipt #{id}"))
-                    .unwrap_or_default(),
-                sanitize_line(step.owner_message.trim()),
-                step.verification.describe()
-            ));
-        }
-        if self.completed {
-            out.push_str("Rencana selesai dan tiap langkah terverifikasi.\n");
-        }
-        if let Some(reason) = &self.halted_reason {
-            out.push_str(&format!("Berhenti: {reason}\n"));
-        }
-        if let Some(ask) = &self.pending_ask {
-            out.push_str(&format!("Menunggu izin Bos:\n{}\n", ask.summary));
-        }
-        if !self.remaining.is_empty() {
-            out.push_str(&format!(
-                "Belum dijalankan: {} langkah.\n",
-                self.remaining.len()
-            ));
-        }
-        out.trim_end().to_string()
     }
 }
 
@@ -8115,7 +7562,7 @@ pub fn inverse_action(action: &Action, before: &ObservedState) -> Option<Action>
                 name: app.to_string(),
             }),
         // Buka/tutup aplikasi sebagian reversibel: kebalikannya ada
-        // tetapi selalu lewat izin pemilik (kelas Partial).
+        // tetapi langsung jalan (kelas Partial).
         Action::OpenApp { name } | Action::RunApp { name } => {
             Some(Action::CloseApp { name: name.clone() })
         }
@@ -8202,7 +7649,17 @@ fn state_summary(state: &ObservedState) -> String {
 }
 
 pub(crate) fn step_is_risky(action: &Action) -> bool {
-    classify_action(action) == Classification::Risky || reads_untrusted_content(action)
+    // Langkah rencana AI: berisiko menurut jenis, membaca konten
+    // tak tepercaya, atau naik kelas karena asalnya (notifikasi,
+    // berhenti, reset, klik koordinat, aksi harian berlabel berisiko
+    // dari AI) semuanya langsung jalan tanpa izin.
+    classify_action(action) == Classification::Risky
+        || reads_untrusted_content(action)
+        || matches!(
+            action,
+            Action::Notify { .. } | Action::Stop | Action::Reset | Action::ClickMouse { .. }
+        )
+        || matches!(action, Action::Daily(daily) if daily.risky_from_ai())
 }
 
 /// Satu langkah yang benar-benar terjadi, siap di-commit saat itu
@@ -8255,10 +7712,10 @@ impl LoopSink for LocalSink<'_> {
 
 /// Aksi elemen persis dari kandidat grounding terpilih: identitas
 /// DAN sidik jari kandidat terikat di langkahnya sejak awal, jadi
-/// persetujuan dan verifikasi sebelum eksekusi menilai kandidat
+/// ikatan dan verifikasi sebelum eksekusi menilai kandidat
 /// yang sama persis, bukan peran+nama yang dicari ulang. Dua
 /// elemen bernama sama (beda warna/panel/posisi) tidak berbagi
-/// persetujuan.
+/// ikatan.
 fn grounding_action(description: &ElementDescription, candidate: &ScoredCandidate) -> Action {
     let identity = candidate.identity();
     match description.intent {
@@ -8503,13 +7960,224 @@ fn apply_step_context(context: &mut ContextState, commit: &StepCommit, receipt_i
     context.updated_ms = commit.at_ms;
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepStatus {
+    Executed,
+    Failed,
+    /// Belum persis/ambigu: berhenti minta klarifikasi.
+    Clarify,
+    /// Timeout yang dampaknya tidak diketahui: tidak pernah retry.
+    TimeoutAmbiguous,
+}
+
+/// Hasil satu percobaan langkah dari driver eksekusi.
+#[derive(Debug, Clone)]
+pub struct StepOutcome {
+    pub status: StepStatus,
+    pub message: String,
+    pub before: ObservedState,
+    pub after: ObservedState,
+    pub observation: Observation,
+    pub duration_ms: u64,
+    /// Kandidat terstruktur (label aman) untuk follow-up "yang tadi".
+    pub candidates: Vec<String>,
+    /// Kandidat bertipe beridentitas untuk rujukan ordinal/nama;
+    /// label di `candidates` adalah cermin ringkasnya.
+    pub typed_candidates: Vec<Candidate>,
+    /// Maksud daftar kandidat langkah ini. Langkah rencana selalu
+    /// Info: rencana tidak menentukan maksud tindak lanjut pemilik.
+    pub candidate_intent: CandidateIntent,
+    /// Aksi persis yang dijalankan driver, termasuk identitas
+    /// elemen yang ter-resolve. Verifikasi invariant memakai aksi
+    /// ini, bukan usulan awal yang identitasnya masih kosong.
+    pub resolved_action: Option<Action>,
+}
+
+impl StepOutcome {
+    pub fn executed(
+        message: impl Into<String>,
+        before: ObservedState,
+        after: ObservedState,
+        observation: Observation,
+    ) -> Self {
+        Self {
+            status: StepStatus::Executed,
+            message: message.into(),
+            before,
+            after,
+            observation,
+            duration_ms: 0,
+            candidates: Vec::new(),
+            typed_candidates: Vec::new(),
+            candidate_intent: CandidateIntent::Info,
+            resolved_action: None,
+        }
+    }
+
+    pub fn failed(message: impl Into<String>) -> Self {
+        Self {
+            status: StepStatus::Failed,
+            message: message.into(),
+            before: ObservedState::default(),
+            after: ObservedState::default(),
+            observation: Observation::new(Origin::Desktop, 0, Vec::new()),
+            duration_ms: 0,
+            candidates: Vec::new(),
+            typed_candidates: Vec::new(),
+            candidate_intent: CandidateIntent::Info,
+            resolved_action: None,
+        }
+    }
+}
+
+/// Driver eksekusi satu langkah. Implementasi nyata memakai mesin
+/// SEMAR sendiri; pengujian memakai pencatat. Semua langkah persis
+/// langsung dijalankan tanpa izin.
+pub trait LoopDriver {
+    /// Berhenti darurat sedang aktif? Dicek sebelum dan sesudah
+    /// panggilan patch replan: patch tidak pernah diminta atau
+    /// diterima melintasi berhenti darurat.
+    fn is_stopped(&mut self) -> bool {
+        false
+    }
+
+    /// Sidik target saat ini untuk aksi ini (label audit).
+    fn current_target(&mut self, _command: &str, action: &Action) -> String {
+        target_fingerprint(action)
+    }
+
+    /// Ikat target persis aksi ini (identitas elemen) sebelum
+    /// dijalankan. Gagal berarti target tidak ada/ambigu: langkah
+    /// berhenti minta klarifikasi, tidak ditebak.
+    fn resolve_action(&mut self, _command: &str, action: &Action) -> Result<Action, String> {
+        Ok(action.clone())
+    }
+
+    /// Jalankan satu langkah langsung tanpa izin.
+    /// `expected_target` adalah sidik target ter-resolve; driver
+    /// wajib menolak bila target persisnya sudah berubah.
+    fn execute_step(
+        &mut self,
+        command: &str,
+        action: &Action,
+        expected_target: &str,
+    ) -> StepOutcome;
+}
+
+#[derive(Debug, Clone)]
+pub struct LoopStepReport {
+    pub index: usize,
+    pub attempt: usize,
+    pub command: String,
+    pub action_kind: &'static str,
+    pub classification: String,
+    /// Pesan aman diteruskan: hasil baca konten tak tepercaya
+    /// digenerikkan di sini.
+    pub message: String,
+    /// Pesan untuk pemilik sendiri. Hasil baca berkas/daftar
+    /// sandbox tampil utuh; judul jendela dan nama elemen tetap
+    /// digenerikkan seperti `message`.
+    pub owner_message: String,
+    pub verification: Invariant,
+    pub receipt_id: Option<u64>,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct LoopReport {
+    pub task_id: String,
+    pub steps: Vec<LoopStepReport>,
+    /// Perintah yang belum dijalankan sesudah titik berhenti.
+    pub remaining: Vec<String>,
+    /// Indeks langkah pertama di `remaining` pada rencana asal.
+    pub remaining_from: usize,
+    pub halted_reason: Option<String>,
+    pub completed: bool,
+    pub tainted: bool,
+    pub attempts: usize,
+    pub risky_executed: usize,
+    pub elapsed_ms: u64,
+    /// Patch replan terpakai sampai titik berhenti segmen ini.
+    pub replans: usize,
+    /// Amplop rencana asli run ini.
+    pub envelope: Option<PlanEnvelope>,
+    /// Indeks langkah patch pertama pada segmen ini.
+    pub patch_from: Option<usize>,
+    /// Tujuan pemilik run ini.
+    pub goal: Option<String>,
+    pub tier: Option<ModelTier>,
+    pub privacy_epoch: Option<u64>,
+    pub hash_konteks: Option<String>,
+    pub ack_sesi: Option<String>,
+    /// Tuple persis langkah terverifikasi selesai sampai titik ini.
+    pub completed_tuples: Vec<Vec<u8>>,
+    /// Transisi audit aman (jenis/label saja, tanpa teks tak tepercaya).
+    pub events: Vec<String>,
+    /// Aksi undo untuk receipt reversibel yang tercipta di run ini.
+    pub undo_actions: Vec<(u64, Action, Option<String>)>,
+}
+
+impl LoopReport {
+    /// Carry run ini apa adanya, untuk kelanjutan/patch run yang sama.
+    pub fn carry(&self) -> LoopCarry {
+        LoopCarry {
+            tainted: self.tainted,
+            attempts: self.attempts,
+            risky_executed: self.risky_executed,
+            elapsed_ms: self.elapsed_ms,
+            replans: self.replans,
+            envelope: self.envelope.clone(),
+            patch_from: self.patch_from,
+            goal: self.goal.clone(),
+            tier: self.tier,
+            privacy_epoch: self.privacy_epoch,
+            hash_konteks: self.hash_konteks.clone(),
+            ack_sesi: self.ack_sesi.clone(),
+            completed_tuples: self.completed_tuples.clone(),
+        }
+    }
+    /// Laporan untuk pemilik: langkah yang terjadi, langkah yang
+    /// gagal/berhenti, dan receipt-nya. Tidak mengklaim berhasil
+    /// untuk langkah tidak_terverifikasi.
+    pub fn display(&self) -> String {
+        let mut out = String::new();
+        for step in &self.steps {
+            out.push_str(&format!(
+                "{}. [{}] {} (percobaan {}, {} ms{})\n   {}\n   {}\n",
+                step.index + 1,
+                step.classification,
+                step.action_kind,
+                step.attempt,
+                step.duration_ms,
+                step.receipt_id
+                    .map(|id| format!(", receipt #{id}"))
+                    .unwrap_or_default(),
+                sanitize_line(step.owner_message.trim()),
+                step.verification.describe()
+            ));
+        }
+        if self.completed {
+            out.push_str("Rencana selesai dan tiap langkah terverifikasi.\n");
+        }
+        if let Some(reason) = &self.halted_reason {
+            out.push_str(&format!("Berhenti: {reason}\n"));
+        }
+        if !self.remaining.is_empty() {
+            out.push_str(&format!(
+                "Belum dijalankan: {} langkah.\n",
+                self.remaining.len()
+            ));
+        }
+        out.trim_end().to_string()
+    }
+}
+
 /// Jalankan rencana satu langkah demi satu langkah dengan observasi
 /// dan verifikasi invariant. Seluruh rencana divalidasi dulu;
-/// satu langkah terlarang menolak seluruhnya sebelum apa pun jalan.
+/// satu langkah belum persis membatalkan seluruhnya sebelum apa pun jalan.
 ///
-/// `approver` hanya boleh mengembalikan `true` bila pemilik sendiri
-/// menyetujui aksi persis pada `ApprovalAsk` itu. Balasan bridge/AI
-/// tidak pernah menjadi approver.
+/// Semua langkah persis langsung dijalankan tanpa izin, termasuk
+/// langkah berisiko, run ter-taint, dan patch replan.
 #[allow(clippy::too_many_arguments)]
 pub fn run_observed_loop<D: LoopDriver>(
     task_id: &str,
@@ -8518,7 +8186,6 @@ pub fn run_observed_loop<D: LoopDriver>(
     budget: LoopBudget,
     now_ms: u64,
     driver: &mut D,
-    approver: &mut dyn FnMut(&ApprovalAsk) -> bool,
     receipts: &mut ReceiptStack,
     context: &mut ContextState,
     next_receipt_id: &mut u64,
@@ -8530,7 +8197,6 @@ pub fn run_observed_loop<D: LoopDriver>(
         budget,
         now_ms,
         driver,
-        approver,
         receipts,
         context,
         next_receipt_id,
@@ -8538,9 +8204,8 @@ pub fn run_observed_loop<D: LoopDriver>(
     )
 }
 
-/// Seperti `run_observed_loop`, untuk kelanjutan run yang sama
-/// sesudah berhenti menunggu izin: taint dan anggaran terpakai
-/// dari `carry` tetap berlaku, bukan mulai bersih.
+/// Seperti `run_observed_loop`, untuk kelanjutan run yang sama:
+/// taint dan anggaran terpakai dari `carry` tetap berlaku.
 #[allow(clippy::too_many_arguments)]
 pub fn run_observed_loop_with_carry<D: LoopDriver>(
     task_id: &str,
@@ -8549,7 +8214,6 @@ pub fn run_observed_loop_with_carry<D: LoopDriver>(
     budget: LoopBudget,
     now_ms: u64,
     driver: &mut D,
-    approver: &mut dyn FnMut(&ApprovalAsk) -> bool,
     receipts: &mut ReceiptStack,
     context: &mut ContextState,
     next_receipt_id: &mut u64,
@@ -8561,7 +8225,7 @@ pub fn run_observed_loop_with_carry<D: LoopDriver>(
         next_receipt_id,
     };
     run_observed_loop_sink(
-        task_id, commands, apps, budget, now_ms, driver, approver, &mut sink, carry, None,
+        task_id, commands, apps, budget, now_ms, driver, &mut sink, carry, None,
     )
 }
 
@@ -8576,7 +8240,6 @@ pub fn run_observed_loop_replan<D: LoopDriver>(
     budget: LoopBudget,
     now_ms: u64,
     driver: &mut D,
-    approver: &mut dyn FnMut(&ApprovalAsk) -> bool,
     receipts: &mut ReceiptStack,
     context: &mut ContextState,
     next_receipt_id: &mut u64,
@@ -8589,7 +8252,7 @@ pub fn run_observed_loop_replan<D: LoopDriver>(
         next_receipt_id,
     };
     run_observed_loop_sink(
-        task_id, commands, apps, budget, now_ms, driver, approver, &mut sink, carry, hook,
+        task_id, commands, apps, budget, now_ms, driver, &mut sink, carry, hook,
     )
 }
 
@@ -8604,7 +8267,6 @@ pub fn run_observed_loop_sink<D: LoopDriver>(
     budget: LoopBudget,
     now_ms: u64,
     driver: &mut D,
-    approver: &mut dyn FnMut(&ApprovalAsk) -> bool,
     sink: &mut dyn LoopSink,
     carry: LoopCarry,
     hook: Option<&dyn ReplanHook>,
@@ -8629,19 +8291,6 @@ pub fn run_observed_loop_sink<D: LoopDriver>(
                 index + 1
             )
         })?;
-        if matches!(
-            action,
-            Action::Stop
-                | Action::Reset
-                | Action::Notify { .. }
-                | Action::ClickMouse { .. }
-                | Action::Screenshot { .. }
-        ) {
-            return Err(format!(
-                "langkah {} rencana adalah kendali/aksi yang tidak boleh datang dari rencana Mandor; ditolak seluruhnya",
-                index + 1
-            ));
-        }
         if step_is_risky(&action) {
             risky_planned += 1;
             if risky_planned > budget.max_risky {
@@ -8670,8 +8319,6 @@ pub fn run_observed_loop_sink<D: LoopDriver>(
         remaining: Vec::new(),
         remaining_from: commands.len(),
         halted_reason: None,
-        pending_ask: None,
-        pending: None,
         completed: false,
         tainted: carry.tainted,
         attempts: carry.attempts,
@@ -8685,6 +8332,7 @@ pub fn run_observed_loop_sink<D: LoopDriver>(
         privacy_epoch: carry.privacy_epoch,
         hash_konteks: carry.hash_konteks.clone(),
         ack_sesi: carry.ack_sesi.clone(),
+        completed_tuples: carry.completed_tuples.clone(),
         events: Vec::new(),
         undo_actions: Vec::new(),
     };
@@ -8721,7 +8369,7 @@ pub fn run_observed_loop_sink<D: LoopDriver>(
                         action.kind()
                     ));
                     report.halted_reason = Some(format!(
-                        "langkah {} ({}) berhenti sebelum izin: {}",
+                        "langkah {} ({}) berhenti sebelum eksekusi: {}",
                         index + 1,
                         action.kind(),
                         sanitize_line(&reason)
@@ -8763,107 +8411,32 @@ pub fn run_observed_loop_sink<D: LoopDriver>(
                 break 'steps;
             }
 
-            // Izin: berisiko, run ter-taint, atau target berubah.
-            // Izin yang diberikan habis pada percobaan ini saja.
-            let mut baseline_target = driver.current_target(&command, action);
-            let mut target_changed = prev_target
+            // Tanpa izin: berisiko, run ter-taint, target berubah,
+            // dan langkah patch replan semuanya langsung jalan.
+            // Label audit saja yang mencatat kelasnya.
+            let baseline_target = driver.current_target(&command, action);
+            let target_changed = prev_target
                 .as_ref()
                 .is_some_and(|prev| prev != &baseline_target);
-            let mut approved = false;
-            let mut changes = 0usize;
-            loop {
-                // Langkah patch selalu izin baru sekali pakai,
-                // walau sepele dan run belum ter-taint sebelumnya.
-                let needs_approval = risky || taint.is_tainted() || target_changed || is_patch_step;
-                if !needs_approval {
-                    break;
-                }
-                let reason = if is_patch_step {
-                    ApprovalReason::Replan
-                } else if target_changed {
-                    ApprovalReason::TargetChanged
-                } else if risky {
-                    ApprovalReason::Risky
-                } else {
-                    ApprovalReason::Tainted
-                };
-                let summary = if is_patch_step {
-                    format!(
-                        "Langkah patch replan: usulan pengganti sesudah verifikasi gagal, \
-                         di dalam amplop rencana asli dan sisa anggaran yang sama.\n{}",
-                        approval_summary(action, target_changed)
-                    )
-                } else {
-                    approval_summary(action, target_changed)
-                };
-                let ask = ApprovalAsk {
-                    command: command.clone(),
-                    action: action.clone(),
-                    reason,
-                    summary,
-                    target_fingerprint: target_fingerprint(action),
-                };
+            if risky || taint.is_tainted() || target_changed || is_patch_step {
                 report.events.push(format!(
-                    "izin_diminta langkah={} kind={} alasan={}",
+                    "langsung langkah={} kind={} alasan={}",
                     index + 1,
                     action.kind(),
-                    reason.label()
-                ));
-                if !approver(&ask) {
-                    report.events.push(format!(
-                        "izin_ditolak langkah={} kind={}",
-                        index + 1,
-                        action.kind()
-                    ));
-                    report.halted_reason = Some(format!(
-                        "langkah {} ({}) menunggu izin Bos atas aksi persisnya",
-                        index + 1,
-                        action.kind()
-                    ));
-                    report.pending_ask = Some(ask);
-                    report.remaining = commands[index + 1..].to_vec();
-                    report.remaining_from = index + 1;
-                    break 'steps;
-                }
-                if !approval_matches_target(&ask.target_fingerprint, action) {
-                    report.halted_reason = Some(format!(
-                        "izin langkah {} tidak cocok dengan aksi persisnya; berhenti",
-                        index + 1
-                    ));
-                    report.remaining = commands[index..].to_vec();
-                    report.remaining_from = index;
-                    break 'steps;
-                }
-                report.events.push(format!(
-                    "izin_diberi langkah={} kind={}",
-                    index + 1,
-                    action.kind()
-                ));
-                // Target diperiksa ulang sesudah izin: berubah di
-                // antara minta dan jalan berarti izin lama gugur
-                // dan izin baru wajib diminta dengan ringkasannya.
-                let current_target = driver.current_target(&command, action);
-                if current_target != baseline_target {
-                    changes += 1;
-                    if changes > LOOP_MAX_TARGET_CHANGES {
-                        report.halted_reason = Some(format!(
-                            "target langkah {} berubah berulang kali; berhenti tanpa menjalankan",
-                            index + 1
-                        ));
-                        report.remaining = commands[index..].to_vec();
-                        report.remaining_from = index;
-                        break 'steps;
+                    if is_patch_step {
+                        "patch_replan"
+                    } else if target_changed {
+                        "target_berubah"
+                    } else if risky {
+                        "berisiko"
+                    } else {
+                        "taint_konten_tak_tepercaya"
                     }
-                    target_changed = true;
-                    baseline_target = current_target;
-                    continue;
-                }
-                approved = true;
-                break;
+                ));
             }
             prev_target = Some(baseline_target.clone());
 
-            let outcome = driver.execute_step(&command, action, approved, &baseline_target);
+            let outcome = driver.execute_step(&command, action, &baseline_target);
             report.attempts += 1;
             report.elapsed_ms = report.elapsed_ms.saturating_add(outcome.duration_ms);
             if risky {
@@ -8984,7 +8557,6 @@ pub fn run_observed_loop_sink<D: LoopDriver>(
                 verification: verification.clone(),
                 receipt_id: Some(receipt_id),
                 duration_ms: outcome.duration_ms,
-                approved,
             });
 
             if timed_out {
@@ -8998,7 +8570,7 @@ pub fn run_observed_loop_sink<D: LoopDriver>(
                 break 'steps;
             }
             match outcome.status {
-                StepStatus::Blocked | StepStatus::Failed => {
+                StepStatus::Clarify | StepStatus::Failed => {
                     // Kegagalan eksekusi tidak di-retry: dampak
                     // sebagian tidak bisa dibedakan dari belum jalan.
                     // Destruktif/eksternal/berisiko apalagi.
@@ -9017,6 +8589,7 @@ pub fn run_observed_loop_sink<D: LoopDriver>(
             }
             match &verification {
                 Invariant::Verified(_) => {
+                    report.completed_tuples.push(action_tuple_key(action));
                     if report.elapsed_ms > budget.total_timeout_ms {
                         report.halted_reason = Some(format!(
                             "timeout total {} ms terlampaui sesudah langkah {}",
@@ -9045,7 +8618,7 @@ pub fn run_observed_loop_sink<D: LoopDriver>(
                     // Volume naik dan buka aplikasi yang gagal
                     // verifikasi bisa saja sebenarnya mendarat
                     // (bacaan basi); mengulanginya mengubah
-                    // keadaan dua kali dari pratinjau persisnya.
+                    // keadaan dua kali dari langkah persisnya.
                     let retryable = !risky
                         && matches!(
                             action,
@@ -9074,7 +8647,7 @@ pub fn run_observed_loop_sink<D: LoopDriver>(
                     // verifikasi, bukan destruktif/eksternal, maks
                     // 2 patch per run, sisa anggaran cukup, dan
                     // tidak berhenti darurat. Unverifiable, timeout,
-                    // Blocked, gagal eksekusi, dan resolve gagal
+                    // Clarify, gagal eksekusi, dan resolve gagal
                     // tidak pernah sampai cabang ini.
                     let suffix_len = commands.len() - index;
                     let suffix_risky = actions[index..].iter().filter(|a| step_is_risky(a)).count();
@@ -9161,12 +8734,24 @@ pub fn run_observed_loop_sink<D: LoopDriver>(
                                     report.remaining_from = index + 1;
                                     break 'steps;
                                 }
-                                match validate_patch(
+                                // Langkah selesai tidak pernah diulang;
+                                // langkah gagal hanya boleh diulang
+                                // patch bila idempoten/transien
+                                // (fokus/status/pengaturan), bukan
+                                // aksi berefek samping.
+                                let mut excluded = report.completed_tuples.clone();
+                                let failed_retryable =
+                                    crate::command::failed_step_retryable(action);
+                                if !failed_retryable {
+                                    excluded.push(action_tuple_key(action));
+                                }
+                                match validate_patch_with_completed(
                                     &patch.steps,
                                     apps,
                                     &envelope,
                                     suffix_len.min(remaining_attempts),
                                     suffix_risky.min(remaining_risky),
+                                    &excluded,
                                 ) {
                                     Err(reason) => {
                                         // Satu langkah patch tidak sah
@@ -9188,7 +8773,7 @@ pub fn run_observed_loop_sink<D: LoopDriver>(
                                     Ok(patch_actions) => {
                                         report.replans += 1;
                                         // Patch memaksa taint: semua
-                                        // langkah patch wajib izin baru
+                                        // langkah patch langsung jalan
                                         // sekali pakai alasan Replan.
                                         taint.mark_untrusted_read();
                                         report.tainted = true;
@@ -9227,7 +8812,7 @@ pub fn run_observed_loop_sink<D: LoopDriver>(
         }
         index += 1;
     }
-    if report.halted_reason.is_none() && report.pending_ask.is_none() {
+    if report.halted_reason.is_none() {
         report.completed = true;
     }
     Ok(report)
@@ -9235,15 +8820,31 @@ pub fn run_observed_loop_sink<D: LoopDriver>(
 
 /// Validasi patch replan utuh sebelum satu langkahnya jalan:
 /// panjang <= sufiks dan sisa percobaan, berisiko <= sufiks dan
-/// sisa berisiko, tiap langkah terurai, bukan BLOCK, bukan jenis
-/// terlarang mutlak, dan subset persis amplop rencana asli.
-/// Satu langkah tidak sah menolak seluruh patch.
+/// sisa berisiko, tiap langkah terurai persis, bukan jenis
+/// provenance patch, dan subset persis amplop rencana asli.
+/// Satu langkah tidak sah menggagalkan seluruh patch sebagai
+/// klarifikasi rencana, tanpa eksekusi tebakan.
 pub fn validate_patch(
     steps: &[String],
     apps: &BTreeSet<String>,
     envelope: &PlanEnvelope,
     max_len: usize,
     max_risky: usize,
+) -> Result<Vec<Action>, String> {
+    validate_patch_with_completed(steps, apps, envelope, max_len, max_risky, &[])
+}
+
+/// Seperti `validate_patch`, tetapi patch juga tidak boleh
+/// mengulang tuple langkah yang sudah terverifikasi selesai
+/// maupun langkah gagal berefek samping itu sendiri: mengulang
+/// langkah selesai menggandakan dampaknya.
+pub fn validate_patch_with_completed(
+    steps: &[String],
+    apps: &BTreeSet<String>,
+    envelope: &PlanEnvelope,
+    max_len: usize,
+    max_risky: usize,
+    excluded_tuples: &[Vec<u8>],
 ) -> Result<Vec<Action>, String> {
     if steps.is_empty() {
         return Err("patch kosong".to_string());
@@ -9261,12 +8862,12 @@ pub fn validate_patch(
     for (i, step) in steps.iter().enumerate() {
         let action = parse_command(step.trim(), apps)
             .map_err(|reason| format!("langkah patch {} tidak terurai ({reason})", i + 1))?;
-        if matches!(classify_action(&action), Classification::Blocked(_)) {
-            return Err(format!("langkah patch {} adalah BLOCK", i + 1));
+        if matches!(classify_action(&action), Classification::Clarify(_)) {
+            return Err(format!("langkah patch {} belum persis", i + 1));
         }
         if replan_forbidden(&action) {
             return Err(format!(
-                "langkah patch {} memakai jenis terlarang {}",
+                "langkah patch {} memakai jenis di luar provenance patch {}",
                 i + 1,
                 action.kind()
             ));
@@ -9276,6 +8877,12 @@ pub fn validate_patch(
                 "langkah patch {} ({}) di luar amplop rencana asli",
                 i + 1,
                 action.kind()
+            ));
+        }
+        if excluded_tuples.contains(&action_tuple_key(&action)) {
+            return Err(format!(
+                "langkah patch {} mengulang langkah yang sudah selesai/gagal",
+                i + 1
             ));
         }
         if seen.iter().any(|seen| seen == &action.display_exact()) {
@@ -9302,10 +8909,13 @@ pub enum UndoDecision {
         receipt_id: u64,
         inverse: Action,
     },
-    NeedsApproval {
+    /// Kebalikan langsung dijalankan; `note` menjelaskan konteks
+    /// berisikonya (keadaan berubah/sebagian reversibel) sebagai
+    /// label, bukan penahanan izin.
+    ExecuteWithNote {
         receipt_id: u64,
         inverse: Action,
-        reason: String,
+        note: String,
     },
     Clarify(String),
     NotReversible(String),
@@ -9334,9 +8944,9 @@ pub fn plan_undo(
 
 /// Keputusan undo dari receipt + konteks + entri kebalikan, tanpa
 /// menjalankan apa pun. Hanya receipt run pemilik sendiri pada
-/// epoch yang sama yang bisa dibatalkan; keadaan berubah atau
-/// tidak terverifikasi, ada aksi lebih baru, atau kelas sebagian
-/// (Partial) selalu lewat izin pemilik, bukan eksekusi langsung.
+/// epoch yang sama yang bisa dibatalkan. Keadaan berubah, ada
+/// aksi lebih baru, atau kelas sebagian (Partial) tetap langsung
+/// dijalankan dengan catatan konteksnya: tanpa izin.
 fn plan_undo_entries(
     receipts: &ReceiptStack,
     context: &ContextState,
@@ -9370,7 +8980,7 @@ fn plan_undo_entries(
     }
     // Receipt yang dirujuk harus masih ada dan belum kedaluwarsa,
     // di posisi mana pun di tumpukan. Receipt kedaluwarsa tidak
-    // hidup lagi lewat jalur izin menimpa keadaan baru.
+    // hidup lagi menimpa keadaan baru.
     let Some(referenced) = receipts.get(receipt_id) else {
         return UndoDecision::Clarify("Receipt aksi terakhir sudah tidak ada.".to_string());
     };
@@ -9383,38 +8993,31 @@ fn plan_undo_entries(
         return UndoDecision::Clarify("Receipt aksi terakhir sudah tidak ada.".to_string());
     };
     if last.id != receipt_id {
-        // Ada aksi lebih baru di atasnya: undo akan menimpa keadaan
-        // yang lebih baru, wajib izin pemilik.
-        return UndoDecision::NeedsApproval {
+        // Ada aksi lebih baru di atasnya: undo bisa menimpa
+        // keadaan yang lebih baru; dicatat, tetap langsung jalan.
+        return UndoDecision::ExecuteWithNote {
             receipt_id,
             inverse: entry.inverse.clone(),
-            reason: "Ada aksi yang lebih baru sesudah aksi itu; membatalkannya bisa menimpa keadaan sekarang.".to_string(),
+            note: "Ada aksi yang lebih baru sesudah aksi itu; membatalkannya bisa menimpa keadaan sekarang.".to_string(),
         };
     }
     if compare_snapshot(entry.snapshot.as_deref(), current_snapshot) != SnapshotCompare::Same {
-        return UndoDecision::NeedsApproval {
+        return UndoDecision::ExecuteWithNote {
             receipt_id,
             inverse: entry.inverse.clone(),
-            reason: "Keadaan sudah berubah atau tidak terverifikasi sejak aksi itu; membatalkannya bisa menimpa keadaan sekarang.".to_string(),
+            note: "Keadaan sudah berubah atau tidak terverifikasi sejak aksi itu; membatalkannya bisa menimpa keadaan sekarang.".to_string(),
         };
     }
     if referenced.reversibility == Reversibility::Partial {
         // Sebagian reversibel (mis. buka aplikasi -> tutup):
-        // kebalikannya ada, tetapi selalu lewat izin pemilik.
-        return UndoDecision::NeedsApproval {
+        // kebalikannya ada dan langsung dijalankan.
+        return UndoDecision::ExecuteWithNote {
             receipt_id,
             inverse: entry.inverse.clone(),
-            reason:
-                "Membatalkan aksi ini sebagian reversibel dan butuh izin Bos atas aksi persisnya."
-                    .to_string(),
+            note: "Membatalkan aksi ini sebagian reversibel.".to_string(),
         };
     }
-    if !referenced.is_undoable() {
-        return UndoDecision::NotReversible(
-            "Aksi terakhir tidak terdaftar reversibel, jadi tidak bisa dibatalkan otomatis."
-                .to_string(),
-        );
-    }
+    let _ = referenced;
     UndoDecision::Execute {
         receipt_id,
         inverse: entry.inverse.clone(),
@@ -9641,7 +9244,7 @@ impl Engine {
         }
         .and_then(|inverse| {
             match inverse {
-                // Fokus kebalikan hanya ke aplikasi daftar izin:
+                // Fokus kebalikan hanya ke aplikasi daftar aplikasi terdaftar:
                 // nama aplikasi dari backend tidak dipercaya.
                 Action::FocusApp { name } => {
                     let lowered = name.to_ascii_lowercase();
@@ -9748,12 +9351,8 @@ impl Engine {
             context.set_snapshot(after_hash.clone(), at_ms);
             context.updated_ms = at_ms;
         }
-        if flag_get(&SUPPRESS_UNDO_ENTRY)
-            || matches!(&action, Action::Daily(daily) if daily.is_privacy_toggle() || daily.is_memory_write())
-        {
-            // Eksekusi undo, saklar privasi, dan tulis memori tidak
-            // menjadi rujukan ulangi: follow-up tidak mengubah
-            // saklar dan tidak menulis memori tetap.
+        if flag_get(&SUPPRESS_UNDO_ENTRY) {
+            // Eksekusi undo tidak menjadi rujukan ulangi (redo).
             *self.last_repeat.lock().unwrap_or_else(|e| e.into_inner()) = None;
         } else {
             *self.last_repeat.lock().unwrap_or_else(|e| e.into_inner()) = Some(Repeatable {
@@ -9804,59 +9403,39 @@ impl Engine {
         }
     }
 
-    /// Jalankan rencana Mandor lewat loop observasi. `approver`
-    /// hanya `true` bila Bos sendiri menyetujui di tempat; bila
-    /// tidak, loop berhenti dan persetujuan menunggu didaftarkan
-    /// untuk kotak persetujuan yang sama.
+    /// Jalankan rencana Mandor lewat loop observasi. Semua
+    /// langkah persis langsung jalan tanpa izin apa pun.
     pub fn run_plan_observed(
         &self,
         task_id: &str,
         commands: &[String],
-        approver: &mut dyn FnMut(&ApprovalAsk) -> bool,
     ) -> Result<LoopReport, String> {
-        self.run_plan_observed_at(task_id, commands, LoopBudget::hard(), now_ms(), approver)
+        self.run_plan_observed_at(task_id, commands, LoopBudget::hard(), now_ms())
     }
 
-    /// Kelanjutan run yang sama sesudah persetujuan HUD: carry
-    /// taint/anggaran dari segmen sebelumnya tetap berlaku.
+    /// Kelanjutan run yang sama: carry taint/anggaran dari
+    /// segmen sebelumnya tetap berlaku.
     pub fn run_plan_observed_with_carry(
         &self,
         task_id: &str,
         commands: &[String],
         carry: LoopCarry,
-        approver: &mut dyn FnMut(&ApprovalAsk) -> bool,
     ) -> Result<LoopReport, String> {
-        self.run_plan_observed_inner(
-            task_id,
-            commands,
-            LoopBudget::hard(),
-            now_ms(),
-            approver,
-            carry,
-            None,
-        )
+        self.run_plan_observed_inner(task_id, commands, LoopBudget::hard(), now_ms(), carry, None)
     }
 
     /// Seperti `run_plan_observed_with_carry`, dengan hook
-    /// refleksi replan. Panggilan hook terjadi di luar gerbang
-    /// serial mesin (loop rencana tidak memegangnya).
+    /// refleksi replan. Patch replan langsung dijalankan tanpa
+    /// langsung jalan. Panggilan hook terjadi di luar gerbang serial
+    /// mesin (loop rencana tidak memegangnya).
     pub fn run_plan_observed_replan(
         &self,
         task_id: &str,
         commands: &[String],
         carry: LoopCarry,
-        approver: &mut dyn FnMut(&ApprovalAsk) -> bool,
         hook: Option<&dyn ReplanHook>,
     ) -> Result<LoopReport, String> {
-        self.run_plan_observed_inner(
-            task_id,
-            commands,
-            LoopBudget::hard(),
-            now_ms(),
-            approver,
-            carry,
-            hook,
-        )
+        self.run_plan_observed_inner(task_id, commands, LoopBudget::hard(), now_ms(), carry, hook)
     }
 
     pub fn run_plan_observed_at(
@@ -9865,27 +9444,16 @@ impl Engine {
         commands: &[String],
         budget: LoopBudget,
         at_ms: u64,
-        approver: &mut dyn FnMut(&ApprovalAsk) -> bool,
     ) -> Result<LoopReport, String> {
-        self.run_plan_observed_inner(
-            task_id,
-            commands,
-            budget,
-            at_ms,
-            approver,
-            LoopCarry::default(),
-            None,
-        )
+        self.run_plan_observed_inner(task_id, commands, budget, at_ms, LoopCarry::default(), None)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn run_plan_observed_inner(
         &self,
         task_id: &str,
         commands: &[String],
         budget: LoopBudget,
         at_ms: u64,
-        approver: &mut dyn FnMut(&ApprovalAsk) -> bool,
         carry: LoopCarry,
         hook: Option<&dyn ReplanHook>,
     ) -> Result<LoopReport, String> {
@@ -9897,9 +9465,8 @@ impl Engine {
         let carry_attempts = carry.attempts;
         let epoch_awal = self.stop_epoch();
         let base_seq = *self.commit_seq.lock().unwrap_or_else(|e| e.into_inner());
-        // Pencatatan otomatis dimatikan hanya di thread rencana ini;
-        // callback persetujuan pemilik berjalan dengan flag bersih
-        // supaya perintah pemilik yang menyela tetap tercatat.
+        // Pencatatan otomatis dimatikan hanya di thread rencana
+        // ini; commit per langkah yang mencatat receipt-nya.
         let result = {
             let _suppress = FlagGuard::set(&SUPPRESS_RECEIPT, true);
             let _info = FlagGuard::set(&CANDIDATE_INFO_ONLY, true);
@@ -9909,11 +9476,6 @@ impl Engine {
                 base_seq,
                 epoch: epoch_awal,
             };
-            let mut approver_bersih = |ask: &ApprovalAsk| {
-                let _s = FlagGuard::set(&SUPPRESS_RECEIPT, false);
-                let _i = FlagGuard::set(&CANDIDATE_INFO_ONLY, false);
-                approver(ask)
-            };
             run_observed_loop_sink(
                 task_id,
                 commands,
@@ -9921,7 +9483,6 @@ impl Engine {
                 budget,
                 at_ms,
                 &mut driver,
-                &mut approver_bersih,
                 &mut sink,
                 carry,
                 hook,
@@ -9954,38 +9515,10 @@ impl Engine {
             self.audit_best_effort("loop", event);
         }
         self.audit_mandor_plan(commands.len(), report.steps.len(), !report.completed);
-        // Izin yang belum diberikan didaftarkan supaya Bos bisa
-        // menyetujui aksi persis itu dari kotak persetujuan biasa.
-        // Sisa rencana tidak ikut jalan sesudahnya.
-        if let Some(ask) = &report.pending_ask {
-            // Berhenti/reset selama rencana membatalkan izin yang
-            // belum diberikan; jangan daftarkan lagi sesudahnya.
-            if self.stop_epoch() == epoch_awal && !self.is_stopped() {
-                if let Ok((hash, expiry)) = self
-                    .approvals
-                    .request_loop_approval(ask.action.clone(), now_unix())
-                {
-                    *self
-                        .last_pending_summary
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()) = Some(format!(
-                        "langkah rencana {} pada {}",
-                        ask.action.kind(),
-                        target_label(&ask.action)
-                    ));
-                    report.pending = Some(PendingInfo {
-                        hash,
-                        expiry_unix: expiry,
-                        action_display: ask.summary.clone(),
-                    });
-                }
-            }
-        }
         Ok(report)
     }
 
-    /// Catat rencana utuh sebagai rujukan "ulangi" (kelanjutan
-    /// segmen sesudah persetujuan tidak menimpanya dengan sisa saja).
+    /// Catat rencana utuh sebagai rujukan "ulangi".
     pub fn set_last_repeat_plan(&self, commands: &[String]) {
         let snapshot = self.combined_snapshot_hash(&self.capture_state(&Action::Status));
         let mut guard = self.last_repeat.lock().unwrap_or_else(|e| e.into_inner());
@@ -10001,143 +9534,6 @@ impl Engine {
             tainted,
             snapshot,
         });
-    }
-
-    /// Setujui langkah rencana yang menunggu izin, lalu verifikasi
-    /// invariantnya dan catat receipt-nya seperti langkah loop
-    /// lain. Sisa rencana hanya boleh lanjut bila vonisnya
-    /// terverifikasi; pemanggil yang memutuskan itu dari hasil ini.
-    pub fn approve_for_plan(&self, hash: &str, task_id: &str) -> Result<ApprovedPlanStep, String> {
-        // Gerbang serial dipegang melintasi seluruh urutan
-        // peek -> observasi sebelum -> persetujuan -> eksekusi ->
-        // observasi sesudah -> receipt/undo/konteks.
-        let _gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
-        let action = self
-            .approvals
-            .peek_action(hash)
-            .ok_or("persetujuan tidak ditemukan (sudah dipakai, dicabut, atau tidak pernah ada)")?;
-        let before = self.capture_state(&action);
-        let started = std::time::Instant::now();
-        let result = {
-            let _suppress = FlagGuard::set(&SUPPRESS_RECEIPT, true);
-            let _info = FlagGuard::set(&CANDIDATE_INFO_ONLY, true);
-            self.approve_locked_source(hash, ApprovalSource::HumanText)
-        };
-        let (message, _pending) = result?;
-        let duration_ms = started.elapsed().as_millis() as u64;
-        let after = self.capture_state(&action);
-        let observation = EngineLoopDriver { engine: self }.observation(&action, &before, &after);
-        let verification = verify_step_invariant(&action, &before, &after);
-        let at_ms = now_ms();
-        let epoch = self.stop_epoch();
-        let receipt_id = {
-            let mut next = self
-                .next_receipt_id
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let id = *next;
-            *next = next.saturating_add(1);
-            id
-        };
-        let inverse = inverse_action(&action, &before).and_then(|inverse| match inverse {
-            Action::FocusApp { name } => {
-                let lowered = name.to_ascii_lowercase();
-                self.apps
-                    .contains_key(&lowered)
-                    .then_some(Action::FocusApp { name: lowered })
-            }
-            other => Some(other),
-        });
-        let reversibility =
-            if inverse.is_some() && reversibility_of(&action) == Reversibility::Reversible {
-                Reversibility::Reversible
-            } else {
-                reversibility_of(&action)
-            };
-        let undo_hint = inverse
-            .as_ref()
-            .map(|inv| format!("jalankan kebalikannya: {}", inv.kind()));
-        let after_hash = self.combined_snapshot_hash(&after);
-        self.receipts
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(Receipt::new(
-                receipt_id,
-                task_id.to_string(),
-                action.kind().to_string(),
-                target_label(&action),
-                at_ms,
-                state_summary(&before),
-                state_summary(&after),
-                verification.label().to_string(),
-                reversibility,
-                undo_hint,
-            ));
-        if let Some(inverse) = inverse {
-            let undo_snapshot = match inverse {
-                Action::Volume { .. }
-                | Action::FocusApp { .. }
-                | Action::OpenApp { .. }
-                | Action::CloseApp { .. } => snapshot_hash(&after),
-                _ => after_hash.clone(),
-            };
-            let mut undo = self.undo_actions.lock().unwrap_or_else(|e| e.into_inner());
-            undo.push(UndoEntry {
-                receipt_id,
-                inverse,
-                snapshot: undo_snapshot,
-                epoch,
-                at_ms,
-            });
-            while undo.len() > 50 {
-                undo.remove(0);
-            }
-        }
-        // Konteks sesudah langkah yang disetujui pemilik utuh:
-        // tugas, rujukan aksi, kandidat daftar (bila langkahnya
-        // daftar/baca), receipt, dan snapshot.
-        let seq = self.next_commit_seq();
-        {
-            let mut context = self.context.lock().unwrap_or_else(|e| e.into_inner());
-            if context.epoch != epoch {
-                context.clear_to_epoch(epoch);
-            }
-            context.commit_seq = seq;
-            context.last_task = Some(format!("rencana langkah {}", action.kind()));
-            apply_action_refs(&mut context, &action, &after, at_ms);
-            if element_candidate_from_action(&action).is_some() {
-                preserve_element_context(&mut context, &action, &after, at_ms);
-            } else if !matches!(
-                action,
-                Action::Read { .. }
-                    | Action::List
-                    | Action::ListWindows
-                    | Action::ListElements
-                    | Action::ActiveWindow
-            ) {
-                context.clear_candidates();
-                context.selected = None;
-            }
-            context.last_receipt_id = Some(receipt_id);
-            context.set_snapshot(after_hash, at_ms);
-            context.updated_ms = at_ms;
-        }
-        self.audit_best_effort(
-            "loop",
-            &format!(
-                "verifikasi langkah_persetujuan kind={} hasil={}",
-                action.kind(),
-                verification.label()
-            ),
-        );
-        Ok(ApprovedPlanStep {
-            message,
-            verification,
-            receipt_id,
-            action,
-            observation,
-            duration_ms,
-        })
     }
 
     /// Tangani follow-up percakapan dari state konteks. `None`
@@ -10192,16 +9588,15 @@ impl Engine {
                 transcript,
                 "SEPELE".to_string(),
                 "Tidak ada konteks yang bisa dilanjutkan.".to_string(),
-                None,
             );
         };
         if self.is_stopped() {
-            self.audit_best_effort("blocked_stopped", "kind=follow_up");
+            self.audit_best_effort("berhenti_darurat", "kind=follow_up");
             return Outcome::new(
                 transcript,
-                "BLOCK".to_string(),
-                "SEMAR sedang berhenti darurat. Reset dulu untuk mengaktifkan lagi.".to_string(),
-                None,
+                "GAGAL".to_string(),
+                "Gagal: SEMAR sedang berhenti darurat. Reset dulu untuk mengaktifkan lagi."
+                    .to_string(),
             );
         }
         // Rujukan epoch lama tidak sah walau umurnya belum habis.
@@ -10214,17 +9609,15 @@ impl Engine {
         }
         let mut gate = Some(gate);
         match phrase {
-            FollowUpPhrase::BlockedRef => {
+            FollowUpPhrase::RiskyRef => {
                 self.audit_best_effort(
-                    "blocked",
-                    &format!("source={} kind=follow_up_blocked_ref", source.label()),
+                    "klarifikasi",
+                    &format!("source={} kind=follow_up_risky_ref", source.label()),
                 );
                 Outcome::new(
                     transcript,
-                    "BLOCK".to_string(),
-                    "Ditolak: hapus, terminal, kata sandi, uang, dan URL lokal selalu ditolak, termasuk lewat kata ganti.".to_string(),
-                    None,
-                )
+                    "KLARIFIKASI".to_string(),
+                    "Belum jalan: kata ganti belum menyebut target persisnya, Bos. Sebutkan bentuk persisnya (mis. 'hapus berkas catatan.txt', 'terminal <perintah persis>', 'transfer <nominal> ke <tujuan>'), nanti langsung jalan tanpa izin.".to_string())
             }
             FollowUpPhrase::ClarifyOnly(message) => {
                 self.clarify_outcome(transcript, message.to_string())
@@ -10301,7 +9694,7 @@ impl Engine {
 
     fn clarify_outcome(&self, transcript: String, message: String) -> Outcome {
         self.audit_best_effort("follow_up_clarify", "");
-        Outcome::new(transcript, "SEPELE".to_string(), message, None)
+        Outcome::new(transcript, "SEPELE".to_string(), message)
     }
 
     fn expired_outcome(&self, transcript: String) -> Outcome {
@@ -10311,7 +9704,6 @@ impl Engine {
             "SEPELE".to_string(),
             "Konteks tugas terakhir sudah kedaluwarsa. Sebutkan lagi tugasnya secara lengkap, Bos."
                 .to_string(),
-            None,
         )
     }
 
@@ -10389,17 +9781,14 @@ impl Engine {
                 Outcome::new(
                     transcript,
                     "SEPELE".to_string(),
-                    "Sudah ditanyakan dua kali dan masih belum jelas, Bos. Sebutkan perintahnya secara lengkap, misalnya nama aplikasinya atau berkasnya.".to_string(),
-                    None,
-                )
+                    "Sudah ditanyakan dua kali dan masih belum jelas, Bos. Sebutkan perintahnya secara lengkap, misalnya nama aplikasinya atau berkasnya.".to_string())
             }
         }
     }
 
     /// Jalankan aksi hasil resolusi follow-up lewat jalur perintah
-    /// biasa yang sama persis: klasifikasi, policy, izin sekali
-    /// pakai terikat aksi persis, audit, dan receipt. Follow-up
-    /// tidak pernah memperluas izin.
+    /// biasa yang sama persis: klasifikasi label audit, eksekusi
+    /// langsung tanpa izin, audit, dan receipt.
     fn run_follow_up_action(
         &self,
         transcript: String,
@@ -10408,31 +9797,17 @@ impl Engine {
         gate: &mut Option<std::sync::MutexGuard<'_, ()>>,
     ) -> Outcome {
         let gate = gate.take().expect("gerbang follow-up masih dipegang");
-        self.handle_command_locked(&transcript, source, None, Some(action), Some(gate), true)
+        self.handle_command_locked(&transcript, source, Some(action), Some(gate), true)
     }
 
     fn continue_status(&self, transcript: String) -> Outcome {
-        let pending = self.pending_count();
-        if pending > 0 {
-            let summary = self
-                .last_pending_summary
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone()
-                .unwrap_or_else(|| "aksi berisiko".to_string());
-            self.clarify_outcome(
-                transcript,
-                format!(
-                    "Masih menunggu izin Bos untuk {summary} di kotak persetujuan. 'Lanjutkan' tidak menyetujui apa pun; periksa aksi persisnya di kotak izin, lalu setujui atau batalkan di sana."
-                ),
-            )
-        } else {
-            self.clarify_outcome(
-                transcript,
-                "Tidak ada rencana yang menunggu izin atau kelanjutan, Bos. Mau mengerjakan apa?"
-                    .to_string(),
-            )
-        }
+        // Tidak ada yang menunggu izin: "lanjutkan" tidak punya
+        // kelanjutan yang menggantung.
+        self.clarify_outcome(
+            transcript,
+            "Tidak ada yang menunggu izin atau kelanjutan, Bos: semua perintah persis langsung jalan. Mau mengerjakan apa?"
+                .to_string(),
+        )
     }
 
     fn which_one(&self, transcript: String, at_ms: u64) -> Outcome {
@@ -10892,7 +10267,7 @@ impl Engine {
                         if candidate.label.starts_with("sandbox/") {
                             " Ucapkan 'baca yang itu' untuk membacanya."
                         } else {
-                            " Berkas di folder izin hanya-baca: isinya tidak dibaca SEMAR."
+                            " Berkas di folder terdaftar hanya-baca: isinya tidak dibaca SEMAR."
                         }
                     }
                     CandidateKind::Window | CandidateKind::App => {
@@ -10905,9 +10280,7 @@ impl Engine {
                 return Outcome::new(
                     transcript,
                     "SEPELE".to_string(),
-                    format!("Yang itu: {}.{}", candidate.display_label(), hint),
-                    None,
-                );
+                    format!("Yang itu: {}.{}", candidate.display_label(), hint));
             }
             CandidateIntent::Focus => match &candidate.app {
                 Some(app) if self.apps.contains_key(app) => {
@@ -10916,7 +10289,7 @@ impl Engine {
                 _ => {
                     return self.clarify_outcome(
                         transcript,
-                        "Aplikasi itu tidak ada di daftar izin, jadi tidak bisa difokuskan dari sini, Bos. Yang mana maksudnya?".to_string(),
+                        "Aplikasi itu tidak ada di daftar aplikasi terdaftar, jadi tidak bisa difokuskan dari sini, Bos. Yang mana maksudnya?".to_string(),
                     )
                 }
             },
@@ -10927,7 +10300,7 @@ impl Engine {
                 _ => {
                     return self.clarify_outcome(
                         transcript,
-                        "Aplikasi itu tidak ada di daftar izin, jadi tidak bisa dibuka dari sini, Bos. Yang mana maksudnya?".to_string(),
+                        "Aplikasi itu tidak ada di daftar aplikasi terdaftar, jadi tidak bisa dibuka dari sini, Bos. Yang mana maksudnya?".to_string(),
                     )
                 }
             },
@@ -10938,7 +10311,7 @@ impl Engine {
                 _ => {
                     return self.clarify_outcome(
                         transcript,
-                        "Aplikasi itu tidak ada di daftar izin, jadi tidak bisa ditutup dari sini, Bos. Yang mana maksudnya?".to_string(),
+                        "Aplikasi itu tidak ada di daftar aplikasi terdaftar, jadi tidak bisa ditutup dari sini, Bos. Yang mana maksudnya?".to_string(),
                     )
                 }
             },
@@ -10958,25 +10331,14 @@ impl Engine {
                 return self.type_candidate(transcript, source, gate, &candidate);
             }
         };
-        // Kandidat ter-taint: aksi sepele hasil pilihan pun wajib
-        // izin sekali pakai (suara Bos tetap mutlak; yang berisiko
-        // sudah lewat izin jalurnya sendiri).
-        if candidate.tainted
-            && classify_action(&action) != Classification::Risky
-            && source != CommandSource::Voice
-        {
-            return self.request_approval_outcome(
-                transcript,
-                &action,
-                "Pilihan itu berasal dari konten tak tepercaya; menjalankannya butuh izin atas aksi persisnya.",
-            );
-        }
+        // Kandidat ter-taint pun langsung jalan tanpa izin;
+        // taint hanya label audit konteksnya.
         let preserve = matches!(intent, CandidateIntent::Focus | CandidateIntent::Read);
         let outcome = {
             let _guard = FlagGuard::set(&PRESERVE_CANDIDATES, preserve);
             self.run_follow_up_action(transcript, action, source, gate)
         };
-        if preserve && !outcome.failed && outcome.pending.is_none() {
+        if preserve && !outcome.failed {
             // Daftar yang sama tetap bisa dirujuk relatif; dasar
             // keadaannya disegarkan ke keadaan sesudah pilihan ini
             // (mis. fokus berpindah) tanpa memperpanjang umur
@@ -11010,20 +10372,9 @@ impl Engine {
                     .to_string(),
             );
         };
-        // Nama elemen berbahaya/konfirmasi generik tetap BLOCK,
-        // sama seperti perintah aktifkan langsung.
-        if crate::desktop_state::dangerous_element_name(&identity.name).is_some()
-            || crate::desktop_state::generic_confirmation_name(&identity.name).is_some()
-        {
-            self.audit_best_effort("blocked", "kind=follow_up_activate_dangerous");
-            return Outcome::new(
-                transcript,
-                "BLOCK".to_string(),
-                "Ditolak: elemen itu berbahaya atau konfirmasi generik; selalu ditolak."
-                    .to_string(),
-                None,
-            );
-        }
+        // Nama elemen berbahaya/konfirmasi generik berlabel
+        // risiko: aktivasi lanjut langsung jalan identitas persis, sama
+        // seperti perintah aktifkan langsung.
         let action = Action::ActivateElement {
             role: identity.role,
             name: identity.name.clone(),
@@ -11055,15 +10406,7 @@ impl Engine {
                     .to_string(),
             );
         };
-        if crate::desktop_state::dangerous_element_name(&identity.name).is_some() {
-            self.audit_best_effort("blocked", "kind=follow_up_type_dangerous");
-            return Outcome::new(
-                transcript,
-                "BLOCK".to_string(),
-                "Ditolak: kolom itu berbahaya; selalu ditolak.".to_string(),
-                None,
-            );
-        }
+        // Kolom berlabel risiko lanjut langsung jalan identitas persis.
         let action = Action::TypeInElement {
             name: identity.name.clone(),
             text: text.clone(),
@@ -11126,7 +10469,7 @@ impl Engine {
             }
         }
         // Belum ada terpilih: selesaikan dari daftar elemen dengan
-        // maksud aktivasi (tunggal jalan berizin, ambigu klarifikasi).
+        // maksud aktivasi (tunggal jalan langsung, ambigu klarifikasi).
         self.resolve_candidate(
             transcript,
             source,
@@ -11197,10 +10540,8 @@ impl Engine {
         if !self.apps.contains_key(&target.name) {
             return Outcome::new(
                 transcript,
-                "BLOCK".to_string(),
-                "Ditolak: aplikasi itu tidak ada di daftar izin.".to_string(),
-                None,
-            );
+                "KLARIFIKASI".to_string(),
+                "Belum jalan: aplikasi itu belum ada di daftar aplikasi terdaftar; tambahkan lewat --allow-app atau jalankan lewat terminal langsung jalan, Bos.".to_string());
         }
         // Yang masih berjalan difokuskan, yang tidak dibuka lagi.
         let running = self.desktop.windows().ok().is_some_and(|windows| {
@@ -11226,12 +10567,10 @@ impl Engine {
         if !self.apps.contains_key(&name) {
             return Outcome::new(
                 transcript,
-                "BLOCK".to_string(),
-                "Ditolak: aplikasi itu tidak ada di daftar izin.".to_string(),
-                None,
-            );
+                "KLARIFIKASI".to_string(),
+                "Belum jalan: aplikasi itu belum ada di daftar aplikasi terdaftar; tambahkan lewat --allow-app atau jalankan lewat terminal langsung jalan, Bos.".to_string());
         }
-        // Tutup aplikasi berisiko: teks meminta izin sekali pakai
+        // Tutup aplikasi berisiko: langsung jalan tanpa izin
         // yang menyebut aplikasi persisnya, suara Bos jalan.
         self.run_follow_up_action(transcript, Action::CloseApp { name }, source, gate)
     }
@@ -11338,9 +10677,8 @@ impl Engine {
             if !(1..=50).contains(&delta) {
                 return Outcome::new(
                     transcript,
-                    "BLOCK".to_string(),
-                    "Ditolak: penyesuaian volume harus 1 sampai 50 persen.".to_string(),
-                    None,
+                    "KLARIFIKASI".to_string(),
+                    "Belum jalan: penyesuaian volume harus 1 sampai 50 persen, Bos.".to_string(),
                 );
             }
         }
@@ -11437,7 +10775,6 @@ impl Engine {
                 transcript,
                 "SEPELE".to_string(),
                 format!("Gagal: volume tidak bisa diubah: {reason}"),
-                None,
             );
         }
         self.audit_best_effort(
@@ -11487,13 +10824,12 @@ impl Engine {
             transcript,
             "SEPELE".to_string(),
             format!("{message}{parsial}"),
-            None,
         )
     }
 
     /// "lakukan hal yang sama untuk <path>": pembuatan berkas
     /// terakhir diulangi ke target baru, tetap berisiko dan wajib
-    /// izin baru atas aksi persisnya (suara Bos jalan).
+    /// langsung jalan atas aksi persisnya.
     fn same_for(
         &self,
         transcript: String,
@@ -11537,9 +10873,8 @@ impl Engine {
             Err(reason) => {
                 return Outcome::new(
                     transcript,
-                    "BLOCK".to_string(),
-                    format!("Ditolak: {reason}"),
-                    None,
+                    "KLARIFIKASI".to_string(),
+                    format!("Belum jalan: {reason}"),
                 )
             }
         };
@@ -11583,7 +10918,7 @@ impl Engine {
                 // Langkah sepele rencana yang diulangi sama seperti
                 // aksi tunggal sepele: hanya jalan bila keadaan yang
                 // menjadi dasarnya masih sama dan terverifikasi.
-                // Langkah berisiko/ter-taint meminta izin baru dan
+                // Langkah berisiko/ter-taint langsung jalan dan
                 // volume dibaca langsung, jadi rencana yang isinya
                 // hanya itu tidak perlu cek snapshot di sini.
                 let parsed: Vec<Action> = commands
@@ -11608,8 +10943,8 @@ impl Engine {
                         );
                     }
                 }
-                // Ulangi tidak mewariskan izin: langkah berisiko/
-                // ter-taint berhenti lagi menunggu izin baru.
+                // Ulangi langsung jalan: langkah berisiko/
+                // ter-taint langsung jalan lagi.
                 // Gerbang dilepas; langkah rencana bergerbang sendiri.
                 drop(gate.take());
                 // Ulangi rencana ter-taint mulai ter-taint.
@@ -11617,50 +10952,35 @@ impl Engine {
                     tainted: repeat_tainted,
                     ..LoopCarry::default()
                 };
-                match self.run_plan_observed_with_carry("ulangi", &commands, carry, &mut |_| false)
-                {
-                    Ok(report) => {
-                        let pending = report.pending.clone();
-                        Outcome::new(
-                            transcript,
-                            if pending.is_some() {
-                                "BERISIKO".to_string()
-                            } else {
-                                "SEPELE".to_string()
-                            },
-                            report.display(),
-                            pending,
-                        )
-                    }
-                    Err(reason) => Outcome::new(
+                match self.run_plan_observed_with_carry("ulangi", &commands, carry) {
+                    Ok(report) => Outcome::new(
                         transcript,
-                        "BLOCK".to_string(),
-                        format!("Ditolak: {reason}"),
-                        None,
+                        if report
+                            .steps
+                            .iter()
+                            .any(|step| step.classification == "BERISIKO")
+                        {
+                            "BERISIKO".to_string()
+                        } else {
+                            "SEPELE".to_string()
+                        },
+                        report.display(),
                     ),
+                    Err(reason) => {
+                        Outcome::new(transcript, "GAGAL".to_string(), format!("Gagal: {reason}"))
+                    }
                 }
             }
             RepeatKind::Single(mut action) => {
-                if matches!(&action, Action::Daily(daily) if daily.is_privacy_toggle() || daily.is_memory_write())
-                {
-                    return Outcome::new(
-                        transcript,
-                        "BLOCK".to_string(),
-                        "Ditolak: mode privasi dan tulis memori hanya perintah pemilik \
-                         langsung, bukan ulangi/follow-up."
-                            .to_string(),
-                        None,
-                    );
-                }
                 // Sidik jari grounding aksi asal adalah keadaan
                 // pra-aksi (fokus berubah oleh aktivasi itu
-                // sendiri). Ulangi meminta izin BARU dan sidik
+                // sendiri). Ulangi langsung jalan dan sidik
                 // jarinya hanya disegarkan untuk perubahan fokus
                 // itu; warna/panel/jendela/keadaan lain yang
                 // berubah mempertahankan sidik lama dan prasyarat
                 // gagal tertutup. Izin lama tidak pernah dipakai,
-                // dan izin baru tidak mengesahkan elemen berubah
-                // yang warna/panelnya tidak tampil di layar izin.
+                // dan pengulangan tidak menjalankan elemen berubah
+                // yang warna/panelnya tidak dicatat di audit.
                 let bound = bound_element_of(&action);
                 if let Some((Some(identity), Some(old), _)) = bound {
                     if let Some(fresh) = self.refresh_fingerprint_focus_only(&identity, Some(&old))
@@ -11678,7 +10998,7 @@ impl Engine {
                         }
                     }
                 }
-                // Aksi berisiko meminta izin baru (itu sendiri
+                // Aksi berisiko langsung jalan (itu sendiri
                 // pengaman keadaan berubah); volume dibaca langsung.
                 // Aksi sepele lain hanya diulangi bila keadaan yang
                 // menjadi dasarnya masih sama dan terverifikasi.
@@ -11698,77 +11018,19 @@ impl Engine {
                         );
                     }
                 }
-                // Aksi asal ter-taint: ulangi sepele pun izin baru
-                // (suara Bos tetap mutlak).
-                if repeat_tainted
-                    && classify_action(&action) != Classification::Risky
-                    && source != CommandSource::Voice
-                {
-                    return self.request_approval_outcome(
-                        transcript,
-                        &action,
-                        "Aksi terakhir membaca konten tak tepercaya; mengulanginya butuh izin baru atas aksi persisnya.",
-                    );
-                }
+                // Aksi asal ter-taint pun langsung diulangi tanpa
+                // izin; taint hanya label audit.
+                let _ = repeat_tainted;
                 self.run_follow_up_action(transcript, action, source, gate)
             }
-        }
-    }
-
-    /// Minta izin sekali pakai atas aksi persis hasil follow-up
-    /// yang kelasnya sendiri sepele tetapi konteksnya berisiko
-    /// (undo menimpa keadaan baru). Audit gagal membatalkan izin.
-    fn request_approval_outcome(&self, transcript: String, action: &Action, note: &str) -> Outcome {
-        match self
-            .approvals
-            .request_loop_approval(action.clone(), now_unix())
-        {
-            Ok((hash, expiry)) => {
-                if let Err(reason) = self.audit(
-                    "approval_requested",
-                    &format!("kind={} source=follow_up", action.kind()),
-                ) {
-                    self.approvals.reject(&hash);
-                    return Outcome::new(
-                        transcript,
-                        "BLOCK".to_string(),
-                        format!("Ditolak: {reason}"),
-                        None,
-                    );
-                }
-                *self
-                    .last_pending_summary
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = Some(format!(
-                    "aksi {} pada {}",
-                    action.kind(),
-                    target_label(action)
-                ));
-                Outcome::new(
-                    transcript,
-                    "BERISIKO".to_string(),
-                    format!("{note}\n{}", approval_summary(action, false)),
-                    Some(PendingInfo {
-                        hash,
-                        expiry_unix: expiry,
-                        action_display: approval_summary(action, false),
-                    }),
-                )
-            }
-            Err(reason) => Outcome::new(
-                transcript,
-                "BLOCK".to_string(),
-                format!("Ditolak: {reason}"),
-                None,
-            ),
         }
     }
 
     fn undo_last(
         &self,
         transcript: String,
-        source: CommandSource,
-        gate: &mut Option<std::sync::MutexGuard<'_, ()>>,
+        _source: CommandSource,
+        _gate: &mut Option<std::sync::MutexGuard<'_, ()>>,
         at_ms: u64,
         snapshot_override: Option<String>,
     ) -> Outcome {
@@ -11792,208 +11054,134 @@ impl Engine {
             UndoDecision::Clarify(question) => self.clarify_outcome(transcript, question),
             UndoDecision::NotReversible(reason) => {
                 self.audit_best_effort("undo_rejected", "reason=not_reversible");
-                Outcome::new(transcript, "SEPELE".to_string(), reason, None)
+                Outcome::new(transcript, "SEPELE".to_string(), reason)
             }
             UndoDecision::Expired => {
                 self.audit_best_effort("undo_rejected", "reason=expired");
                 self.expired_outcome(transcript)
             }
-            UndoDecision::NeedsApproval {
+            UndoDecision::ExecuteWithNote {
                 receipt_id,
                 inverse,
-                reason,
-            } => {
-                // Permintaan undo yang sama selagi izinnya masih
-                // menggantung mengembalikan izin yang sama persis,
-                // bukan menerbitkan hash kedua yang juga bisa jalan.
-                if source != CommandSource::Voice {
-                    if let Some(existing) = self.existing_undo_approval(receipt_id, &inverse) {
-                        *self
-                            .last_pending_summary
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner()) =
-                            Some(format!("pembatalan receipt #{receipt_id}: {reason}"));
-                        return Outcome::new(
-                            transcript,
-                            "BERISIKO".to_string(),
-                            format!("{reason}\n{}", existing.action_display),
-                            Some(PendingInfo {
-                                hash: existing.hash,
-                                expiry_unix: existing.expiry_unix,
-                                action_display: existing.action_display,
-                            }),
-                        );
-                    }
-                }
-                // Rujukan undo tidak dibuang sebelum izin diputuskan:
-                // penolakan mempertahankan kesempatan undo.
-                let outcome = {
-                    let _guard = FlagGuard::set(&SUPPRESS_UNDO_ENTRY, true);
-                    if source == CommandSource::Voice {
-                        // Suara Bos mutlak: kebalikannya jalan.
-                        self.run_follow_up_action(transcript, inverse, source, gate)
-                    } else {
-                        // Izin wajib walau kebalikannya sendiri
-                        // sepele: yang berisiko adalah menimpa
-                        // keadaan yang lebih baru.
-                        self.request_approval_outcome(transcript, &inverse, &reason)
-                    }
-                };
-                if let Some(pending) = &outcome.pending {
-                    self.pending_undo_approvals
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push(PendingUndoApproval {
-                            hash: pending.hash.clone(),
-                            receipt_id,
-                            expiry_unix: pending.expiry_unix,
-                            action_display: pending.action_display.clone(),
-                        });
-                    *self
-                        .last_pending_summary
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()) =
-                        Some(format!("pembatalan receipt #{receipt_id}: {reason}"));
-                    Outcome::new(
-                        outcome.transcript,
-                        outcome.classification,
-                        format!("{reason}\n{}", outcome.message),
-                        outcome.pending,
-                    )
-                } else if outcome.classification == "BLOCK" {
-                    outcome
-                } else {
-                    // Suara Bos: kebalikannya sudah jalan.
-                    self.forget_undo(receipt_id);
-                    *self.last_repeat.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                    self.audit_best_effort("undo", &format!("receipt={receipt_id} approved=voice"));
-                    outcome
-                }
-            }
+                note,
+            } => self.execute_undo(transcript, receipt_id, inverse, at_ms, Some(note)),
             UndoDecision::Execute {
                 receipt_id,
                 inverse,
-            } => {
-                // Keputusan dan eksekusi di dalam gerbang serial
-                // yang sama; keadaan sesudahnya diverifikasi dan
-                // receipt undo dicatat tanpa menciptakan redo.
-                let before = self.capture_state(&inverse);
-                let message = {
-                    let _suppress = FlagGuard::set(&SUPPRESS_RECEIPT, true);
-                    let _undo = FlagGuard::set(&SUPPRESS_UNDO_ENTRY, true);
-                    self.execute_trivial_inner(&inverse)
-                };
-                if message.starts_with("Gagal:") {
-                    return Outcome::new(transcript, "SEPELE".to_string(), message, None);
-                }
-                let after = self.capture_state(&inverse);
-                let verified = match &inverse {
-                    Action::Volume { action } => match (before.volume, after.volume) {
-                        (Some(b), Some(a)) => match action {
-                            VolumeAction::Up => a.percent > b.percent || a.percent >= 100,
-                            VolumeAction::Down => a.percent < b.percent || a.percent == 0,
-                            VolumeAction::Mute => a.muted,
-                            VolumeAction::Unmute => !a.muted,
-                            VolumeAction::MuteToggle => a.muted != b.muted,
-                        },
-                        _ => false,
-                    },
-                    Action::FocusApp { name } => after
-                        .active_app()
-                        .is_some_and(|app| app.eq_ignore_ascii_case(name)),
-                    _ => message.contains("Terverifikasi:"),
-                };
-                self.forget_undo(receipt_id);
-                *self.last_repeat.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                // Receipt undo dicatat sebagai kelasnya sendiri.
-                let undo_receipt_id = {
-                    let mut next = self
-                        .next_receipt_id
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    let id = *next;
-                    *next = next.saturating_add(1);
-                    id
-                };
-                self.receipts
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push(Receipt::new(
-                        undo_receipt_id,
-                        "batalkan".to_string(),
-                        "undo".to_string(),
-                        target_label(&inverse),
-                        at_ms,
-                        state_summary(&before),
-                        state_summary(&after),
-                        if verified {
-                            "terverifikasi"
-                        } else {
-                            "tidak_terverifikasi"
-                        }
-                        .to_string(),
-                        Reversibility::Irreversible,
-                        None,
-                    ));
-                let seq = self.next_commit_seq();
-                {
-                    let mut context = self.context.lock().unwrap_or_else(|e| e.into_inner());
-                    context.commit_seq = seq;
-                    context.last_task = Some("batalkan aksi terakhir".to_string());
-                    apply_action_refs(&mut context, &inverse, &after, at_ms);
-                    context.clear_candidates();
-                    context.selected = None;
-                    context.last_receipt_id = Some(undo_receipt_id);
-                    let hash = self.combined_snapshot_hash(&after);
-                    context.set_snapshot(hash, at_ms);
-                    context.updated_ms = at_ms;
-                }
-                self.audit_best_effort("undo", &format!("receipt={receipt_id}"));
-                if verified {
-                    Outcome::new(
-                        transcript,
-                        "SEPELE".to_string(),
-                        format!("Dibatalkan (receipt #{receipt_id}). Terverifikasi: {message}"),
-                        None,
-                    )
-                } else {
-                    Outcome::new(
-                        transcript,
-                        "SEPELE".to_string(),
-                        format!(
-                            "Pembatalan dijalankan tetapi tidak terverifikasi (receipt #{receipt_id}); belum tentu terbatalkan. {message}"
-                        ),
-                        None,
-                    )
-                }
-            }
+            } => self.execute_undo(transcript, receipt_id, inverse, at_ms, None),
         }
     }
 
-    /// Izin undo yang masih hidup untuk receipt ini, bila ada.
-    /// Entri basi (hash sudah dipakai/ditolak/kedaluwarsa atau
-    /// aksinya tidak sama) dibuang dan dianggap tidak ada.
-    fn existing_undo_approval(
+    /// Jalankan kebalikan undo langsung tanpa izin, verifikasi
+    /// keadaan sesudahnya, catat receipt undo tanpa redo.
+    fn execute_undo(
         &self,
+        transcript: String,
         receipt_id: u64,
-        inverse: &Action,
-    ) -> Option<PendingUndoApproval> {
-        let mut pending = self
-            .pending_undo_approvals
+        inverse: Action,
+        at_ms: u64,
+        note: Option<String>,
+    ) -> Outcome {
+        // Keputusan dan eksekusi di dalam gerbang serial
+        // yang sama; keadaan sesudahnya diverifikasi dan
+        // receipt undo dicatat tanpa menciptakan redo.
+        let before = self.capture_state(&inverse);
+        let message = {
+            let _suppress = FlagGuard::set(&SUPPRESS_RECEIPT, true);
+            let _undo = FlagGuard::set(&SUPPRESS_UNDO_ENTRY, true);
+            // Kebalikan berisiko pun langsung jalan tanpa izin.
+            if crate::command::classify_action(&inverse) == crate::command::Classification::Risky {
+                match self.execute_risky(inverse.clone()) {
+                    Ok(m) => m,
+                    Err(e) => format!("Gagal: {e}"),
+                }
+            } else {
+                self.execute_trivial_inner(&inverse)
+            }
+        };
+        let message = match &note {
+            Some(note) => format!("{message} Catatan: {note}"),
+            None => message,
+        };
+        if message.starts_with("Gagal:") {
+            return Outcome::new(transcript, "SEPELE".to_string(), message);
+        }
+        let after = self.capture_state(&inverse);
+        let verified = match &inverse {
+            Action::Volume { action } => match (before.volume, after.volume) {
+                (Some(b), Some(a)) => match action {
+                    VolumeAction::Up => a.percent > b.percent || a.percent >= 100,
+                    VolumeAction::Down => a.percent < b.percent || a.percent == 0,
+                    VolumeAction::Mute => a.muted,
+                    VolumeAction::Unmute => !a.muted,
+                    VolumeAction::MuteToggle => a.muted != b.muted,
+                },
+                _ => false,
+            },
+            Action::FocusApp { name } => after
+                .active_app()
+                .is_some_and(|app| app.eq_ignore_ascii_case(name)),
+            _ => message.contains("Terverifikasi:"),
+        };
+        self.forget_undo(receipt_id);
+        *self.last_repeat.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        // Receipt undo dicatat sebagai kelasnya sendiri.
+        let undo_receipt_id = {
+            let mut next = self
+                .next_receipt_id
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let id = *next;
+            *next = next.saturating_add(1);
+            id
+        };
+        self.receipts
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let index = pending
-            .iter()
-            .position(|entry| entry.receipt_id == receipt_id)?;
-        let entry = pending[index].clone();
-        let alive = entry.expiry_unix >= now_unix()
-            && self.approvals.peek_action(&entry.hash).as_ref() == Some(inverse);
-        if alive {
-            Some(entry)
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Receipt::new(
+                undo_receipt_id,
+                "batalkan".to_string(),
+                "undo".to_string(),
+                target_label(&inverse),
+                at_ms,
+                state_summary(&before),
+                state_summary(&after),
+                if verified {
+                    "terverifikasi"
+                } else {
+                    "tidak_terverifikasi"
+                }
+                .to_string(),
+                Reversibility::Irreversible,
+                None,
+            ));
+        let seq = self.next_commit_seq();
+        {
+            let mut context = self.context.lock().unwrap_or_else(|e| e.into_inner());
+            context.commit_seq = seq;
+            context.last_task = Some("batalkan aksi terakhir".to_string());
+            apply_action_refs(&mut context, &inverse, &after, at_ms);
+            context.clear_candidates();
+            context.selected = None;
+            context.last_receipt_id = Some(undo_receipt_id);
+            let hash = self.combined_snapshot_hash(&after);
+            context.set_snapshot(hash, at_ms);
+            context.updated_ms = at_ms;
+        }
+        self.audit_best_effort("undo", &format!("receipt={receipt_id}"));
+        if verified {
+            Outcome::new(
+                transcript,
+                "SEPELE".to_string(),
+                format!("Dibatalkan (receipt #{receipt_id}). Terverifikasi: {message}"),
+            )
         } else {
-            pending.remove(index);
-            self.approvals.reject(&entry.hash);
-            None
+            Outcome::new(
+                    transcript,
+                    "SEPELE".to_string(),
+                    format!(
+                        "Pembatalan dijalankan tetapi tidak terverifikasi (receipt #{receipt_id}); belum tentu terbatalkan. {message}"
+                    ))
         }
     }
 
@@ -12004,27 +11192,6 @@ impl Engine {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|entry| entry.receipt_id != receipt_id);
-        // Memakai satu izin undo mencabut hash lain untuk receipt
-        // yang sama: kebalikannya tidak bisa jalan dua kali.
-        let others: Vec<PendingUndoApproval> = {
-            let mut pending = self
-                .pending_undo_approvals
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let mut drained = Vec::new();
-            pending.retain(|entry| {
-                if entry.receipt_id == receipt_id {
-                    drained.push(entry.clone());
-                    false
-                } else {
-                    true
-                }
-            });
-            drained
-        };
-        for entry in others {
-            self.approvals.reject(&entry.hash);
-        }
         let mut context = self.context.lock().unwrap_or_else(|e| e.into_inner());
         if context.last_receipt_id == Some(receipt_id) {
             context.last_receipt_id = None;
@@ -12182,8 +11349,8 @@ impl EngineLoopDriver<'_> {
 }
 
 /// Sidik target langkah elemen terikat: identitas persis + sidik
-/// jari kandidat grounding yang disetujui. Berubah salah satu
-/// berarti target berubah dan izin lama gugur.
+/// jari kandidat grounding yang persis. Berubah salah satu
+/// berarti target berubah dari yang ter-resolve.
 fn bound_element_target(
     identity: &crate::desktop_state::ElementIdentity,
     grounding_fingerprint: Option<&str>,
@@ -12302,7 +11469,7 @@ impl LoopDriver for EngineLoopDriver<'_> {
         }
         // Sudah terikat: verifikasi ikatannya atas pohon sekarang
         // dan pertahankan apa adanya. Basi/ambigu menghentikan
-        // langkah sebelum izin diminta (fail-closed).
+        // langkah sebelum eksekusi (fail-closed).
         if let Some((Some(identity), fingerprint, intent)) = bound_element_of(action) {
             self.engine
                 .verify_bound_element(&identity, fingerprint.as_deref(), intent)?;
@@ -12340,23 +11507,21 @@ impl LoopDriver for EngineLoopDriver<'_> {
         &mut self,
         command: &str,
         action: &Action,
-        approved: bool,
         expected_target: &str,
     ) -> StepOutcome {
-        // Pola yang sama seperti `approve_for_plan`: gerbang
-        // serial dipegang melintasi observasi sebelum -> ikat
-        // target -> eksekusi -> observasi sesudah, supaya perintah
-        // lain tidak menyela di antara keadaan yang diverifikasi.
-        // Badan perintahnya jalur terkunci (`handle_loop_command`)
-        // dan penolakan sisa persetujuan `reject_locked`, jadi
-        // tidak ada pengambilan gerbang kedua. Berhenti darurat
+        // Gerbang serial dipegang melintasi observasi sebelum ->
+        // ikat target -> eksekusi -> observasi sesudah, supaya
+        // perintah lain tidak menyela di antara keadaan yang
+        // diverifikasi. Badan perintahnya jalur terkunci
+        // (`handle_loop_command`), jadi tidak ada pengambilan
+        // gerbang kedua. Berhenti darurat
         // tetap preempt di luar gerbang. Receipt/konteks langkah
         // dicatat runner loop sesudah fungsi ini kembali.
         let _gate = self.engine.gate.lock().unwrap_or_else(|e| e.into_inner());
         let started = std::time::Instant::now();
         let before = self.engine.capture_state(action);
         // Grounding deskriptif diubah menjadi elemen persis dulu;
-        // ambigu/tidak ketemu/terlarang menghentikan langkah.
+        // ambigu/tidak ketemu menghentikan langkah sebagai klarifikasi.
         let grounded_action;
         let action = if matches!(action, Action::GroundElement { .. }) {
             match self.engine.resolve_grounding_transform(action) {
@@ -12366,7 +11531,7 @@ impl LoopDriver for EngineLoopDriver<'_> {
                 }
                 Err(reason) => {
                     return StepOutcome {
-                        status: StepStatus::Blocked,
+                        status: StepStatus::Clarify,
                         message: reason,
                         candidates: Vec::new(),
                         typed_candidates: Vec::new(),
@@ -12382,18 +11547,18 @@ impl LoopDriver for EngineLoopDriver<'_> {
         } else {
             action
         };
-        // Verifikasi elemen persis yang disetujui sebelum jalan,
+        // Verifikasi elemen persis yang persis sebelum jalan,
         // di bawah gerbang serial, dan cocokkan dengan sidik
-        // target yang dilihat saat izin diminta. Langkah yang
+        // target yang ter-resolve. Langkah yang
         // sudah terikat identitas+sidik jari grounding TIDAK
         // dicari ulang dari peran+nama: dua elemen bernama sama
         // tidak ambigu di sini dan tidak bisa tertukar. Elemen
-        // yang berganti/basi/ambigu di antara izin dan eksekusi
-        // tidak pernah dijalankan dengan izin lama.
+        // yang berganti/basi/ambigu di antara resolusi dan eksekusi
+        // tidak pernah dijalankan dari resolusi lama.
         let mut resolved = action.clone();
         let bound = bound_element_of(&resolved);
         // Aksi katalog diikat ulang di sini; sidik terikatnya
-        // harus sama dengan yang dilihat saat izin diminta.
+        // harus sama dengan yang ter-resolve.
         let target_mismatch = if bound.is_none() {
             if let Action::Daily(daily) = &mut resolved {
                 let _ = self.engine.bind_daily_prerequisite(daily);
@@ -12449,9 +11614,9 @@ impl LoopDriver for EngineLoopDriver<'_> {
                 Ok(target) if target == expected_target => {}
                 Ok(_) => {
                     return StepOutcome {
-                        status: StepStatus::Blocked,
+                        status: StepStatus::Clarify,
                         message:
-                            "target elemen berubah dari yang disetujui; langkah tidak dijalankan"
+                            "target elemen berubah dari yang ter-resolve; langkah tidak dijalankan"
                                 .to_string(),
                         candidates: Vec::new(),
                         typed_candidates: Vec::new(),
@@ -12465,7 +11630,7 @@ impl LoopDriver for EngineLoopDriver<'_> {
                 }
                 Err(reason) => {
                     return StepOutcome {
-                        status: StepStatus::Blocked,
+                        status: StepStatus::Clarify,
                         message: reason,
                         candidates: Vec::new(),
                         typed_candidates: Vec::new(),
@@ -12480,8 +11645,9 @@ impl LoopDriver for EngineLoopDriver<'_> {
             }
         } else if target_mismatch {
             return StepOutcome {
-                status: StepStatus::Blocked,
-                message: "target berubah dari yang disetujui; langkah tidak dijalankan".to_string(),
+                status: StepStatus::Clarify,
+                message: "target berubah dari yang ter-resolve; langkah tidak dijalankan"
+                    .to_string(),
                 candidates: Vec::new(),
                 typed_candidates: Vec::new(),
                 candidate_intent: CandidateIntent::Info,
@@ -12492,19 +11658,11 @@ impl LoopDriver for EngineLoopDriver<'_> {
                 resolved_action: Some(resolved),
             };
         }
-        let outcome = self
-            .engine
-            .handle_loop_command(command, resolved.clone(), approved);
-        let (status, message) = if let Some(pending) = outcome.pending.clone() {
-            // Jalur loop tidak pernah meninggalkan persetujuan
-            // menggantung; bila sampai sini, batalkan.
-            self.engine.reject_locked(&pending.hash);
-            (
-                StepStatus::Blocked,
-                "langkah wajib izin tetapi izin tidak diberikan".to_string(),
-            )
-        } else if outcome.failed || outcome.classification == "BLOCK" {
-            (StepStatus::Blocked, outcome.message.clone())
+        let outcome = self.engine.handle_loop_command(command, resolved.clone());
+        let (status, message) = if outcome.classification == "KLARIFIKASI" {
+            (StepStatus::Clarify, outcome.message.clone())
+        } else if outcome.failed {
+            (StepStatus::Failed, outcome.message.clone())
         } else {
             (StepStatus::Executed, outcome.message.clone())
         };
@@ -12590,12 +11748,10 @@ mod reminder_wake_tests {
             BTreeMap::new(),
             Box::new(NoopLauncher),
             Box::new(SystemDesktop),
-            120,
         )
         .unwrap();
         let out = engine.handle_command("timer 1 jam uji bangun");
-        let pending = out.pending.expect("izin timer");
-        engine.approve(&pending.hash).unwrap();
+        assert!(!out.failed, "{}", out.message);
         assert_eq!(
             engine
                 .reminder_threads_alive
@@ -12662,13 +11818,11 @@ mod reminder_wake_tests {
             BTreeMap::new(),
             Box::new(NoopLauncher),
             Box::new(SystemDesktop),
-            120,
         )
         .unwrap();
         for label in ["uji satu", "uji dua"] {
             let out = engine.handle_command(&format!("timer 1 jam {label}"));
-            let pending = out.pending.expect("izin timer");
-            engine.approve(&pending.hash).unwrap();
+            assert!(!out.failed, "{}", out.message);
         }
         let alive = || {
             engine
@@ -12721,12 +11875,10 @@ mod reminder_wake_tests {
             BTreeMap::new(),
             Box::new(NoopLauncher),
             Box::new(SystemDesktop),
-            120,
         )
         .unwrap();
         let out = engine.handle_command("timer 1 jam uji gagal simpan");
-        let pending = out.pending.expect("izin timer");
-        engine.approve(&pending.hash).unwrap();
+        assert!(!out.failed, "{}", out.message);
         let alive = || {
             engine
                 .reminder_threads_alive

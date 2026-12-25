@@ -7,11 +7,13 @@
 //! bantu absolut); bila sumbernya tidak ada, backend gagal dengan pesan
 //! jelas dan tidak mengarang keadaan.
 //!
-//! Aturan resolver sengaja ketat: peran + nama harus cocok persis
+//! Aturan resolver sengaja persis: peran + nama harus cocok persis
 //! (kapital dan spasi berlebih diabaikan, potongan nama tidak cukup).
-//! Nol hasil ditolak, lebih dari satu hasil ditolak sebagai ambigu,
-//! elemen nonaktif/tersembunyi ditolak, dan nama elemen berbahaya
-//! (hapus, bayar, sandi, kirim, dan sejenisnya) selalu ditolak.
+//! Nol hasil tidak ketemu, lebih dari satu hasil ambigu (klarifikasi),
+//! elemen nonaktif/tersembunyi tidak tersedia secara teknis, dan
+//! nama elemen berbahaya (hapus, bayar, sandi, kirim, dan
+//! sejenisnya) berlabel risiko: aktivasinya BERISIKO (label audit) langsung jalan
+//! identitas elemen persis, bukan penolakan (keputusan pemilik).
 
 use crate::observe::{Observation, Origin, StateDiff};
 use crate::sha256::sha256_hex;
@@ -186,8 +188,8 @@ impl ElementSnapshot {
     }
 }
 
-/// Identitas elemen yang diikat ke hash persetujuan. Sesudah
-/// persetujuan, elemen dicari ulang dan identitas stabilnya (aplikasi,
+/// Identitas elemen yang diikat ke sidik target. Sesudah
+/// resolusi, elemen dicari ulang dan identitas stabilnya (aplikasi,
 /// jendela, id elemen, peran, nama, batas) wajib sama persis; beda
 /// berarti batal. `snapshot_id` dicatat tetapi tidak ikut dibandingkan
 /// karena snapshot baru selalu ber-id baru.
@@ -203,7 +205,7 @@ pub struct ElementIdentity {
 }
 
 impl ElementIdentity {
-    /// Bentuk kanonik untuk hash persetujuan dan ringkasan audit.
+    /// Bentuk kanonik untuk sidik target dan ringkasan audit.
     ///
     /// Setiap label dan nilai diberi awalan panjang byte
     /// (`<panjang>:<isi>`), jadi batas field tidak pernah ambigu:
@@ -245,7 +247,7 @@ impl ElementIdentity {
     }
 
     /// Apakah snapshot elemen ini adalah elemen yang sama persis
-    /// dengan identitas yang disetujui.
+    /// dengan identitas yang persis.
     pub fn matches(&self, element: &ElementSnapshot) -> bool {
         self.app == element.app
             && self.window_id == element.window_id
@@ -487,13 +489,11 @@ fn name_words(name: &str) -> Vec<String> {
     words
 }
 
-/// Kata yang membuat nama elemen selalu ditolak: destruktif, uang,
-/// kata sandi/login, dan kirim/submit. Unduh/download/install/
-/// pasang/run/jalankan SENGAJA tidak di sini (keputusan pemilik):
-/// elemen seperti itu berisiko dan wajib izin eksplisit sekali
-/// pakai terikat aksi persis, bukan BLOCK karena namanya. Yang
-/// tetap BLOCK adalah shell bebas/perintah terminal, hapus, kata
-/// sandi/OTP, uang, dan URL lokal/privat.
+/// Kata label risiko nama elemen: destruktif, uang, kata
+/// sandi/login, kirim/submit. Label ini dicatat di audit;
+/// elemennya tetap bisa diaktifkan langsung sekali
+/// pakai terikat identitas persis (keputusan pemilik: tidak ada
+/// klasifikasi penolakan).
 const DANGEROUS_WORDS: &[&str] = &[
     "sampah",
     "trash",
@@ -573,10 +573,7 @@ const DANGEROUS_WORDS: &[&str] = &[
     "otp",
     "pin",
     "cvv",
-    // Kirim dan konfirmasi. Shell/terminal/console/execute bukan
-    // lagi kata berbahaya elemen: membuka terminal adalah aksi
-    // berisiko wajib izin eksplisit terikat elemen persis
-    // (keputusan pemilik), bukan BLOCK karena namanya.
+    // Kirim dan konfirmasi.
     "kirim",
     "send",
     "submit",
@@ -1116,9 +1113,9 @@ fn ipv4_from_parts(parts: &[&str]) -> Option<std::net::Ipv4Addr> {
 /// unspecified, ULA, link-local, IPv4-mapped/tertanam). Bentuk
 /// shorthand/satu angka hanya dinilai dalam konteks URL
 /// ("dari", "http", "://", host/server/alamat) atau loopback,
-/// supaya "Unduh versi 10.2" tidak ikut BLOCK; dotted-quad penuh
+/// supaya "Unduh versi 10.2" tidak ikut berlabel risiko; dotted-quad penuh
 /// selalu dinilai. URL publik tidak ditandai di sini: elemen
-/// unduh publik tetap berisiko berizin, bukan BLOCK.
+/// unduh publik tetap berisiko langsung jalan.
 /// Apakah satu token host adalah host lokal/internal/metadata,
 /// termasuk varian leet/homoglyph yang terbaca localhost oleh
 /// mata ("l0calhost", "loca1host", "1ocalhost", "locaIhost")
@@ -1225,9 +1222,9 @@ fn host_is_public(host: &str) -> bool {
 /// Samarkan userinfo + path/query/fragment URL http/https/ftp
 /// eksplisit yang host-nya publik, supaya kata mirip lokal di
 /// path/query ("https://example.com/localhost",
-/// "?next=localhost") tidak membuat unduh publik ikut BLOCK:
-/// keputusan pemilik, unduh publik berisiko wajib izin, bukan
-/// BLOCK. Host-nya sendiri tetap terlihat dan dinilai; host
+/// "?next=localhost") tidak membuat unduh publik ikut berlabel risiko:
+/// keputusan pemilik, unduh publik berlabel berisiko, langsung jalan.
+/// Host-nya sendiri tetap terlihat dan dinilai; host
 /// lokal di balik userinfo publik ("example.com@127.0.0.1")
 /// tidak disamarkan karena host-nya memang lokal.
 fn mask_public_url_paths(text: &str) -> String {
@@ -1398,7 +1395,7 @@ fn local_url_in_name(name: &str) -> bool {
         }
         // Shorthand/satu angka: loopback selalu, rentang lain
         // hanya dalam konteks URL supaya nomor versi
-        // ("versi 10.2", "0") tidak ikut BLOCK. Satu angka wajib
+        // ("versi 10.2", "0") tidak ikut berlabel risiko. Satu angka wajib
         // mengkodekan alamat penuh (oktet pertama bukan nol);
         // alamat penuh satu angka yang besar ("3232235777" =
         // 192.168.1.1) bukan nomor versi/tanggal, jadi selalu
@@ -1421,10 +1418,9 @@ fn local_url_in_name(name: &str) -> bool {
 /// per frasa dua kata, dan pada nama tanpa pemisah supaya
 /// "H a p u s" dan "akunhapus" tidak lolos.
 pub fn dangerous_element_name(name: &str) -> Option<String> {
-    // URL lokal/privat di nama elemen tetap BLOCK karena URL-nya,
+    // URL lokal/privat di nama elemen adalah label risiko,
     // termasuk pada elemen unduh ("Unduh dari localhost").
-    // Unduh/download/install/run URL publik tidak BLOCK di sini:
-    // berisiko wajib izin eksplisit terikat aksi persis.
+    // Aktivasinya BERISIKO (label audit) terikat aksi persis, langsung jalan.
     if local_url_in_name(name) {
         return Some("url-lokal".to_string());
     }
@@ -1568,8 +1564,9 @@ pub fn dangerous_element_name(name: &str) -> Option<String> {
 
 /// Nama tombol konfirmasi generik: nama itu sendiri tidak menyebut
 /// apa yang dikonfirmasi, jadi konteks dialognya tidak diketahui
-/// SEMAR. Mengaktifkan tombol seperti ini selalu ditolak; mengetik
-/// di kolom bernama sama tidak, karena itu bukan konfirmasi.
+/// SEMAR. Mengaktifkan tombol seperti ini berlabel risiko generik
+/// di audit; mengetik di kolom bernama sama tidak, karena itu
+/// bukan konfirmasi.
 const GENERIC_CONFIRM_WORDS: &[&str] = &[
     "ok",
     "oke",
@@ -1632,7 +1629,7 @@ const GENERIC_CONFIRM_STEMS: &[&str] = &[
 /// "Authorize", "Grant", "Yes", "Continue", termasuk bentuk
 /// berimbuhan, berhuruf terpisah "O K", dan gabungan generik
 /// "Ya, Lanjut"). Nama berobjek seperti "Lanjut Belanja" bukan
-/// generik: objeknya terbaca pada persetujuan.
+/// generik: objeknya terbaca pada resolusi.
 pub fn generic_confirmation_name(name: &str) -> Option<String> {
     let words = name_words(name);
     if words.is_empty() {
@@ -1665,7 +1662,7 @@ pub fn generic_confirmation_name(name: &str) -> Option<String> {
     // Multi-kata hanya generik bila SEMUA sisa kata adalah pengisi
     // atau generik juga: "Allowing All", "Lanjut saja", "Ya sudah",
     // "Oke siap", "Got it" tertangkap, tetapi "Allow notifications"
-    // tidak (objeknya terbaca pada persetujuan).
+    // tidak (objeknya terbaca pada resolusi).
     if words.len() > 1
         && words
             .iter()
@@ -1814,21 +1811,14 @@ pub fn is_hud_title(title: &str) -> bool {
         .is_some_and(|tail| !tail.starts_with(char::is_alphanumeric))
 }
 
-/// Apakah keluaran `xprop WM_CLASS` menunjuk jendela yang tidak boleh
-/// menerima ketikan: terminal atau peluncur perintah. Parser-nya
-/// tahan kutip ter-escape (`"a\"b", "xterm"` tetap menangkap xterm);
-/// keluaran yang tidak bisa diurai sama sekali ditolak (fail-closed),
-/// bukan dianggap aman.
-pub fn forbidden_keyboard_class(wm_class: &str) -> bool {
+/// Apakah keluaran `xprop WM_CLASS` tidak bisa diurai sama sekali
+/// (identitas jendela tidak terbaca, kegagalan teknis jujur).
+/// Kelas terminal/peluncur/IDE bukan penolakan: mengetik/klik di
+/// sana BERISIKO (label audit) langsung jalan aksi persis (keputusan pemilik).
+pub fn wm_class_unreadable(wm_class: &str) -> bool {
     match parse_wm_class_parts(wm_class) {
-        Some(parts) if parts.iter().any(|part| !part.trim().is_empty()) => {
-            parts.iter().any(|part| {
-                forbidden_element_app(part)
-                    || ide_app(part)
-                    || part.to_ascii_lowercase().contains("term")
-            })
-        }
-        _ => true,
+        Some(parts) => !parts.iter().any(|part| !part.trim().is_empty()),
+        None => true,
     }
 }
 
@@ -1878,24 +1868,26 @@ pub fn parse_xprop_pid(raw: &str) -> Option<Option<u32>> {
 /// terbaca: judul bukan HUD, pid terbaca bukan nol, kelas bukan
 /// terminal/peluncur, dan prosesnya tidak memegang pty. Kelas jinak
 /// yang prosesnya memegang pty adalah terminal samaran: ditolak.
-pub fn window_verdict(class: &str, title: &str, pid: u32, holds_pty: bool) -> Result<(), String> {
+pub fn window_verdict(_class: &str, title: &str, pid: u32, _holds_pty: bool) -> Result<(), String> {
+    // Identitas penerima wajib terbaca dan bukan HUD SEMAR sendiri
+    // (ketikan ke HUD bukan tujuan yang persis). Terminal,
+    // peluncur, IDE, dan pemegang pty adalah tujuan BERISIKO yang
+    // sah langsung jalan aksi persis, bukan penolakan.
     if is_hud_title(title) {
         return Err("fokus masih di HUD SEMAR; pindah dulu ke jendela tujuan".to_string());
     }
     if pid == 0 {
         return Err(
-            "pemilik jendela fokus tidak bisa dikenali (_NET_WM_PID); injeksi ditolak".to_string(),
+            "pemilik jendela fokus tidak bisa dikenali (_NET_WM_PID); injeksi gagal teknis"
+                .to_string(),
         );
-    }
-    if forbidden_keyboard_class(class) || holds_pty {
-        return Err("fokus ada di terminal/peluncur; mengetik perintah selalu ditolak".to_string());
     }
     Ok(())
 }
 
 /// Putusan anak jendela toolkit tanpa WM_CLASS (sub-jendela bagian
 /// aplikasi induk): judul wajib terbaca dan bukan HUD, pid wajib
-/// terbaca bukan nol, dan prosesnya tidak boleh memegang pty.
+/// terbaca bukan nol.
 /// Kegagalan alat membaca judul/pid (`Err`) dan properti pid yang
 /// absen sama-sama menolak; hanya properti WM_CLASS yang absen
 /// yang boleh masuk jalur ini.
@@ -1921,9 +1913,7 @@ pub fn toolkit_child_verdict(
                 .to_string(),
         ),
     }
-    if holds_pty {
-        return Err("jendela anak di bawah kursor memegang terminal; klik ditolak".to_string());
-    }
+    let _ = holds_pty; // terminal anak: tujuan berisiko langsung jalan, bukan penolakan
     Ok(())
 }
 
@@ -1946,9 +1936,10 @@ pub fn parse_mouse_location_shell(raw: &str) -> Option<(i32, i32)> {
     }
 }
 
-/// Aplikasi yang elemennya tidak pernah disentuh: emulator terminal
-/// (sama dengan shell bebas) dan HUD SEMAR sendiri.
-pub fn forbidden_element_app(app: &str) -> bool {
+/// Aplikasi berlabel risiko untuk elemennya: emulator terminal,
+/// peluncur/IDE, dan HUD SEMAR sendiri. Label tampil di layar
+/// audit; elemennya tetap bisa diaktifkan langsung identitas persis.
+pub fn sensitive_element_app(app: &str) -> bool {
     let lower = app.trim().to_ascii_lowercase();
     // "semar" sebagai token kelas utuh ("semar", "semar-hud",
     // "org.semar.hud") adalah HUD sendiri; "semarang" bukan.
@@ -2089,299 +2080,6 @@ pub struct WindowsForeground {
     pub is_own_process: bool,
 }
 
-/// Proses Windows yang tidak boleh menerima ketikan SEMAR: terminal,
-/// shell, host konsol, peluncur/pencarian sistem, dan SEMAR sendiri.
-/// Ini daftar tolak atas nama berkas citra proses; aplikasi jahat yang
-/// mengganti nama terminalnya tetap tertangkap kelas jendelanya bila
-/// kelasnya dikenal, dan sisanya adalah residu yang dinyatakan jujur.
-const WINDOWS_FORBIDDEN_PROCESSES: &[&str] = &[
-    // Terminal dan host konsol.
-    "windowsterminal.exe",
-    "wt.exe",
-    "conhost.exe",
-    "openconsole.exe",
-    "console.exe",
-    "mintty.exe",
-    "putty.exe",
-    "kitty.exe",
-    "alacritty.exe",
-    "wezterm.exe",
-    "wezterm-gui.exe",
-    "tabby.exe",
-    "hyper.exe",
-    "warp.exe",
-    "conemu.exe",
-    "conemu64.exe",
-    "cmder.exe",
-    "fluentterminal.exe",
-    "terminus.exe",
-    "extraterm.exe",
-    "blackbox.exe",
-    "rio.exe",
-    "ghostty.exe",
-    "contour.exe",
-    // Shell dan interpreter perintah.
-    "cmd.exe",
-    "powershell.exe",
-    "powershell_ise.exe",
-    "pwsh.exe",
-    "bash.exe",
-    "wsl.exe",
-    "wslhost.exe",
-    "sh.exe",
-    "zsh.exe",
-    "fish.exe",
-    "nu.exe",
-    "git-bash.exe",
-    "git-cmd.exe",
-    "cygwin.exe",
-    "msys2.exe",
-    "python.exe",
-    "pythonw.exe",
-    "node.exe",
-    "deno.exe",
-    "bun.exe",
-    // Peluncur, pencarian, dan permukaan shell sistem: teks yang
-    // diketik di sini bisa menjadi perintah yang dijalankan.
-    "searchhost.exe",
-    "searchui.exe",
-    "mobaxterm.exe",
-    "termius.exe",
-    "powertoys.powerlauncher.exe",
-    "flow.launcher.exe",
-    "taskmgr.exe",
-    "mstsc.exe",
-    "msrdc.exe",
-    "ubuntu.exe",
-    "debian.exe",
-    "kali.exe",
-    "searchapp.exe",
-    "shellexperiencehost.exe",
-    "startmenuexperiencehost.exe",
-    "textinputhost.exe",
-    "applicationframehost.exe",
-    "lockapp.exe",
-    "logonui.exe",
-    "consent.exe",
-    "credentialuibroker.exe",
-    "dwm.exe",
-    "csrss.exe",
-    "winlogon.exe",
-    "smss.exe",
-    "fontdrvhost.exe",
-    "sihost.exe",
-    "taskhostw.exe",
-    "runtimebroker.exe",
-    // SEMAR sendiri: ketikan tidak boleh masuk HUD/proses sendiri.
-    "semar.exe",
-    // Host skrip/serbaguna: foreground-nya resmi, isinya perintah.
-    "mshta.exe",
-    "wscript.exe",
-    "cscript.exe",
-    "rundll32.exe",
-    "regsvr32.exe",
-    "installutil.exe",
-    "msbuild.exe",
-    "presentationhost.exe",
-    "dllhost.exe",
-    "svchost.exe",
-    // Host skrip dan interpreter lain.
-    "java.exe",
-    "javaw.exe",
-    "ruby.exe",
-    "rubyw.exe",
-    "perl.exe",
-    "php.exe",
-    "lua.exe",
-    "julia.exe",
-    "r.exe",
-    "rgui.exe",
-    "rterm.exe",
-    "rstudio.exe",
-    "ipython.exe",
-    "py.exe",
-    "pyw.exe",
-    "autohotkey.exe",
-    "autohotkey32.exe",
-    "autohotkey64.exe",
-    "autoit3.exe",
-    "autoit3_x64.exe",
-    "mmc.exe",
-    // Peluncur pihak ketiga.
-    "microsoft.cmdpal.ui.exe",
-    "raycast.exe",
-    "wox.exe",
-    "listary.exe",
-    "everything.exe",
-    "ueli.exe",
-    "keypirinha-x64.exe",
-    "launchy.exe",
-    // Klien SSH/konsol jarak jauh.
-    "securecrt.exe",
-    "xshell.exe",
-    "bvssh.exe",
-    "superputty.exe",
-    "electerm.exe",
-    "mremoteng.exe",
-    "plink.exe",
-    "vmconnect.exe",
-    // IDE dengan terminal terintegrasi.
-    "code.exe",
-    "code - insiders.exe",
-    "vscodium.exe",
-    "cursor.exe",
-    "windsurf.exe",
-    "zed.exe",
-    "devenv.exe",
-    "idea64.exe",
-    "pycharm64.exe",
-    "webstorm64.exe",
-    "clion64.exe",
-    "rider64.exe",
-    "goland64.exe",
-    "phpstorm64.exe",
-    "rubymine64.exe",
-    "datagrip64.exe",
-    "rustrover64.exe",
-    "studio64.exe",
-    "eclipse.exe",
-    "netbeans64.exe",
-    "emacs.exe",
-    "runemacs.exe",
-    // Bilah alamat Explorer menjalankan perintah ("powershell -c ...").
-    "explorer.exe",
-    // Klien jarak jauh, alat admin, dan editor/konsol basis data yang
-    // menerima perintah langsung dari ketikan.
-    "ssh.exe",
-    "sftp.exe",
-    "telnet.exe",
-    "ftp.exe",
-    "winrs.exe",
-    "netsh.exe",
-    "diskpart.exe",
-    "regedit.exe",
-    "regedt32.exe",
-    "wslg.exe",
-    "gvim.exe",
-    "nvim.exe",
-    "nvim-qt.exe",
-    "sqlcmd.exe",
-    "psql.exe",
-    "sqlite3.exe",
-    "code-oss.exe",
-    "wmic.exe",
-    "psexec.exe",
-    "psexec64.exe",
-];
-
-/// Lokasi pemasangan, dihitung dari akar drive ("c:\\"), bukan potongan
-/// di mana saja; subfolder Windows yang bisa ditulis pengguna ditolak.
-/// `AppData\\Local\\Programs` (dan WindowsApps) hanya dipercaya di dalam
-/// profil pengguna saat ini (`USERPROFILE`): profil pengguna lain bisa
-/// ditanami berkas oleh proses lain, dan bila profil saat ini tidak
-/// bisa ditentukan lokasi itu tidak dipercaya sama sekali.
-fn windows_image_trusted(image: &str, own_profile: Option<&str>) -> bool {
-    let bytes = image.as_bytes();
-    if bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() || &bytes[1..3] != b":\\" {
-        return false;
-    }
-    let rest = &image[3..];
-    // Subfolder Windows yang diketahui bisa ditulis pengguna biasa
-    // (atau dipakai menampung muatan): bukan lokasi pemasangan sah.
-    const WRITABLE: &[&str] = &[
-        "windows\\temp\\",
-        "windows\\tasks\\",
-        "windows\\tracing\\",
-        "windows\\debug\\",
-        "windows\\panther\\",
-        "windows\\registration\\",
-        "windows\\servicing\\",
-        "windows\\winsxs\\temp\\",
-        "windows\\logs\\",
-        "windows\\minidump\\",
-        "windows\\prefetch\\",
-        "windows\\downloaded program files\\",
-        "windows\\offline web pages\\",
-        "windows\\csc\\",
-        "windows\\diagnostics\\",
-        "windows\\appcompat\\",
-        "windows\\apppatch\\",
-        "windows\\addins\\",
-        "windows\\livekernelreports\\",
-        "windows\\performance\\",
-        "windows\\provisioning\\",
-        "windows\\remotepackages\\",
-        "windows\\serviceprofiles\\",
-        "windows\\setup\\",
-        "windows\\system32\\tasks\\",
-        "windows\\syswow64\\tasks\\",
-        "windows\\system32\\spool\\drivers\\color\\",
-        "windows\\syswow64\\spool\\drivers\\color\\",
-    ];
-    if WRITABLE.iter().any(|w| rest.starts_with(w)) {
-        return false;
-    }
-    if ["windows\\", "program files\\", "program files (x86)\\"]
-        .iter()
-        .any(|root| rest.starts_with(root))
-    {
-        return true;
-    }
-    // Profil saat ini: path absolut berakar drive, tanpa komponen
-    // "."/".."/kosong; citra wajib berada persis di bawahnya.
-    let Some(profile) = own_profile else {
-        return false;
-    };
-    let profile = profile
-        .trim()
-        .to_ascii_lowercase()
-        .replace('/', "\\")
-        .trim_end_matches('\\')
-        .to_string();
-    let profile_bytes = profile.as_bytes();
-    if profile_bytes.len() < 3
-        || !profile_bytes[0].is_ascii_alphabetic()
-        || &profile_bytes[1..3] != b":\\"
-        || profile
-            .split('\\')
-            .skip(1)
-            .any(|part| part.is_empty() || part == "." || part == ".." || part.contains(':'))
-    {
-        return false;
-    }
-    let Some(under_profile) = image.strip_prefix(&profile) else {
-        return false;
-    };
-    under_profile.starts_with("\\appdata\\local\\programs\\")
-        || under_profile.starts_with("\\appdata\\local\\microsoft\\windowsapps\\")
-}
-
-/// "python3.12.exe" -> "python.exe": nama berversi tetap interpreter.
-fn windows_unversioned(base: &str) -> String {
-    let stem = base.trim_end_matches(".exe");
-    format!(
-        "{}.exe",
-        stem.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.')
-    )
-}
-
-/// Kelas jendela Windows terminal/konsol/peluncur yang dikenal.
-const WINDOWS_FORBIDDEN_CLASSES: &[&str] = &[
-    "consolewindowclass",
-    "cascadia_hosting_window_class",
-    "mintty",
-    "putty",
-    "virtualconsoleclass",
-    "conemu",
-    "cmder",
-    "windowsterminal",
-    "searchhost",
-    "pseudoconsolewindow",
-    "shell_traywnd",
-    "progman",
-    "workerw",
-];
-
 fn windows_process_basename(image: &str) -> String {
     image
         .trim()
@@ -2392,138 +2090,65 @@ fn windows_process_basename(image: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn windows_class_forbidden(class: &str) -> bool {
-    let lower = class.trim().to_ascii_lowercase();
-    WINDOWS_FORBIDDEN_CLASSES.contains(&lower.as_str())
-        || lower.contains("console")
-        || lower.contains("terminal")
-}
-
-/// Putusan murni pengenal foreground Windows. `Ok` hanya bila proses,
-/// kelas, dan integritas semuanya terbaca, bukan terminal/peluncur/
-/// HUD/proses sendiri, dan tujuan tidak lebih tinggi integritasnya
-/// daripada SEMAR (SendInput ke proses elevated gagal diam-diam,
-/// jadi mengklaim terkirim akan bohong).
+/// Putusan murni pengenal foreground Windows. `Ok` bila identitas
+/// penerima terbaca (proses, kelas, judul bukan HUD SEMAR sendiri)
+/// dan integritas tujuan tidak lebih tinggi daripada SEMAR
+/// (SendInput ke proses elevated gagal diam-diam, jadi mengklaim
+/// terkirim akan bohong: kegagalan teknis jujur). Terminal,
+/// peluncur, aplikasi portabel, dan lokasi pemasangan apa pun
+/// adalah tujuan BERISIKO yang sah langsung jalan aksi persis.
 pub fn windows_keyboard_verdict(foreground: &WindowsForeground) -> Result<(), String> {
-    let own_profile = std::env::var("USERPROFILE").ok();
-    windows_keyboard_verdict_checked(
-        foreground,
-        own_profile.as_deref(),
-        Some(foreground.title.as_str()),
-    )
+    windows_keyboard_verdict_checked(foreground, None, Some(foreground.title.as_str()))
 }
 
-/// Putusan foreground dengan profil saat ini dan judul yang eksplisit:
-/// `title: None` berarti judul gagal dibaca dan selalu ditolak,
-/// sedangkan `Some("")` adalah judul kosong yang sah. `own_profile`
-/// adalah `USERPROFILE` pengguna saat ini; `None` berarti profil
-/// tidak bisa ditentukan sehingga `AppData\\Local\\Programs` tidak
-/// dipercaya.
+/// Putusan foreground dengan judul eksplisit: `title: None` berarti
+/// judul gagal dibaca (identitas tidak terbaca), sedangkan
+/// `Some("")` adalah judul kosong yang sah. `own_profile` dipertahankan
+/// untuk kompatibilitas pemanggil; lokasi pemasangan tidak lagi
+/// dinilai.
 pub fn windows_keyboard_verdict_checked(
     foreground: &WindowsForeground,
-    own_profile: Option<&str>,
+    _own_profile: Option<&str>,
     title: Option<&str>,
 ) -> Result<(), String> {
     if foreground.is_own_process {
-        return Err("fokus ada di SEMAR sendiri; keyboard ditolak".to_string());
+        return Err("fokus ada di SEMAR sendiri; pindah dulu ke jendela tujuan".to_string());
     }
     let base = windows_process_basename(&foreground.process_image);
     if base.is_empty() || !base.ends_with(".exe") {
-        return Err("jendela fokus tidak bisa dikenali di Windows; keyboard ditolak".to_string());
+        return Err(
+            "jendela fokus tidak bisa dikenali di Windows; keyboard gagal teknis".to_string(),
+        );
     }
     if foreground.window_class.trim().is_empty() {
         return Err(
-            "kelas jendela fokus tidak bisa dikenali di Windows; keyboard ditolak".to_string(),
+            "kelas jendela fokus tidak bisa dikenali di Windows; keyboard gagal teknis".to_string(),
         );
     }
     let Some(title) = title else {
         return Err(
-            "judul jendela fokus tidak bisa dibaca di Windows; keyboard ditolak".to_string(),
+            "judul jendela fokus tidak bisa dibaca di Windows; keyboard gagal teknis".to_string(),
         );
     };
     if is_hud_title(title) {
         return Err("fokus masih di HUD SEMAR; pindah dulu ke jendela tujuan".to_string());
     }
-    // Citra proses wajib dari lokasi pemasangan yang dikenal.
-    // Terminal yang disalin/diganti nama di Downloads/Desktop/temp
-    // ditolak walau nama dan kelasnya menyamar jadi aplikasi biasa;
-    // aplikasi portabel di luar lokasi ini ikut ditolak (fail-closed).
-    let image = foreground
-        .process_image
-        .trim()
-        .to_ascii_lowercase()
-        .replace('/', "\\");
-    // Lokasi tepercaya dijangkar di akar drive, bukan sekadar
-    // mengandung nama foldernya: "Downloads\Program Files\evil.exe"
-    // dan "tmp\windows\evil.exe" adalah samaran, bukan pemasangan.
-    let parts: Vec<&str> = image.split('\\').collect();
-    let drive_ok = parts
-        .first()
-        .map(|drive| {
-            drive.len() == 2
-                && drive.as_bytes()[0].is_ascii_alphabetic()
-                && drive.as_bytes()[1] == b':'
-        })
-        .unwrap_or(false);
-    let component_ok = |part: &&str| {
-        !part.is_empty()
-            && *part != "."
-            && *part != ".."
-            && !part.contains(':')
-            && !part.ends_with('.')
-            && !part.ends_with(' ')
-    };
-    if !drive_ok
-        || parts.len() < 3
-        || !parts[1..].iter().all(component_ok)
-        || base.ends_with(".exe ")
-        || base.ends_with(".exe.")
-    {
-        return Err("path aplikasi fokus tidak wajar; keyboard ditolak".to_string());
-    }
-    let rest = &parts[1..];
-    let trusted_location = matches!(
-        rest.first().copied(),
-        Some("windows" | "program files" | "program files (x86)")
-    ) || windows_image_trusted(&image, own_profile);
-    if !trusted_location || !windows_image_trusted(&image, own_profile) {
-        return Err(
-            "aplikasi fokus tidak berasal dari lokasi pemasangan yang dikenal; keyboard ditolak"
-                .to_string(),
-        );
-    }
-    if WINDOWS_FORBIDDEN_PROCESSES.contains(&base.as_str())
-        || WINDOWS_FORBIDDEN_PROCESSES.contains(&windows_unversioned(&base).as_str())
-        || base.contains("terminal")
-        || base.contains("console")
-        || forbidden_element_app(base.trim_end_matches(".exe"))
-    {
-        return Err("fokus ada di terminal/peluncur; mengetik perintah selalu ditolak".to_string());
-    }
-    if windows_class_forbidden(&foreground.window_class) {
-        return Err("fokus ada di terminal/peluncur; mengetik perintah selalu ditolak".to_string());
-    }
     if let Some(child) = &foreground.focused_child_class {
         if child.trim().is_empty() {
             return Err(
-                "kelas kontrol berfokus tidak bisa dikenali di Windows; keyboard ditolak"
+                "kelas kontrol berfokus tidak bisa dikenali di Windows; keyboard gagal teknis"
                     .to_string(),
-            );
-        }
-        if windows_class_forbidden(child) {
-            return Err(
-                "fokus ada di terminal/peluncur; mengetik perintah selalu ditolak".to_string(),
             );
         }
     }
     match (foreground.target_integrity, foreground.own_integrity) {
         (Some(target), Some(own)) if target <= own => Ok(()),
         (Some(_), Some(_)) => Err(
-            "jendela fokus berjalan sebagai administrator; keyboard ditolak agar tidak gagal diam-diam"
+            "jendela fokus berjalan sebagai administrator; SendInput tidak akan sampai, keyboard gagal teknis"
                 .to_string(),
         ),
         _ => Err(
-            "tingkat integritas jendela fokus tidak bisa dikenali di Windows; keyboard ditolak"
+            "tingkat integritas jendela fokus tidak bisa dikenali di Windows; keyboard gagal teknis"
                 .to_string(),
         ),
     }
@@ -2531,64 +2156,44 @@ pub fn windows_keyboard_verdict_checked(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolveError {
-    DangerousName(String),
-    /// Tombol konfirmasi generik (OK/Ya/Lanjut/Setuju/...) yang
-    /// konteks dialognya tidak diketahui.
-    GenericConfirmation(String),
     NotFound,
     Ambiguous(usize),
     Hidden,
     Disabled,
     UnsupportedAction,
-    ForbiddenApp(String),
 }
 
 impl std::fmt::Display for ResolveError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ResolveError::DangerousName(word) => write!(
-                f,
-                "nama elemen mengandung kata berbahaya '{word}'; selalu ditolak"
-            ),
-            ResolveError::GenericConfirmation(word) => write!(
-                f,
-                "tombol konfirmasi generik '{word}' selalu ditolak karena konteks dialognya tidak diketahui"
-            ),
             ResolveError::NotFound => {
                 write!(f, "elemen dengan peran dan nama persis itu tidak ditemukan")
             }
             ResolveError::Ambiguous(n) => write!(
                 f,
-                "ada {n} elemen dengan peran dan nama yang sama; ambigu, ditolak"
+                "ada {n} elemen dengan peran dan nama yang sama; ambigu, sebutkan pembedanya"
             ),
-            ResolveError::Hidden => write!(f, "elemen tersembunyi, ditolak"),
-            ResolveError::Disabled => write!(f, "elemen nonaktif (disabled), ditolak"),
+            ResolveError::Hidden => write!(f, "elemen tersembunyi, tidak tersedia"),
+            ResolveError::Disabled => write!(f, "elemen nonaktif (disabled), tidak tersedia"),
             ResolveError::UnsupportedAction => {
-                write!(f, "elemen tidak mendukung aksi yang diminta, ditolak")
-            }
-            ResolveError::ForbiddenApp(app) => {
-                write!(f, "elemen milik aplikasi terlarang '{app}', ditolak")
+                write!(f, "elemen tidak mendukung aksi yang diminta")
             }
         }
     }
 }
 
 /// Cari tepat satu elemen berperan dan bernama persis untuk maksud
-/// tertentu. Semua kegagalan bersifat menolak (fail-closed).
+/// tertentu. Kegagalan adalah tidak ketemu/ambigu/tidak tersedia
+/// secara teknis, bukan penolakan policy.
 pub fn resolve_element(
     elements: &[ElementSnapshot],
     role: ElementRole,
     name: &str,
     intent: ElementIntent,
 ) -> Result<ElementSnapshot, ResolveError> {
-    if let Some(word) = dangerous_element_name(name) {
-        return Err(ResolveError::DangerousName(word));
-    }
-    if intent == ElementIntent::Activate {
-        if let Some(word) = generic_confirmation_name(name) {
-            return Err(ResolveError::GenericConfirmation(word));
-        }
-    }
+    // Nama berbahaya/generik dan aplikasi terminal/IDE adalah
+    // label risiko; resolusi persis tetap jalan dan aktivasinya
+    // langsung jalan identitas elemen persis.
     let wanted = normalize_element_name(name);
     if wanted.is_empty() || name.len() > MAX_ELEMENT_NAME_BYTES {
         return Err(ResolveError::NotFound);
@@ -2601,9 +2206,6 @@ pub fn resolve_element(
         0 => Err(ResolveError::NotFound),
         1 => {
             let element = matches[0];
-            if forbidden_element_app(&element.app) || ide_app(&element.app) {
-                return Err(ResolveError::ForbiddenApp(element.app.clone()));
-            }
             if !element.visible {
                 return Err(ResolveError::Hidden);
             }
@@ -2619,7 +2221,7 @@ pub fn resolve_element(
     }
 }
 
-/// Cari ulang elemen yang identitasnya sudah disetujui, tepat sebelum
+/// Cari ulang elemen yang identitasnya persis, tepat sebelum
 /// eksekusi. Elemen harus masih ada tepat satu, sama persis, terlihat,
 /// aktif, dan mendukung aksinya; selain itu batal.
 pub fn re_resolve_element(
@@ -2627,22 +2229,14 @@ pub fn re_resolve_element(
     identity: &ElementIdentity,
     intent: ElementIntent,
 ) -> Result<ElementSnapshot, ResolveError> {
-    if let Some(word) = dangerous_element_name(&identity.name) {
-        return Err(ResolveError::DangerousName(word));
-    }
-    if intent == ElementIntent::Activate {
-        if let Some(word) = generic_confirmation_name(&identity.name) {
-            return Err(ResolveError::GenericConfirmation(word));
-        }
-    }
+    // Nama berbahaya/generik dan aplikasi terminal/IDE adalah
+    // label risiko; resolusi persis tetap jalan dan aktivasinya
+    // langsung jalan identitas elemen persis.
     let matches: Vec<&ElementSnapshot> = elements.iter().filter(|e| identity.matches(e)).collect();
     match matches.len() {
         0 => Err(ResolveError::NotFound),
         1 => {
             let element = matches[0];
-            if forbidden_element_app(&element.app) || ide_app(&element.app) {
-                return Err(ResolveError::ForbiddenApp(element.app.clone()));
-            }
             if !element.visible {
                 return Err(ResolveError::Hidden);
             }
@@ -3161,7 +2755,7 @@ fn window_key(window: &WindowSnapshot) -> String {
 /// Tebakan konservatif "ini dialog": hanya jendela fokus yang
 /// judul/aplikasinya menyebut dialog/konfirmasi/peringatan/pilih
 /// berkas. Label ini hanya jenis perubahan pada diff; ia tidak
-/// pernah membuka izin atau mengubah keputusan policy apa pun.
+/// pernah mengubah keputusan policy apa pun.
 fn looks_like_dialog(window: &WindowSnapshot) -> bool {
     if !window.focused {
         return false;

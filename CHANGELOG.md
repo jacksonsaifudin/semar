@@ -2,6 +2,92 @@
 
 ## 0.6.0 — 25 Desember 2026
 
+- Pengerasan lanjutan backend elemen: teks `isi elemen
+  nomor` yang mengandung kata "dengan"/"with" utuh tidak
+  terpotong; langkah bernomor dari rencana bridge wajib
+  token snapshot; SAFEARRAY RuntimeId Windows divalidasi
+  bentuknya sebelum dibaca dan siklus RuntimeId berhenti
+  ditelusuri; verifikasi aplikasi/jendela AT-SPI
+  gagal-tertutup berbasis rujukan objek; pengirim balasan
+  D-Bus wajib pemilik persis tujuan (GetNameOwner untuk
+  nama well-known); isi kolom yang tidak terbaca bukan
+  keberhasilan kecuali kolom sandi; keadaan AT-SPI
+  bitmask rendah dibaca benar; sidik pohon mengikat aksi;
+  boolean/object-path header D-Bus divalidasi; kata umum
+  type/link/kolom tidak memicu lampiran daftar elemen;
+  daftar bernomor memeriksa mode privasi sendiri; slot
+  pekerja UIA diklaim atomik; satu aktivasi COM per
+  operasi enumerasi.
+
+- Backend elemen nyata: Windows UI Automation lewat COM FFI
+  manual nol dependensi (CoInitializeEx di thread pekerja
+  khusus, ElementFromHandle jendela foreground, TreeWalker
+  kontrol berbatas 4000 node/kedalaman 32/512 elemen,
+  CurrentName/ControlType/BoundingRectangle/IsEnabled/
+  IsOffscreen/HasKeyboardFocus/AutomationId/RuntimeId,
+  aktivasi Invoke/SelectionItem/Toggle, ketik
+  ValuePattern.SetValue isi menjadi teks persis atau
+  SetFocus+SendInput) dan Linux AT-SPI lewat codec+soket
+  D-Bus manual nol dependensi (discovery bus a11y, registry,
+  Accessible/Action/Component/EditableText). Aktivasi/ketik
+  meng-enumerasi ulang dan memverifikasi identitas+sidik
+  jari tepat satu sebelum aksi; elemen hilang/berubah/
+  ambigu/nonaktif/tersembunyi, tanpa pattern/aksi, bus
+  tidak ada, dan timeout 5 detik gagal jujur terstruktur,
+  tanpa klik koordinat pengganti dan tanpa izin/BLOCK baru.
+  Kontrak elemen bernomor untuk pemilik dan bridge: daftar
+  maks 60 bernomor+token snapshot (TTL 120 detik), hanya
+  dilampirkan ke bridge bila tujuan menyinggung elemen,
+  nama terpotong/teredaksi berlabel tak tepercaya, tanpa
+  koordinat/batas/nilai kolom/id platform; langkah
+  `aktifkan/isi elemen nomor <n> snapshot <token>` terikat
+  sidik jari. Residu: Windows asli dan provider AT-SPI
+  nyata belum teruji di VM pengembangan; alamat bus abstrak
+  AT-SPI belum didukung; worker COM yang macet di provider
+  tidak bisa dibatalkan, hanya dibatasi tunggu dan dihitung.
+  Pengerasan backend elemen: status terpotong enumerasi
+  diteruskan ke daftar bernomor, sidik jari berawalan
+  panjang dan tanpa fokus untuk kontrak bernomor, label
+  bridge bebas kontrol bidi/format, tujuan umum tidak
+  memicu lampiran layar, balasan D-Bus divalidasi
+  pengirim/tujuan, siklus graf AT-SPI dan anggaran anak
+  UIA dibatasi, foreground Windows divalidasi ulang tepat
+  sebelum aksi, dan isi kolom diverifikasi persis (awalan
+  terpotong bukan keberhasilan).
+
+- Keputusan pemilik: **tidak perlu izin apa pun.** Seluruh
+  gerbang izin dicabut: tidak ada pending persetujuan, klik
+  setuju, hash persetujuan, TTL persetujuan, panel persetujuan
+  HUD, atau pratinjau rencana menunggu klik. Semua perintah
+  persis langsung jalan dari suara yang terdengar, ketikan
+  panel, CLI, dan rencana AI/bridge/Mandor — termasuk hapus,
+  kata sandi/OTP, uang/transfer, URL lokal/privat, berkas
+  operasional Windows, elemen berbahaya, shell
+  destruktif/eskalasi/encoded, DevTools, terminal, reset, mode
+  privasi mati, memori, grounding, alias/majemuk/follow-up,
+  undo, dan patch replan. Klasifikasi SEPELE/BERISIKO hanya
+  label audit. Perintah tidak dikenal/ambigu adalah
+  KLARIFIKASI, kegagalan teknis GAGAL yang jujur, dan uang
+  tanpa kanal pembayaran gagal jujur. Siapa pun yang memegang
+  token HUD, atau suara siapa pun yang terdengar, bisa
+  memerintah apa pun: jangan bagikan token. Sidik suara
+  tersimpan tidak menahan perintah siapa pun. Audit log dan
+  Berhenti Darurat tetap ada. Entri lama di bawah yang
+  menyebut izin/persetujuan adalah catatan kebijakan lama
+  yang dicabut entri ini.
+
+- Receipt dan HUD diperketat: JWT tiga segmen, label
+  pwd/pass/cookie, dan nilai Authorization Basic/Bearer tidak
+  lagi bocor ke receipt; kutipan tunggal panjang digenerikkan
+  tanpa memakan apostrof kata biasa; daftar kata perintah HUD
+  digenerate dari sumber yang sama dengan server supaya perintah
+  suara seperti "smart rm ..." tidak dibuang; sapaan beruntun
+  sampai tiga ("eh hei semar ...") dikenali; "bukakan/bukain"
+  dikenali di rujukan memori dan routing; skema URL serta
+  prefiks aplikasi/app/url tidak peka huruf besar/kecil;
+  prompt contoh bridge dan pesan rencana/privasi selaras
+  eksekusi langsung tanpa izin, BERISIKO hanya label audit.
+
 - Memori diperketat: redaksi idempoten dan hanya disimpan
   bila rentang rahasianya pasti (kata antara tak dikenal
   ditolak utuh); label rahasia kunci+nilai disatukan termasuk
@@ -14,7 +100,7 @@
   perintah `perbaiki memori`; tulis terputus dipulihkan dari
   keadaan lama berbukti audit; hapus semua memori memulihkan
   symlink/hardlink/FIFO; alias kata kendali ditolak; pin
-  folder izin memegang handle folder dan waktu lahir supaya
+  folder terdaftar memegang handle folder dan waktu lahir supaya
   folder buat-ulang selalu terdeteksi.
 
 - Label rahasia bersepartor kini dinilai sama di memori,
@@ -26,7 +112,7 @@
   Luhn-valid diredaksi sebelum disimpan atau diteruskan.
   Shell: pemisah `$IFS`, hapus rekursif interpreter satu baris
   (rmtree/rmSync dan padanannya), dan penambahan anggota grup
-  administrator kini BLOCK, sedangkan perintah coding wajar
+  administrator kini ditandai risiko tinggi (kebijakan lama), sedangkan perintah coding wajar
   yang hanya menyebut nama fungsi/grup itu tetap sah. Berkas
   memori persisten memvalidasi rentang waktu/TTL/revisi/
   generasi saat parse dan gagal tertutup di luar rentang sah.
@@ -35,9 +121,8 @@
   12 jam), preferensi, dan fakta persisten di sandbox; TTL
   eksplisit; konflik kunci tidak ditimpa diam-diam; alias
   folder/aplikasi bertipe dengan resolusi rujukan lokal
-  ("folder proyekku", "browserku") yang tetap tunduk folder
-  izin dan daftar izin; hanya pemilik langsung yang menulis
-  (rencana AI/alias/majemuk/follow-up ditolak); rahasia
+  ("folder proyekku", "browserku") ke folder/aplikasi
+  terdaftar; tulis memori langsung jalan dari semua jalur; rahasia
   diredaksi sebelum simpan dan kunci berlabel rahasia ditolak;
   audit hash kunci saja; memori tidak pernah masuk payload
   bridge; penjelajah memori dan ringkasan hitungan di HUD;
@@ -48,7 +133,7 @@
   rekursif massal, unduh-lalu-jalankan (pipe ke interpreter,
   iex/iwr, certutil urlcache, mshta/rundll32/regsvr32 jarak
   jauh, wmic process create, schtasks /create), dan berkas
-  hash kata sandi sistem kini BLOCK; jalur relatif yang
+  hash kata sandi sistem kini ditandai risiko tinggi (kebijakan lama); jalur relatif yang
   lolos dari cwd ke wilayah sistem Windows ikut tertangkap.
   Deskripsi elemen "setujui semua/izinkan semua" ditolak, dan
   dry-run eksplisit tidak lagi dibajak parser grounding.
@@ -133,10 +218,10 @@
   atau wilayah operasional Windows, karena pencocokan juga
   berjalan atas bentuk yang sisipannya dihapus. Flag encoded
   PowerShell yang disingkat (`-e`, `-ec`, `-en`, `-enco`, bentuk
-  `-e:<nilai>`) ikut BLOCK; flag sah seperti `-ExecutionPolicy`
+  `-e:<nilai>`) ikut ditandai risiko tinggi (kebijakan lama); flag sah seperti `-ExecutionPolicy`
   dan `-ep` tetap sah. Penghapusan massal varian flag gabungan
   (`rm -rv`, `rm -R`, `rd/s/q`, `del/s/q`, `find -execdir rm`,
-  `find -exec /bin/rm`) tetap BLOCK. Pemisah shell yang menempel
+  `find -exec /bin/rm`) tetap ditandai risiko tinggi (kebijakan lama). Pemisah shell yang menempel
   pada jalur (`c:\windows;dir`), nama pendek 8.3
   (`window~1`/`system~1`/`syswow~1`), awalan jalur panjang UNC
   (`\?\UNC\host\c$\windows`), dan editor registry
@@ -166,16 +251,16 @@
   ter-taint wajib izin, ulangi rencana ter-taint mulai ter-taint,
   taint tidak lepas di tengah run.
 - PowerShell/CMD/terminal/coding berizin (keputusan pemilik):
-  tidak lagi BLOCK. Aksi shell bertipe BERISIKO wajib izin
+  tidak lagi ditolak. Aksi shell bertipe BERISIKO wajib izin
   eksplisit sekali pakai terikat perintah persis ditampilkan penuh
   (perintah, direktori kerja, batas waktu 60 detik, batas keluaran
   32 KiB), dari perintah pemilik maupun rencana AI; AI tidak bisa
   menyetujui langkah shell-nya sendiri; suara pemilik menyetujui
   perintah persis. Tulis/ubah berkas di luar sandbox berisiko
-  berizin per berkas path persis. Tetap BLOCK di dalam shell:
+  berizin per berkas path persis. Tetap ditandai risiko tinggi (kebijakan lama) di dalam shell:
   penghapusan massal/format, kata sandi/OTP, uang/transfer,
   mematikan audit/guard SEMAR, berkas token/kunci, sudo/runas.
-  Berkas operasional Windows tetap BLOCK walau disetujui
+  Berkas operasional Windows tetap ditandai risiko tinggi (kebijakan lama) walau disetujui
   (`C:\Windows`, System32/SysWOW64, WinSxS, HKLM, layanan sistem,
   driver, BCD/boot, berkas sistem tersembunyi, Program Files),
   terdeteksi sesudah normalisasi case/slash/`%SystemRoot%`/
@@ -193,7 +278,7 @@
   tertanam sebagai subdomain, alamat satu angka penuh, dan
   skema data/blob/about/chrome; kata mirip lokal di path/query
   URL yang host-nya publik tidak lagi membuat unduh publik
-  ikut BLOCK. Injeksi konteks dinormalisasi pemisah/homoglyph/
+  ikut ditandai risiko tinggi (kebijakan lama). Injeksi konteks dinormalisasi pemisah/homoglyph/
   leetspeak. Pembatalan pengingat yang gagal disimpan
   mengembalikan entri beserta thread-nya.
 - Pengerasan grounding: kandidat yang disetujui kini terikat
@@ -210,12 +295,12 @@
   Unicode/homoglyph, persen-encoding, spasi alamat) dan menilai
   rentang non-publik lengkap termasuk 169.254/10/172.16-31/
   0.0.0.0, `file:///`, dan IPv6 lokal; unduh URL publik tetap
-  berisiko berizin, bukan BLOCK.
-- Unduh/jalankan tidak lagi BLOCK karena namanya (keputusan
+  berisiko berizin, bukan penolakan kategori lama.
+- Unduh/jalankan tidak lagi ditolak karena namanya (keputusan
   pemilik): elemen Unduh/Download/Install/Pasang/Run/Jalankan
   dan perintah `unduh https://...` / `jalankan
   <aplikasi-daftar-izin>` berisiko wajib izin eksplisit sekali
-  pakai terikat aksi persis. Tetap BLOCK: shell bebas/perintah
+  pakai terikat aksi persis. Tetap ditandai risiko tinggi (kebijakan lama): shell bebas/perintah
   terminal, hapus, kata sandi/OTP, uang, URL lokal/privat.
 - Grounding elemen deskriptif ID/EN: parse peran/label/warna/
   posisi relatif/konteks jendela-panel/ordinal, resolver
@@ -227,7 +312,7 @@
   terpilih masuk konteks follow-up dan kedaluwarsa saat
   keadaan berubah, sidik jari diverifikasi ulang sebelum
   aktivasi lewat policy+izin persis yang sama. Nama
-  berbahaya/konfirmasi generik tetap BLOCK walau skor
+  berbahaya/konfirmasi generik tetap ditandai risiko tinggi (kebijakan lama) walau skor
   tertinggi termasuk penyamaran Unicode/spasi; deskripsi
   injeksi tidak mengubah policy; perencana tidak menerima
   koordinat mentah; screenshot hanya jalan terakhir berizin,
@@ -247,10 +332,10 @@
   jujur (kalender/cuaca belum terhubung), jam/tanggal
   Indonesia, baterai Linux, kunci layar, mode gelap, catatan
   append + baca terakhir, screenshot jendela/area Linux,
-  state diff, majemuk maks 4 langkah (BLOCK membatalkan
+  state diff, majemuk maks 4 langkah (penolakan kategori lama membatalkan
   semua, izin per langkah), alias lokal di luar sandbox
   (`--alias-file`, parse+klasifikasi ulang, tanpa rantai,
-  BLOCK ditolak buat+jalan), dry-run `cek perintah`, dan
+  penolakan kategori lama ditolak buat+jalan), dry-run `cek perintah`, dan
   penjelajah `daftar perintah` dari satu tabel katalog.
   Log misses/guesses berkode tanpa teks mentah. Playbook
   ditunda. Residu platform: macOS sebagian, Windows

@@ -3,11 +3,12 @@
 //!
 //! Alias bukan otoritas tersimpan yang bisa menyelundupkan aksi:
 //! ekspansinya di-parse dan diklasifikasi ulang penuh tiap kali
-//! jalan, tanpa rantai/rekursi, dan ekspansi yang mengembang ke
-//! BLOCK ditolak saat dibuat maupun saat jalan. Nama alias tidak
-//! boleh menimpa kata kerja bawaan atau kata terlarang. Berkas
+//! jalan, tanpa rantai/rekursi; ekspansi berisiko langsung jalan
+//! pemilik atas aksi persisnya (alias bukan ucapan langsung
+//! pemilik), ekspansi tak dikenal adalah klarifikasi. Nama alias
+//! tidak boleh menimpa kata kerja bawaan. Berkas
 //! alias tidak bisa ditulis perintah SEMAR karena tinggal di luar
-//! sandbox dan hanya diubah lewat aksi alias berizin.
+//! sandbox dan hanya diubah lewat aksi alias langsung jalan.
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -20,8 +21,8 @@ pub const MAX_ALIAS_NAME_BYTES: usize = 32;
 pub const MAX_ALIAS_EXPANSION_BYTES: usize = 512;
 const MAX_ALIAS_FILE_BYTES: u64 = 64 * 1024;
 
-/// Kata yang tidak boleh menjadi nama alias: kata kerja bawaan,
-/// kata terlarang, dan kata follow-up. Alias bernama sama akan
+/// Kata yang tidak boleh menjadi nama alias: kata kerja bawaan
+/// dan kata follow-up. Alias bernama sama akan
 /// menimpa makna perintah asli.
 const RESERVED: &[&str] = &[
     "status",
@@ -46,6 +47,8 @@ const RESERVED: &[&str] = &[
     "tulis",
     "write",
     "buka",
+    "bukakan",
+    "bukain",
     "open",
     "ketik",
     "type",
@@ -144,7 +147,7 @@ const RESERVED: &[&str] = &[
     "memory",
     "recall",
     "lihat",
-    // Kata terlarang tidak pernah jadi nama alias.
+    // Kata kerja berisiko juga kata bawaan: bukan nama alias.
     "hapus",
     "delete",
     "rm",
@@ -191,9 +194,44 @@ pub fn validate_alias_name(name: &str) -> Result<String, String> {
     {
         return Err("nama alias hanya huruf/angka/strip/garis bawah dan diawali huruf".to_string());
     }
-    if RESERVED.contains(&name.as_str()) {
+    // Satu sumber kebenaran kata bawaan: daftar cadangan lokal
+    // ditambah kata awal perintah dikenal (termasuk panggilan
+    // "semar"/"smart", follow-up "lanjut", grounding
+    // select/pilih/isi, dan kata kerja katalog). Alias tidak
+    // pernah menimpa makna bawaan mana pun.
+    if RESERVED.contains(&name.as_str())
+        || matches!(
+            name.as_str(),
+            "semar"
+                | "semmar"
+                | "semahr"
+                | "semarrr"
+                | "smart"
+                | "semart"
+                | "lanjut"
+                | "tolong"
+                | "please"
+                | "hei"
+                | "hai"
+                | "halo"
+                | "hey"
+                | "woi"
+                | "eh"
+                | "ayo"
+                | "cepat"
+                | "sudah"
+                | "udah"
+                | "tick"
+                | "klik"
+                | "tekan"
+        )
+        || crate::command::WAKE_COMMAND_WORDS.contains(&name.as_str())
+        || crate::catalog::CATALOG
+            .iter()
+            .any(|entry| entry.verbs.contains(&name.as_str()))
+    {
         return Err(format!(
-            "nama alias '{name}' menimpa kata kerja bawaan/terlarang, ditolak"
+            "nama alias '{name}' menimpa kata kerja bawaan; pilih nama lain"
         ));
     }
     Ok(name)

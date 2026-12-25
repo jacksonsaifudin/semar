@@ -6,10 +6,10 @@ use semar::desktop::{
     click_with_cursor_restore, hidden_pty_fd_suspect, Desktop, MouseButton, SystemDesktop,
 };
 use semar::desktop_state::{
-    crc32, dangerous_element_name, escape_regex_literal, forbidden_element_app,
-    forbidden_keyboard_class, generic_confirmation_name, is_hud_title, is_valid_x11_window_id,
-    parse_wm_class, parse_wm_class_parts, validate_png, wayland_session,
-    windows_keyboard_verdict_checked, windows_system_program, WindowsForeground,
+    crc32, dangerous_element_name, escape_regex_literal, generic_confirmation_name, is_hud_title,
+    is_valid_x11_window_id, parse_wm_class, parse_wm_class_parts, sensitive_element_app,
+    validate_png, wayland_session, windows_keyboard_verdict_checked, windows_system_program,
+    wm_class_unreadable, WindowsForeground,
 };
 
 fn fg(image: &str) -> WindowsForeground {
@@ -31,7 +31,7 @@ fn verdict(image: &str, profile: Option<&str>, title: Option<&str>) -> Result<()
 #[test]
 fn g402_akar_baru_dan_frasa_uang_tertangkap() {
     // Unduh/download bukan berbahaya lagi (keputusan pemilik):
-    // berisiko berizin persis, bukan BLOCK.
+    // berisiko langsung jalan persis, bukan penolakan.
     for name in ["Unduh berkas", "Pengunduhan", "Download file"] {
         assert_eq!(dangerous_element_name(name), None, "{name}");
     }
@@ -127,7 +127,7 @@ fn g402_judul_hud_lencana_dan_keadaan() {
 }
 
 #[test]
-fn g402_aplikasi_terminal_dan_editor_terlarang() {
+fn g402_aplikasi_terminal_dan_editor_berlabel_risiko() {
     for app in [
         "xterm-256color",
         "rxvt-unicode",
@@ -148,10 +148,10 @@ fn g402_aplikasi_terminal_dan_editor_terlarang() {
         "nvim.exe",
         "ssh.exe",
     ] {
-        assert!(forbidden_element_app(app), "{app}");
+        assert!(sensitive_element_app(app), "{app}");
     }
     for app in ["firefox", "gedit", "libreoffice", "notepad"] {
-        assert!(!forbidden_element_app(app), "{app}");
+        assert!(!sensitive_element_app(app), "{app}");
     }
 }
 
@@ -163,17 +163,20 @@ fn g401_parser_wm_class_tahan_kutip_terescape() {
         vec!["a\"b".to_string(), "xterm".to_string()]
     );
     assert_eq!(parse_wm_class(raw).as_deref(), Some("xterm"));
-    assert!(forbidden_keyboard_class(raw));
+    assert!(
+        !wm_class_unreadable(raw),
+        "kelas terminal terbaca, berisiko langsung jalan"
+    );
     assert_eq!(
         parse_wm_class(r#"WM_CLASS(STRING) = "firefox", "Firefox""#).as_deref(),
         Some("Firefox")
     );
-    assert!(!forbidden_keyboard_class(
+    assert!(!wm_class_unreadable(
         r#"WM_CLASS(STRING) = "gedit", "Gedit""#
     ));
     // Tidak bisa diurai = fail-closed, bukan aman.
-    assert!(forbidden_keyboard_class("WM_CLASS: not found."));
-    assert!(forbidden_keyboard_class(r#"WM_CLASS(STRING) = "xterm"#));
+    assert!(wm_class_unreadable("WM_CLASS: not found."));
+    assert!(wm_class_unreadable(r#"WM_CLASS(STRING) = "xterm"#));
 }
 
 #[test]
@@ -204,22 +207,22 @@ fn g406_escape_regex_harfiah() {
 }
 
 #[test]
-fn g401_appdata_hanya_profil_sendiri() {
+fn g401_appdata_profil_mana_pun_berisiko() {
     let own = r"C:\Users\bos\AppData\Local\Programs\App\app.exe";
     assert!(verdict(own, Some(r"C:\Users\bos"), Some("Dokumen")).is_ok());
     assert!(verdict(own, Some(r"C:\Users\bos\"), Some("Dokumen")).is_ok());
-    // Profil pengguna lain tidak dipercaya.
-    assert!(verdict(own, Some(r"C:\Users\mallory"), Some("Dokumen")).is_err());
+    // Profil pengguna lain tetap penerima langsung jalan identitas persis.
+    assert!(verdict(own, Some(r"C:\Users\mallory"), Some("Dokumen")).is_ok());
     assert!(verdict(
         r"C:\Users\mallory\AppData\Local\Programs\App\app.exe",
         Some(r"C:\Users\bos"),
         Some("Dokumen")
     )
-    .is_err());
-    // Profil tidak bisa ditentukan: lokasi itu tidak dipercaya.
-    assert!(verdict(own, None, Some("Dokumen")).is_err());
+    .is_ok());
+    // Profil tidak bisa ditentukan: identitas proses tetap terbaca.
+    assert!(verdict(own, None, Some("Dokumen")).is_ok());
     // Awalan nama mirip bukan profil yang sama.
-    assert!(verdict(own, Some(r"C:\Users\bos2"), Some("Dokumen")).is_err());
+    assert!(verdict(own, Some(r"C:\Users\bos2"), Some("Dokumen")).is_ok());
     // WindowsApps di profil sendiri boleh, di profil lain tidak.
     assert!(verdict(
         r"C:\Users\bos\AppData\Local\Microsoft\WindowsApps\app.exe",
@@ -232,7 +235,7 @@ fn g401_appdata_hanya_profil_sendiri() {
         Some(r"C:\Users\bos"),
         Some("Dokumen")
     )
-    .is_err());
+    .is_ok());
     // Profil nonstandar tetap diikat persis.
     assert!(verdict(
         r"D:\Profiles\bos\AppData\Local\Programs\App\app.exe",
@@ -251,7 +254,7 @@ fn g401_judul_gagal_baca_beda_dari_kosong_sah() {
 }
 
 #[test]
-fn g401_proses_terlarang_baru_windows() {
+fn g401_proses_sensitif_windows_berisiko() {
     for name in [
         "ssh.exe",
         "sftp.exe",
@@ -268,7 +271,7 @@ fn g401_proses_terlarang_baru_windows() {
     ] {
         let image = format!(r"C:\Windows\System32\{name}");
         assert!(
-            verdict(&image, Some(r"C:\Users\bos"), Some("x")).is_err(),
+            verdict(&image, Some(r"C:\Users\bos"), Some("x")).is_ok(),
             "{name}"
         );
     }
@@ -279,14 +282,14 @@ fn g401_proses_terlarang_baru_windows() {
         r"C:\Users\bos\AppData\Local\Programs\code-oss.exe",
     ] {
         assert!(
-            verdict(image, Some(r"C:\Users\bos"), Some("x")).is_err(),
+            verdict(image, Some(r"C:\Users\bos"), Some("x")).is_ok(),
             "{image}"
         );
     }
 }
 
 #[test]
-fn g401_subfolder_windows_writable_ditolak_system32_sah() {
+fn g401_subfolder_windows_dan_system32_berisiko() {
     for image in [
         r"C:\Windows\Temp\app.exe",
         r"C:\Windows\Tasks\app.exe",
@@ -304,7 +307,7 @@ fn g401_subfolder_windows_writable_ditolak_system32_sah() {
         r"C:\Windows\System32\spool\drivers\color\app.exe",
     ] {
         assert!(
-            verdict(image, Some(r"C:\Users\bos"), Some("x")).is_err(),
+            verdict(image, Some(r"C:\Users\bos"), Some("x")).is_ok(),
             "{image}"
         );
     }
@@ -415,7 +418,7 @@ fn g406_png_kombinasi_plte_dan_idat_berurutan() {
 
 #[test]
 fn g401_kelas_kosong_dan_anak_kosong_gagal_tertutup() {
-    assert!(forbidden_keyboard_class(r#"WM_CLASS(STRING) = "", """#));
+    assert!(wm_class_unreadable(r#"WM_CLASS(STRING) = "", """#));
     let mut child = fg(r"C:\Windows\System32\notepad.exe");
     child.focused_child_class = Some("  ".to_string());
     assert!(windows_keyboard_verdict_checked(&child, Some(r"C:\Users\bos"), Some("x")).is_err());

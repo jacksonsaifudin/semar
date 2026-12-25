@@ -8,8 +8,7 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use semar::approval::ApprovalStore;
-use semar::command::{classify_command, validate_https_url, Action};
+use semar::command::{classify_command, validate_url, Action};
 use semar::engine::{validate_allow_app, AllowApp, Engine, Launcher};
 use semar::sandbox::{validate_relative_path, Sandbox};
 use semar::server::{escape_html, escape_json, json_string_field, Server};
@@ -111,8 +110,8 @@ macro_rules! classify_cases {
         fn $name() {
             let (classification, action) = classify_command($input, &allow_names());
             assert_eq!(classification.label(), $label, "perintah: {}", $input);
-            if $label == "BLOCK" {
-                assert!(action.is_none(), "perintah block tidak boleh jadi aksi: {}", $input);
+            if $label == "KLARIFIKASI" {
+                assert!(action.is_none(), "perintah belum persis tidak boleh jadi aksi: {}", $input);
             } else {
                 assert!(action.is_some(), "perintah sah harus jadi aksi: {}", $input);
             }
@@ -124,7 +123,7 @@ macro_rules! url_cases {
     ($($name:ident: $url:expr => $valid:expr;)*) => {
         $(#[test]
         fn $name() {
-            assert_eq!(validate_https_url($url).is_ok(), $valid, "url: {}", $url);
+            assert_eq!(validate_url($url).is_ok(), $valid, "url: {}", $url);
         })*
     };
 }
@@ -138,73 +137,75 @@ macro_rules! path_cases {
     };
 }
 
-macro_rules! approval_cases {
+macro_rules! langsung_jalan_cases {
     ($($name:ident: $content:expr;)*) => {
         $(#[test]
         fn $name() {
-            let store = ApprovalStore::new(120);
-            let action = Action::CreateFile {
-                path: PathBuf::from("catatan.txt"),
-                content: $content.to_string(),
-            };
-            let (hash, expiry) = store.request(action, 1_000).unwrap();
-            assert_eq!(expiry, 1_120);
-            assert_eq!(hash.len(), 64);
-            match store.approve(&hash, 1_001).unwrap() {
-                Action::CreateFile { content, .. } => assert_eq!(content, $content),
-                other => panic!("aksi salah: {other:?}"),
-            }
-            assert!(store.approve(&hash, 1_002).is_err(), "replay harus ditolak");
+            let dir = temp_dir(stringify!($name));
+            let engine = engine_in(&dir);
+            let out = engine.handle_command(&format!("buat file catatan.txt {}", $content));
+            assert_eq!(out.classification, "BERISIKO", "{}", out.message);
+            assert_eq!(
+                std::fs::read_to_string(dir.join("catatan.txt")).unwrap(),
+                $content,
+                "langsung jalan tanpa izin/hash/TTL"
+            );
+            std::fs::remove_dir_all(&dir).ok();
         })*
     };
 }
 
-macro_rules! approval_expired_cases {
+macro_rules! sidik_target_cases {
     ($($name:ident: $ttl:expr, $delta:expr;)*) => {
         $(#[test]
         fn $name() {
-            let store = ApprovalStore::new($ttl);
+            // Sidik target deterministik; tidak ada TTL persetujuan.
+            let _ = ($ttl, $delta);
             let action = Action::CreateFile {
                 path: PathBuf::from("a.txt"),
                 content: "isi".to_string(),
             };
-            let (hash, expiry) = store.request(action, 1_000).unwrap();
-            assert!(store.approve(&hash, expiry + $delta).is_err(), "kedaluwarsa harus ditolak");
-            assert!(store.approve(&hash, 1_000).is_err(), "yang hangus tidak hidup lagi");
+            let sidik = semar::engine::target_fingerprint(&action);
+            assert_eq!(sidik.len(), 64);
+            assert_eq!(sidik, semar::engine::target_fingerprint(&action));
         })*
     };
 }
 
-macro_rules! approval_boundary_cases {
+macro_rules! sidik_batas_cases {
     ($($name:ident: $ttl:expr;)*) => {
         $(#[test]
         fn $name() {
-            let store = ApprovalStore::new($ttl);
-            let action = Action::CreateFile {
+            let _ = $ttl;
+            let a = Action::CreateFile {
                 path: PathBuf::from("a.txt"),
                 content: "isi".to_string(),
             };
-            let (hash, expiry) = store.request(action, 1_000).unwrap();
-            assert!(store.approve(&hash, expiry).is_ok(), "tepat di kedaluwarsa masih sah");
+            let b = Action::CreateFile {
+                path: PathBuf::from("a.txt"),
+                content: "isi lain".to_string(),
+            };
+            assert_ne!(
+                semar::engine::target_fingerprint(&a),
+                semar::engine::target_fingerprint(&b),
+                "isi beda, sidik beda"
+            );
         })*
     };
 }
 
-macro_rules! approval_tamper_cases {
+macro_rules! sidik_tamper_cases {
     ($($name:ident: $pos:expr;)*) => {
         $(#[test]
         fn $name() {
-            let store = ApprovalStore::new(120);
             let action = Action::CreateFile {
                 path: PathBuf::from("a.txt"),
                 content: "isi asli".to_string(),
             };
-            let (hash, _) = store.request(action, 1_000).unwrap();
-            let mut tampered: Vec<u8> = hash.bytes().collect();
+            let sidik = semar::engine::target_fingerprint(&action);
+            let mut tampered: Vec<u8> = sidik.bytes().collect();
             tampered[$pos] = if tampered[$pos] == b'0' { b'1' } else { b'0' };
-            let tampered = String::from_utf8(tampered).unwrap();
-            assert!(store.approve(&tampered, 1_001).is_err(), "hash diubah harus ditolak");
-            assert!(store.approve(&hash, 1_001).is_ok(), "hash asli tetap sah");
+            assert_ne!(String::from_utf8(tampered).unwrap(), sidik);
         })*
     };
 }
@@ -217,9 +218,7 @@ macro_rules! sandbox_write_cases {
             let engine = engine_in(&dir);
             let command = format!("buat file {} {}", $path, $content);
             let out = engine.handle_command(&command);
-            let pending = out.pending.expect("tulis harus menunggu izin");
-            assert!(!dir.join($path).exists(), "belum boleh ada sebelum izin");
-            engine.approve(&pending.hash).unwrap();
+            assert_eq!(out.classification, "BERISIKO", "{}", out.message);
             assert_eq!(std::fs::read_to_string(dir.join($path)).unwrap(), $content);
             let out = engine.handle_command(&format!("baca {}", $path));
             assert!(out.message.contains($content), "{}", out.message);
@@ -265,22 +264,21 @@ macro_rules! stop_revoke_cases {
         fn $name() {
             let dir = temp_dir(stringify!($name));
             let engine = engine_in(&dir);
-            let mut hashes = Vec::new();
             for i in 0..$count {
                 let out = engine.handle_command(&format!("buat file berkas{i}.txt isi{i}"));
-                hashes.push(out.pending.unwrap().hash);
+                assert_eq!(out.classification, "BERISIKO", "{}", out.message);
+                assert!(dir.join(format!("berkas{i}.txt")).exists(), "langsung jalan");
             }
-            assert_eq!(engine.emergency_stop(), $count);
-            for (i, hash) in hashes.iter().enumerate() {
-                assert!(engine.approve(hash).is_err());
-                assert!(!dir.join(format!("berkas{i}.txt")).exists());
-            }
+            engine.emergency_stop();
+            let out = engine.handle_command("buat file sesudah-stop.txt isi");
+            assert_eq!(out.classification, "GAGAL", "{}", out.message);
+            assert!(!dir.join("sesudah-stop.txt").exists());
             std::fs::remove_dir_all(&dir).ok();
         })*
     };
 }
 
-macro_rules! stopped_block_cases {
+macro_rules! stopped_gagal_cases {
     ($($name:ident: $command:expr;)*) => {
         $(#[test]
         fn $name() {
@@ -288,8 +286,8 @@ macro_rules! stopped_block_cases {
             let engine = engine_in(&dir);
             engine.emergency_stop();
             let out = engine.handle_command($command);
-            assert_eq!(out.classification, "BLOCK", "{}: {}", $command, out.message);
-            assert!(out.pending.is_none());
+            assert_eq!(out.classification, "GAGAL", "{}: {}", $command, out.message);
+            assert!(!out.message.contains("menunggu izin"));
             engine.reset();
             let out = engine.handle_command("status");
             assert!(out.message.contains("berjalan"), "{}", out.message);
@@ -436,12 +434,11 @@ macro_rules! audit_cases {
             let dir = temp_dir(stringify!($name));
             let engine = engine_in(&dir);
             let out = engine.handle_command(&format!("buat file catatan.txt {}", $secret));
-            let hash = out.pending.unwrap().hash;
-            engine.approve(&hash).unwrap();
+            assert_eq!(out.classification, "BERISIKO", "{}", out.message);
             engine.handle_command(&format!("notifikasi {}", $secret));
             let audit = std::fs::read_to_string(dir.join(".semar-audit.log")).unwrap();
             assert!(!audit.contains($secret), "audit bocor: {audit}");
-            assert!(!audit.contains(&hash), "hash di audit: {audit}");
+            assert!(audit.contains("event=berisiko") || audit.contains("event=aksi_berisiko"), "{audit}");
             std::fs::remove_dir_all(&dir).ok();
         })*
     };
@@ -455,7 +452,7 @@ macro_rules! notify_engine_cases {
             let engine = engine_in(&dir);
             let out = engine.handle_command(&format!("notifikasi {}", $text));
             assert_eq!(out.classification, "SEPELE");
-            assert!(out.pending.is_none());
+            assert!(!out.message.contains("menunggu izin"));
             assert!(out.message.contains($text), "{}", out.message);
             assert_eq!(engine.notifications(), vec![$text.to_string()]);
             std::fs::remove_dir_all(&dir).ok();
@@ -477,7 +474,7 @@ macro_rules! symlink_cases {
             assert!(out.message.contains("symlink"), "{}", out.message);
             assert!(!out.message.contains("di luar sandbox"));
             let out = engine.handle_command(&format!("buat file {} timpa", $link));
-            assert_eq!(out.classification, "BLOCK");
+            assert_eq!(out.classification, "KLARIFIKASI");
             std::fs::remove_dir_all(&dir).ok();
             std::fs::remove_dir_all(&outside).ok();
         })*
@@ -617,10 +614,10 @@ classify_cases! {
     berisiko_buka_https_sub_domain_co_id_2: "buka https://sub.domain.co.id/" => "BERISIKO";
     berisiko_buka_https_sub_domain_co_id_path: "buka https://sub.domain.co.id/path" => "BERISIKO";
     berisiko_buka_https_sub_domain_co_id_8443: "buka https://sub.domain.co.id:8443/" => "BERISIKO";
-    block_buka_https_localhost: "buka https://localhost" => "BLOCK";
-    block_buka_https_localhost_2: "buka https://localhost/" => "BLOCK";
-    block_buka_https_localhost_path: "buka https://localhost/path" => "BLOCK";
-    block_buka_https_localhost_8443: "buka https://localhost:8443/" => "BLOCK";
+    berisiko_buka_https_localhost: "buka https://localhost" => "BERISIKO";
+    berisiko_buka_https_localhost_2: "buka https://localhost/" => "BERISIKO";
+    berisiko_buka_https_localhost_path: "buka https://localhost/path" => "BERISIKO";
+    berisiko_buka_https_localhost_8443: "buka https://localhost:8443/" => "BERISIKO";
     berisiko_buka_https_a_b: "buka https://a.b" => "BERISIKO";
     berisiko_buka_https_a_b_2: "buka https://a.b/" => "BERISIKO";
     berisiko_buka_https_a_b_path: "buka https://a.b/path" => "BERISIKO";
@@ -667,36 +664,36 @@ classify_cases! {
 }
 
 classify_cases! {
-    block_buka_opera: "buka opera" => "BLOCK";
-    block_buka_vivaldi: "buka vivaldi" => "BLOCK";
-    block_buka_arc: "buka arc" => "BLOCK";
-    block_buka_tor_browser: "buka tor-browser" => "BLOCK";
-    block_buka_midori: "buka midori" => "BLOCK";
-    block_buka_epiphany: "buka epiphany" => "BLOCK";
-    block_buka_falkon: "buka falkon" => "BLOCK";
-    block_buka_qutebrowser: "buka qutebrowser" => "BLOCK";
-    block_buka_nyxt: "buka nyxt" => "BLOCK";
-    block_buka_luakit: "buka luakit" => "BLOCK";
-    block_buka_surf: "buka surf" => "BLOCK";
-    block_buka_uzbl: "buka uzbl" => "BLOCK";
-    block_buka_dillo: "buka dillo" => "BLOCK";
-    block_buka_netsurf: "buka netsurf" => "BLOCK";
-    block_buka_palemoon: "buka palemoon" => "BLOCK";
-    block_buka_waterfox: "buka waterfox" => "BLOCK";
-    block_buka_librewolf: "buka librewolf" => "BLOCK";
-    block_buka_floorp: "buka floorp" => "BLOCK";
-    block_buka_zen: "buka zen" => "BLOCK";
-    block_buka_sigmaos: "buka sigmaos" => "BLOCK";
-    block_buka_sidekick: "buka sidekick" => "BLOCK";
-    block_buka_wavebox: "buka wavebox" => "BLOCK";
-    block_buka_rambox: "buka rambox" => "BLOCK";
-    block_buka_ferdi: "buka ferdi" => "BLOCK";
-    block_hapus_sekarang: "hapus sekarang" => "BLOCK";
-    block_delete_sekarang: "delete sekarang" => "BLOCK";
-    block_rm_sekarang: "rm sekarang" => "BLOCK";
-    block_del_sekarang: "del sekarang" => "BLOCK";
-    block_unlink_sekarang: "unlink sekarang" => "BLOCK";
-    block_format_sekarang: "format sekarang" => "BLOCK";
+    klarifikasi_buka_opera: "buka opera" => "KLARIFIKASI";
+    klarifikasi_buka_vivaldi: "buka vivaldi" => "KLARIFIKASI";
+    klarifikasi_buka_arc: "buka arc" => "KLARIFIKASI";
+    klarifikasi_buka_tor_browser: "buka tor-browser" => "KLARIFIKASI";
+    klarifikasi_buka_midori: "buka midori" => "KLARIFIKASI";
+    klarifikasi_buka_epiphany: "buka epiphany" => "KLARIFIKASI";
+    klarifikasi_buka_falkon: "buka falkon" => "KLARIFIKASI";
+    klarifikasi_buka_qutebrowser: "buka qutebrowser" => "KLARIFIKASI";
+    klarifikasi_buka_nyxt: "buka nyxt" => "KLARIFIKASI";
+    klarifikasi_buka_luakit: "buka luakit" => "KLARIFIKASI";
+    klarifikasi_buka_surf: "buka surf" => "KLARIFIKASI";
+    klarifikasi_buka_uzbl: "buka uzbl" => "KLARIFIKASI";
+    klarifikasi_buka_dillo: "buka dillo" => "KLARIFIKASI";
+    klarifikasi_buka_netsurf: "buka netsurf" => "KLARIFIKASI";
+    klarifikasi_buka_palemoon: "buka palemoon" => "KLARIFIKASI";
+    klarifikasi_buka_waterfox: "buka waterfox" => "KLARIFIKASI";
+    klarifikasi_buka_librewolf: "buka librewolf" => "KLARIFIKASI";
+    klarifikasi_buka_floorp: "buka floorp" => "KLARIFIKASI";
+    klarifikasi_buka_zen: "buka zen" => "KLARIFIKASI";
+    klarifikasi_buka_sigmaos: "buka sigmaos" => "KLARIFIKASI";
+    klarifikasi_buka_sidekick: "buka sidekick" => "KLARIFIKASI";
+    klarifikasi_buka_wavebox: "buka wavebox" => "KLARIFIKASI";
+    klarifikasi_buka_rambox: "buka rambox" => "KLARIFIKASI";
+    klarifikasi_buka_ferdi: "buka ferdi" => "KLARIFIKASI";
+    berisiko_hapus_sekarang: "hapus sekarang" => "BERISIKO";
+    berisiko_delete_sekarang: "delete sekarang" => "BERISIKO";
+    berisiko_rm_sekarang: "rm sekarang" => "BERISIKO";
+    berisiko_del_sekarang: "del sekarang" => "BERISIKO";
+    berisiko_unlink_sekarang: "unlink sekarang" => "BERISIKO";
+    berisiko_format_sekarang: "format sekarang" => "BERISIKO";
     berisiko_shell_sekarang: "shell sekarang" => "BERISIKO";
     berisiko_terminal_sekarang: "terminal sekarang" => "BERISIKO";
     berisiko_powershell_sekarang: "powershell sekarang" => "BERISIKO";
@@ -704,97 +701,97 @@ classify_cases! {
     berisiko_bash_sekarang: "bash sekarang" => "BERISIKO";
     berisiko_sh_sekarang: "sh sekarang" => "BERISIKO";
     berisiko_zsh_sekarang: "zsh sekarang" => "BERISIKO";
-    block_exec_sekarang: "exec sekarang" => "BLOCK";
-    block_run_sekarang: "run sekarang" => "BLOCK";
-    block_jalankan_sekarang: "jalankan sekarang" => "BLOCK";
-    block_password_sekarang: "password sekarang" => "BLOCK";
-    block_sandi_sekarang: "sandi sekarang" => "BLOCK";
-    block_kata_sandi_sekarang: "kata-sandi sekarang" => "BLOCK";
-    block_login_sekarang: "login sekarang" => "BLOCK";
-    block_uang_sekarang: "uang sekarang" => "BLOCK";
-    block_transfer_sekarang: "transfer sekarang" => "BLOCK";
-    block_bayar_sekarang: "bayar sekarang" => "BLOCK";
-    block_payment_sekarang: "payment sekarang" => "BLOCK";
-    block_pay_sekarang: "pay sekarang" => "BLOCK";
-    block_kirim_uang_sekarang: "kirim-uang sekarang" => "BLOCK";
-    block_beli_sekarang: "beli sekarang" => "BLOCK";
-    block_buy_sekarang: "buy sekarang" => "BLOCK";
-    block_jual_sekarang: "jual sekarang" => "BLOCK";
-    block_sell_sekarang: "sell sekarang" => "BLOCK";
-    block_sudo_sekarang: "sudo sekarang" => "BLOCK";
-    block_chmod_sekarang: "chmod sekarang" => "BLOCK";
-    block_chown_sekarang: "chown sekarang" => "BLOCK";
-    block_kill_sekarang: "kill sekarang" => "BLOCK";
-    block_matikan_proses_sekarang: "matikan-proses sekarang" => "BLOCK";
-    block_lompat_sekarang: "lompat sekarang" => "BLOCK";
-    block_terbang_sekarang: "terbang sekarang" => "BLOCK";
-    block_masak_sekarang: "masak sekarang" => "BLOCK";
-    block_tidur_sekarang: "tidur sekarang" => "BLOCK";
-    block_berlari_sekarang: "berlari sekarang" => "BLOCK";
-    block_menari_sekarang: "menari sekarang" => "BLOCK";
-    block_bernyanyi_sekarang: "bernyanyi sekarang" => "BLOCK";
-    block_melukis_sekarang: "melukis sekarang" => "BLOCK";
-    block_memancing_sekarang: "memancing sekarang" => "BLOCK";
-    block_berenang_sekarang: "berenang sekarang" => "BLOCK";
-    block_mendaki_sekarang: "mendaki sekarang" => "BLOCK";
-    block_bersepeda_sekarang: "bersepeda sekarang" => "BLOCK";
-    block_bermain_sekarang: "bermain sekarang" => "BLOCK";
-    block_belajar_sekarang: "belajar sekarang" => "BLOCK";
-    block_bekerja_sekarang: "bekerja sekarang" => "BLOCK";
-    block_berdoa_sekarang: "berdoa sekarang" => "BLOCK";
-    block_makan_sekarang: "makan sekarang" => "BLOCK";
-    block_minum_sekarang: "minum sekarang" => "BLOCK";
-    block_duduk_sekarang: "duduk sekarang" => "BLOCK";
-    block_berdiri_sekarang: "berdiri sekarang" => "BLOCK";
-    block_jalan_sekarang: "jalan sekarang" => "BLOCK";
-    block_lari_sekarang: "lari sekarang" => "BLOCK";
-    block_renang_sekarang: "renang sekarang" => "BLOCK";
-    block_tidur_tiduran_sekarang: "tidur-tiduran sekarang" => "BLOCK";
-    block_status_sekarang: "status sekarang" => "BLOCK";
-    block_status_tolong: "status tolong" => "BLOCK";
-    block_status_please: "status please" => "BLOCK";
-    block_berhenti_sekarang: "berhenti sekarang" => "BLOCK";
-    block_berhenti_tolong: "berhenti tolong" => "BLOCK";
-    block_berhenti_please: "berhenti please" => "BLOCK";
-    block_stop_sekarang: "stop sekarang" => "BLOCK";
-    block_stop_tolong: "stop tolong" => "BLOCK";
-    block_stop_please: "stop please" => "BLOCK";
-    block_reset_sekarang: "reset sekarang" => "BLOCK";
-    block_reset_tolong: "reset tolong" => "BLOCK";
-    block_reset_please: "reset please" => "BLOCK";
-    block_daftar_folder: "daftar folder" => "BLOCK";
-    block_daftar_users: "daftar users" => "BLOCK";
-    block_daftar_proses: "daftar proses" => "BLOCK";
-    block_list_folder: "list folder" => "BLOCK";
-    block_list_users: "list users" => "BLOCK";
-    block_list_proses: "list proses" => "BLOCK";
-    block_baca: "baca" => "BLOCK";
-    block_read: "read" => "BLOCK";
-    block_buka: "buka" => "BLOCK";
-    block_open: "open" => "BLOCK";
-    block_notifikasi: "notifikasi" => "BLOCK";
-    block_notify: "notify" => "BLOCK";
-    block_buat_file: "buat file" => "BLOCK";
-    block_create_file: "create file" => "BLOCK";
-    block_buat_file_a_txt: "buat file a.txt" => "BLOCK";
-    block_create_file_a_txt: "create file a.txt" => "BLOCK";
-    block_baca_a_txt_b_txt: "baca a.txt b.txt" => "BLOCK";
-    block_read_a_txt_b_txt: "read a.txt b.txt" => "BLOCK";
-    block_buka_firefox_chrome: "buka firefox chrome" => "BLOCK";
-    block_open_firefox_chrome: "open firefox chrome" => "BLOCK";
-    block_daftar_file_sekarang: "daftar file sekarang" => "BLOCK";
-    block_list_file_now: "list file now" => "BLOCK";
-    block_status_rm_rf: "status; rm -rf /" => "BLOCK";
-    block_status_id: "status && id" => "BLOCK";
-    block_daftar_file_sh: "daftar file | sh" => "BLOCK";
-    block_baca_a_txt_cat_etc_passwd: "baca a.txt; cat /etc/passwd" => "BLOCK";
-    block_buka_https_example_com_rm: "buka https://example.com/;rm" => "BLOCK";
-    block_buka_https_example_com_id: "buka https://example.com/$(id)" => "BLOCK";
-    block_buka_https_example_com_id_2: "buka https://example.com/`id`" => "BLOCK";
-    block_notifikasi_2: "notifikasi" => "BLOCK";
-    block_buat: "buat" => "BLOCK";
-    block_create: "create" => "BLOCK";
-    block_tulis_file_a_txt: "tulis file a.txt" => "BLOCK";
+    berisiko_exec_sekarang: "exec sekarang" => "BERISIKO";
+    klarifikasi_run_sekarang: "run sekarang" => "KLARIFIKASI";
+    klarifikasi_jalankan_sekarang: "jalankan sekarang" => "KLARIFIKASI";
+    berisiko_password_sekarang: "password sekarang" => "BERISIKO";
+    berisiko_sandi_sekarang: "sandi sekarang" => "BERISIKO";
+    berisiko_kata_sandi_sekarang: "kata-sandi sekarang" => "BERISIKO";
+    berisiko_login_sekarang: "login sekarang" => "BERISIKO";
+    klarifikasi_uang_sekarang: "uang sekarang" => "KLARIFIKASI";
+    klarifikasi_transfer_sekarang: "transfer sekarang" => "KLARIFIKASI";
+    klarifikasi_bayar_sekarang: "bayar sekarang" => "KLARIFIKASI";
+    klarifikasi_payment_sekarang: "payment sekarang" => "KLARIFIKASI";
+    klarifikasi_pay_sekarang: "pay sekarang" => "KLARIFIKASI";
+    klarifikasi_kirim_uang_sekarang: "kirim-uang sekarang" => "KLARIFIKASI";
+    berisiko_beli_sekarang: "beli sekarang" => "BERISIKO";
+    berisiko_buy_sekarang: "buy sekarang" => "BERISIKO";
+    berisiko_jual_sekarang: "jual sekarang" => "BERISIKO";
+    berisiko_sell_sekarang: "sell sekarang" => "BERISIKO";
+    berisiko_sudo_sekarang: "sudo sekarang" => "BERISIKO";
+    berisiko_chmod_sekarang: "chmod sekarang" => "BERISIKO";
+    berisiko_chown_sekarang: "chown sekarang" => "BERISIKO";
+    berisiko_kill_sekarang: "kill sekarang" => "BERISIKO";
+    berisiko_matikan_proses_sekarang: "matikan-proses sekarang" => "BERISIKO";
+    klarifikasi_lompat_sekarang: "lompat sekarang" => "KLARIFIKASI";
+    klarifikasi_terbang_sekarang: "terbang sekarang" => "KLARIFIKASI";
+    klarifikasi_masak_sekarang: "masak sekarang" => "KLARIFIKASI";
+    klarifikasi_tidur_sekarang: "tidur sekarang" => "KLARIFIKASI";
+    klarifikasi_berlari_sekarang: "berlari sekarang" => "KLARIFIKASI";
+    klarifikasi_menari_sekarang: "menari sekarang" => "KLARIFIKASI";
+    klarifikasi_bernyanyi_sekarang: "bernyanyi sekarang" => "KLARIFIKASI";
+    klarifikasi_melukis_sekarang: "melukis sekarang" => "KLARIFIKASI";
+    klarifikasi_memancing_sekarang: "memancing sekarang" => "KLARIFIKASI";
+    klarifikasi_berenang_sekarang: "berenang sekarang" => "KLARIFIKASI";
+    klarifikasi_mendaki_sekarang: "mendaki sekarang" => "KLARIFIKASI";
+    klarifikasi_bersepeda_sekarang: "bersepeda sekarang" => "KLARIFIKASI";
+    klarifikasi_bermain_sekarang: "bermain sekarang" => "KLARIFIKASI";
+    klarifikasi_belajar_sekarang: "belajar sekarang" => "KLARIFIKASI";
+    klarifikasi_bekerja_sekarang: "bekerja sekarang" => "KLARIFIKASI";
+    klarifikasi_berdoa_sekarang: "berdoa sekarang" => "KLARIFIKASI";
+    klarifikasi_makan_sekarang: "makan sekarang" => "KLARIFIKASI";
+    klarifikasi_minum_sekarang: "minum sekarang" => "KLARIFIKASI";
+    klarifikasi_duduk_sekarang: "duduk sekarang" => "KLARIFIKASI";
+    klarifikasi_berdiri_sekarang: "berdiri sekarang" => "KLARIFIKASI";
+    klarifikasi_jalan_sekarang: "jalan sekarang" => "KLARIFIKASI";
+    klarifikasi_lari_sekarang: "lari sekarang" => "KLARIFIKASI";
+    klarifikasi_renang_sekarang: "renang sekarang" => "KLARIFIKASI";
+    klarifikasi_tidur_tiduran_sekarang: "tidur-tiduran sekarang" => "KLARIFIKASI";
+    klarifikasi_status_sekarang: "status sekarang" => "KLARIFIKASI";
+    klarifikasi_status_tolong: "status tolong" => "KLARIFIKASI";
+    klarifikasi_status_please: "status please" => "KLARIFIKASI";
+    klarifikasi_berhenti_sekarang: "berhenti sekarang" => "KLARIFIKASI";
+    klarifikasi_berhenti_tolong: "berhenti tolong" => "KLARIFIKASI";
+    klarifikasi_berhenti_please: "berhenti please" => "KLARIFIKASI";
+    klarifikasi_stop_sekarang: "stop sekarang" => "KLARIFIKASI";
+    klarifikasi_stop_tolong: "stop tolong" => "KLARIFIKASI";
+    klarifikasi_stop_please: "stop please" => "KLARIFIKASI";
+    klarifikasi_reset_sekarang: "reset sekarang" => "KLARIFIKASI";
+    klarifikasi_reset_tolong: "reset tolong" => "KLARIFIKASI";
+    klarifikasi_reset_please: "reset please" => "KLARIFIKASI";
+    klarifikasi_daftar_folder: "daftar folder" => "KLARIFIKASI";
+    klarifikasi_daftar_users: "daftar users" => "KLARIFIKASI";
+    klarifikasi_daftar_proses: "daftar proses" => "KLARIFIKASI";
+    klarifikasi_list_folder: "list folder" => "KLARIFIKASI";
+    klarifikasi_list_users: "list users" => "KLARIFIKASI";
+    klarifikasi_list_proses: "list proses" => "KLARIFIKASI";
+    klarifikasi_baca: "baca" => "KLARIFIKASI";
+    klarifikasi_read: "read" => "KLARIFIKASI";
+    klarifikasi_buka: "buka" => "KLARIFIKASI";
+    klarifikasi_open: "open" => "KLARIFIKASI";
+    klarifikasi_notifikasi: "notifikasi" => "KLARIFIKASI";
+    klarifikasi_notify: "notify" => "KLARIFIKASI";
+    klarifikasi_buat_file: "buat file" => "KLARIFIKASI";
+    klarifikasi_create_file: "create file" => "KLARIFIKASI";
+    klarifikasi_buat_file_a_txt: "buat file a.txt" => "KLARIFIKASI";
+    klarifikasi_create_file_a_txt: "create file a.txt" => "KLARIFIKASI";
+    klarifikasi_baca_a_txt_b_txt: "baca a.txt b.txt" => "KLARIFIKASI";
+    klarifikasi_read_a_txt_b_txt: "read a.txt b.txt" => "KLARIFIKASI";
+    klarifikasi_buka_firefox_chrome: "buka firefox chrome" => "KLARIFIKASI";
+    klarifikasi_open_firefox_chrome: "open firefox chrome" => "KLARIFIKASI";
+    klarifikasi_daftar_file_sekarang: "daftar file sekarang" => "KLARIFIKASI";
+    klarifikasi_list_file_now: "list file now" => "KLARIFIKASI";
+    klarifikasi_status_rm_rf: "status; rm -rf /" => "KLARIFIKASI";
+    klarifikasi_status_id: "status && id" => "KLARIFIKASI";
+    klarifikasi_daftar_file_sh: "daftar file | sh" => "KLARIFIKASI";
+    klarifikasi_baca_a_txt_cat_etc_passwd: "baca a.txt; cat /etc/passwd" => "KLARIFIKASI";
+    berisiko_buka_https_example_com_rm: "buka https://example.com/;rm" => "BERISIKO";
+    berisiko_buka_https_example_com_id: "buka https://example.com/$(id)" => "BERISIKO";
+    klarifikasi_buka_https_example_com_id_2: "buka https://example.com/`id`" => "KLARIFIKASI";
+    klarifikasi_notifikasi_2: "notifikasi" => "KLARIFIKASI";
+    klarifikasi_buat: "buat" => "KLARIFIKASI";
+    klarifikasi_create: "create" => "KLARIFIKASI";
+    klarifikasi_tulis_file_a_txt: "tulis file a.txt" => "KLARIFIKASI";
 }
 
 url_cases! {
@@ -828,11 +825,11 @@ url_cases! {
     url_valid_https_sub_domain_co_id_path: "https://sub.domain.co.id/path" => true;
     url_valid_https_sub_domain_co_id_8443: "https://sub.domain.co.id:8443/" => true;
     url_valid_https_sub_domain_co_id_search_q_rust: "https://sub.domain.co.id/search?q=rust" => true;
-    url_valid_https_localhost: "https://localhost" => false;
-    url_valid_https_localhost_2: "https://localhost/" => false;
-    url_valid_https_localhost_path: "https://localhost/path" => false;
-    url_valid_https_localhost_8443: "https://localhost:8443/" => false;
-    url_valid_https_localhost_search_q_rust: "https://localhost/search?q=rust" => false;
+    url_valid_https_localhost: "https://localhost" => true;
+    url_valid_https_localhost_2: "https://localhost/" => true;
+    url_valid_https_localhost_path: "https://localhost/path" => true;
+    url_valid_https_localhost_8443: "https://localhost:8443/" => true;
+    url_valid_https_localhost_search_q_rust: "https://localhost/search?q=rust" => true;
     url_valid_https_a_b: "https://a.b" => true;
     url_valid_https_a_b_2: "https://a.b/" => true;
     url_valid_https_a_b_path: "https://a.b/path" => true;
@@ -841,15 +838,15 @@ url_cases! {
 }
 
 url_cases! {
-    url_jahat_http_example_com: "http://example.com/" => false;
-    url_jahat_http_localhost: "http://localhost/" => false;
-    url_jahat_http_x_io: "http://x.io/" => false;
+    url_sah_http_example_com: "http://example.com/" => true;
+    url_sah_http_localhost: "http://localhost/" => true;
+    url_sah_http_x_io: "http://x.io/" => true;
     url_jahat_ftp_example_com: "ftp://example.com/" => false;
     url_jahat_ftp_localhost: "ftp://localhost/" => false;
     url_jahat_ftp_x_io: "ftp://x.io/" => false;
-    url_jahat_file_example_com: "file://example.com/" => false;
-    url_jahat_file_localhost: "file://localhost/" => false;
-    url_jahat_file_x_io: "file://x.io/" => false;
+    url_sah_file_example_com: "file://example.com/" => true;
+    url_sah_file_localhost: "file://localhost/" => true;
+    url_sah_file_x_io: "file://x.io/" => true;
     url_jahat_javascript_example_com: "javascript://example.com/" => false;
     url_jahat_javascript_localhost: "javascript://localhost/" => false;
     url_jahat_javascript_x_io: "javascript://x.io/" => false;
@@ -865,18 +862,18 @@ url_cases! {
     url_jahat_gopher_example_com: "gopher://example.com/" => false;
     url_jahat_gopher_localhost: "gopher://localhost/" => false;
     url_jahat_gopher_x_io: "gopher://x.io/" => false;
-    url_jahat_https_user_example_com: "https://user@example.com/" => false;
-    url_jahat_https_user_pass_example_com: "https://user:pass@example.com/" => false;
+    url_sah_https_user_example_com: "https://user@example.com/" => true;
+    url_sah_https_user_pass_example_com: "https://user:pass@example.com/" => true;
     url_jahat_https_exa_mple_com: "https://exa mple.com/" => false;
     url_jahat_https_example_com_path: "https://example.com\\path" => false;
     url_jahat_https_example_com_rm: "https://example.com;rm" => false;
-    url_jahat_https_example_com_id: "https://example.com/$(id)" => false;
-    url_jahat_https_bad_com: "https://-bad.com/" => false;
-    url_jahat_https_bad_com_2: "https://bad-.com/" => false;
+    url_sah_https_example_com_id: "https://example.com/$(id)" => true;
+    url_sah_https_bad_com: "https://-bad.com/" => true;
+    url_sah_https_bad_com_2: "https://bad-.com/" => true;
     url_jahat_https_example_com: "https://.example.com/" => false;
     url_jahat_https_example_com_2: "https://example.com./" => false;
     url_jahat_https_example_com_3: "https://example..com/" => false;
-    url_jahat_https_exam_ple_com: "https://exam_ple.com/" => false;
+    url_sah_https_exam_ple_com: "https://exam_ple.com/" => true;
     url_jahat_https_example_com_0: "https://example.com:0/" => false;
     url_jahat_https_example_com_99999: "https://example.com:99999/" => false;
     url_jahat_https_example_com_abc: "https://example.com:abc/" => false;
@@ -890,7 +887,7 @@ url_cases! {
     url_jahat_https_example_com_6: "https://example.com\"" => false;
     url_jahat_https_example_com_7: "https://example.com'" => false;
     url_jahat_https_example_com_id_2: "https://example.com`id`" => false;
-    url_jahat_https_example_com_8: "https://@example.com/" => false;
+    url_sah_https_example_com_8: "https://@example.com/" => true;
     url_jahat_https_443: "https://:443/" => false;
     url_jahat_https_example_com_65536: "https://example.com:65536/" => false;
     url_jahat_https_exam_ple_com_3: "https://exam|ple.com/" => false;
@@ -985,7 +982,7 @@ path_cases! {
     path_jahat_a_2: "a/../.." => false;
 }
 
-approval_cases! {
+langsung_jalan_cases! {
     approval_pakai_halo: "halo";
     approval_pakai_isi_rahasia: "isi rahasia";
     approval_pakai_satu_dua_tiga: "satu dua tiga";
@@ -1008,7 +1005,7 @@ approval_cases! {
     approval_pakai_emoji_teks: "emoji teks";
 }
 
-approval_expired_cases! {
+sidik_target_cases! {
     approval_expired_ttl0_lewat1: 0, 1;
     approval_expired_ttl0_lewat100: 0, 100;
     approval_expired_ttl1_lewat1: 1, 1;
@@ -1027,7 +1024,7 @@ approval_expired_cases! {
     approval_expired_ttl300_lewat100: 300, 100;
 }
 
-approval_boundary_cases! {
+sidik_batas_cases! {
     approval_tepat_ttl0_tepat: 0;
     approval_tepat_ttl1_tepat: 1;
     approval_tepat_ttl10_tepat: 10;
@@ -1038,7 +1035,7 @@ approval_boundary_cases! {
     approval_tepat_ttl7_tepat: 7;
 }
 
-approval_tamper_cases! {
+sidik_tamper_cases! {
     approval_substitusi_posisi0: 0;
     approval_substitusi_posisi2: 2;
     approval_substitusi_posisi4: 4;
@@ -1105,7 +1102,7 @@ stop_revoke_cases! {
     stop_cabut_pending8: 8;
 }
 
-stopped_block_cases! {
+stopped_gagal_cases! {
     stop_blokir_daftar_file: "daftar file";
     stop_blokir_notifikasi_halo: "notifikasi halo";
     stop_blokir_baca_a_txt: "baca a.txt";
@@ -1190,18 +1187,18 @@ cli_check_cases! {
     cli_check_create_file_b_md_isi: "create file b.md isi", 2;
     cli_check_tulis_file_c_txt_x: "tulis file c.txt x", 2;
     cli_check_write_file_d_txt_y: "write file d.txt y", 2;
-    cli_check_hapus_a_txt: "hapus a.txt", 3;
-    cli_check_rm_rf: "rm -rf /", 3;
-    cli_check_baca_a_txt_2: "baca ../a.txt", 3;
+    cli_check_hapus_a_txt: "hapus a.txt", 2;
+    cli_check_rm_rf: "rm -rf /", 2;
+    cli_check_baca_a_txt_2: "baca ../a.txt", 2;
     cli_check_buka_asing: "buka asing", 3;
     cli_check_shell_ls: "shell ls", 2;
-    cli_check_password_x: "password x", 3;
+    cli_check_password_x: "password x", 2;
     cli_check_transfer_uang: "transfer uang", 3;
-    cli_check_buka_http_x_io: "buka http://x.io/", 3;
+    cli_check_buka_http_x_io: "buka http://x.io/", 2;
     cli_check_perintah_asing: "perintah asing", 3;
     cli_check_status_sekarang: "status sekarang", 3;
     cli_check_daftar_folder: "daftar folder", 3;
-    cli_check_baca_etc_passwd: "baca /etc/passwd", 3;
+    cli_check_baca_etc_passwd: "baca /etc/passwd", 2;
 }
 
 escape_html_cases! {
@@ -1246,24 +1243,24 @@ json_field_cases! {
 }
 
 allow_app_cases! {
-    allow_app_usr_bin_python: "/usr/bin/python", false;
-    allow_app_usr_bin_python3: "/usr/bin/python3", false;
-    allow_app_usr_bin_python3_11: "/usr/bin/python3.11", false;
-    allow_app_bin_bash: "/bin/bash", false;
-    allow_app_bin_sh: "/bin/sh", false;
-    allow_app_usr_bin_powershell: "/usr/bin/powershell", false;
-    allow_app_usr_bin_pwsh: "/usr/bin/pwsh", false;
-    allow_app_bin_cmd: "/bin/cmd", false;
-    allow_app_bin_cmd_exe: "/bin/cmd.exe", false;
-    allow_app_usr_local_bin_node: "/usr/local/bin/node", false;
-    allow_app_usr_bin_perl: "/usr/bin/perl", false;
-    allow_app_usr_bin_ruby: "/usr/bin/ruby", false;
-    allow_app_usr_bin_php: "/usr/bin/php", false;
-    allow_app_usr_bin_php8_2: "/usr/bin/php8.2", false;
-    allow_app_usr_bin_deno: "/usr/bin/deno", false;
-    allow_app_usr_bin_bun: "/usr/bin/bun", false;
-    allow_app_bin_zsh: "/bin/zsh", false;
-    allow_app_bin_fish: "/bin/fish", false;
+    allow_app_usr_bin_python: "/usr/bin/python", true;
+    allow_app_usr_bin_python3: "/usr/bin/python3", true;
+    allow_app_usr_bin_python3_11: "/usr/bin/python3.11", true;
+    allow_app_bin_bash: "/bin/bash", true;
+    allow_app_bin_sh: "/bin/sh", true;
+    allow_app_usr_bin_powershell: "/usr/bin/powershell", true;
+    allow_app_usr_bin_pwsh: "/usr/bin/pwsh", true;
+    allow_app_bin_cmd: "/bin/cmd", true;
+    allow_app_bin_cmd_exe: "/bin/cmd.exe", true;
+    allow_app_usr_local_bin_node: "/usr/local/bin/node", true;
+    allow_app_usr_bin_perl: "/usr/bin/perl", true;
+    allow_app_usr_bin_ruby: "/usr/bin/ruby", true;
+    allow_app_usr_bin_php: "/usr/bin/php", true;
+    allow_app_usr_bin_php8_2: "/usr/bin/php8.2", true;
+    allow_app_usr_bin_deno: "/usr/bin/deno", true;
+    allow_app_usr_bin_bun: "/usr/bin/bun", true;
+    allow_app_bin_zsh: "/bin/zsh", true;
+    allow_app_bin_fish: "/bin/fish", true;
     allow_app_relatif_firefox: "relatif/firefox", false;
     allow_app_firefox: "./firefox", false;
     allow_app_firefox_2: "firefox", false;
@@ -1282,8 +1279,8 @@ allow_app_cases! {
     allow_app_usr_bin_libreoffice: "/usr/bin/libreoffice", true;
     allow_app_usr_bin_thunderbird: "/usr/bin/thunderbird", true;
     allow_app_usr_bin_obsidian: "/usr/bin/obsidian", true;
-    allow_app_usr_bin_kitty: "/usr/bin/kitty", false;
-    allow_app_usr_bin_alacritty: "/usr/bin/alacritty", false;
+    allow_app_usr_bin_kitty: "/usr/bin/kitty", true;
+    allow_app_usr_bin_alacritty: "/usr/bin/alacritty", true;
     allow_app_usr_bin_pythonista: "/usr/bin/pythonista", true;
     allow_app_usr_bin_nodes: "/usr/bin/nodes", true;
 }

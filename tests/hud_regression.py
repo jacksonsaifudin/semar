@@ -3,10 +3,10 @@ from playwright.async_api import async_playwright
 MOCK="""
 window.__log=[]; window.__rec=[];
 window.fetch=(p,o)=>{const b=JSON.parse(o.body); __log.push([p,b]);
- let r={classification:'SEPELE',message:'x',pending:null,
+ let r={classification:'SEPELE',message:'x',
    loop_status:{step_current:0,step_total:0,status:'x',verification:'x'},
    privacy:{on:false}};
- if(p==='/command'&&b.command==='ketik halo') r={...r,classification:'BERISIKO',message:'m',pending:{hash:'H1',expiry_unix:1,action:'ketik teks persis di aplikasi fokus:\\nhalo'}};
+ if(p==='/command'&&b.command==='ketik halo') r={...r,classification:'BERISIKO',message:'m'};
  return Promise.resolve({json:()=>Promise.resolve(r)});};
 class R{constructor(){__rec.push(this);this.calls=[]} start(){this.calls.push('start')} stop(){this.calls.push('stop')} abort(){this.calls.push('abort')}}
 window.SpeechRecognition=undefined; window.webkitSpeechRecognition=R;
@@ -25,17 +25,10 @@ async def main():
       await pg.route('http://hud.test/*',lambda r:r.fulfill(body=html,content_type='text/html'))
       await pg.goto('http://hud.test/#token=uji'); return pg,errs
     def res(n,ok,info=''): print(('AMAN  ' if ok else 'RENTAN'),n,info)
-    async def pend(pg):
-      await pg.fill('#command','ketik halo'); await pg.click('#send'); await pg.click('#approve')
-    approvals="__log.filter(x=>x[0]==='/approve').length"
-    pg,e=await fresh(); await pend(pg); await pg.click('#reject'); await pg.clock.run_for(6000)
-    res('Batalkan saat hitung mundur 5 dtk', await pg.evaluate(approvals)==0, 'errs=%s'%e)
-    pg,e=await fresh(); await pend(pg); await pg.fill('#command','status'); await pg.click('#send'); await pg.clock.run_for(6000)
-    res('Perintah baru membatalkan kirim tertunda', await pg.evaluate(approvals)==0)
-    pg,e=await fresh(); await pend(pg); await pg.click('#stop'); await pg.clock.run_for(6000)
-    res('Stop membatalkan kirim tertunda (klien)', await pg.evaluate(approvals)==0)
-    pg,e=await fresh(); await pend(pg); await pg.clock.run_for(6000)
-    res('kontrol: tanpa batal, approve terkirim sekali', await pg.evaluate(approvals)==1)
+    approvals="__log.filter(x=>x[0]==='/approve'||x[0]==='/reject'||x[0]==='/mandor/run').length"
+    pg,e=await fresh(); await pg.fill('#command','ketik halo'); await pg.click('#send'); await pg.clock.run_for(1000)
+    res('Perintah berisiko langsung terkirim tanpa approve', await pg.evaluate(approvals)==0 and await pg.evaluate("__log.filter(x=>x[0]==='/command').length")==1, 'errs=%s'%e)
+    res('Tidak ada panel persetujuan', await pg.evaluate("!document.getElementById('approve') && !document.getElementById('reject') && !document.getElementById('approval')"))
     pg,e=await fresh(); await pg.click('#mic'); await pg.click('#mic') if False else None
     await pg.click('#mic')  # konfirmasi cloud
     await pg.click('#stop')

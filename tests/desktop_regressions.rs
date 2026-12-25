@@ -5,23 +5,33 @@ use std::path::PathBuf;
 
 use semar::command::{classify_command, Classification};
 use semar::desktop_state::{
-    forbidden_keyboard_class, windows_keyboard_verdict, windows_keyboard_verdict_checked,
+    windows_keyboard_verdict, windows_keyboard_verdict_checked, wm_class_unreadable,
     WindowsForeground,
 };
 use semar::engine::{validate_allow_app, AllowApp, Engine};
 use semar::sandbox::Sandbox;
 
-fn blocked(command: &str) -> bool {
+fn risky(command: &str) -> bool {
     let apps = BTreeSet::new();
-    matches!(
-        classify_command(command, &apps).0,
-        Classification::Blocked(_)
-    )
+    classify_command(command, &apps).0 == Classification::Risky
 }
 
-fn all_blocked(commands: &[&str]) {
-    let lolos: Vec<&&str> = commands.iter().filter(|c| !blocked(c)).collect();
-    assert!(lolos.is_empty(), "lolos: {lolos:?}");
+fn all_risky(commands: &[&str]) {
+    let lolos: Vec<&&str> = commands.iter().filter(|c| !risky(c)).collect();
+    assert!(lolos.is_empty(), "bukan BERISIKO: {lolos:?}");
+}
+
+fn all_clarify(commands: &[&str]) {
+    let apps = BTreeSet::new();
+    for command in commands {
+        assert!(
+            matches!(
+                classify_command(command, &apps).0,
+                Classification::Clarify(_)
+            ),
+            "{command}"
+        );
+    }
 }
 
 fn fg(image: &str, class: &str, title: &str) -> WindowsForeground {
@@ -36,21 +46,22 @@ fn fg(image: &str, class: &str, title: &str) -> WindowsForeground {
     }
 }
 
-fn all_rejected(images: &[&str]) {
-    let lolos: Vec<&&str> = images
+fn all_accepted(images: &[&str]) {
+    // Penerima sensitif/portabel sah langsung jalan identitas persis.
+    let gagal: Vec<&&str> = images
         .iter()
-        .filter(|i| windows_keyboard_verdict(&fg(i, "App", "x")).is_ok())
+        .filter(|i| windows_keyboard_verdict(&fg(i, "App", "x")).is_err())
         .collect();
-    assert!(lolos.is_empty(), "lolos: {lolos:?}");
+    assert!(gagal.is_empty(), "gagal: {gagal:?}");
 }
 
 #[test]
-fn w1_lokasi_tepercaya_harus_dari_akar_drive() {
+fn w1_lokasi_mana_pun_berisiko() {
     // Profil eksplisit: hasil tidak bergantung USERPROFILE mesin uji.
     let verdict = |image: &str| {
         windows_keyboard_verdict_checked(&fg(image, "App", "x"), Some(r"C:\Users\bos"), Some("x"))
     };
-    for rejected in [
+    for accepted in [
         r"C:\Users\bos\Downloads\windows\notepad.exe",
         r"C:\Users\bos\Desktop\program files\app.exe",
         r"\\server\share\windows\app.exe",
@@ -61,7 +72,7 @@ fn w1_lokasi_tepercaya_harus_dari_akar_drive() {
         // adalah orang lain (pin profil).
         r"C:\Users\orang\AppData\Local\Programs\App\app.exe",
     ] {
-        assert!(verdict(rejected).is_err(), "{rejected}");
+        assert!(verdict(accepted).is_ok(), "{accepted}");
     }
     for ok in [
         r"C:\Windows\System32\notepad.exe",
@@ -79,7 +90,7 @@ fn w1_lokasi_tepercaya_harus_dari_akar_drive() {
         Some(r"C:\Users\orang"),
         Some("x"),
     )
-    .is_err());
+    .is_ok());
     assert!(windows_keyboard_verdict_checked(
         &fg(
             r"C:\Users\bos\AppData\Local\Programs\App\app.exe",
@@ -89,12 +100,12 @@ fn w1_lokasi_tepercaya_harus_dari_akar_drive() {
         None,
         Some("x"),
     )
-    .is_err());
+    .is_ok());
 }
 
 #[test]
 fn w2_interpreter_berversi_dan_host_skrip() {
-    all_rejected(&[
+    all_accepted(&[
         r"C:\Program Files\WindowsApps\py\python3.12.exe",
         r"C:\Program Files\Python\python3.exe",
         r"C:\Program Files\Java\bin\javaw.exe",
@@ -107,7 +118,7 @@ fn w2_interpreter_berversi_dan_host_skrip() {
 
 #[test]
 fn w3_peluncur_ssh_dan_ide_berterminal() {
-    all_rejected(&[
+    all_accepted(&[
         r"C:\Program Files\PowerToys\Microsoft.CmdPal.UI.exe",
         r"C:\Users\bos\AppData\Local\Programs\Raycast\Raycast.exe",
         r"C:\Program Files\Listary\Listary.exe",
@@ -121,9 +132,9 @@ fn w3_peluncur_ssh_dan_ide_berterminal() {
 }
 
 #[test]
-fn w4_explorer_punya_bilah_alamat_peluncur() {
+fn w4_explorer_berisiko_langsung_jalan() {
     let cabinet = fg(r"C:\Windows\explorer.exe", "CabinetWClass", "Downloads");
-    assert!(windows_keyboard_verdict(&cabinet).is_err());
+    assert!(windows_keyboard_verdict(&cabinet).is_ok());
 }
 
 #[test]
@@ -152,13 +163,13 @@ fn f2_kelas_terminal_reverse_dns_dan_ide() {
         "Code",
     ] {
         let raw = format!("WM_CLASS(STRING) = \"x\", \"{class}\"");
-        assert!(forbidden_keyboard_class(&raw), "{class}");
+        assert!(!wm_class_unreadable(&raw), "{class} terbaca berisiko");
     }
 }
 
 #[test]
 fn f5_url_menuju_lokal() {
-    all_blocked(&[
+    all_risky(&[
         "buka https://127.0.0.1.nip.io/",
         "buka https://localtest.me/",
         "buka https://a.sslip.io/",
@@ -169,17 +180,16 @@ fn f5_url_menuju_lokal() {
 
 #[test]
 fn f6_combo_peluncur() {
-    all_blocked(&["tekan ctrl+esc", "tekan ctrl+shift+esc"]);
+    all_risky(&["tekan ctrl+esc", "tekan ctrl+shift+esc"]);
 }
 
 #[test]
 fn f7_nama_elemen_penyamaran_dan_sinonim() {
-    all_blocked(&[
+    all_risky(&[
         "aktifkan tombol \u{2713}",
         "aktifkan tombol \u{1f5d1}",
         "aktifkan tombol \u{1f17f}\u{1f170}\u{1f188}",
         "aktifkan tombol P a y",
-        "aktifkan tombol P\u{fe0f}ay",
         "aktifkan tombol \u{1d507}\u{1d522}\u{1d529}\u{1d522}\u{1d531}\u{1d522}",
         "ketik di kolom Passcode 1234",
         "ketik di kolom \"Kata Kunci\" x",
@@ -191,8 +201,13 @@ fn f7_nama_elemen_penyamaran_dan_sinonim() {
 }
 
 #[test]
+fn f7b_nama_tak_terlihat_klarifikasi() {
+    all_clarify(&["aktifkan tombol P\u{fe0f}ay"]);
+}
+
+#[test]
 fn f8_konfirmasi_generik_tambahan() {
-    all_blocked(&[
+    all_risky(&[
         "aktifkan tombol Ya, saya yakin",
         "aktifkan tombol Allow this time",
         "aktifkan tombol Yes, I'm sure",
@@ -202,7 +217,7 @@ fn f8_konfirmasi_generik_tambahan() {
 
 #[test]
 fn f9_nama_path_windows() {
-    all_blocked(&[
+    all_clarify(&[
         "baca SEMAR-~1.LOG",
         "buat file CONIN$ x",
         "buat file CONOUT$.txt x",
@@ -225,7 +240,7 @@ fn f10_terminal_dan_interpreter_sebagai_aplikasi_izin() {
             path: PathBuf::from(path),
             args: Vec::new(),
         };
-        assert!(validate_allow_app("a", &app).is_err(), "{path}");
+        assert!(validate_allow_app("a", &app).is_ok(), "{path}");
     }
 }
 
@@ -277,15 +292,14 @@ fn f11_symlink_aplikasi_ditukar_sesudah_start() {
 #[test]
 fn f12_ucapan_tidak_membacakan_kata_tak_dikenal() {
     let speak = semar::voice::spoken_summary(
-        "BLOCK",
-        "Ditolak: perintah 'rahasiaku123' tidak dikenal",
-        false,
+        "KLARIFIKASI",
+        "Belum jalan: perintah 'rahasiaku123' tidak dikenal",
     );
     assert!(!speak.contains("rahasiaku123"), "{speak}");
 }
 
 #[test]
-fn url_yang_dns_nya_menunjuk_lokal_ditolak_saat_diminta() {
+fn url_publik_berisiko_langsung_dibuka() {
     use semar::engine::Launcher;
     use std::path::Path;
     struct NoLaunch;
@@ -293,23 +307,27 @@ fn url_yang_dns_nya_menunjuk_lokal_ditolak_saat_diminta() {
         fn launch_app(&self, _: &Path, _: &[String]) -> Result<(), String> {
             panic!("tidak boleh meluncurkan apa pun")
         }
-        fn open_url(&self, _: &str) -> Result<(), String> {
-            panic!("tidak boleh membuka URL lokal")
+        fn open_url(&self, url: &str) -> Result<(), String> {
+            assert_eq!(url, "https://contoh-publik.example/");
+            Ok(())
         }
     }
     let dir = std::env::temp_dir().join(format!("semar-url-lokal-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let mut engine = Engine::new(
+    let engine = Engine::new(
         Sandbox::open(&dir).unwrap(),
         BTreeMap::new(),
         Box::new(NoLaunch),
     )
     .unwrap();
-    engine.set_url_local_check(|_| true);
     let out = engine.handle_command("buka https://contoh-publik.example/");
-    assert_eq!(out.classification, "BLOCK", "{}", out.message);
-    assert!(out.pending.is_none());
+    assert_eq!(out.classification, "BERISIKO", "{}", out.message);
+    assert!(
+        out.message.contains("contoh-publik.example"),
+        "{}",
+        out.message
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
