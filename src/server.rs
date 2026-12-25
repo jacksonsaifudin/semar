@@ -2,16 +2,18 @@
 //! Bind hanya 127.0.0.1 port acak, token sesi acak wajib untuk POST,
 //! Host harus persis, Origin (bila ada) harus cocok.
 
-use std::collections::VecDeque;
 use std::io::{Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::engine::Engine;
-use crate::mandor::{execute_plan, preview_display, preview_plan, HttpPlanner, MandorConfig, Plan};
+use crate::engine::LoopCarry;
+use crate::mandor::{
+    execute_plan_with_carry, preview_display, preview_plan, HttpPlanner, MandorConfig, Plan,
+};
 use crate::sha256::{constant_time_eq, random_hex};
-use crate::voice::{spoken_summary, CommandSource};
+use crate::voice::{is_urgent_voice, spoken_summary, CommandSource};
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 16 * 1024;
@@ -29,18 +31,260 @@ struct Continuation {
     pending_hash: String,
     summary: String,
     remaining: Vec<String>,
+    /// Id tugas asal dan carry run yang sama (taint/anggaran).
+    task_id: String,
+    carry: LoopCarry,
+    /// Langkah yang sudah terlewati sebelum segmen sisa ini dan
+    /// total langkah rencana asal, untuk panel HUD.
+    step_offset: usize,
+    step_total: usize,
 }
 
 #[derive(Default)]
 struct MandorState {
     preview: Option<StoredPreview>,
     continuation: Option<Continuation>,
+    /// Generasi keadaan: naik tiap stop/reset. Hasil operasi lama
+    /// (preview/continuation dari sebelum stop) dibuang, tidak
+    /// menghidupkan lagi rencana pra-stop sesudah reset.
+    generation: u64,
+    /// Nomor urut operasi: hasil lama tidak menimpa yang lebih baru.
+    seq: u64,
+    preview_seq: u64,
+    continuation_seq: u64,
+    /// Transkrip suara terakhir + waktu + id reservasi: cooldown
+    /// anti-dobel 600 ms. Reservasi dibatalkan bila sidik suara
+    /// menolak, supaya ucapan Bos yang sama tidak ikut terbuang.
+    last_voice: Option<(String, Instant, u64)>,
+    voice_seq: u64,
+    /// Panel status loop + receipt terakhir untuk HUD. Isinya hanya
+    /// ringkasan aman: tanpa nilai kunci, tanpa isi layar/berkas
+    /// mentah (receipt disaring `receipt::sanitize_text`).
+    panel: LoopPanel,
+}
+
+/// Status loop observasi tertutup yang ditampilkan HUD: langkah ke
+/// berapa dari berapa, hasil verifikasi invariant langkah terakhir,
+/// dan berhenti kenapa. Semua teks di sini aman ditampilkan apa
+/// adanya lewat `textContent`.
+#[derive(Clone, Default)]
+struct LoopPanel {
+    /// Langkah terakhir yang dicoba (0 = belum ada yang jalan).
+    step_current: usize,
+    step_total: usize,
+    /// belum_ada | siap_diperiksa | menunggu_izin | berhenti | selesai
+    status: String,
+    /// belum_dijalankan | lulus | gagal | tidak_terverifikasi |
+    /// menunggu_izin
+    verification: String,
+    stop_reason: String,
+    /// Ringkasan receipt terakhir, sudah disaring rahasia/isi mentah.
+    receipt: String,
+    /// Bridge menolak kunci penghubung pada percobaan terakhir.
+    bridge_auth_rejected: bool,
+}
+
+fn panel_snapshot(mandor_state: &Mutex<MandorState>) -> LoopPanel {
+    mandor_state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .panel
+        .clone()
+}
+
+fn panel_json(panel: &LoopPanel) -> String {
+    format!(
+        "\"loop_status\":{{\"step_current\":{},\"step_total\":{},\"status\":{},\
+         \"verification\":{},\"stop_reason\":{}}},\"receipt\":{},\
+         \"bridge_auth\":{{\"rejected\":{},\"message\":{}}}",
+        panel.step_current,
+        panel.step_total,
+        escape_json(if panel.status.is_empty() {
+            "belum_ada"
+        } else {
+            &panel.status
+        }),
+        escape_json(if panel.verification.is_empty() {
+            "belum_dijalankan"
+        } else {
+            &panel.verification
+        }),
+        escape_json(&panel.stop_reason),
+        escape_json(&panel.receipt),
+        panel.bridge_auth_rejected,
+        escape_json(if panel.bridge_auth_rejected {
+            "kunci tidak cocok"
+        } else {
+            ""
+        }),
+    )
+}
+
+/// Sisipkan field panel ke objek JSON respons yang sudah jadi.
+fn with_panel(json: String, panel: &LoopPanel) -> String {
+    match json.strip_suffix('}') {
+        Some(head) => format!("{head},{}}}", panel_json(panel)),
+        None => json,
+    }
+}
+
+/// Apakah galat bridge adalah penolakan autentikasi kunci
+/// penghubung. Brief mewajibkan bunyinya persis "kunci tidak
+/// cocok" tanpa potongan kunci; varian lain yang setara ikut
+/// dikenali supaya HUD tetap fail-closed dan jujur.
+fn is_bridge_auth_rejection(reason: &str) -> bool {
+    let lower = reason.to_lowercase();
+    lower.contains("auth_ditolak")
+        || lower.contains("kunci tidak cocok")
+        || lower.contains("kunci ditolak")
+        || lower.contains("autentikasi bridge gagal")
+        || lower.contains("bridge menolak kunci")
+}
+
+/// Alasan galat bridge yang aman ditampilkan: penolakan kunci
+/// digenerikkan utuh (alasan mentah tidak pernah dipantulkan, bisa
+/// saja memuat potongan kunci dari bridge yang rusak), dan alasan
+/// lain yang menyebut awalan kunci penghubung juga digenerikkan.
+fn safe_bridge_reason(reason: &str) -> String {
+    if is_bridge_auth_rejection(reason) {
+        return "bridge Mandor menolak kunci penghubung (kunci tidak cocok). \
+                SEMAR berhenti mencoba ke bridge; perintah lokal tetap jalan."
+            .to_string();
+    }
+    if reason.to_lowercase().contains("semar_mandor_") {
+        return "bridge Mandor menolak permintaan".to_string();
+    }
+    reason.to_string()
+}
+
+/// Catat penolakan kunci bridge ke panel HUD (tanpa nilai kunci).
+fn record_bridge_auth_rejection(mandor_state: &Mutex<MandorState>) {
+    let mut state = mandor_state.lock().unwrap_or_else(|e| e.into_inner());
+    state.panel.bridge_auth_rejected = true;
+    state.panel.status = "berhenti".to_string();
+    state.panel.stop_reason =
+        "bridge Mandor menolak kunci penghubung (kunci tidak cocok)".to_string();
+}
+
+/// Hasil verifikasi langkah terakhir dari laporan rencana. Bila
+/// tidak ada penanda verifikasi invariant pada pesan langkah,
+/// hasilnya dinyatakan apa adanya: tidak_terverifikasi, bukan
+/// dianggap berhasil.
+fn step_verification(report: &crate::mandor::PlanReport) -> &'static str {
+    if report.pending.is_some() {
+        return "menunggu_izin";
+    }
+    match report.last_verification() {
+        Some("terverifikasi") => "lulus",
+        Some("gagal") => "gagal",
+        Some(_) => "tidak_terverifikasi",
+        None => "belum_dijalankan",
+    }
+}
+
+/// Ringkasan receipt terakhir dari tumpukan receipt mesin.
+/// Isinya sudah disaring saat receipt dibuat; disaring lagi di
+/// sini sebelum tampil. Tanpa isi layar/berkas mentah, tanpa kunci.
+fn receipt_panel_text(engine: &Engine, previous: &LoopPanel) -> String {
+    match engine.receipts_snapshot().last() {
+        Some(receipt) => {
+            let reversibility = match receipt.reversibility {
+                crate::receipt::Reversibility::Reversible => "reversibel",
+                crate::receipt::Reversibility::Partial => "sebagian",
+                crate::receipt::Reversibility::Irreversible => "tidak_bisa_dibatalkan",
+                crate::receipt::Reversibility::Unknown => "unknown",
+            };
+            format!(
+                "Receipt #{} — {} pada {}; verifikasi: {}; kelas: {}.",
+                receipt.id,
+                crate::receipt::sanitize_text(&receipt.action),
+                crate::receipt::sanitize_text(&receipt.target),
+                crate::receipt::sanitize_text(&receipt.verification),
+                reversibility,
+            )
+        }
+        None => previous.receipt.clone(),
+    }
+}
+
+/// Bangun panel dari laporan rencana yang baru jalan. Receipt
+/// terakhir hanya ringkasan tersaring (aksi + klasifikasi + hasil
+/// + verifikasi); isi mentah langkah tidak ikut.
+fn panel_from_report(
+    engine: &Engine,
+    report: &crate::mandor::PlanReport,
+    previous: &LoopPanel,
+    step_offset: usize,
+    step_total: usize,
+) -> LoopPanel {
+    let step_current = match report.pending_index {
+        Some(index) => step_offset + index + 1,
+        None => match report.steps.last() {
+            Some(last) => step_offset + last.index + 1,
+            None => step_offset,
+        },
+    };
+    let verification = step_verification(report).to_string();
+    let status = if report.pending.is_some() {
+        "menunggu_izin"
+    } else if report.halted_reason.is_some() {
+        "berhenti"
+    } else {
+        "selesai"
+    }
+    .to_string();
+    LoopPanel {
+        step_current,
+        step_total,
+        status,
+        verification,
+        stop_reason: report.halted_reason.clone().unwrap_or_default(),
+        receipt: receipt_panel_text(engine, previous),
+        bridge_auth_rejected: previous.bridge_auth_rejected,
+    }
+}
+
+fn bump_generation(state: &mut MandorState) {
+    state.generation = state.generation.wrapping_add(1);
+    state.preview = None;
+    state.continuation = None;
+}
+
+/// Respons lalu buang sisa permintaan supaya penutupan soket tidak
+/// menjadi RST yang menghapus respons 503 di sisi klien.
+fn respond_and_drain(stream: &mut TcpStream, status: u16, body: &str) {
+    let _ = respond(stream, status, "application/json", body, None);
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    // Drain singkat saja: jalur ini jalan inline di accept loop
+    // saat kuota penuh, menunggu lama di sini menunda /stop yang
+    // mengantre di belakang banjir koneksi.
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(25)));
+    let mut buf = [0u8; 4096];
+    let mut drained = 0usize;
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                drained += n;
+                if drained > MAX_BODY_BYTES + MAX_HEADER_BYTES {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+struct TokenBytes(Vec<u8>);
+impl Drop for TokenBytes {
+    fn drop(&mut self) {
+        crate::sha256::zeroize_bytes(&mut self.0);
+    }
 }
 
 pub struct Server {
     listener: TcpListener,
     port: u16,
-    token: String,
+    token: Arc<TokenBytes>,
     engine: Arc<Engine>,
     mandor: Option<Arc<HttpPlanner>>,
     mandor_state: Arc<Mutex<MandorState>>,
@@ -61,7 +305,7 @@ impl Server {
         Ok(Self {
             listener,
             port,
-            token: random_hex(32),
+            token: Arc::new(TokenBytes(random_hex(32).into_bytes())),
             engine,
             mandor: mandor.map(|config| Arc::new(HttpPlanner::new(config))),
             mandor_state: Arc::default(),
@@ -77,58 +321,122 @@ impl Server {
     }
 
     pub fn token(&self) -> &str {
-        &self.token
+        std::str::from_utf8(&self.token.0).unwrap_or("")
     }
 
     /// URL HUD untuk dibuka pemilik mesin; token di fragment supaya
     /// tidak ikut terkirim ke server saat halaman dimuat.
     pub fn hud_url(&self) -> String {
-        format!("http://127.0.0.1:{}/#token={}", self.port, self.token)
+        format!("http://127.0.0.1:{}/#token={}", self.port, self.token())
     }
 
     pub fn serve_forever(self) {
-        // Batas koneksi serentak. Bila penuh, koneksi tertua diputus:
-        // koneksi diam tidak boleh mengunci tombol Berhenti.
-        const MAX_CONNECTIONS: usize = 32;
-        let open: Arc<Mutex<VecDeque<(u64, TcpStream)>>> = Arc::default();
-        for (id, stream) in (0u64..).zip(self.listener.incoming()) {
+        // Kuota thread keras: koneksi sah tidak pernah diputus demi
+        // koneksi baru tanpa autentikasi. Bila penuh, hanya jalur
+        // darurat POST /stop yang dilayani inline di accept loop
+        // (validasi token/Host yang sama, deadline pendek), supaya
+        // tombol Berhenti tidak terkunci banjir koneksi.
+        const MAX_ACTIVE_THREADS: usize = 32;
+        // Jalur penuh (503/darurat) juga berkuota thread sendiri
+        // supaya accept loop tidak antre di belakang peek/drain
+        // tiap koneksi banjir; /stop sah ditangani paralel begitu
+        // diterima, bukan sesudah ratusan koneksi diam diproses.
+        const MAX_REJECT_THREADS: usize = 256;
+        let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reject_active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let planner_active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        for stream in self.listener.incoming() {
             let Ok(stream) = stream else {
                 // accept gagal berulang (mis. EMFILE) tidak boleh
                 // berputar membakar CPU.
-                std::thread::sleep(std::time::Duration::from_millis(50));
+                std::thread::sleep(Duration::from_millis(50));
                 continue;
             };
-            let Ok(handle) = stream.try_clone() else {
-                continue;
-            };
-            {
-                let mut list = open.lock().unwrap_or_else(|e| e.into_inner());
-                if list.len() >= MAX_CONNECTIONS {
-                    if let Some((_, oldest)) = list.pop_front() {
-                        let _ = oldest.shutdown(Shutdown::Both);
-                    }
+            let cur = active.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if cur >= MAX_ACTIVE_THREADS {
+                active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                let reject_cur = reject_active.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if reject_cur >= MAX_REJECT_THREADS {
+                    reject_active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                    // Kuota jalur penuh juga habis: tutup seketika
+                    // daripada mengantrekan accept loop.
+                    continue;
                 }
-                list.push_back((id, handle));
+                let engine = Arc::clone(&self.engine);
+                let mandor = self.mandor.clone();
+                let mandor_state = Arc::clone(&self.mandor_state);
+                let token = Arc::clone(&self.token);
+                let port = self.port;
+                let reject_clone = Arc::clone(&reject_active);
+                let planner_clone = Arc::clone(&planner_active);
+                let spawned = std::thread::Builder::new().spawn(move || {
+                    struct Guard(Arc<std::sync::atomic::AtomicUsize>);
+                    impl Drop for Guard {
+                        fn drop(&mut self) {
+                            self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                        }
+                    }
+                    let _guard = Guard(reject_clone);
+                    let mut stream = stream;
+                    // Intip awalan permintaan maks 25 ms: klien sah
+                    // lokal mengirim baris permintaan seketika
+                    // sesudah connect.
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(25)));
+                    let mut peek = [0u8; 64];
+                    let looks_stop = matches!(stream.peek(&mut peek), Ok(n) if peek[..n].starts_with(b"POST /stop ") || peek[..n].starts_with(b"POST /stop?"));
+                    if looks_stop {
+                        let _ = handle_connection(
+                            stream,
+                            &engine,
+                            mandor.as_deref(),
+                            &mandor_state,
+                            &token.0,
+                            port,
+                            &planner_clone,
+                            Duration::from_secs(2),
+                        );
+                    } else {
+                        respond_and_drain(&mut stream, 503, "{\"error\":\"server sibuk\"}");
+                    }
+                });
+                if spawned.is_err() {
+                    reject_active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                continue;
             }
             let engine = Arc::clone(&self.engine);
             let mandor = self.mandor.clone();
             let mandor_state = Arc::clone(&self.mandor_state);
-            let token = self.token.clone();
+            let token = Arc::clone(&self.token);
             let port = self.port;
-            let open = Arc::clone(&open);
-            std::thread::spawn(move || {
+            let active_clone = Arc::clone(&active);
+            let planner_clone = Arc::clone(&planner_active);
+            let mut stream_503 = stream.try_clone().ok();
+            let spawned = std::thread::Builder::new().spawn(move || {
+                struct Guard(Arc<std::sync::atomic::AtomicUsize>);
+                impl Drop for Guard {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+                let _guard = Guard(active_clone);
                 let _ = handle_connection(
                     stream,
                     &engine,
                     mandor.as_deref(),
                     &mandor_state,
-                    &token,
+                    &token.0,
                     port,
+                    &planner_clone,
+                    Duration::from_secs(10),
                 );
-                open.lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .retain(|(other, _)| *other != id);
             });
+            if spawned.is_err() {
+                active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                if let Some(stream) = stream_503.as_mut() {
+                    respond_and_drain(stream, 503, "{\"error\":\"server sibuk\"}");
+                }
+            }
         }
     }
 }
@@ -149,8 +457,10 @@ impl Request {
     }
 }
 
-fn read_request(stream: &mut TcpStream) -> Option<Request> {
-    stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+fn read_request(stream: &mut TcpStream, deadline: Duration) -> Option<Request> {
+    stream
+        .set_read_timeout(Some(deadline.min(Duration::from_secs(5))))
+        .ok()?;
     let started = Instant::now();
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -158,9 +468,13 @@ fn read_request(stream: &mut TcpStream) -> Option<Request> {
         if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
             break pos + 4;
         }
-        if buf.len() > MAX_HEADER_BYTES || started.elapsed() > Duration::from_secs(10) {
+        if buf.len() > MAX_HEADER_BYTES || started.elapsed() > deadline {
             return None;
         }
+        let remaining = deadline.checked_sub(started.elapsed())?;
+        stream
+            .set_read_timeout(Some(remaining.min(Duration::from_secs(5))))
+            .ok()?;
         match stream.read(&mut chunk) {
             Ok(0) => return None,
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
@@ -244,9 +558,13 @@ fn read_request(stream: &mut TcpStream) -> Option<Request> {
         });
     }
     while body.len() < content_length {
-        if started.elapsed() > Duration::from_secs(10) {
+        if started.elapsed() > deadline {
             return None;
         }
+        let remaining = deadline.checked_sub(started.elapsed())?;
+        stream
+            .set_read_timeout(Some(remaining.min(Duration::from_secs(5))))
+            .ok()?;
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => body.extend_from_slice(&chunk[..n]),
@@ -307,6 +625,8 @@ fn respond(
          Connection: close\r\n\r\n",
         body.len()
     );
+    // Klien yang berhenti membaca tidak boleh menahan thread/slot.
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
     stream.write_all(head.as_bytes())?;
     stream.write_all(body.as_bytes())?;
     stream.flush()
@@ -746,34 +1066,56 @@ fn outcome_json_speak(
 
 /// Jalankan rencana; bila berhenti di langkah berisiko, simpan
 /// sisanya untuk dilanjutkan sesudah Bos menyetujui hash itu.
+#[allow(clippy::too_many_arguments)]
 fn run_plan_storing(
     engine: &Engine,
     mandor_state: &Mutex<MandorState>,
     plan: &Plan,
+    carry: LoopCarry,
+    task_id: Option<&str>,
+    step_offset: usize,
+    step_total: Option<usize>,
 ) -> Result<crate::mandor::PlanReport, String> {
-    let report = execute_plan(engine, plan, &mut |_, _| false)?;
+    let (generation, seq) = {
+        let mut state = mandor_state.lock().unwrap_or_else(|e| e.into_inner());
+        state.seq = state.seq.wrapping_add(1);
+        (state.generation, state.seq)
+    };
+    // Approver HUD selalu false: langkah wajib izin berhenti dan
+    // memakai kotak persetujuan yang sama, satu-satu.
+    let report = execute_plan_with_carry(engine, plan, &mut |_, _| false, carry, task_id)?;
+    let total = step_total.unwrap_or(report.step_total);
     let mut state = mandor_state.lock().unwrap_or_else(|e| e.into_inner());
-    state.continuation = match (&report.pending, report.remaining.is_empty()) {
-        _ if engine.is_stopped() => None,
-        (Some(pending), false) => Some(Continuation {
+    // Hasil basi (stop/reset di tengah, atau operasi lebih baru
+    // sudah menulis) dibuang: tidak menimpa, tidak menghapus baru.
+    if state.generation == generation && seq >= state.continuation_seq && !engine.is_stopped() {
+        state.continuation_seq = seq;
+        state.panel = panel_from_report(engine, &report, &state.panel.clone(), step_offset, total);
+        state.continuation = report.pending.as_ref().map(|pending| Continuation {
             pending_hash: pending.hash.clone(),
             summary: plan.summary.clone(),
             remaining: report.remaining.clone(),
-        }),
-        _ => None,
-    };
+            task_id: report.task_id.clone(),
+            carry: report.carry_after_pending,
+            step_offset: step_offset + report.pending_index.map(|i| i + 1).unwrap_or(0),
+            step_total: total,
+        });
+    }
     Ok(report)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_connection(
     mut stream: TcpStream,
     engine: &Engine,
     mandor: Option<&HttpPlanner>,
     mandor_state: &Mutex<MandorState>,
-    token: &str,
+    token: &[u8],
     port: u16,
+    planner_active: &std::sync::atomic::AtomicUsize,
+    deadline: Duration,
 ) -> std::io::Result<()> {
-    let request = match read_request(&mut stream) {
+    let request = match read_request(&mut stream, deadline) {
         Some(req) => req,
         None => {
             return respond(
@@ -850,7 +1192,7 @@ fn handle_connection(
 
     // Semua POST wajib token sesi + JSON (pertahanan CSRF berlapis).
     let given_token = request.header("x-semar-token").unwrap_or("");
-    if !constant_time_eq(given_token.as_bytes(), token.as_bytes()) {
+    if !constant_time_eq(given_token.as_bytes(), token) {
         return respond(
             &mut stream,
             401,
@@ -860,11 +1202,10 @@ fn handle_connection(
         );
     }
     let content_type = request.header("content-type").unwrap_or("");
-    let content_type_ok = content_type == "application/json"
-        || content_type
-            .strip_prefix("application/json;")
-            .map(|params| params.trim().starts_with("charset="))
-            .unwrap_or(false);
+    let content_type_lower = content_type.to_ascii_lowercase();
+    let content_type_ok = content_type_lower == "application/json"
+        || content_type_lower == "application/json; charset=utf-8"
+        || content_type_lower == "application/json;charset=utf-8";
     if !content_type_ok {
         return respond(
             &mut stream,
@@ -938,13 +1279,70 @@ fn handle_connection(
                     }
                 },
             };
+            // features hadir tapi rusak/bukan larik angka = 400,
+            // bukan diam-diam dianggap tidak ada.
+            let features_present = scan_object(&body, "features", |parser| {
+                parser.skip_value(0).map(|_| true)
+            })
+            .is_some();
             let features = json_number_array(&body, "features");
+            if features_present && features.is_none() {
+                return respond(
+                    &mut stream,
+                    400,
+                    "application/json",
+                    "{\"error\":\"features harus larik angka\"}",
+                    None,
+                );
+            }
+            let mut voice_reservation: Option<u64> = None;
+            if source == CommandSource::Voice && !is_urgent_voice(&command) {
+                let normalized = command.trim().to_ascii_lowercase();
+                let mut state = mandor_state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some((last, at, _)) = &state.last_voice {
+                    if *last == normalized && at.elapsed() < Duration::from_millis(600) {
+                        let json = outcome_json(
+                            &command,
+                            "SEPELE",
+                            "Transkrip suara dobel diabaikan (cooldown 600 ms).",
+                            None,
+                        );
+                        return respond(&mut stream, 200, "application/json", &json, None);
+                    }
+                }
+                state.voice_seq = state.voice_seq.wrapping_add(1);
+                voice_reservation = Some(state.voice_seq);
+                state.last_voice = Some((normalized, Instant::now(), state.voice_seq));
+            }
             let outcome = engine.handle_command_features(&command, source, features.as_deref());
-            let json = outcome_json(
-                &outcome.transcript,
-                &outcome.classification,
-                &outcome.message,
-                outcome.pending.as_ref(),
+            if outcome.voice_rejected {
+                // Suara ditolak sidik tidak memasang cooldown:
+                // ucapan Bos yang sama persis tetap diterima.
+                if let Some(id) = voice_reservation {
+                    let mut state = mandor_state.lock().unwrap_or_else(|e| e.into_inner());
+                    if state.last_voice.as_ref().map(|(_, _, i)| *i) == Some(id) {
+                        state.last_voice = None;
+                    }
+                }
+            }
+            if engine.is_stopped() {
+                // Berhenti lewat teks/suara sama mutlaknya dengan
+                // tombol Stop: pratinjau dan sisa rencana gugur.
+                let mut state = mandor_state.lock().unwrap_or_else(|e| e.into_inner());
+                bump_generation(&mut state);
+            }
+            // Perintah teks biasa, termasuk follow-up "ulangi" /
+            // "batalkan" / "yang tadi" dari tombol HUD: diteruskan
+            // apa adanya ke gerbang engine yang sama, panel loop
+            // ikut supaya HUD tetap menunjukkan status terakhir.
+            let json = with_panel(
+                outcome_json(
+                    &outcome.transcript,
+                    &outcome.classification,
+                    &outcome.message,
+                    outcome.pending.as_ref(),
+                ),
+                &panel_snapshot(mandor_state),
             );
             respond(&mut stream, 200, "application/json", &json, None)
         }
@@ -974,25 +1372,68 @@ fn handle_connection(
                 );
                 return respond(&mut stream, 400, "application/json", &json, None);
             };
+            // Permit planner: /mandor lambat tidak memonopoli slot.
+            let planner_cur = planner_active.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if planner_cur >= 4 {
+                planner_active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                let json = outcome_json(
+                    &goal,
+                    "BLOCK",
+                    "Ditolak: Mandor sedang menyusun rencana lain.",
+                    None,
+                );
+                return respond(&mut stream, 503, "application/json", &json, None);
+            }
+            struct PlannerGuard<'a>(&'a std::sync::atomic::AtomicUsize);
+            impl Drop for PlannerGuard<'_> {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            let _planner_guard = PlannerGuard(planner_active);
+            let (generation, seq) = {
+                let mut state = mandor_state.lock().unwrap_or_else(|e| e.into_inner());
+                state.seq = state.seq.wrapping_add(1);
+                (state.generation, state.seq)
+            };
             // Fase pratinjau: belum ada yang dijalankan. Bos melihat
             // langkah persisnya dulu, lalu klik Jalankan rencana.
             match preview_plan(engine, planner, &goal) {
                 Ok((plan, validated)) => {
                     let id = random_hex(16);
                     let display = preview_display(&plan, &validated);
-                    if engine.is_stopped() {
-                        let json =
-                            outcome_json(&goal, "BLOCK", "Ditolak: berhenti darurat aktif.", None);
-                        return respond(&mut stream, 400, "application/json", &json, None);
-                    }
                     {
                         let mut state = mandor_state.lock().unwrap_or_else(|e| e.into_inner());
+                        if engine.is_stopped()
+                            || state.generation != generation
+                            || seq < state.preview_seq
+                        {
+                            drop(state);
+                            let json = outcome_json(
+                                &goal,
+                                "BLOCK",
+                                "Ditolak: keadaan berubah selama Mandor merencanakan.",
+                                None,
+                            );
+                            return respond(&mut stream, 400, "application/json", &json, None);
+                        }
+                        state.preview_seq = seq;
+                        // Bridge menerima kunci: penolakan lama gugur.
+                        // Panel menunjukkan rencana siap diperiksa,
+                        // belum ada langkah yang jalan.
+                        state.panel.bridge_auth_rejected = false;
+                        state.panel.step_current = 0;
+                        state.panel.step_total = validated.len();
+                        state.panel.status = "siap_diperiksa".to_string();
+                        state.panel.verification = "belum_dijalankan".to_string();
+                        state.panel.stop_reason = String::new();
                         state.preview = Some(StoredPreview {
                             id: id.clone(),
                             plan,
                             expiry_unix: crate::engine::now_unix() + 300,
                         });
-                        state.continuation = None;
+                        // Continuation yang hidup tidak dihapus
+                        // pratinjau baru; keduanya terikat id/hash.
                     }
                     let base = outcome_json_speak(
                         &goal,
@@ -1001,15 +1442,31 @@ fn handle_connection(
                         None,
                         Some("Rencana Mandor siap diperiksa di layar, Bos."),
                     );
-                    let json = format!(
-                        "{},\"plan_id\":{}}}",
-                        base.trim_end_matches('}'),
-                        escape_json(&id)
+                    let json = with_panel(
+                        format!(
+                            "{},\"plan_id\":{}}}",
+                            base.trim_end_matches('}'),
+                            escape_json(&id)
+                        ),
+                        &panel_snapshot(mandor_state),
                     );
                     respond(&mut stream, 200, "application/json", &json, None)
                 }
                 Err(reason) => {
-                    let json = outcome_json(&goal, "BLOCK", &format!("Ditolak: {reason}"), None);
+                    // Penolakan kunci ditampilkan jujur tanpa nilai
+                    // kunci; perintah lokal tetap jalan sesudahnya.
+                    if is_bridge_auth_rejection(&reason) {
+                        record_bridge_auth_rejection(mandor_state);
+                    }
+                    let json = with_panel(
+                        outcome_json(
+                            &goal,
+                            "BLOCK",
+                            &format!("Ditolak: {}", safe_bridge_reason(&reason)),
+                            None,
+                        ),
+                        &panel_snapshot(mandor_state),
+                    );
                     respond(&mut stream, 400, "application/json", &json, None)
                 }
             }
@@ -1040,7 +1497,15 @@ fn handle_connection(
                 );
                 return respond(&mut stream, 400, "application/json", &json, None);
             };
-            match run_plan_storing(engine, mandor_state, &plan) {
+            match run_plan_storing(
+                engine,
+                mandor_state,
+                &plan,
+                LoopCarry::default(),
+                None,
+                0,
+                None,
+            ) {
                 Ok(report) => {
                     let classification = if report.pending.is_some() {
                         "BERISIKO"
@@ -1049,57 +1514,160 @@ fn handle_connection(
                     } else {
                         "SEPELE"
                     };
-                    let json = outcome_json_speak(
-                        "",
-                        classification,
-                        &report.display(),
-                        report.pending.as_ref(),
-                        Some("Rencana Mandor selesai dijalankan, Bos. Rinciannya di layar."),
+                    let json = with_panel(
+                        outcome_json_speak(
+                            "",
+                            classification,
+                            &report.display(),
+                            report.pending.as_ref(),
+                            Some("Rencana Mandor selesai dijalankan, Bos. Rinciannya di layar."),
+                        ),
+                        &panel_snapshot(mandor_state),
                     );
                     respond(&mut stream, 200, "application/json", &json, None)
                 }
                 Err(reason) => {
-                    let json = outcome_json("", "BLOCK", &format!("Ditolak: {reason}"), None);
+                    if is_bridge_auth_rejection(&reason) {
+                        record_bridge_auth_rejection(mandor_state);
+                    }
+                    let json = with_panel(
+                        outcome_json(
+                            "",
+                            "BLOCK",
+                            &format!("Ditolak: {}", safe_bridge_reason(&reason)),
+                            None,
+                        ),
+                        &panel_snapshot(mandor_state),
+                    );
                     respond(&mut stream, 400, "application/json", &json, None)
                 }
             }
         }
         "/approve" => {
             let hash = json_string_field(&body, "hash").unwrap_or_default();
-            match engine.approve(&hash) {
-                Ok(message) => {
-                    // Sisa rencana Mandor hanya lanjut bila hash yang
-                    // disetujui persis hash titik berhentinya.
-                    let continuation = {
-                        let mut state = mandor_state.lock().unwrap_or_else(|e| e.into_inner());
-                        if state
-                            .continuation
-                            .as_ref()
-                            .map(|c| constant_time_eq(c.pending_hash.as_bytes(), hash.as_bytes()))
-                            .unwrap_or(false)
-                        {
-                            state.continuation.take()
-                        } else {
-                            None
-                        }
-                    };
-                    match continuation {
-                        Some(c) => {
-                            let plan = Plan {
-                                summary: c.summary,
-                                steps: c.remaining,
-                            };
-                            match run_plan_storing(engine, mandor_state, &plan) {
-                                Ok(report) => {
-                                    let classification = if report.pending.is_some() {
-                                        "BERISIKO"
-                                    } else if report.halted_reason.is_some() {
-                                        "BLOCK"
+            // Sisa rencana hanya terikat hash titik berhentinya.
+            // Ambil kelanjutannya lebih dulu supaya langkah yang
+            // disetujui bisa diverifikasi dan dicatat receipt-nya
+            // sebelum sisa rencana diputuskan jalan atau berhenti.
+            let continuation = {
+                let mut state = mandor_state.lock().unwrap_or_else(|e| e.into_inner());
+                if state
+                    .continuation
+                    .as_ref()
+                    .map(|c| constant_time_eq(c.pending_hash.as_bytes(), hash.as_bytes()))
+                    .unwrap_or(false)
+                {
+                    state.continuation.take()
+                } else {
+                    None
+                }
+            };
+            match continuation {
+                Some(c) => match engine.approve_for_plan(&hash, &c.task_id) {
+                    Ok(step) => {
+                        let message = format!(
+                            "{}\n   {} (receipt #{})",
+                            step.message.trim(),
+                            step.verification.describe(),
+                            step.receipt_id
+                        );
+                        if c.remaining.is_empty() {
+                            let verified = step.verification.is_verified();
+                            {
+                                let mut state =
+                                    mandor_state.lock().unwrap_or_else(|e| e.into_inner());
+                                let previous = state.panel.clone();
+                                state.panel = LoopPanel {
+                                    step_current: c.step_total,
+                                    step_total: c.step_total,
+                                    status: if verified {
+                                        "selesai".to_string()
                                     } else {
-                                        "SEPELE"
-                                    };
-                                    let combined = format!("{message}\n{}", report.display());
-                                    let json = outcome_json_speak(
+                                        "berhenti".to_string()
+                                    },
+                                    verification: match step.verification.label() {
+                                        "terverifikasi" => "lulus".to_string(),
+                                        "gagal" => "gagal".to_string(),
+                                        _ => "tidak_terverifikasi".to_string(),
+                                    },
+                                    stop_reason: if verified {
+                                        String::new()
+                                    } else {
+                                        "langkah terakhir tidak terverifikasi".to_string()
+                                    },
+                                    receipt: receipt_panel_text(engine, &previous),
+                                    bridge_auth_rejected: previous.bridge_auth_rejected,
+                                };
+                            }
+                            let json = with_panel(
+                                outcome_json(
+                                    "",
+                                    if verified { "BERISIKO" } else { "BLOCK" },
+                                    &message,
+                                    None,
+                                ),
+                                &panel_snapshot(mandor_state),
+                            );
+                            return respond(&mut stream, 200, "application/json", &json, None);
+                        }
+                        if !step.verification.is_verified() {
+                            // Tidak terverifikasi/gagal menghentikan
+                            // rencana: sisa tidak dijalankan.
+                            let reason = format!(
+                                "langkah yang disetujui {}; sisa rencana tidak dijalankan",
+                                step.verification.label()
+                            );
+                            {
+                                let mut state =
+                                    mandor_state.lock().unwrap_or_else(|e| e.into_inner());
+                                let previous = state.panel.clone();
+                                state.panel = LoopPanel {
+                                    step_current: c.step_offset,
+                                    step_total: c.step_total,
+                                    status: "berhenti".to_string(),
+                                    verification: match step.verification.label() {
+                                        "gagal" => "gagal".to_string(),
+                                        _ => "tidak_terverifikasi".to_string(),
+                                    },
+                                    stop_reason: reason.clone(),
+                                    receipt: receipt_panel_text(engine, &previous),
+                                    bridge_auth_rejected: previous.bridge_auth_rejected,
+                                };
+                            }
+                            let combined = format!(
+                                "{message}\nRencana berhenti: {reason}.\nBelum dijalankan: {} langkah.",
+                                c.remaining.len()
+                            );
+                            let json = with_panel(
+                                outcome_json("", "BLOCK", &combined, None),
+                                &panel_snapshot(mandor_state),
+                            );
+                            return respond(&mut stream, 200, "application/json", &json, None);
+                        }
+                        let plan = Plan {
+                            summary: c.summary,
+                            steps: c.remaining,
+                        };
+                        match run_plan_storing(
+                            engine,
+                            mandor_state,
+                            &plan,
+                            c.carry,
+                            Some(&c.task_id),
+                            c.step_offset,
+                            Some(c.step_total),
+                        ) {
+                            Ok(report) => {
+                                let classification = if report.pending.is_some() {
+                                    "BERISIKO"
+                                } else if report.halted_reason.is_some() {
+                                    "BLOCK"
+                                } else {
+                                    "SEPELE"
+                                };
+                                let combined = format!("{message}\n{}", report.display());
+                                let json = with_panel(
+                                    outcome_json_speak(
                                         "",
                                         classification,
                                         &combined,
@@ -1107,27 +1675,45 @@ fn handle_connection(
                                         Some(
                                             "Rencana Mandor dilanjutkan, Bos. Rinciannya di layar.",
                                         ),
-                                    );
-                                    respond(&mut stream, 200, "application/json", &json, None)
+                                    ),
+                                    &panel_snapshot(mandor_state),
+                                );
+                                respond(&mut stream, 200, "application/json", &json, None)
+                            }
+                            Err(reason) => {
+                                if is_bridge_auth_rejection(&reason) {
+                                    record_bridge_auth_rejection(mandor_state);
                                 }
-                                Err(reason) => {
-                                    let combined =
-                                        format!("{message}\nSisa rencana Mandor ditolak: {reason}");
-                                    let json = outcome_json("", "BLOCK", &combined, None);
-                                    respond(&mut stream, 200, "application/json", &json, None)
-                                }
+                                let combined = format!(
+                                    "{message}\nSisa rencana Mandor ditolak: {}",
+                                    safe_bridge_reason(&reason)
+                                );
+                                let json = with_panel(
+                                    outcome_json("", "BLOCK", &combined, None),
+                                    &panel_snapshot(mandor_state),
+                                );
+                                respond(&mut stream, 200, "application/json", &json, None)
                             }
                         }
-                        None => {
-                            let json = outcome_json("", "BERISIKO", &message, None);
-                            respond(&mut stream, 200, "application/json", &json, None)
-                        }
                     }
-                }
-                Err(reason) => {
-                    let json = outcome_json("", "BLOCK", &format!("Ditolak: {reason}"), None);
-                    respond(&mut stream, 403, "application/json", &json, None)
-                }
+                    Err(reason) => {
+                        let json = outcome_json("", "BLOCK", &format!("Ditolak: {reason}"), None);
+                        respond(&mut stream, 403, "application/json", &json, None)
+                    }
+                },
+                None => match engine.approve(&hash) {
+                    Ok(message) => {
+                        let json = with_panel(
+                            outcome_json("", "BERISIKO", &message, None),
+                            &panel_snapshot(mandor_state),
+                        );
+                        respond(&mut stream, 200, "application/json", &json, None)
+                    }
+                    Err(reason) => {
+                        let json = outcome_json("", "BLOCK", &format!("Ditolak: {reason}"), None);
+                        respond(&mut stream, 403, "application/json", &json, None)
+                    }
+                },
             }
         }
         "/reject" => {
@@ -1156,27 +1742,50 @@ fn handle_connection(
         "/stop" => {
             {
                 let mut state = mandor_state.lock().unwrap_or_else(|e| e.into_inner());
-                state.preview = None;
-                state.continuation = None;
+                bump_generation(&mut state);
+                state.panel.status = "berhenti".to_string();
+                state.panel.stop_reason = "berhenti darurat aktif".to_string();
             }
             let revoked = engine.emergency_stop();
             let message = format!(
                 "Berhenti darurat aktif. {revoked} persetujuan menunggu dicabut. Aksi baru diblokir sampai reset."
             );
-            let json = outcome_json("berhenti", "SEPELE", &message, None);
+            let json = with_panel(
+                outcome_json("berhenti", "SEPELE", &message, None),
+                &panel_snapshot(mandor_state),
+            );
             respond(&mut stream, 200, "application/json", &json, None)
         }
         "/reset" => {
+            {
+                let mut state = mandor_state.lock().unwrap_or_else(|e| e.into_inner());
+                bump_generation(&mut state);
+                // Run baru mulai bersih: panel loop/receipt dan
+                // penolakan kunci lama tidak diwariskan.
+                state.panel = LoopPanel::default();
+            }
             engine.reset();
-            let json = outcome_json(
-                "reset",
-                "SEPELE",
-                "SEMAR aktif lagi. Aksi berisiko tetap butuh persetujuan.",
-                None,
+            let json = with_panel(
+                outcome_json(
+                    "reset",
+                    "SEPELE",
+                    "SEMAR aktif lagi. Aksi berisiko tetap butuh persetujuan.",
+                    None,
+                ),
+                &panel_snapshot(mandor_state),
             );
             respond(&mut stream, 200, "application/json", &json, None)
         }
         "/voiceprint/enroll" => {
+            if engine.is_stopped() {
+                let json = outcome_json(
+                    "",
+                    "BLOCK",
+                    "Ditolak: berhenti darurat aktif; sidik suara dibekukan. Reset dulu.",
+                    None,
+                );
+                return respond(&mut stream, 403, "application/json", &json, None);
+            }
             let samples = json_samples(&body).unwrap_or_default();
             match engine.enroll_voice(&samples) {
                 Ok(count) => {
@@ -1190,21 +1799,32 @@ fn handle_connection(
                 }
             }
         }
-        "/voiceprint/clear" => match engine.clear_voice_profile() {
-            Ok(()) => {
+        "/voiceprint/clear" => {
+            if engine.is_stopped() {
                 let json = outcome_json(
                     "",
-                    "SEPELE",
-                    "Sidik suara dihapus. Perintah suara kembali tanpa pembeda suara.",
+                    "BLOCK",
+                    "Ditolak: berhenti darurat aktif; sidik suara dibekukan. Reset dulu.",
                     None,
                 );
-                respond(&mut stream, 200, "application/json", &json, None)
+                return respond(&mut stream, 403, "application/json", &json, None);
             }
-            Err(reason) => {
-                let json = outcome_json("", "BLOCK", &format!("Ditolak: {reason}"), None);
-                respond(&mut stream, 400, "application/json", &json, None)
+            match engine.clear_voice_profile() {
+                Ok(()) => {
+                    let json = outcome_json(
+                        "",
+                        "SEPELE",
+                        "Sidik suara dihapus. Perintah suara kembali tanpa pembeda suara.",
+                        None,
+                    );
+                    respond(&mut stream, 200, "application/json", &json, None)
+                }
+                Err(reason) => {
+                    let json = outcome_json("", "BLOCK", &format!("Ditolak: {reason}"), None);
+                    respond(&mut stream, 400, "application/json", &json, None)
+                }
             }
-        },
+        }
         "/tray" => {
             let listening = json_bool_field(&body, "listening").unwrap_or(false);
             let json = outcome_json("", "SEPELE", &engine.tray_status(listening), None);
@@ -1362,6 +1982,23 @@ fn hud_page(nonce: &str) -> String {
     atas aksi persisnya. Mandor tidak bisa menyetujui rencananya sendiri.</p>
   </section>
 
+  <section class="card" id="loop-panel">
+    <label>Status loop &amp; receipt terakhir</label>
+    <pre id="loop-status">Belum ada rencana yang dijalankan.</pre>
+    <pre id="receipt-last">Belum ada receipt.</pre>
+    <p class="hint" id="bridge-auth" role="alert"></p>
+    <div class="row">
+      <button id="follow-repeat" type="button">Ulangi</button>
+      <button id="follow-cancel" type="button">Batalkan yang tadi</button>
+      <button id="follow-last" type="button">Yang tadi</button>
+    </div>
+    <p class="hint">Tombol di atas meneruskan <code>ulangi</code>,
+    <code>batalkan</code>, dan <code>yang tadi</code> sebagai perintah teks
+    biasa ke gerbang yang sama: yang berisiko tetap minta izin, yang
+    ambigu atau kedaluwarsa ditanya klarifikasi, tidak ditebak.
+    Receipt hanya ringkasan aman — tanpa kunci, tanpa isi layar mentah.</p>
+  </section>
+
   <section class="card" id="approval">
     <label>Persetujuan aksi berisiko</label>
     <pre id="approval-action"></pre>
@@ -1374,7 +2011,7 @@ fn hud_page(nonce: &str) -> String {
 
   <section class="card">
     <label>Hasil</label>
-    <pre id="output">Siap.</pre>
+    <pre id="output" aria-live="polite">Siap.</pre>
   </section>
 </main>
 <script nonce="{nonce}">
@@ -1388,6 +2025,7 @@ var approvalExpiry = document.getElementById('approval-expiry');
 var pendingHash = null;
 var sendTimer = null;
 var stopEpoch = 0;
+var micLocked = false;
 function cancelDelayed() {{
   if (sendTimer !== null) {{ clearTimeout(sendTimer); sendTimer = null; return true; }}
   return false;
@@ -1401,6 +2039,7 @@ if (location.hash.indexOf('#token=') === 0) {{
 function show(text) {{ output.textContent = text; }}
 
 function post(path, payload) {{
+  var epoch = stopEpoch;
   return fetch(path, {{
     method: 'POST',
     headers: {{
@@ -1408,10 +2047,16 @@ function post(path, payload) {{
       'X-Semar-Token': tokenInput.value.trim()
     }},
     body: JSON.stringify(payload)
-  }}).then(function (res) {{ return res.json(); }});
+  }}).then(function (res) {{ return res.json(); }}).then(function (data) {{
+    data._epoch = epoch;
+    return data;
+  }});
 }}
 
 function render(data) {{
+  // Respons lama dari sebelum Stop/Reset dibuang utuh: tidak
+  // memunculkan lagi kotak persetujuan/tombol rencana/suara.
+  if (data._epoch !== undefined && data._epoch !== stopEpoch) return;
   var lines = [];
   if (data.transcript) lines.push('Perintah persis: ' + data.transcript);
   if (data.classification) lines.push('Klasifikasi: ' + data.classification);
@@ -1426,14 +2071,15 @@ function render(data) {{
     approvalExpiry.textContent = 'Persetujuan sekali pakai, kedaluwarsa pada unix ' +
       data.pending.expiry_unix + '. Hash: ' + data.pending.hash;
     approvalBox.style.display = 'block';
-  }} else if (!data.transcript || data.transcript === 'berhenti' ||
-      data.transcript === 'reset' ||
-      /^(Selesai|Ditolak|Dijalankan|Persetujuan dibatalkan|Tidak ada persetujuan)/.test(data.message || '')) {{
+  }} else if (data.transcript === 'berhenti' ||
+      /^(Selesai|Dijalankan|Persetujuan dibatalkan|Tidak ada persetujuan|Ditolak:)/.test(data.message || '')) {{
     pendingHash = null;
     approvalBox.style.display = 'none';
   }}
   // Respons lain (mis. status) tidak menyembunyikan kotak
   // persetujuan yang masih hidup.
+  renderLoopPanel(data);
+  if (typeof refreshTray === 'function') refreshTray();
 }}
 
 function fail(err) {{ show('Gagal menghubungi SEMAR: ' + err); }}
@@ -1454,6 +2100,7 @@ document.getElementById('ask-mandor').addEventListener('click', function () {{
   runMandorButton.style.display = 'none';
   show('Mandor menyusun rencana…');
   post('/mandor', {{ goal: goalInput.value }}).then(function (data) {{
+    if (data._epoch !== stopEpoch) return;
     render(data);
     if (data.plan_id) {{
       planId = data.plan_id;
@@ -1471,14 +2118,58 @@ runMandorButton.addEventListener('click', function () {{
 goalInput.addEventListener('keydown', function (ev) {{
   if (ev.key === 'Enter') document.getElementById('ask-mandor').click();
 }});
+// ---- Panel loop & receipt: semua teks dinamis masuk
+// lewat textContent, tidak pernah sebagai HTML, jadi judul
+// jendela/nama elemen berisi markup tampil sebagai teks biasa.
+var loopStatusEl = document.getElementById('loop-status');
+var receiptEl = document.getElementById('receipt-last');
+var bridgeAuthEl = document.getElementById('bridge-auth');
+function renderLoopPanel(data) {{
+  if (!data || !data.loop_status) return;
+  var loop = data.loop_status;
+  var lines = [];
+  if (loop.step_total > 0) {{
+    lines.push('Langkah ' + loop.step_current + ' dari ' + loop.step_total);
+  }} else {{
+    lines.push('Belum ada rencana yang dijalankan.');
+  }}
+  lines.push('Status: ' + loop.status);
+  lines.push('Verifikasi: ' + loop.verification);
+  if (loop.stop_reason) lines.push('Berhenti: ' + loop.stop_reason);
+  loopStatusEl.textContent = lines.join('\n');
+  receiptEl.textContent = data.receipt ? data.receipt : 'Belum ada receipt.';
+  if (data.bridge_auth && data.bridge_auth.rejected) {{
+    bridgeAuthEl.textContent = 'Bridge Mandor menolak kunci penghubung: ' +
+      'kunci tidak cocok. SEMAR berhenti mencoba ke bridge; ' +
+      'perintah lokal tetap jalan.';
+  }} else {{
+    bridgeAuthEl.textContent = '';
+  }}
+}}
+// Follow-up diteruskan sebagai perintah teks biasa; gerbang
+// engine yang menilai (izin/ambigu/kedaluwarsa), bukan tombol ini.
+function sendFollowUp(text) {{
+  cancelDelayed();
+  post('/command', {{ command: text }}).then(render).catch(fail);
+}}
+document.getElementById('follow-repeat').addEventListener('click', function () {{
+  sendFollowUp('ulangi');
+}});
+document.getElementById('follow-cancel').addEventListener('click', function () {{
+  sendFollowUp('batalkan');
+}});
+document.getElementById('follow-last').addEventListener('click', function () {{
+  sendFollowUp('yang tadi');
+}});
+// ---- Akhir panel loop
+
 document.getElementById('approve').addEventListener('click', function () {{
-  if (!pendingHash) return;
+  if (!pendingHash || sendTimer !== null) return;
   var hash = pendingHash;
   function send() {{ post('/approve', {{ hash: hash }}).then(render).catch(fail); }}
   // Ketik/tekan/klik: beri waktu pindah dari HUD ke jendela tujuan.
   if (/^(ketik |tekan |klik |aktifkan tombol |tangkap layar )/.test(approvalAction.textContent)) {{
-    pendingHash = null;
-    show('Pindah ke jendela tujuan. Dijalankan dalam 5 detik.');
+    show('Pindah ke jendela tujuan. Dijalankan dalam 5 detik. Batalkan dengan tombol Batalkan.');
     cancelDelayed();
     sendTimer = setTimeout(function () {{ sendTimer = null; send(); }}, 5000);
   }} else {{
@@ -1493,8 +2184,16 @@ document.getElementById('reject').addEventListener('click', function () {{
 }});
 document.getElementById('stop').addEventListener('click', function () {{
   cancelDelayed();
+  micLocked = true;
+  enrollSamples = null;
+  planId = null;
+  runMandorButton.style.display = 'none';
+  pendingHash = null;
+  approvalBox.style.display = 'none';
   voiceWanted = false;
+  micBtn.onclick = null;
   if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+  speakGen++;
   speaking = false;
   stopEpoch++;
   if (recognition) {{ try {{ recognition.abort(); }} catch (e) {{}} }}
@@ -1505,6 +2204,14 @@ document.getElementById('stop').addEventListener('click', function () {{
 }});
 document.getElementById('reset').addEventListener('click', function () {{
   cancelDelayed();
+  micLocked = false;
+  enrollSamples = null;
+  planId = null;
+  runMandorButton.style.display = 'none';
+  pendingHash = null;
+  approvalBox.style.display = 'none';
+  micBtn.onclick = null;
+  stopEpoch++;
   setVisual('idle');
   post('/reset', {{}}).then(render).catch(fail);
 }});
@@ -1517,6 +2224,8 @@ var gunungan = document.getElementById('gunungan');
 var visualState = document.getElementById('visual-state');
 var pttHeld = false;
 var pttWanted = false;
+var pttDownAt = 0;
+var pttUpAt = 0;
 var voiceWanted = false;
 
 // Keadaan visual wayang: idle (diam), dengar (mendengar),
@@ -1544,6 +2253,8 @@ var wakeMode = false;
 var cloudConfirmed = false;
 var localMode = false;
 var speaking = false;
+var speakGen = 0;
+var listenTimer = null;
 
 function setVoiceStatus(text) {{ voiceStatus.textContent = text; }}
 
@@ -1561,8 +2272,18 @@ function pickIndonesianVoice() {{
 
 function speakAloud(text) {{
   if (!speakToggle.checked || !text || !('speechSynthesis' in window)) return;
+  // cancel() memicu onerror ucapan LAMA belakangan; tanpa nomor
+  // generasi callback itu mematikan speaking dan membuka mikrofon
+  // saat SEMAR masih bicara, sehingga gemanya bisa terdengar
+  // sebagai perintah/persetujuan.
+  var gen = ++speakGen;
   window.speechSynthesis.cancel();
   var chunks = (text.match(/[^.!?]+[.!?]?/g) || [text]).filter(function (c) {{ return c.trim(); }});
+  if (!chunks.length) {{
+    speaking = false;
+    if (wakeMode) startListening(true);
+    return;
+  }}
   var voice = pickIndonesianVoice();
   speaking = true;
   if (recognition && listening) {{ try {{ recognition.stop(); }} catch (e) {{}} }}
@@ -1576,6 +2297,7 @@ function speakAloud(text) {{
     utter.pitch = 0.9;
     if (voice) utter.voice = voice;
     utter.onend = utter.onerror = function () {{
+      if (gen !== speakGen) return;
       done++;
       if (done >= chunks.length) {{
         speaking = false;
@@ -1584,7 +2306,6 @@ function speakAloud(text) {{
     }};
     window.speechSynthesis.speak(utter);
   }});
-  if (!chunks.length) speaking = false;
 }}
 if ('speechSynthesis' in window) {{
   window.speechSynthesis.onvoiceschanged = function () {{ pickIndonesianVoice(); }};
@@ -1646,7 +2367,7 @@ function startFeatures() {{
       }}
       var now = Date.now();
       if (total > 0.001) featRing.push({{ t: now, v: frame }});
-      while (featRing.length && now - featRing[0].t > 4000) featRing.shift();
+      while (featRing.length && now - featRing[0].t > 2000) featRing.shift();
     }}, 50);
   }}).catch(function () {{
     /* tanpa ciri: server menolak bila profil ada */
@@ -1656,7 +2377,7 @@ function startFeatures() {{
 function takeFeatures() {{
   var ring = featRing;
   featRing = [];
-  if (ring.length < 3 || Date.now() - ring[ring.length - 1].t > 5000) return null;
+  if (ring.length < 3 || Date.now() - ring[ring.length - 1].t > 2000) return null;
   var sum = new Array(16).fill(0);
   ring.forEach(function (f) {{ for (var b = 0; b < 16; b++) sum[b] += f.v[b]; }});
   return sum.map(function (v) {{ return Math.log(1 + v / ring.length * 1000); }});
@@ -1689,6 +2410,10 @@ function sendVoiceCommand(transcript) {{
   commandInput.value = transcript;
   var features = takeFeatures();
   if (enrollSamples !== null && !isUrgent(transcript)) {{
+    if (!/semar/i.test(transcript) || !/bos/i.test(transcript)) {{
+      setVoiceStatus('Untuk daftar sidik suara ucapkan persis: "Semar, ini Bos".');
+      return;
+    }}
     if (features) enrollSamples.push(features);
     if (enrollSamples.length >= 3) {{
       var samples = enrollSamples; enrollSamples = null;
@@ -1715,6 +2440,7 @@ function buildRecognition() {{
   var born = stopEpoch;
   rec.onresult = function (ev) {{
     if (born !== stopEpoch) return; // hasil sesudah Stop dibuang
+    if (rec._semarDiscard) {{ takeFeatures(); return; }}
     var interim = '';
     for (var i = ev.resultIndex; i < ev.results.length; i++) {{
       var result = ev.results[i];
@@ -1725,6 +2451,10 @@ function buildRecognition() {{
         continue;
       }}
       if (result.isFinal) {{
+        // Transkrip yang tiba <50 ms sesudah tombol tahan ditekan
+        // bukan ucapan yang dimulai sesudah tekanan itu (gema/antre);
+        // buang, jangan kirim sebagai perintah/persetujuan.
+        if (pttHeld && Date.now() - pttDownAt < 50) {{ takeFeatures(); continue; }}
         // Berhenti darurat tidak butuh panggilan "Semar".
         var urgent = isUrgent(text);
         var wakeOnly = /^(hei |hai |halo |hey |ok |oke )?semar[.!?]?$/i.test(text);
@@ -1760,29 +2490,54 @@ function buildRecognition() {{
   }};
   rec.onend = function () {{
     listening = false;
+    if (recognition === rec && listenTimer !== null) {{
+      clearTimeout(listenTimer); listenTimer = null;
+    }}
     if (!wakeMode) setVisual('idle');
     if (!wakeMode && !pttHeld && recognition === rec) stopFeatures();
     micBtn.classList.remove('listening');
     micBtn.textContent = 'Bicara ke SEMAR';
     if (wakeMode && !speaking) {{
-      setTimeout(function () {{ if (wakeMode) startListening(true); }}, 400);
+      setTimeout(function () {{
+        if (wakeMode && !speaking) startListening(true);
+      }}, 400);
     }}
   }};
   return rec;
 }}
 
 function startListening(fromWake) {{
+  if (micLocked) {{ setVoiceStatus('Berhenti darurat aktif. Tekan Reset dulu.'); return; }}
   if (!RecognitionCtor) return;
   if (listening) return;
+  // Jalur dengar-terus tidak pernah membuka mikrofon saat SEMAR
+  // bicara; selesai bicara yang membukanya lagi. Tombol manual
+  // (mik/tahan-untuk-bicara) adalah kehendak Bos: ucapan dibatalkan.
+  if (fromWake && speaking) return;
   if (!fromWake && 'speechSynthesis' in window) {{
+    speakGen++;
     window.speechSynthesis.cancel();
     speaking = false;
   }}
   recognition = buildRecognition();
+  var rec = recognition;
   try {{
     recognition.start();
     startFeatures();
     listening = true;
+    if (listenTimer !== null) {{ clearTimeout(listenTimer); listenTimer = null; }}
+    // Sesi dengar biasa (tombol mik / tahan-untuk-bicara) mati
+    // sendiri sesudah 30 detik supaya mikrofon tidak terbuka lupa.
+    // Mode dengar-terus dikecualikan secara eksplisit.
+    if (!wakeMode) {{
+      listenTimer = setTimeout(function () {{
+        listenTimer = null;
+        if (recognition === rec && listening && !wakeMode) {{
+          stopListening();
+          setVoiceStatus('Mikrofon berhenti sendiri sesudah 30 detik.');
+        }}
+      }}, 30000);
+    }}
     setVisual('dengar');
     micBtn.classList.add('listening');
     micBtn.textContent = wakeMode ? 'Mendengarkan… (klik untuk berhenti)' : 'Mendengar… klik untuk berhenti';
@@ -1795,6 +2550,9 @@ function startListening(fromWake) {{
 }}
 
 function stopListening() {{
+  if (listenTimer !== null) {{ clearTimeout(listenTimer); listenTimer = null; }}
+  micBtn.onclick = null;
+  enrollSamples = null;
   stopFeatures();
   voiceWanted = false;
   pttHeld = false;
@@ -1802,7 +2560,14 @@ function stopListening() {{
   setVisual('idle');
   wakeMode = false;
   wakeToggle.checked = false;
-  if (recognition && listening) {{ try {{ recognition.stop(); }} catch (e) {{}} }}
+  if (recognition && listening) {{
+    // Sesi yang dibatalkan diabort, bukan distop: stop() masih
+    // boleh mengantar transkrip final yang harus dibuang.
+    try {{
+      if (recognition._semarDiscard) recognition.abort();
+      else recognition.stop();
+    }} catch (e) {{}}
+  }}
   listening = false;
   micBtn.classList.remove('listening');
   micBtn.textContent = 'Bicara ke SEMAR';
@@ -1849,10 +2614,13 @@ function prepareVoice(callback) {{
 }}
 
 function askCloud(callback) {{
+  if (micLocked) return;
   if (cloudConfirmed) {{ callback(); return; }}
+  var born = stopEpoch;
   voicePrivacy.textContent = 'Mode lokal tidak tersedia di browser ini. Mode cloud mengirim audio ke layanan browser (Google di Chrome, Microsoft di Edge). Klik tombol bicara sekali lagi bila setuju.';
   setVoiceStatus('Klik "Bicara ke SEMAR" sekali lagi untuk memakai mode cloud, atau tetap pakai perintah teks.');
   micBtn.onclick = function () {{
+    if (born !== stopEpoch || micLocked || !voiceWanted) {{ micBtn.onclick = null; return; }}
     cloudConfirmed = true;
     micBtn.onclick = null;
     voicePrivacy.textContent = 'Mode cloud aktif: audio dikirim ke layanan pengenalan suara browser.';
@@ -1860,20 +2628,22 @@ function askCloud(callback) {{
   }};
 }}
 
+document.getElementById('enroll-clear').addEventListener('click', function () {{
+  enrollSamples = null;
+  post('/voiceprint/clear', {{}}).then(render).catch(fail);
+}});
 if (!RecognitionCtor) {{
+  document.getElementById('enroll').disabled = true;
   micBtn.disabled = true;
   pttBtn.disabled = true;
   wakeToggle.disabled = true;
   setVoiceStatus('Browser ini tidak mendukung pengenalan suara. Buka HUD ini di Chrome atau Edge terbaru untuk bicara ke SEMAR; perintah teks tetap jalan.');
 }} else {{
   document.getElementById('enroll').addEventListener('click', function () {{
+  if (micLocked) {{ setVoiceStatus('Berhenti darurat aktif. Tekan Reset dulu.'); return; }}
   enrollSamples = [];
   setVoiceStatus('Daftarkan suara: ucapkan "Semar, ini Bos" tiga kali.');
   if (!listening) micBtn.click();
-}});
-document.getElementById('enroll-clear').addEventListener('click', function () {{
-  enrollSamples = null;
-  post('/voiceprint/clear', {{}}).then(render).catch(fail);
 }});
 micBtn.addEventListener('click', function () {{
     if (micBtn.onclick) return; // klik konfirmasi cloud ditangani askCloud
@@ -1884,8 +2654,6 @@ micBtn.addEventListener('click', function () {{
   // Tahan-untuk-bicara: tekan mulai mendengar, lepas berhenti.
   // Debounce sederhana: lepas <50 ms sesudah tekan diabaikan
   // sebagai pantulan, tekan ulang <150 ms sesudah lepas juga.
-  var pttDownAt = 0;
-  var pttUpAt = 0;
   pttBtn.addEventListener('pointerdown', function (ev) {{
     ev.preventDefault();
     var now = Date.now();
@@ -1901,9 +2669,11 @@ micBtn.addEventListener('click', function () {{
   }});
   function pttRelease() {{
     if (!pttHeld) return;
-    // Ketukan <50 ms: batalkan mik, jangan biarkan terbuka.
-    if (Date.now() - pttDownAt < 50 && recognition && listening) {{
-      try {{ recognition.abort(); }} catch (e) {{}}
+    // Ketukan <50 ms: tandai sesi dibuang lalu abort, supaya
+    // transkrip yang sudah antre tidak terkirim sesudah lepas.
+    if (Date.now() - pttDownAt < 50 && recognition) {{
+      recognition._semarDiscard = true;
+      if (listening) {{ try {{ recognition.abort(); }} catch (e) {{}} }}
     }}
     pttHeld = false;
     pttWanted = false;
@@ -1913,6 +2683,10 @@ micBtn.addEventListener('click', function () {{
     if (listening && !wakeMode) stopListening();
     else setVisual('idle');
   }}
+  window.addEventListener('blur', pttRelease);
+  document.addEventListener('visibilitychange', function () {{
+    if (document.hidden) pttRelease();
+  }});
   pttBtn.addEventListener('pointerup', pttRelease);
   pttBtn.addEventListener('pointerleave', pttRelease);
   pttBtn.addEventListener('pointercancel', pttRelease);
@@ -1931,4 +2705,45 @@ micBtn.addEventListener('click', function () {{
 </html>
 "##
     )
+}
+
+#[cfg(test)]
+mod loop_panel_tests {
+    use super::*;
+
+    #[test]
+    fn penolakan_kunci_jujur_tanpa_nilai_kunci() {
+        let synthetic = format!("semar_mandor_{}", "ab".repeat(32));
+        let reason = format!("kunci tidak cocok untuk {synthetic}");
+        assert!(is_bridge_auth_rejection(&reason));
+        let safe = safe_bridge_reason(&reason);
+        assert!(safe.contains("kunci tidak cocok"), "{safe}");
+        assert!(safe.contains("perintah lokal tetap jalan"), "{safe}");
+        assert!(!safe.contains(&synthetic), "{safe}");
+        // Alasan lain yang membocorkan awalan kunci ikut digenerikkan.
+        let leaked = safe_bridge_reason(&format!("bridge error {synthetic}"));
+        assert!(!leaked.contains(&synthetic), "{leaked}");
+    }
+
+    #[test]
+    fn panel_json_terescape_dan_tanpa_rahasia() {
+        let panel = LoopPanel {
+            step_current: 2,
+            step_total: 3,
+            status: "berhenti".to_string(),
+            verification: "gagal".to_string(),
+            stop_reason: "dialog \"aneh\" muncul".to_string(),
+            receipt: "Receipt terakhir — langkah 2 dari 3".to_string(),
+            bridge_auth_rejected: true,
+        };
+        let json = with_panel("{\"message\":\"x\"}".to_string(), &panel);
+        assert!(json.contains("\"loop_status\""), "{json}");
+        assert!(json.contains("\\\"aneh\\\""), "{json}");
+        assert!(
+            json.contains("\"bridge_auth\":{\"rejected\":true"),
+            "{json}"
+        );
+        assert!(json.contains("kunci tidak cocok"), "{json}");
+        assert!(json.ends_with('}'), "{json}");
+    }
 }

@@ -174,13 +174,47 @@ const HELPER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 // Program sistem hanya dari path absolut yang dikenal, tidak pernah
 // dicari lewat PATH yang bisa dibajak proses lain.
 fn resolve_program(program: &str) -> Result<std::path::PathBuf, String> {
+    // Wajib berkas biasa yang bisa dieksekusi: direktori bernama
+    // "xdotool" atau berkas non-executable bukan program bantu.
+    fn usable(candidate: &std::path::Path) -> bool {
+        let Ok(metadata) = std::fs::metadata(candidate) else {
+            return false;
+        };
+        if !metadata.is_file() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            metadata.permissions().mode() & 0o111 != 0
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    }
     if program.contains('/') || program.contains('\\') {
-        return Ok(std::path::PathBuf::from(program));
+        // Path berpisah wajib absolut; path relatif bergantung cwd
+        // yang bisa diarahkan proses lain.
+        let bytes = program.as_bytes();
+        let absolute = program.starts_with('/')
+            || (bytes.len() >= 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && (bytes[2] == b'\\' || bytes[2] == b'/'));
+        if !absolute {
+            return Err(format!("{program} tidak tersedia di mesin ini"));
+        }
+        let candidate = std::path::PathBuf::from(program);
+        if usable(&candidate) {
+            return Ok(candidate);
+        }
+        return Err(format!("{program} tidak tersedia di mesin ini"));
     }
     ["/usr/bin", "/bin", "/usr/local/bin"]
         .iter()
         .map(|dir| std::path::Path::new(dir).join(program))
-        .find(|candidate| candidate.exists())
+        .find(|candidate| usable(candidate))
         .ok_or_else(|| format!("{program} tidak tersedia di mesin ini"))
 }
 
@@ -306,30 +340,62 @@ fn capture_bytes(program: &str, args: &[&str], max_bytes: usize) -> Result<Vec<u
     Ok(buf)
 }
 
+/// Sesi Wayland gagal tertutup untuk jalur X11: xdotool/xprop/import
+/// hanya melihat jendela XWayland, jadi keyboard/pointer/screenshot/
+/// fokus/tutup tidak boleh diklaim mengenai jendela yang sebenarnya.
+#[cfg(target_os = "linux")]
+fn reject_wayland(action: &str) -> Result<(), String> {
+    let display = std::env::var("WAYLAND_DISPLAY").ok();
+    let session = std::env::var("XDG_SESSION_TYPE").ok();
+    if crate::desktop_state::wayland_session(display.as_deref(), session.as_deref()) {
+        return Err(format!(
+            "sesi Wayland: {action} lewat X11 ditolak (hanya jendela XWayland yang terlihat)"
+        ));
+    }
+    Ok(())
+}
+
 /// Jendela berfokus sesudah lolos pemeriksaan; isinya id jendela X11.
 #[cfg(target_os = "linux")]
 fn focused_target() -> Result<String, String> {
+    Ok(focused_identity()?.0)
+}
+
+/// Identitas fokus yang diikat selama ketikan: id + judul persis.
+/// Pindah tab di jendela yang sama mengubah judul dan terdeteksi.
+#[cfg(target_os = "linux")]
+fn focused_identity() -> Result<(String, String), String> {
+    reject_wayland("keyboard")?;
     let unknown = "jendela fokus tidak bisa dikenali (butuh xdotool+xprop); keyboard ditolak";
     let id = capture("xdotool", &["getwindowfocus"]).ok_or(unknown)?;
+    if !crate::desktop_state::is_valid_x11_window_id(&id) {
+        return Err(unknown.to_string());
+    }
     let class = capture("xprop", &["-id", &id, "WM_CLASS"])
-        .filter(|c| c.contains('"'))
+        .filter(|c| crate::desktop_state::parse_wm_class_parts(c).is_some())
         .ok_or(unknown)?;
-    window_allowed(&id, &class)?;
-    Ok(id)
+    let title = window_allowed(&id, &class)?;
+    Ok((id, title))
 }
 
 /// Jendela di bawah penunjuk. Window manager yang membingkai mengembalikan
 /// bingkainya, jadi keturunan ber-WM_CLASS ikut diperiksa; tanpa hasil,
-/// naik ke induk. Desktop kosong (root) ditolak.
+/// naik ke induk. Anak terlarang di bawah induk ber-kelas jinak tetap
+/// menolak klik. Desktop kosong (root) ditolak.
 #[cfg(target_os = "linux")]
 fn pointer_target_allowed() -> Result<(), String> {
+    reject_wayland("klik")?;
     let unknown = || "jendela di bawah kursor tidak bisa dikenali; klik ditolak".to_string();
     let location = capture("xdotool", &["getmouselocation", "--shell"]).ok_or_else(unknown)?;
     let mut id = location
         .lines()
         .find_map(|l| l.strip_prefix("WINDOW="))
         .ok_or_else(unknown)?
+        .trim()
         .to_string();
+    if !crate::desktop_state::is_valid_x11_window_id(&id) {
+        return Err(unknown());
+    }
     for _ in 0..8 {
         let tree = capture("xwininfo", &["-tree", "-id", &id]).ok_or_else(unknown)?;
         let parent = tree
@@ -338,22 +404,40 @@ fn pointer_target_allowed() -> Result<(), String> {
             .and_then(|l| l.split_whitespace().next())
             .ok_or_else(unknown)?
             .to_string();
+        if parent != "0x0" && !crate::desktop_state::is_valid_x11_window_id(&parent) {
+            return Err(unknown());
+        }
+        // Semua anak/keturunan yang terdaftar di pohon diperiksa,
+        // juga bila jendela ini sendiri sudah ber-WM_CLASS.
+        let children: Vec<String> = tree
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("0x") && line.contains(": (\""))
+            .filter_map(|line| line.split_whitespace().next().map(str::to_string))
+            .collect();
+        if children.len() > 256 {
+            return Err(unknown());
+        }
+        for child in &children {
+            if !crate::desktop_state::is_valid_x11_window_id(child) {
+                return Err(unknown());
+            }
+            child_window_allowed(child)?;
+        }
         if parent == "0x0" {
             break;
         }
         let class = capture("xprop", &["-id", &id, "WM_CLASS"]).ok_or_else(unknown)?;
-        if class.contains('"') {
-            return window_allowed(&id, &class);
+        if crate::desktop_state::parse_wm_class_parts(&class).is_some() {
+            window_allowed(&id, &class)?;
+            return Ok(());
         }
-        // Baris anak: `0x400001 "judul": ("nama" "Kelas")  WxH+X+Y`.
+        // Bingkai tanpa kelas: wajib ada anak ber-kelas yang lolos
+        // pemeriksaan penuh, kalau tidak naik ke induk.
         let mut found = false;
-        for line in tree.lines().map(str::trim) {
-            if !line.starts_with("0x") || !line.contains(": (\"") {
-                continue;
-            }
-            let child = line.split_whitespace().next().ok_or_else(unknown)?;
+        for child in &children {
             let class = capture("xprop", &["-id", child, "WM_CLASS"])
-                .filter(|c| c.contains('"'))
+                .filter(|c| crate::desktop_state::parse_wm_class_parts(c).is_some())
                 .ok_or_else(unknown)?;
             window_allowed(child, &class)?;
             found = true;
@@ -366,19 +450,60 @@ fn pointer_target_allowed() -> Result<(), String> {
     Err(unknown())
 }
 
+/// Pemeriksaan anak jendela di bawah penunjuk: sub-jendela toolkit
+/// tanpa WM_CLASS adalah bagian aplikasi induk, tetapi anak yang
+/// kelasnya terlarang, judulnya HUD, atau prosesnya memegang pty
+/// menolak klik walau induknya jinak.
 #[cfg(target_os = "linux")]
-fn window_allowed(id: &str, class: &str) -> Result<(), String> {
-    let title = capture("xdotool", &["getwindowname", id]).unwrap_or_default();
+fn child_window_allowed(id: &str) -> Result<(), String> {
+    if let Some(class) = capture("xprop", &["-id", id, "WM_CLASS"]) {
+        if crate::desktop_state::parse_wm_class_parts(&class).is_some()
+            && crate::desktop_state::forbidden_keyboard_class(&class)
+        {
+            return Err(
+                "jendela anak di bawah kursor adalah terminal/peluncur; klik ditolak".to_string(),
+            );
+        }
+    }
+    if let Some(title) = capture("xdotool", &["getwindowname", id]) {
+        if crate::desktop_state::is_hud_title(&title) {
+            return Err("klik masih mengenai HUD SEMAR; pindah dulu ke jendela tujuan".to_string());
+        }
+    }
+    let pid = capture("xprop", &["-id", id, "_NET_WM_PID"])
+        .and_then(|raw| raw.rsplit('=').next()?.trim().parse::<u32>().ok());
+    if pid.is_some_and(holds_pty) {
+        return Err("jendela anak di bawah kursor memegang terminal; klik ditolak".to_string());
+    }
+    Ok(())
+}
+
+/// Pemeriksaan penuh satu jendela penerima injeksi. Gagal tertutup:
+/// judul yang gagal dibaca ditolak (judul kosong yang terbaca sah),
+/// dan `_NET_WM_PID` yang tidak terbaca ditolak untuk keyboard/
+/// pointer karena kepemilikan pty tidak bisa dibuktikan aman.
+/// Mengembalikan judul yang terbaca untuk diikat pemanggil.
+#[cfg(target_os = "linux")]
+fn window_allowed(id: &str, class: &str) -> Result<String, String> {
+    if !crate::desktop_state::is_valid_x11_window_id(id) {
+        return Err("id jendela tidak sah; injeksi ditolak".to_string());
+    }
+    let title = capture("xdotool", &["getwindowname", id])
+        .ok_or_else(|| "judul jendela fokus tidak bisa dibaca; injeksi ditolak".to_string())?;
     if crate::desktop_state::is_hud_title(&title) {
         return Err("fokus masih di HUD SEMAR; pindah dulu ke jendela tujuan".to_string());
     }
     // Terminal yang diganti nama/kelas tetap memegang pty master.
     let pid = capture("xprop", &["-id", id, "_NET_WM_PID"])
-        .and_then(|raw| raw.rsplit('=').next()?.trim().parse::<u32>().ok());
-    if crate::desktop_state::forbidden_keyboard_class(class) || pid.is_some_and(holds_pty) {
+        .and_then(|raw| raw.rsplit('=').next()?.trim().parse::<u32>().ok())
+        .filter(|pid| *pid != 0)
+        .ok_or_else(|| {
+            "pemilik jendela fokus tidak bisa dikenali (_NET_WM_PID); injeksi ditolak".to_string()
+        })?;
+    if crate::desktop_state::forbidden_keyboard_class(class) || holds_pty(pid) {
         return Err("fokus ada di terminal/peluncur; mengetik perintah selalu ditolak".to_string());
     }
-    Ok(())
+    Ok(title)
 }
 
 /// Apakah proses pemilik jendela atau keturunannya memegang /dev/ptmx.
@@ -448,23 +573,26 @@ impl Desktop for SystemDesktop {
         focused_target().map(|_| ())
     }
     fn type_text(&self, text: &str) -> Result<(), String> {
-        // Satu karakter per panggilan: id fokus dicek tiap karakter, dan
-        // pemeriksaan penuh (judul/kelas/pty) tiap 16 karakter. Fokus yang
-        // pindah paling banyak meloloskan satu karakter.
-        let expected = focused_target()?;
+        // Satu karakter per panggilan: id DAN judul fokus dicek tiap
+        // karakter (pindah tab HUD di jendela yang sama terdeteksi),
+        // pemeriksaan penuh (kelas/pid/pty) tiap 16 karakter. Fokus
+        // yang pindah paling banyak meloloskan satu karakter.
+        let expected = focused_identity()?;
         let moved = || "fokus berpindah saat mengetik; sisa teks dibatalkan".to_string();
         let mut buf = [0u8; 4];
         for (index, ch) in text.chars().enumerate() {
-            if index % 16 == 15 && focused_target().as_ref() != Ok(&expected) {
+            if index % 16 == 15 && focused_identity().as_ref() != Ok(&expected) {
                 return Err(moved());
             }
-            if capture("xdotool", &["getwindowfocus"]).as_ref() != Some(&expected) {
+            if capture("xdotool", &["getwindowfocus"]).as_ref() != Some(&expected.0)
+                || capture("xdotool", &["getwindowname", &expected.0]).as_ref() != Some(&expected.1)
+            {
                 return Err(moved());
             }
             let part: &str = ch.encode_utf8(&mut buf);
             run_fixed("xdotool", &["type", "--clearmodifiers", "--", part])?;
         }
-        if focused_target().as_ref() != Ok(&expected) {
+        if focused_identity().as_ref() != Ok(&expected) {
             return Err(moved());
         }
         Ok(())
@@ -472,13 +600,16 @@ impl Desktop for SystemDesktop {
     fn press_key(&self, combo: &str) -> Result<(), String> {
         // Guard di dalam, tepat sebelum kirim: fokus yang pindah
         // sesudah persetujuan/audit tidak boleh menerima tombol.
-        let expected = focused_target()?;
-        if capture("xdotool", &["getwindowfocus"]).as_ref() != Some(&expected) {
+        let expected = focused_identity()?;
+        if capture("xdotool", &["getwindowfocus"]).as_ref() != Some(&expected.0)
+            || capture("xdotool", &["getwindowname", &expected.0]).as_ref() != Some(&expected.1)
+        {
             return Err("fokus berpindah sebelum tombol ditekan; dibatalkan".to_string());
         }
         run_fixed("xdotool", &["key", "--clearmodifiers", &xdotool_key(combo)])
     }
     fn move_mouse(&self, x: u32, y: u32) -> Result<(), String> {
+        reject_wayland("gerak kursor")?;
         run_fixed(
             "xdotool",
             // Tanpa --sync: xdotool menunggu selamanya bila posisi tak berubah.
@@ -491,6 +622,11 @@ impl Desktop for SystemDesktop {
         count: u32,
         at: Option<(u32, u32)>,
     ) -> Result<(), String> {
+        // Klik tengah menempel clipboard; di terminal itu menjalankan
+        // perintah. Ditolak di backend juga, bukan hanya di perintah.
+        if button == MouseButton::Middle {
+            return Err("klik tengah (tempel) selalu ditolak".to_string());
+        }
         if let Some((x, y)) = at {
             self.move_mouse(x, y)?;
         }
@@ -498,7 +634,7 @@ impl Desktop for SystemDesktop {
         pointer_target_allowed()?;
         let code = match button {
             MouseButton::Left => "1",
-            MouseButton::Middle => "2",
+            MouseButton::Middle => unreachable!("klik tengah sudah ditolak di atas"),
             MouseButton::Right => "3",
         };
         for _ in 0..count.max(1) {
@@ -522,25 +658,31 @@ impl Desktop for SystemDesktop {
         )
     }
     fn focus_app(&self, name: &str) -> Result<(), String> {
+        reject_wayland("fokus aplikasi")?;
+        // Nama dicocokkan harfiah: metakarakter regex di-escape agar
+        // tidak menangkap jendela lain (defense-in-depth).
+        let pattern = format!("^{}$", crate::desktop_state::escape_regex_literal(name));
         run_fixed(
             "xdotool",
             &[
                 "search",
                 "--class",
                 "--classname",
-                &format!("^{name}$"),
+                &pattern,
                 "windowactivate",
                 "--sync",
             ],
         )
     }
     fn close_app(&self, name: &str) -> Result<(), String> {
+        reject_wayland("tutup aplikasi")?;
         // `xdotool windowclose` menghancurkan jendela (data belum
         // tersimpan hilang). `wmctrl -c` hanya MEMINTA tutup, sehingga
         // aplikasi masih bisa menampilkan dialog simpan.
         resolve_program("wmctrl").map_err(|_| {
             "tutup aplikasi butuh wmctrl; ditolak agar data tidak hilang".to_string()
         })?;
+        let pattern = format!("^{}$", crate::desktop_state::escape_regex_literal(name));
         let ids = capture(
             "xdotool",
             &[
@@ -548,16 +690,26 @@ impl Desktop for SystemDesktop {
                 "--onlyvisible",
                 "--class",
                 "--classname",
-                &format!("^{name}$"),
+                &pattern,
             ],
         )
         .ok_or_else(|| format!("jendela {name} tidak ditemukan"))?;
-        let id: u64 = ids
-            .split_whitespace()
-            .next()
-            .and_then(|raw| raw.parse().ok())
-            .ok_or_else(|| format!("jendela {name} tidak ditemukan"))?;
-        run_fixed("wmctrl", &["-i", "-c", &format!("0x{id:08x}")])
+        let mut closed = 0usize;
+        let mut last_err = None;
+        for raw in ids.split_whitespace().take(100) {
+            if crate::desktop_state::is_valid_x11_window_id(raw) {
+                if let Ok(id) = raw.parse::<u64>() {
+                    match run_fixed("wmctrl", &["-i", "-c", &format!("0x{id:08x}")]) {
+                        Ok(()) => closed += 1,
+                        Err(e) => last_err = Some(e),
+                    }
+                }
+            }
+        }
+        if closed == 0 {
+            return Err(last_err.unwrap_or_else(|| format!("jendela {name} tidak ditemukan")));
+        }
+        Ok(())
     }
     fn volume(&self, action: VolumeAction) -> Result<(), String> {
         match action {
@@ -571,6 +723,7 @@ impl Desktop for SystemDesktop {
         }
     }
     fn windows(&self) -> Result<Vec<WindowSnapshot>, String> {
+        reject_wayland("daftar jendela")?;
         use crate::desktop_state::{parse_geometry_shell, parse_wm_class, MAX_WINDOW_TITLE_BYTES};
         // xdotool wajib ada; tanpa itu gagal jelas, bukan daftar kosong.
         resolve_program("xdotool")?;
@@ -579,6 +732,10 @@ impl Desktop for SystemDesktop {
         let focused_id = capture("xdotool", &["getwindowfocus"]).unwrap_or_default();
         let mut windows = Vec::new();
         for id in ids.split_whitespace().take(200) {
+            // Id bukan numerik tidak pernah diteruskan sebagai argumen.
+            if !crate::desktop_state::is_valid_x11_window_id(id) {
+                continue;
+            }
             let title = capture("xdotool", &["getwindowname", id]).unwrap_or_default();
             let title: String = title.chars().take(MAX_WINDOW_TITLE_BYTES).collect();
             let app = capture("xprop", &["-id", id, "WM_CLASS"])
@@ -603,6 +760,7 @@ impl Desktop for SystemDesktop {
         )
     }
     fn screenshot_png(&self) -> Result<Vec<u8>, String> {
+        reject_wayland("tangkap layar")?;
         // ImageMagick `import` menulis PNG ke stdout; tanpa shell dan
         // tanpa berkas sementara. Wayland tidak didukung jalur ini.
         capture_bytes(
@@ -685,6 +843,12 @@ fn xdotool_key(combo: &str) -> String {
 
 #[cfg(target_os = "macos")]
 impl Desktop for SystemDesktop {
+    fn abort(&self) {
+        ABORT.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    fn resume(&self) {
+        ABORT.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
     fn keyboard_guard(&self) -> Result<(), String> {
         // Belum ada pengenal jendela fokus di platform ini: fail-closed.
         Err(
@@ -733,13 +897,26 @@ impl Desktop for SystemDesktop {
         Err("gulir macOS belum tersedia di SEMAR".to_string())
     }
     fn focus_app(&self, name: &str) -> Result<(), String> {
+        // Hanya aplikasi yang sudah berjalan: `activate` pada aplikasi
+        // tertutup meluncurkannya, dan fokus tidak boleh menjadi
+        // peluncur. Nama tetap lewat argv, bukan masuk skrip.
         run_fixed(
             "osascript",
             &[
                 "-e",
                 "on run argv",
                 "-e",
-                "tell application (item 1 of argv) to activate",
+                "set appName to item 1 of argv",
+                "-e",
+                "if application appName is running then",
+                "-e",
+                "tell application appName to activate",
+                "-e",
+                "else",
+                "-e",
+                "error \"aplikasi tidak berjalan\"",
+                "-e",
+                "end if",
                 "-e",
                 "end run",
                 name,
@@ -747,13 +924,25 @@ impl Desktop for SystemDesktop {
         )
     }
     fn close_app(&self, name: &str) -> Result<(), String> {
+        // Sama: `quit` hanya untuk aplikasi yang sudah berjalan,
+        // jangan sampai menutup justru meluncurkan aplikasi tertutup.
         run_fixed(
             "osascript",
             &[
                 "-e",
                 "on run argv",
                 "-e",
-                "tell application (item 1 of argv) to quit",
+                "set appName to item 1 of argv",
+                "-e",
+                "if application appName is running then",
+                "-e",
+                "tell application appName to quit",
+                "-e",
+                "else",
+                "-e",
+                "error \"aplikasi tidak berjalan\"",
+                "-e",
+                "end if",
                 "-e",
                 "end run",
                 name,
@@ -864,8 +1053,6 @@ mod windows_impl {
     const MOUSEEVENTF_LEFTUP: u32 = 0x0004;
     const MOUSEEVENTF_RIGHTDOWN: u32 = 0x0008;
     const MOUSEEVENTF_RIGHTUP: u32 = 0x0010;
-    const MOUSEEVENTF_MIDDLEDOWN: u32 = 0x0020;
-    const MOUSEEVENTF_MIDDLEUP: u32 = 0x0040;
     const MOUSEEVENTF_WHEEL: u32 = 0x0800;
     const WM_CLOSE: u32 = 0x0010;
     const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
@@ -977,6 +1164,8 @@ mod windows_impl {
         fn CloseHandle(handle: *mut c_void) -> i32;
         fn GetCurrentProcess() -> *mut c_void;
         fn GetCurrentProcessId() -> u32;
+        fn GetLastError() -> u32;
+        fn SetLastError(code: u32);
     }
 
     #[link(name = "advapi32")]
@@ -1003,14 +1192,23 @@ mod windows_impl {
         Some(String::from_utf16_lossy(&buffer[..len as usize]))
     }
 
+    /// Judul jendela: `None` = gagal dibaca (ditolak), `Some("")` =
+    /// judul kosong yang sah. GetWindowTextW mengembalikan 0 untuk
+    /// keduanya, jadi GetLastError membedakannya: galat tercatat
+    /// berarti gagal baca. Judul yang memenuhi buffer juga ditolak
+    /// karena terpotong dan bisa menyembunyikan akhiran HUD.
     #[allow(unsafe_code)]
-    fn window_title(window: *mut c_void) -> String {
+    fn window_title(window: *mut c_void) -> Option<String> {
         let mut buffer = vec![0u16; 1024];
+        unsafe { SetLastError(0) };
         let len = unsafe { GetWindowTextW(window, buffer.as_mut_ptr(), buffer.len() as i32) };
-        if len <= 0 {
-            return String::new();
+        if len < 0 || len as usize >= buffer.len() - 1 {
+            return None;
         }
-        String::from_utf16_lossy(&buffer[..(len as usize).min(buffer.len() - 1)])
+        if len == 0 && unsafe { GetLastError() } != 0 {
+            return None;
+        }
+        Some(String::from_utf16_lossy(&buffer[..len as usize]))
     }
 
     #[allow(unsafe_code)]
@@ -1049,11 +1247,22 @@ mod windows_impl {
                 &mut returned,
             )
         };
-        if ok == 0 || returned == 0 || returned as usize > buffer_bytes {
+        // TOKEN_MANDATORY_LABEL (penunjuk + atribut) plus SID minimum
+        // (8 byte kepala + satu sub-authority) wajib muat di byte
+        // yang benar-benar dikembalikan, bukan hanya di buffer.
+        let minimum = std::mem::size_of::<usize>() + 4 + 8 + 4;
+        if ok == 0 || (returned as usize) < minimum || returned as usize > buffer_bytes {
             return None;
         }
         let sid = unsafe { *(buffer.as_ptr() as *const *mut c_void) };
         if sid.is_null() {
+            return None;
+        }
+        // Penunjuk SID wajib menunjuk ke dalam daerah yang
+        // dikembalikan; di luar itu isinya tidak bisa dipercaya.
+        let buffer_start = buffer.as_ptr() as usize;
+        let sid_addr = sid as usize;
+        if sid_addr < buffer_start || sid_addr + 8 > buffer_start + returned as usize {
             return None;
         }
         let count_ptr = unsafe { GetSidSubAuthorityCount(sid) };
@@ -1061,7 +1270,7 @@ mod windows_impl {
             return None;
         }
         let count = unsafe { *count_ptr };
-        if count == 0 {
+        if count == 0 || sid_addr + 8 + usize::from(count) * 4 > buffer_start + returned as usize {
             return None;
         }
         let rid_ptr = unsafe { GetSidSubAuthority(sid, (count - 1) as u32) };
@@ -1116,6 +1325,8 @@ mod windows_impl {
         process_id: u32,
         image: String,
         class: String,
+        title: String,
+        focused_child_class: Option<String>,
     }
 
     pub fn keyboard_guard() -> Result<(), String> {
@@ -1139,7 +1350,18 @@ mod windows_impl {
         if under.is_null() {
             return Err("jendela di bawah kursor tidak dikenal; klik ditolak".to_string());
         }
-        window_identity(unsafe { GetAncestor(under, GA_ROOT) }).map(|_| ())
+        // Nilai jendela di bawah penunjuk itu sendiri (kelas, pid,
+        // citra prosesnya) DAN akar/leluhurnya: anak terminal di
+        // bawah induk jinak tidak boleh lolos lewat induknya.
+        window_identity(under)?;
+        let root = unsafe { GetAncestor(under, GA_ROOT) };
+        if root.is_null() {
+            return Err("jendela di bawah kursor tidak dikenal; klik ditolak".to_string());
+        }
+        if root != under {
+            window_identity(root)?;
+        }
+        Ok(())
     }
 
     #[allow(unsafe_code)]
@@ -1192,20 +1414,28 @@ mod windows_impl {
         }
         let identity = identify_process(effective_process_id).ok_or_else(unknown)?;
         let own_integrity = integrity_level(unsafe { GetCurrentProcess() });
-        crate::desktop_state::windows_keyboard_verdict(&crate::desktop_state::WindowsForeground {
-            process_image: identity.image.clone(),
-            window_class: effective_class.clone(),
-            title: window_title(foreground),
-            focused_child_class,
-            target_integrity: identity.integrity,
-            own_integrity,
-            is_own_process: effective_process_id == own_process_id,
-        })?;
+        let title = window_title(foreground);
+        let own_profile = std::env::var("USERPROFILE").ok();
+        crate::desktop_state::windows_keyboard_verdict_checked(
+            &crate::desktop_state::WindowsForeground {
+                process_image: identity.image.clone(),
+                window_class: effective_class.clone(),
+                title: title.clone().unwrap_or_default(),
+                focused_child_class: focused_child_class.clone(),
+                target_integrity: identity.integrity,
+                own_integrity,
+                is_own_process: effective_process_id == own_process_id,
+            },
+            own_profile.as_deref(),
+            title.as_deref(),
+        )?;
         Ok(ForegroundIdentity {
             window: foreground as usize,
             process_id: effective_process_id,
             image: identity.image,
             class: effective_class,
+            title: title.unwrap_or_default(),
+            focused_child_class,
         })
     }
 
@@ -1346,7 +1576,7 @@ mod windows_impl {
     }
 
     pub fn press_key(combo: &str) -> Result<(), String> {
-        keyboard_guard()?;
+        let expected = keyboard_guard_identity()?;
         let parts: Vec<&str> = combo.split('+').collect();
         let mut vks = Vec::new();
         for part in &parts {
@@ -1361,14 +1591,22 @@ mod windows_impl {
         for vk in vks.iter().rev() {
             inputs.push(key_event(*vk, 0, KEYEVENTF_KEYUP));
         }
+        // Guard ulang + banding identitas persis tepat sebelum kirim:
+        // fokus yang berpindah (termasuk pindah tab/judul) sesudah
+        // guard pertama tidak boleh menerima tombol.
+        if keyboard_guard_identity()? != expected {
+            return Err("fokus berpindah sebelum tombol ditekan; dibatalkan".to_string());
+        }
         aborted()?;
         send(&inputs)
     }
 
     pub fn move_mouse(x: u32, y: u32) -> Result<(), String> {
         aborted()?;
+        let x = i32::try_from(x).map_err(|_| "koordinat kursor di luar jangkauan".to_string())?;
+        let y = i32::try_from(y).map_err(|_| "koordinat kursor di luar jangkauan".to_string())?;
         #[allow(unsafe_code)]
-        let ok = unsafe { SetCursorPos(x as i32, y as i32) };
+        let ok = unsafe { SetCursorPos(x, y) };
         if ok != 0 {
             Ok(())
         } else {
@@ -1381,13 +1619,17 @@ mod windows_impl {
         count: u32,
         at: Option<(u32, u32)>,
     ) -> Result<(), String> {
+        // Klik tengah menempel clipboard; ditolak di backend juga.
+        if button == MouseButton::Middle {
+            return Err("klik tengah (tempel) selalu ditolak".to_string());
+        }
         if let Some((x, y)) = at {
             move_mouse(x, y)?;
         }
         let (down, up) = match button {
             MouseButton::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
             MouseButton::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
-            MouseButton::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+            MouseButton::Middle => unreachable!("klik tengah sudah ditolak di atas"),
         };
         for _ in 0..count.max(1) {
             pointer_guard()?;
@@ -1466,7 +1708,15 @@ mod windows_impl {
             SettingsPage::Battery => "ms-settings:batterysaver",
             SettingsPage::Privacy => "ms-settings:privacy",
         };
-        super::run_fixed("C:\\Windows\\explorer.exe", &[uri])
+        // Explorer dari SystemRoot tervalidasi, bukan PATH dan bukan
+        // path tetap yang bisa salah drive/ditanami.
+        let system_root = std::env::var("SystemRoot").ok();
+        let explorer =
+            crate::desktop_state::windows_system_program(system_root.as_deref(), "explorer.exe")
+                .ok_or_else(|| {
+                    "SystemRoot tidak bisa divalidasi; pengaturan ditolak".to_string()
+                })?;
+        super::run_fixed(&explorer, &[uri])
     }
 }
 

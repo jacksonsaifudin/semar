@@ -8,7 +8,11 @@
 //!
 //! Aturannya:
 //! - Tekan saat diam: mulai mendengar.
-//! - Lepas saat mendengar (sesudah pantulan awal): berhenti.
+//! - Lepas sebelum tahan minimum (`min_hold_ms`): dengar dibatalkan
+//!   (`StopReason::TooShort`); transkrip apa pun dari tekanan itu
+//!   wajib dibuang pemanggil, tidak pernah menjadi perintah.
+//! - Lepas saat mendengar sesudah tahan minimum: berhenti dan
+//!   transkripnya boleh menjadi perintah.
 //! - Tekan berulang saat mendengar: diabaikan.
 //! - Tekan terlalu cepat sesudah lepas: pantulan, diabaikan.
 //! - Mendengar melewati batas maksimum: berhenti sendiri.
@@ -57,7 +61,12 @@ pub enum PttEvent {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopReason {
+    /// Dilepas sesudah tahan minimum: transkrip boleh diproses.
     Released,
+    /// Dilepas sebelum tahan minimum: tekanan terlalu singkat,
+    /// dengar dibatalkan dan transkripnya wajib dibuang — tidak
+    /// boleh menjadi perintah.
+    TooShort,
     Timeout,
     Emergency,
 }
@@ -153,16 +162,19 @@ impl PushToTalk {
             },
             PttEvent::Release => match self.state {
                 PttState::Listening => {
-                    // Ketukan sangat cepat = batal dengar, bukan
-                    // macet mendengar sampai batas maksimum.
-                    if now_ms.saturating_sub(self.listening_since_ms) < self.min_hold_ms {
-                        self.state = PttState::Idle;
-                        self.last_release_ms = Some(now_ms);
-                        return PttEffect::StopListening(StopReason::Released);
-                    }
+                    // Lepas sebelum tahan minimum = batal dengar
+                    // tanpa perintah, bukan macet mendengar sampai
+                    // batas maksimum dan bukan perintah dari
+                    // ketukan tak sengaja. Cap waktu yang mundur
+                    // juga tidak membuktikan tahan minimum.
+                    let held_ms = now_ms.saturating_sub(self.listening_since_ms);
                     self.state = PttState::Idle;
                     self.last_release_ms = Some(now_ms);
-                    PttEffect::StopListening(StopReason::Released)
+                    if held_ms < self.min_hold_ms {
+                        PttEffect::StopListening(StopReason::TooShort)
+                    } else {
+                        PttEffect::StopListening(StopReason::Released)
+                    }
                 }
                 _ => PttEffect::Ignored,
             },
@@ -170,9 +182,16 @@ impl PushToTalk {
                 if self.state == PttState::Listening
                     && now_ms.saturating_sub(self.listening_since_ms) >= self.max_listen_ms
                 {
+                    // Batas maksimum yang lebih kecil dari tahan
+                    // minimum tetap tidak menghasilkan perintah.
+                    let held_ms = now_ms.saturating_sub(self.listening_since_ms);
                     self.state = PttState::Idle;
                     self.last_release_ms = Some(now_ms);
-                    PttEffect::StopListening(StopReason::Timeout)
+                    if held_ms < self.min_hold_ms {
+                        PttEffect::StopListening(StopReason::TooShort)
+                    } else {
+                        PttEffect::StopListening(StopReason::Timeout)
+                    }
                 } else {
                     PttEffect::None
                 }

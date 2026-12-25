@@ -1,7 +1,9 @@
 //! Pengenal jendela foreground Windows: logika putusan murni.
 //! FFI-nya sendiri hanya bisa dibuktikan di mesin Windows asli.
 
-use semar::desktop_state::{windows_keyboard_verdict, WindowsForeground};
+use semar::desktop_state::{
+    windows_keyboard_verdict, windows_keyboard_verdict_checked, WindowsForeground,
+};
 
 fn foreground(image: &str, class: &str) -> WindowsForeground {
     WindowsForeground {
@@ -162,6 +164,14 @@ fn anak_fokus_konsol_ditolak() {
 
 #[test]
 fn aplikasi_portabel_dan_samaran_di_downloads_ditolak() {
+    // Profil eksplisit: hasil tidak bergantung USERPROFILE mesin uji.
+    let verdict = |image: &str, class: &str| {
+        windows_keyboard_verdict_checked(
+            &foreground(image, class),
+            Some(r"C:\Users\bos"),
+            Some("Dokumen"),
+        )
+    };
     for image in [
         r"C:\Users\bos\Downloads\notepad.exe",
         r"C:\Users\bos\Desktop\chrome.exe",
@@ -169,15 +179,27 @@ fn aplikasi_portabel_dan_samaran_di_downloads_ditolak() {
         r"D:\portable\notepad.exe",
         r"C:\Windows\..\Windows\System32\notepad.exe",
         r"C:\Windows\System32\notepad.exe:ads",
+        // AppData profil orang lain tidak pernah dipercaya.
+        r"C:\Users\orang\AppData\Local\Programs\App\app.exe",
     ] {
-        assert!(
-            windows_keyboard_verdict(&foreground(image, "Notepad")).is_err(),
-            "{image}"
-        );
+        assert!(verdict(image, "Notepad").is_err(), "{image}");
     }
-    assert!(windows_keyboard_verdict(&foreground(
+    assert!(verdict(
         r"C:\Users\bos\AppData\Local\Programs\App\app.exe",
         "Chrome_WidgetWin_1"
-    ))
+    )
     .is_ok());
+    // Pin profil: path yang sama ditolak bila profil saat ini
+    // orang lain atau tidak bisa ditentukan.
+    for profile in [Some(r"C:\Users\orang"), None] {
+        assert!(windows_keyboard_verdict_checked(
+            &foreground(
+                r"C:\Users\bos\AppData\Local\Programs\App\app.exe",
+                "Chrome_WidgetWin_1"
+            ),
+            profile,
+            Some("Dokumen"),
+        )
+        .is_err());
+    }
 }

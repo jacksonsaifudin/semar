@@ -4,6 +4,8 @@
 //! - `semar demo` — bukti ujung-ke-ujung di proses yang sama
 //! - `semar check [--allow-app nama=/path/absolut]... <perintah...>`
 //! - `semar stop|reset --port N --token-file BERKAS` — kendali HUD
+//!   (token hanya lewat berkas 0600 atau SEMAR_TOKEN; `--token`
+//!   di baris perintah ditolak karena terlihat di daftar proses)
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
@@ -27,12 +29,13 @@ fn print_help() {
          \x20 semar serve --sandbox DIR [--allow-app nama=/path/absolut]...\n\
          \x20       [--mandor-url http://127.0.0.1:PORT/plan] [--mandor-token-file BERKAS]\n\
          \x20 semar mandor --sandbox DIR --mandor-url http://127.0.0.1:PORT/plan\n\
-         \x20       [--allow-app nama=/path/absolut]... <tujuan...>\n\
+         \x20       [--mandor-token-file BERKAS] [--allow-app nama=/path/absolut]... <tujuan...>\n\
          \x20 semar demo\n\
          \x20 semar check [--allow-app nama=/path/absolut]... <perintah...>\n\
          \x20 semar say <teks...>              (SEMAR membacakan teks)\n\
          \x20 semar voice-check                (cek kesiapan suara)\n\
          \x20 semar tray                       (menu + keadaan tray)\n\
+         \x20 semar --version                  (versi)\n\
          \x20 semar stop --port N --token-file BERKAS\n\
          \x20 semar reset --port N --token-file BERKAS\n\
          \n\
@@ -44,9 +47,9 @@ fn print_help() {
          \x20 buat/create file <path> <isi...>   (berisiko: wajib persetujuan)\n\
          \x20 buka/open <aplikasi-daftar-izin>   (sepele)\n\
          \x20 buka/open https://...              (berisiko: wajib persetujuan)\n\
-         \x20 ketik/type <teks> | tekan/press <tombol> | klik/click [x y]\n\
+         \x20 ketik/type <teks> | tekan/press <tombol> | klik/click kiri|kanan [ganda] [x y]\n\
          \x20 kursor <x> <y> | gulir/scroll atas|bawah | fokus/focus <aplikasi>\n\
-         \x20 tutup/close <aplikasi> | volume naik|turun|bisu|status | pengaturan [halaman]\n\
+         \x20 tutup/close <aplikasi> | volume naik|turun|bisu|nyala|toggle|status | pengaturan [halaman]\n\
          \x20 daftar jendela | jendela aktif | daftar elemen   (sepele: baca keadaan)\n\
          \x20 aktifkan tombol <nama> | ketik di kolom <nama> <teks>  (berisiko)\n\
          \x20 tangkap layar <path.png>   (berisiko, sandbox saja)\n\
@@ -55,7 +58,20 @@ fn print_help() {
          Bahasa Indonesia). SEMAR menjawab bersuara; suara Bos mutlak,\n\
          aksi berisiko yang diucapkan langsung dijalankan.\n\
          Izin hanya untuk aksi berisiko. Shell bebas, hapus, kata sandi,\n\
-         uang, dan URL lokal/privat selalu ditolak."
+         uang, dan URL lokal/privat selalu ditolak.\n\
+         Kode keluar check: 0 sepele, 2 berisiko, 3 BLOCK, 1 galat.\n\
+         Kunci penghubung SEMAR-Mandor wajib untuk bridge: jalur utama\n\
+         --mandor-token-file BERKAS (path berkas token pilihan Bos,\n\
+         berizin 0600), alternatifnya variabel SEMAR_MANDOR_TOKEN.\n\
+         Bila keduanya ada, berkas token menang dan variabel\n\
+         lingkungan diabaikan; berkas yang disebut wajib sah, variabel\n\
+         tidak jadi cadangan diam-diam. Nilai kunci tidak pernah\n\
+         ditampilkan di HUD, log, atau pesan galat.\n\
+         Token stop/reset wajib: --token-file BERKAS atau SEMAR_TOKEN,\n\
+         berkas token menang atas variabel lingkungan;\n\
+         --token di baris perintah ditolak. Berkas token wajib berkas\n\
+         biasa berizin 0600 (bukan symlink/FIFO), maksimum 4096 byte.\n\
+         Demo tidak butuh kunci/bridge: semar demo"
     );
 }
 
@@ -98,15 +114,154 @@ fn parse_allow_app(spec: &str, apps: &mut BTreeMap<String, AllowApp>) -> Result<
     Ok(())
 }
 
-fn read_mandor_token(path: &str) -> Result<String, String> {
-    let mut file =
-        std::fs::File::open(path).map_err(|e| format!("tidak bisa membaca token Mandor: {e}"))?;
-    let mut content = String::new();
-    Read::by_ref(&mut file)
-        .take(4096)
-        .read_to_string(&mut content)
-        .map_err(|e| format!("tidak bisa membaca token Mandor: {e}"))?;
-    Ok(content.trim().to_string())
+/// Flag `open()` berbeda antar arsitektur/OS (sama seperti di
+/// sandbox): nilai yang salah diam-diam mematikan O_NOFOLLOW, jadi
+/// platform Unix tak dikenal gagal saat build, bukan lolos diam.
+#[cfg(unix)]
+mod oflags {
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64")
+    ))]
+    mod os {
+        pub const NONBLOCK: i32 = 0o4000;
+        pub const NOFOLLOW: i32 = 0o400000;
+    }
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    mod os {
+        pub const NONBLOCK: i32 = 0o4000;
+        pub const NOFOLLOW: i32 = 0o100000;
+    }
+    #[cfg(target_os = "macos")]
+    mod os {
+        pub const NONBLOCK: i32 = 0x4;
+        pub const NOFOLLOW: i32 = 0x100;
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "riscv64",
+                target_arch = "aarch64",
+                target_arch = "arm"
+            )
+        )
+    )))]
+    compile_error!("flag open() belum diverifikasi untuk platform ini");
+    pub use os::*;
+}
+
+/// Timpa isi String sebelum dibuang supaya token tidak tertinggal
+/// utuh di memori bebas. Tanpa unsafe: byte String sendiri yang
+/// ditulis ulang lewat Vec-nya.
+fn scrub_string(value: String) {
+    let mut bytes = value.into_bytes();
+    bytes.fill(0);
+    std::hint::black_box(&bytes);
+}
+
+fn scrub_bytes(bytes: &mut [u8]) {
+    bytes.fill(0);
+    std::hint::black_box(&*bytes);
+}
+
+const MAX_TOKEN_FILE_BYTES: usize = 4096;
+
+/// Baca berkas token dengan syarat ketat yang sama untuk token
+/// Mandor dan token sesi HUD: berkas biasa saja (symlink, FIFO,
+/// perangkat, direktori ditolak), di Unix tanpa mengikuti symlink
+/// dan tanpa blokir (O_NOFOLLOW|O_NONBLOCK), tepat satu hardlink,
+/// izin tidak lebih terbuka dari 0600; di Windows reparse point
+/// ditolak. Isi di atas 4096 byte ditolak tegas, tidak dipotong
+/// diam-diam. Pesan galat tidak pernah memantulkan isi token.
+fn read_token_file(path: &Path, label: &str) -> Result<String, String> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "{label} adalah symlink, ditolak; pakai berkas biasa berizin 0600"
+            ));
+        }
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(oflags::NOFOLLOW | oflags::NONBLOCK);
+    }
+    let mut file = options
+        .open(path)
+        .map_err(|e| format!("tidak bisa membaca {label}: {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("tidak bisa memeriksa {label}: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "{label} bukan berkas biasa, ditolak (symlink/FIFO/perangkat/direktori tidak diterima)"
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if meta.nlink() != 1 {
+            return Err(format!("{label} adalah hardlink, ditolak"));
+        }
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(format!(
+                "{label} berizin {mode:03o}, terlalu terbuka; wajib 0600 (chmod 600 berkas token)"
+            ));
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(format!(
+                "{label} adalah reparse point (symlink/junction), ditolak"
+            ));
+        }
+    }
+    let mut buf = Vec::new();
+    if let Err(e) = Read::by_ref(&mut file)
+        .take((MAX_TOKEN_FILE_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+    {
+        scrub_bytes(&mut buf);
+        return Err(format!("tidak bisa membaca {label}: {e}"));
+    }
+    if buf.len() > MAX_TOKEN_FILE_BYTES {
+        scrub_bytes(&mut buf);
+        return Err(format!(
+            "{label} terlalu besar (lebih dari {MAX_TOKEN_FILE_BYTES} byte), ditolak utuh"
+        ));
+    }
+    let content = match String::from_utf8(buf) {
+        Ok(content) => content,
+        Err(e) => {
+            let mut bytes = e.into_bytes();
+            scrub_bytes(&mut bytes);
+            return Err(format!("{label} bukan teks UTF-8, ditolak"));
+        }
+    };
+    let token = content.trim().to_string();
+    scrub_string(content);
+    if token.is_empty() {
+        return Err(format!("{label} kosong"));
+    }
+    Ok(token)
+}
+
+/// Urutan sumber token: berkas token menang atas variabel
+/// lingkungan. Variabel hanya alternatif bila berkas tidak disebut;
+/// berkas yang disebut tetapi tidak sah adalah galat, bukan alasan
+/// diam-diam memakai variabel.
+fn token_precedence(file_token: Option<String>, env_token: Option<String>) -> Option<String> {
+    file_token.or(env_token)
 }
 
 fn mandor_config(
@@ -117,13 +272,349 @@ fn mandor_config(
         (None, Some(_)) => Err("--mandor-token-file butuh --mandor-url".to_string()),
         (None, None) => Ok(None),
         (Some(url), token_file) => {
-            let token = match token_file {
-                Some(path) => Some(read_mandor_token(path)?),
-                None => std::env::var("SEMAR_MANDOR_TOKEN").ok(),
+            let file_token = match token_file {
+                Some(path) => Some(read_token_file(Path::new(path), "token Mandor")?),
+                None => None,
             };
+            // Berkas menang: variabel lingkungan bahkan tidak dibaca
+            // bila berkas token disebut.
+            let env_token = if file_token.is_none() {
+                std::env::var("SEMAR_MANDOR_TOKEN").ok()
+            } else {
+                None
+            };
+            let token = token_precedence(file_token, env_token);
             Ok(Some(MandorConfig::parse(url, token)?))
         }
     }
+}
+
+/// Kunci satu instans per sandbox: direktori yang dibuat atomik
+/// (`create_dir` hanya berhasil untuk satu proses) berisi berkas
+/// `pid` 0600. Di Linux berkas itu juga memuat starttime proses
+/// dari /proc supaya pid yang dipakai ulang proses lain tidak
+/// dianggap instans lama yang masih hidup. Tanpa unsafe/FFI.
+///
+/// Aturan fail-closed: kunci yang belum lengkap (direktori ada,
+/// berkas pid belum ada/rusak) dianggap instans lain sedang mulai
+/// dan tidak pernah dihapus pembaca. Kunci basi hanya dibuang di
+/// Linux, hanya bila pid-nya mati atau starttime-nya beda. Di
+/// Windows/macOS kunci yang ada selalu menolak instans kedua;
+/// penghapusan manual hanya bila prosesnya benar-benar mati.
+struct InstanceLock {
+    dir: PathBuf,
+    pid: u32,
+    starttime: Option<u64>,
+}
+
+impl Drop for InstanceLock {
+    fn drop(&mut self) {
+        // Hanya hapus kunci yang terbukti milik sendiri: pid (dan
+        // starttime di Linux) pada berkas harus sama persis. Direktori
+        // dipindah dulu ke nama unik secara atomik lalu isinya
+        // diverifikasi lagi, supaya kunci yang ditukar proses lain
+        // di antara pemeriksaan dan penghapusan tidak ikut terhapus;
+        // kunci asing yang terpindah dikembalikan.
+        let Some(raw) = read_lock_pid_raw(&self.dir) else {
+            return;
+        };
+        let Some((pid, starttime)) = parse_lock_pid(&raw) else {
+            return;
+        };
+        if pid != self.pid || starttime != self.starttime {
+            return;
+        }
+        let trash = self.dir.with_file_name(format!(
+            ".semar-instance.lock.drop-{}-{}",
+            self.pid,
+            semar::sha256::random_hex(8)
+        ));
+        if std::fs::rename(&self.dir, &trash).is_err() {
+            return;
+        }
+        if read_lock_pid_raw(&trash).as_deref() != Some(raw.as_str()) {
+            let _ = std::fs::rename(&trash, &self.dir);
+            return;
+        }
+        let _ = std::fs::remove_file(trash.join("pid"));
+        let _ = std::fs::remove_dir(&trash);
+    }
+}
+
+/// Isi mentah berkas pid kunci, atau None bila kunci/pid bukan
+/// direktori/berkas biasa (termasuk symlink: tidak pernah diikuti).
+fn read_lock_pid_raw(dir: &Path) -> Option<String> {
+    let dir_meta = std::fs::symlink_metadata(dir).ok()?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return None;
+    }
+    let pid_path = dir.join("pid");
+    let pid_meta = std::fs::symlink_metadata(&pid_path).ok()?;
+    if pid_meta.file_type().is_symlink() || !pid_meta.is_file() {
+        return None;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(oflags::NOFOLLOW | oflags::NONBLOCK);
+    }
+    let mut file = options.open(&pid_path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut buf = Vec::new();
+    Read::by_ref(&mut file)
+        .take(129)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() > 128 {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
+/// Urai isi berkas pid: baris pertama pid, di Linux baris kedua
+/// wajib starttime. Bentuk lain = kunci belum lengkap/asing.
+fn parse_lock_pid(raw: &str) -> Option<(u32, Option<u64>)> {
+    let mut lines = raw.lines();
+    let pid: u32 = lines.next()?.trim().parse().ok()?;
+    if pid == 0 {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    let starttime = Some(lines.next()?.trim().parse::<u64>().ok()?);
+    #[cfg(not(target_os = "linux"))]
+    let starttime = None;
+    if lines.any(|line| !line.trim().is_empty()) {
+        return None;
+    }
+    Some((pid, starttime))
+}
+
+#[cfg(target_os = "linux")]
+enum ProcState {
+    Dead,
+    Alive(u64),
+    Unknown,
+}
+
+/// Keadaan proses dari /proc: mati (tidak ada, zombie, atau sudah
+/// lepas), hidup beserta starttime-nya (field 22 /proc/<pid>/stat),
+/// atau tidak bisa dipastikan (dianggap hidup oleh pemanggil).
+#[cfg(target_os = "linux")]
+fn proc_state(pid: u32) -> ProcState {
+    let text = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return ProcState::Dead,
+        Err(_) => return ProcState::Unknown,
+    };
+    // comm di dalam kurung bisa memuat spasi dan kurung; field
+    // sesudah kurung tutup terakhir: state field 3, starttime
+    // field 22, jadi starttime adalah token ke-19 sesudah comm.
+    let Some(close) = text.rfind(')') else {
+        return ProcState::Unknown;
+    };
+    let mut fields = text[close + 1..].split_whitespace();
+    let Some(state) = fields.next() else {
+        return ProcState::Unknown;
+    };
+    if state == "Z" || state == "X" || state == "x" {
+        return ProcState::Dead;
+    }
+    match fields.nth(18).and_then(|s| s.parse::<u64>().ok()) {
+        Some(starttime) => ProcState::Alive(starttime),
+        None => ProcState::Unknown,
+    }
+}
+
+enum ExistingLock {
+    /// Kunci basi Linux dengan isi pid persis seperti yang dinilai.
+    /// Di Windows/macOS varian ini tidak pernah dibangun (kunci yang
+    /// ada selalu menolak), jadi peringatan dead-code dimatikan di sana.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    Stale(String),
+}
+
+/// Nilai kunci yang sudah ada. Err = tolak instans ini (fail-closed)
+/// dengan pesan untuk Bos; Ok(Stale) hanya di Linux bila pid mati
+/// atau starttime beda (pid dipakai ulang).
+fn classify_existing_lock(dir: &Path) -> Result<ExistingLock, String> {
+    let incomplete = || {
+        format!(
+            "kunci instans {} belum lengkap; dianggap SEMAR lain sedang mulai, coba lagi sebentar. Bila yakin tidak ada SEMAR berjalan, hapus manual folder kunci itu",
+            dir.display()
+        )
+    };
+    let meta = std::fs::symlink_metadata(dir)
+        .map_err(|e| format!("tidak bisa memeriksa kunci instans {}: {e}", dir.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "kunci instans {} adalah symlink, ditolak; periksa dan hapus manual bila yakin aman",
+            dir.display()
+        ));
+    }
+    if !meta.is_dir() {
+        return Err(format!(
+            "kunci instans {} bukan direktori (sisa format lama?); SEMAR lain mungkin berjalan. Bila yakin tidak ada SEMAR berjalan, hapus manual berkas itu",
+            dir.display()
+        ));
+    }
+    let pid_path = dir.join("pid");
+    if let Ok(pid_meta) = std::fs::symlink_metadata(&pid_path) {
+        if pid_meta.file_type().is_symlink() {
+            return Err(format!(
+                "berkas pid kunci instans {} adalah symlink, ditolak; periksa manual",
+                pid_path.display()
+            ));
+        }
+    }
+    let raw = read_lock_pid_raw(dir).ok_or_else(incomplete)?;
+    let (pid, starttime) = parse_lock_pid(&raw).ok_or_else(incomplete)?;
+    #[cfg(target_os = "linux")]
+    {
+        match proc_state(pid) {
+            ProcState::Dead => Ok(ExistingLock::Stale(raw)),
+            ProcState::Alive(current) if Some(current) != starttime => {
+                Ok(ExistingLock::Stale(raw))
+            }
+            ProcState::Alive(_) => Err(format!(
+                "SEMAR lain sudah berjalan dengan sandbox ini (pid {pid}); hentikan dulu instans itu"
+            )),
+            ProcState::Unknown => Err(format!(
+                "tidak bisa memastikan SEMAR pid {pid} masih hidup; dianggap berjalan, instans kedua ditolak"
+            )),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = starttime;
+        Err(format!(
+            "SEMAR lain mungkin sudah berjalan dengan sandbox ini (pid {pid}); hentikan dulu instans itu. Bila prosesnya benar-benar sudah mati, hapus manual folder kunci {} lalu coba lagi",
+            dir.display()
+        ))
+    }
+}
+
+/// Buang kunci basi dengan memindahkannya dulu ke nama unik secara
+/// atomik (rename): hanya satu penantang yang berhasil memindah,
+/// dan isi pid hasil pindahan diverifikasi sama persis dengan yang
+/// dinilai basi. Bila ternyata yang terpindah kunci segar milik
+/// proses lain, kunci itu dikembalikan dan instans ini ditolak.
+fn remove_stale_lock(dir: &Path, judged_raw: &str) -> Result<(), String> {
+    let trash = dir.with_file_name(format!(
+        ".semar-instance.lock.stale-{}-{}",
+        std::process::id(),
+        semar::sha256::random_hex(8)
+    ));
+    match std::fs::rename(dir, &trash) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(format!(
+                "tidak bisa membuang kunci instans basi {}: {e}",
+                dir.display()
+            ))
+        }
+    }
+    let moved_raw = read_lock_pid_raw(&trash);
+    if moved_raw.as_deref() != Some(judged_raw) {
+        // Yang terpindah bukan kunci basi yang dinilai: kembalikan.
+        return match std::fs::rename(&trash, dir) {
+            Ok(()) => Err(
+                "SEMAR lain sudah berjalan dengan sandbox ini; hentikan dulu instans itu"
+                    .to_string(),
+            ),
+            Err(_) => Err(format!(
+                "kunci instans berubah di tengah jalan dan tidak bisa dikembalikan; periksa manual {} dan {}",
+                dir.display(),
+                trash.display()
+            )),
+        };
+    }
+    let _ = std::fs::remove_file(trash.join("pid"));
+    let _ = std::fs::remove_dir(&trash);
+    Ok(())
+}
+
+fn acquire_instance_lock(sandbox_root: &Path) -> Result<InstanceLock, String> {
+    let dir = sandbox_root.join(".semar-instance.lock");
+    let pid = std::process::id();
+    // Retry terbatas hanya untuk membuang kunci basi Linux dan
+    // balapan sesudahnya; selebihnya fail-closed.
+    for _attempt in 0..4 {
+        match std::fs::create_dir(&dir) {
+            Ok(()) => {
+                let cleanup = |dir: &Path| {
+                    let _ = std::fs::remove_file(dir.join("pid"));
+                    let _ = std::fs::remove_dir(dir);
+                };
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if let Err(e) =
+                        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+                    {
+                        cleanup(&dir);
+                        return Err(format!("tidak bisa mengamankan kunci instans: {e}"));
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                let starttime = match proc_state(pid) {
+                    ProcState::Alive(starttime) => Some(starttime),
+                    _ => {
+                        cleanup(&dir);
+                        return Err(
+                            "tidak bisa membaca starttime proses sendiri dari /proc; kunci instans tidak dibuat"
+                                .to_string(),
+                        );
+                    }
+                };
+                #[cfg(not(target_os = "linux"))]
+                let starttime: Option<u64> = None;
+                let content = match starttime {
+                    Some(starttime) => format!("{pid}\n{starttime}\n"),
+                    None => format!("{pid}\n"),
+                };
+                let mut options = std::fs::OpenOptions::new();
+                options.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    options.mode(0o600).custom_flags(oflags::NOFOLLOW);
+                }
+                let written = options.open(dir.join("pid")).and_then(|mut file| {
+                    file.write_all(content.as_bytes())?;
+                    file.flush()
+                });
+                if let Err(e) = written {
+                    cleanup(&dir);
+                    return Err(format!("tidak bisa menulis pid kunci instans: {e}"));
+                }
+                return Ok(InstanceLock {
+                    dir,
+                    pid,
+                    starttime,
+                });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                match classify_existing_lock(&dir)? {
+                    ExistingLock::Stale(raw) => remove_stale_lock(&dir, &raw)?,
+                }
+            }
+            Err(e) => {
+                return Err(format!(
+                    "tidak bisa membuat kunci instans {}: {e}",
+                    dir.display()
+                ))
+            }
+        }
+    }
+    Err(
+        "kunci instans terus berubah oleh proses lain; dianggap SEMAR lain berjalan, instans kedua ditolak"
+            .to_string(),
+    )
 }
 
 fn cmd_serve(args: &[String]) -> Result<(), String> {
@@ -188,6 +679,11 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     let sandbox_dir = sandbox_dir.ok_or("serve wajib --sandbox DIR")?;
     let mandor = mandor_config(&mandor_url, &mandor_token_file)?;
     let sandbox = Sandbox::open(&sandbox_dir)?;
+    // Satu sandbox satu instans: dua serve bersamaan membuat
+    // berhenti-darurat dan persetujuan terpisah per proses.
+    // Kunci dipegang sampai serve selesai; Drop hanya menghapus
+    // kunci milik sendiri.
+    let _instance_lock = acquire_instance_lock(sandbox.root())?;
     let app_names: Vec<String> = apps.keys().cloned().collect();
     let engine = Arc::new(Engine::new(sandbox, apps, Box::new(SystemLauncher))?);
     let server = Server::bind_with_mandor(engine, mandor)
@@ -207,6 +703,9 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     }
     println!("Buka HUD ini di browser (token sesi ada di tautan):");
     println!("  {}", server.hud_url());
+    println!(
+        "Peringatan: tautan di atas memuat token sesi; jangan kirim stdout ini ke log bersama."
+    );
     println!("Tekan Ctrl+C untuk berhenti.");
     server.serve_forever();
     Ok(())
@@ -333,7 +832,7 @@ fn cmd_mandor(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
     let report = execute_plan(&engine, &plan, &mut |pending, command| {
-        println!("\nLangkah berisiko: {command}");
+        println!("\nLangkah menunggu izin: {command}");
         println!("Aksi persisnya:\n{}", pending.action_display);
         print!("Ketik SETUJUI untuk menjalankan sekali, apa pun selain itu berhenti: ");
         std::io::stdout().flush().ok();
@@ -356,7 +855,6 @@ fn cmd_demo() -> Result<(), String> {
         std::process::id(),
         semar::sha256::random_hex(8)
     ));
-    std::fs::create_dir(&dir).map_err(|e| format!("tidak bisa membuat folder demo: {e}"))?;
     let result = run_demo(&dir);
     let _ = std::fs::remove_dir_all(&dir);
     result
@@ -364,11 +862,16 @@ fn cmd_demo() -> Result<(), String> {
 
 fn run_demo(dir: &Path) -> Result<(), String> {
     let sandbox = Sandbox::open(dir)?;
+    // Aplikasi izin contoh = biner SEMAR sendiri: ada di semua
+    // platform (tidak ada /bin/true di Windows) dan launcher
+    // pencatat demo tidak pernah benar-benar meluncurkannya.
+    let contoh = std::env::current_exe()
+        .map_err(|e| format!("tidak bisa menentukan path biner SEMAR sendiri: {e}"))?;
     let mut apps = BTreeMap::new();
     apps.insert(
         "contoh".to_string(),
         AllowApp {
-            path: PathBuf::from("/bin/true"),
+            path: contoh,
             args: Vec::new(),
         },
     );
@@ -641,65 +1144,145 @@ fn cmd_check(args: &[String]) -> Result<ExitCode, String> {
     }
 }
 
+/// Status HTTP tepat 200: baris status harus "HTTP/1.1 200"
+/// diikuti spasi (atau habis di situ). "HTTP/1.1 2000 ..." dan
+/// "HTTP/1.1 200OK" bukan 200.
+fn http_status_is_200(response: &str) -> bool {
+    let status_line = response.lines().next().unwrap_or("");
+    status_line == "HTTP/1.1 200" || status_line.starts_with("HTTP/1.1 200 ")
+}
+
+/// Buang escape ANSI (CSI, OSC, dan escape satu karakter) serta
+/// karakter kontrol dari teks yang akan dicetak ke terminal:
+/// jawaban jaringan tidak boleh mengendalikan terminal Bos.
+/// Baris baru dan tab dipertahankan.
+fn sanitize_terminal_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\u{1b}' => match chars.next() {
+                Some('[') => {
+                    // CSI: parameter/intermediate sampai byte final.
+                    for next in chars.by_ref() {
+                        if ('\u{40}'..='\u{7e}').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    // OSC: sampai BEL atau ST (ESC \).
+                    let mut previous = '\0';
+                    for next in chars.by_ref() {
+                        if next == '\u{7}' || (previous == '\u{1b}' && next == '\\') {
+                            break;
+                        }
+                        previous = next;
+                    }
+                }
+                Some('(' | ')' | '*' | '+') => {
+                    // Penunjuk charset: satu karakter lagi.
+                    let _ = chars.next();
+                }
+                _ => {}
+            },
+            '\n' | '\t' => out.push(c),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 fn cmd_remote(action: &str, args: &[String]) -> Result<(), String> {
     let mut port: Option<u16> = None;
     let mut token: Option<String> = None;
+    // Setiap jalur galat sesudah token terbaca menimpa token dulu.
+    macro_rules! fail {
+        ($msg:expr) => {{
+            if let Some(token) = token.take() {
+                scrub_string(token);
+            }
+            return Err($msg);
+        }};
+    }
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--port" => {
                 if port.is_some() {
-                    return Err("--port dobel".to_string());
+                    fail!("--port dobel".to_string());
                 }
                 i += 1;
-                let value = args.get(i).ok_or("--port butuh angka")?;
+                let Some(value) = args.get(i) else {
+                    fail!("--port butuh angka".to_string());
+                };
                 if value.starts_with("--") {
-                    return Err(format!("--port butuh angka, bukan flag: {value}"));
+                    fail!(format!("--port butuh angka, bukan flag: {value}"));
                 }
-                port = Some(
-                    value
-                        .parse()
-                        .map_err(|_| format!("port tidak valid: {value}"))?,
-                );
+                match value.parse() {
+                    Ok(parsed) => port = Some(parsed),
+                    Err(_) => fail!(format!("port tidak valid: {value}")),
+                }
             }
+            // Token di baris perintah terlihat di daftar proses dan
+            // riwayat shell: ditolak sepenuhnya, nilainya tidak
+            // pernah dipantulkan ke pesan galat.
             "--token" => {
-                i += 1;
-                eprintln!(
-                    "Peringatan: --token terlihat di daftar proses; pakai --token-file atau SEMAR_TOKEN."
+                fail!(
+                    "--token tidak didukung (terlihat di daftar proses); pakai --token-file BERKAS atau SEMAR_TOKEN"
+                        .to_string()
                 );
-                token = Some(args.get(i).ok_or("--token butuh token sesi")?.clone());
             }
             "--token-file" => {
                 if token.is_some() {
-                    return Err("token dobel".to_string());
+                    fail!("token dobel".to_string());
                 }
                 i += 1;
-                let path = args.get(i).ok_or("--token-file butuh path berkas")?;
+                let Some(path) = args.get(i) else {
+                    fail!("--token-file butuh path berkas".to_string());
+                };
                 if path.starts_with("--") {
-                    return Err(format!("--token-file butuh path, bukan flag: {path}"));
+                    fail!(format!("--token-file butuh path, bukan flag: {path}"));
                 }
-                // Baca terbatas: token sah 64 heksa; berkas raksasa
-                // atau /dev/zero tidak boleh menghabiskan memori.
-                let mut file = std::fs::File::open(path)
-                    .map_err(|e| format!("tidak bisa membaca berkas token: {e}"))?;
-                let mut content = String::new();
-                Read::by_ref(&mut file)
-                    .take(4096)
-                    .read_to_string(&mut content)
-                    .map_err(|e| format!("tidak bisa membaca berkas token: {e}"))?;
-                token = Some(content.trim().to_string());
+                match read_token_file(Path::new(path), "berkas token") {
+                    Ok(read) => token = Some(read),
+                    Err(e) => fail!(e),
+                }
             }
-            other => return Err(format!("argumen tidak dikenal: {other}")),
+            other if other.starts_with("--token=") => {
+                fail!(
+                    "--token tidak didukung (terlihat di daftar proses); pakai --token-file BERKAS atau SEMAR_TOKEN"
+                        .to_string()
+                );
+            }
+            other => {
+                fail!(format!("argumen tidak dikenal: {other}"));
+            }
         }
         i += 1;
     }
-    let port = port.ok_or("wajib --port N (dari keluaran semar serve)")?;
-    let token = match token {
-        Some(token) => token,
-        None => std::env::var("SEMAR_TOKEN").map_err(|_| {
-            "wajib --token-file BERKAS atau SEMAR_TOKEN (token sesi dari tautan HUD)".to_string()
-        })?,
+    let Some(port) = port else {
+        fail!("wajib --port N (dari keluaran semar serve)".to_string());
     };
+    // Berkas token menang atas SEMAR_TOKEN, sama seperti kunci
+    // penghubung Mandor.
+    let env_token = if token.is_none() {
+        std::env::var("SEMAR_TOKEN").ok()
+    } else {
+        None
+    };
+    let token = token_precedence(token, env_token).ok_or_else(|| {
+        "wajib --token-file BERKAS atau SEMAR_TOKEN (token sesi dari tautan HUD)".to_string()
+    })?;
+    // Token (dan request yang memuatnya) ditimpa sesudah dipakai,
+    // di semua jalur keluar.
+    let result = cmd_remote_with_token(action, port, &token);
+    scrub_string(token);
+    result
+}
+
+fn cmd_remote_with_token(action: &str, port: u16, token: &str) -> Result<(), String> {
     if token.len() != 64 || !token.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err("token sesi harus 64 karakter heksa".to_string());
     }
@@ -719,38 +1302,101 @@ fn cmd_remote(action: &str, args: &[String]) -> Result<(), String> {
          Content-Type: application/json\r\nX-Semar-Token: {token}\r\n\
          Content-Length: 2\r\nConnection: close\r\n\r\n{{}}"
     );
-    stream
-        .write_all(request.as_bytes())
-        .map_err(|e| format!("gagal mengirim: {e}"))?;
-    let mut response = String::new();
+    let sent = stream.write_all(request.as_bytes());
+    scrub_string(request);
+    sent.map_err(|e| format!("gagal mengirim: {e}"))?;
+    let mut raw = Vec::new();
     Read::by_ref(&mut stream)
         .take(64 * 1024)
-        .read_to_string(&mut response)
+        .read_to_end(&mut raw)
         .map_err(|e| format!("gagal membaca jawaban: {e}"))?;
+    let response = String::from_utf8_lossy(&raw);
     let body = response
         .split_once("\r\n\r\n")
         .map(|(_, b)| b)
         .unwrap_or(&response);
-    println!("{body}");
-    if response.starts_with("HTTP/1.1 200") {
+    let clean = sanitize_terminal_text(body);
+    println!("{}", clean.trim_end_matches('\n'));
+    if http_status_is_200(&response) {
         Ok(())
     } else {
         Err(format!("SEMAR menolak {action}"))
     }
 }
 
+/// Payload panic persis pesan std saat menulis ke stdout yang
+/// pipanya sudah ditutup pembaca. Hanya bentuk persis ini yang
+/// boleh keluar diam; panic lain yang sekadar mengandung frasa
+/// yang sama adalah panic sungguhan dan harus dilaporkan.
+fn is_broken_pipe_stdout_payload(payload: Option<&str>) -> bool {
+    matches!(
+        payload,
+        Some("failed printing to stdout: Broken pipe")
+            | Some("failed printing to stdout: Broken pipe (os error 32)")
+    )
+}
+
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    // Pipa yang ditutup pembaca (mis. `semar demo | head`) bukan
+    // kegagalan: keluar diam-diam, bukan panic broken-pipe. Panic
+    // lain diteruskan ke hook bawaan (pesan + backtrace apa adanya).
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let payload = info
+            .payload()
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| info.payload().downcast_ref::<String>().map(|s| s.as_str()));
+        if is_broken_pipe_stdout_payload(payload) {
+            std::process::exit(0);
+        }
+        default_hook(info);
+    }));
+    let mut args: Vec<String> = Vec::new();
+    for arg in std::env::args_os().skip(1) {
+        match arg.into_string() {
+            Ok(arg) => args.push(arg),
+            Err(_) => {
+                eprintln!("Galat: argumen bukan UTF-8 valid");
+                return ExitCode::from(1);
+            }
+        }
+    }
+    // Bantuan per subperintah dan penolakan argumen ekstra.
+    let no_extra = |name: &str| -> Result<(), String> {
+        if args.len() > 1 {
+            Err(format!(
+                "argumen ekstra untuk {name}: {}",
+                args[1..].join(" ")
+            ))
+        } else {
+            Ok(())
+        }
+    };
+    if matches!(
+        args.first().map(|s| s.as_str()),
+        Some("serve" | "mandor" | "check" | "say" | "stop" | "reset")
+    ) && matches!(args.get(1).map(|s| s.as_str()), Some("--help" | "-h"))
+    {
+        print_help();
+        return ExitCode::from(0);
+    }
     let result: Result<ExitCode, String> = match args.first().map(|s| s.as_str()) {
         Some("serve") => cmd_serve(&args[1..]).map(|_| ExitCode::from(0)),
         Some("mandor") => cmd_mandor(&args[1..]).map(|_| ExitCode::from(0)),
-        Some("demo") => cmd_demo().map(|_| ExitCode::from(0)),
+        Some("demo") => no_extra("demo")
+            .and_then(|_| cmd_demo())
+            .map(|_| ExitCode::from(0)),
         Some("check") => cmd_check(&args[1..]),
         Some("say") => {
             let text = args[1..].join(" ");
             speak_system(&text).map(|_| ExitCode::from(0))
         }
         Some("voice-check") => {
+            if let Err(reason) = no_extra("voice-check") {
+                eprintln!("Galat: {reason}");
+                return ExitCode::from(1);
+            }
             println!("Suara SEMAR:");
             println!("- Perintah suara: HUD browser Chrome/Edge (Web Speech API, id-ID), klik \"Bicara ke SEMAR\" sesudah semar serve.");
             println!("- Jawaban bersuara: speechSynthesis id-ID di HUD yang sama.");
@@ -761,9 +1407,19 @@ fn main() -> ExitCode {
                 ),
             }
             println!("- Persetujuan aksi berisiko: suara Bos mutlak (langsung jalan / ucapkan setujui), atau klik di HUD.");
-            Ok(ExitCode::from(0))
+            println!("Catatan: cek ini hanya TTS sistem; Chrome/Edge, mikrofon, dan sidik suara dicek di HUD.");
+            if system_tts_backend().is_some() {
+                Ok(ExitCode::from(0))
+            } else {
+                Ok(ExitCode::from(1))
+            }
         }
         Some("tray") => {
+            if let Err(reason) = no_extra("tray") {
+                eprintln!("Galat: {reason}");
+                return ExitCode::from(1);
+            }
+            println!("Contoh statis menu tray (keadaan hidup ada di HUD sesudah semar serve):");
             let state = semar::tray::TrayState::Idle;
             println!("{}", semar::tray::tray_summary(state, 0, false));
             for action in semar::tray::tray_menu(state) {
@@ -774,9 +1430,19 @@ fn main() -> ExitCode {
         }
         Some("stop") => cmd_remote("stop", &args[1..]).map(|_| ExitCode::from(0)),
         Some("reset") => cmd_remote("reset", &args[1..]).map(|_| ExitCode::from(0)),
+        Some("--version") | Some("-V") | Some("version") => no_extra("--version").map(|_| {
+            println!("semar {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::from(0)
+        }),
         Some("--help") | Some("-h") | Some("help") | None => {
-            print_help();
-            Ok(ExitCode::from(0))
+            if args.first().map(|s| s.as_str()) == Some("help") && args.len() > 1 {
+                print_help();
+                return ExitCode::from(0);
+            }
+            no_extra("--help").map(|_| {
+                print_help();
+                ExitCode::from(0)
+            })
         }
         Some(other) => Err(format!(
             "subperintah tidak dikenal: {other} (coba semar --help)"
@@ -788,5 +1454,216 @@ fn main() -> ExitCode {
             eprintln!("Galat: {reason}");
             ExitCode::from(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod main_regressions {
+    use super::*;
+
+    fn temp_dir(label: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "semar-main-{label}-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(unix)]
+    fn write_mode(path: &Path, content: &str, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, content).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn regresi_panic_broken_pipe_hanya_persis_std() {
+        assert!(is_broken_pipe_stdout_payload(Some(
+            "failed printing to stdout: Broken pipe"
+        )));
+        assert!(is_broken_pipe_stdout_payload(Some(
+            "failed printing to stdout: Broken pipe (os error 32)"
+        )));
+        // Mengandung frasa yang sama bukan broken-pipe std.
+        assert!(!is_broken_pipe_stdout_payload(Some(
+            "gagal: failed printing to stdout: Broken pipe di tengah"
+        )));
+        assert!(!is_broken_pipe_stdout_payload(Some(
+            "failed printing to stdout: Broken pipe!"
+        )));
+        assert!(!is_broken_pipe_stdout_payload(Some(
+            "failed printing to stderr: Broken pipe (os error 32)"
+        )));
+        assert!(!is_broken_pipe_stdout_payload(None));
+    }
+
+    #[test]
+    fn regresi_status_http_200_tepat() {
+        assert!(http_status_is_200("HTTP/1.1 200 OK\r\n\r\n{}"));
+        assert!(http_status_is_200("HTTP/1.1 200\r\n\r\n{}"));
+        assert!(!http_status_is_200("HTTP/1.1 2000 Aneh\r\n\r\n{}"));
+        assert!(!http_status_is_200("HTTP/1.1 200OK\r\n\r\n{}"));
+        assert!(!http_status_is_200("HTTP/1.1 20 OK\r\n\r\n{}"));
+        assert!(!http_status_is_200("HTTP/1.1 403 Forbidden\r\n\r\n{}"));
+        assert!(!http_status_is_200(""));
+    }
+
+    #[test]
+    fn regresi_sanitasi_ansi_dan_kontrol() {
+        let dirty = "\u{1b}[31mMERAH\u{1b}[0m \u{1b}]8;;https://jahat.example\u{7}tautan\u{1b}]8;;\u{7}\u{7}\u{1}\u{9b} selesai\tbaris\nbaru";
+        let clean = sanitize_terminal_text(dirty);
+        assert_eq!(clean, "MERAH tautan selesai\tbaris\nbaru");
+        assert!(!clean.contains('\u{1b}'));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn regresi_token_0600_diterima_0644_ditolak() {
+        let dir = temp_dir("token-mode");
+        let good = dir.join("token-baik");
+        write_mode(&good, &format!("{}\n", "a".repeat(64)), 0o600);
+        assert_eq!(
+            read_token_file(&good, "berkas token").unwrap(),
+            "a".repeat(64)
+        );
+        let open = dir.join("token-terbuka");
+        write_mode(&open, &"a".repeat(64), 0o644);
+        let err = read_token_file(&open, "berkas token").unwrap_err();
+        assert!(err.contains("0600"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn regresi_token_symlink_dan_hardlink_ditolak() {
+        let dir = temp_dir("token-link");
+        let real = dir.join("token-asli");
+        write_mode(&real, &"b".repeat(64), 0o600);
+        let link = dir.join("token-symlink");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(read_token_file(&link, "berkas token").is_err());
+        let hard = dir.join("token-hardlink");
+        std::fs::hard_link(&real, &hard).unwrap();
+        assert!(read_token_file(&hard, "berkas token").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn regresi_token_lebih_4096_ditolak_tegas() {
+        let dir = temp_dir("token-besar");
+        let exact = dir.join("token-4096");
+        write_mode(&exact, &"c".repeat(4096), 0o600);
+        assert_eq!(read_token_file(&exact, "berkas token").unwrap().len(), 4096);
+        let over = dir.join("token-4097");
+        write_mode(&over, &"c".repeat(4097), 0o600);
+        let err = read_token_file(&over, "berkas token").unwrap_err();
+        assert!(err.contains("4096"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn berkas_token_menang_atas_variabel_lingkungan() {
+        assert_eq!(
+            token_precedence(
+                Some("dari-berkas".to_string()),
+                Some("dari-env".to_string())
+            ),
+            Some("dari-berkas".to_string())
+        );
+        assert_eq!(
+            token_precedence(None, Some("dari-env".to_string())),
+            Some("dari-env".to_string())
+        );
+        assert_eq!(token_precedence(None, None), None);
+    }
+
+    #[test]
+    fn regresi_kunci_dual_start_ditolak_drop_membersihkan() {
+        let dir = temp_dir("kunci-dual");
+        let lock = acquire_instance_lock(&dir).unwrap();
+        assert!(dir.join(".semar-instance.lock").join("pid").is_file());
+        assert!(acquire_instance_lock(&dir).is_err());
+        drop(lock);
+        assert!(!dir.join(".semar-instance.lock").exists());
+        let lock = acquire_instance_lock(&dir).unwrap();
+        drop(lock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn regresi_kunci_belum_lengkap_fail_closed() {
+        let dir = temp_dir("kunci-incomplete");
+        // Direktori kunci ada, berkas pid belum: dianggap instans
+        // lain sedang mulai; tidak boleh dihapus pembaca.
+        std::fs::create_dir(dir.join(".semar-instance.lock")).unwrap();
+        assert!(acquire_instance_lock(&dir).is_err());
+        assert!(dir.join(".semar-instance.lock").is_dir());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn regresi_kunci_symlink_ditolak() {
+        let dir = temp_dir("kunci-symlink");
+        let target = dir.join("target");
+        std::fs::create_dir(&target).unwrap();
+        std::os::unix::fs::symlink(&target, dir.join(".semar-instance.lock")).unwrap();
+        assert!(acquire_instance_lock(&dir).is_err());
+        assert!(target.is_dir());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn regresi_kunci_basi_pid_mati_diambil_alih() {
+        let dir = temp_dir("kunci-basi");
+        let lock_dir = dir.join(".semar-instance.lock");
+        std::fs::create_dir(&lock_dir).unwrap();
+        // Pid jauh di atas pid_max biasa: prosesnya tidak ada.
+        write_mode(&lock_dir.join("pid"), "2147483647\n1\n", 0o600);
+        let lock = acquire_instance_lock(&dir).unwrap();
+        drop(lock);
+        assert!(!lock_dir.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn regresi_kunci_pid_dipakai_ulang_diambil_alih() {
+        let dir = temp_dir("kunci-reuse");
+        let lock_dir = dir.join(".semar-instance.lock");
+        std::fs::create_dir(&lock_dir).unwrap();
+        // Pid hidup (proses tes ini) tetapi starttime beda: kunci
+        // milik proses lama yang pid-nya dipakai ulang.
+        write_mode(
+            &lock_dir.join("pid"),
+            &format!("{}\n1\n", std::process::id()),
+            0o600,
+        );
+        let lock = acquire_instance_lock(&dir).unwrap();
+        drop(lock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn regresi_drop_tidak_menghapus_kunci_orang_lain() {
+        let dir = temp_dir("kunci-drop");
+        let lock = acquire_instance_lock(&dir).unwrap();
+        // Kunci ditukar jadi milik proses lain sebelum Drop.
+        write_mode(
+            &dir.join(".semar-instance.lock").join("pid"),
+            &format!("{}\n1\n", std::process::id()),
+            0o600,
+        );
+        drop(lock);
+        assert!(dir.join(".semar-instance.lock").is_dir());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

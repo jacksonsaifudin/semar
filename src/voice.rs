@@ -63,15 +63,16 @@ const VOICE_APPROVAL_WORDS: &[&str] = &[
     "ok",
     "okay",
     "jalankan",
-    "lanjutkan",
-    "teruskan",
     "gas",
-    "boleh",
-    "silakan",
-    "silahkan",
 ];
 
-/// Awalan panggilan yang boleh mendahului perintah suara.
+/// Sapaan yang boleh mendahului panggilan "Semar". Satu daftar
+/// bersama untuk jalur suara di sini dan mesin wake di `wake.rs`,
+/// supaya kedua jalur tidak pernah berbeda pendapat.
+pub(crate) const WAKE_GREETINGS: &[&str] = &["hei", "hai", "halo", "hey", "ok", "oke", "woi", "eh"];
+
+/// Awalan panggilan yang boleh mendahului perintah suara: sapaan
+/// di atas + "semar", atau "semar" saja.
 const WAKE_PREFIXES: &[&str] = &[
     "hei semar",
     "hai semar",
@@ -79,40 +80,119 @@ const WAKE_PREFIXES: &[&str] = &[
     "hey semar",
     "ok semar",
     "oke semar",
+    "woi semar",
+    "eh semar",
     "semar",
 ];
+
+/// Kata sopan/panggilan yang boleh mendahului kata berhenti darurat.
+/// Satu daftar bersama untuk `voice.rs` dan `wake.rs` (termasuk
+/// varian salah dengar panggilan). Kata lain di depan — misalnya
+/// "jangan" — membuat ucapan BUKAN darurat.
+pub(crate) const STOP_PREFIX_WORDS: &[&str] = &[
+    "halo", "ok", "oke", "ayo", "cepat", "sudah", "udah", "please", "tolong", "hei", "hai", "hey",
+    "eh", "woi", "semar", "semmar", "semahr", "semarrr",
+];
+
+/// Kata berhenti darurat. Berhenti selalu lolos dari keadaan mana pun.
+pub(crate) const STOP_WORDS: &[&str] = &["berhenti", "stop", "setop"];
+
+/// Apakah ucapan ini perintah berhenti darurat: kata pertama yang
+/// bukan kata sopan/panggilan adalah kata berhenti. Tanda baca
+/// pemisah (termasuk "tolong: berhenti" dan "tolong; berhenti")
+/// dan karakter kontrol/tak terlihat tidak menghalangi darurat,
+/// supaya berhenti benar-benar selalu lolos. "jangan berhenti"
+/// bukan darurat karena kata pertamanya "jangan".
+pub(crate) fn utterance_is_stop(raw: &str) -> bool {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !(c.is_control() && !c.is_whitespace()) && !is_invisible_format(*c))
+        .collect();
+    let first = cleaned
+        .split(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    ',' | '.'
+                        | ':'
+                        | ';'
+                        | '!'
+                        | '?'
+                        | '('
+                        | ')'
+                        | '['
+                        | ']'
+                        | '{'
+                        | '}'
+                        | '"'
+                        | '\''
+                        | '-'
+                )
+        })
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_lowercase())
+        .find(|w| !STOP_PREFIX_WORDS.contains(&w.as_str()));
+    matches!(first.as_deref(), Some(w) if STOP_WORDS.contains(&w))
+}
+
+/// Cocokkan `prefix` (huruf kecil ASCII) di awal `text` tanpa
+/// peduli kapital, berbasis `char_indices` teks ASLI. Mengembalikan
+/// indeks byte sesudah karakter asli terakhir yang cocok.
+///
+/// Ini penting untuk Unicode yang panjang lowercase-nya berbeda
+/// dari aslinya: tanda Kelvin U+212A (3 byte) lowercase menjadi
+/// "k" (1 byte), jadi memotong teks asli sepanjang byte prefix
+/// lowercase akan memotong di tengah kata berikutnya. Di sini
+/// setiap karakter asli dicocokkan satu per satu lewat lowercase-nya
+/// (yang boleh mengembang, mis. İ menjadi i + titik gabungan:
+/// cocok hanya bila seluruh hasil lowercase-nya termakan prefix),
+/// dan potongan selalu di batas karakter asli.
+fn match_prefix_ci(text: &str, prefix: &str) -> Option<usize> {
+    let mut prefix_chars = prefix.chars().peekable();
+    for (idx, ch) in text.char_indices() {
+        if prefix_chars.peek().is_none() {
+            return Some(idx);
+        }
+        for lower in ch.to_lowercase() {
+            match prefix_chars.next() {
+                Some(expected) if expected == lower => {}
+                _ => return None,
+            }
+        }
+    }
+    if prefix_chars.peek().is_none() {
+        Some(text.len())
+    } else {
+        None
+    }
+}
+
+const WAKE_SEPARATORS: &[char] = &[' ', '\t', ',', ':', ';', '!', '?', '.'];
 
 /// Apakah transkrip diawali panggilan "Semar" (sesudah normalisasi
 /// ringan). Dipakai mode dengar-terus di HUD; server tetap memeriksa
 /// ulang lewat `prepare_voice_command`.
 pub fn has_wake_prefix(raw: &str) -> bool {
-    let lower = raw.trim().to_lowercase();
-    WAKE_PREFIXES.iter().any(|prefix| {
-        lower == *prefix
-            || lower
-                .strip_prefix(prefix)
-                .map(|rest| rest.starts_with([' ', ',', ':', ';', '!', '?', '.']))
-                .unwrap_or(false)
-    })
+    let text = raw.trim().trim_start_matches(WAKE_SEPARATORS);
+    WAKE_PREFIXES
+        .iter()
+        .any(|prefix| match match_prefix_ci(text, prefix) {
+            Some(cut) => cut == text.len() || text[cut..].starts_with(WAKE_SEPARATORS),
+            None => false,
+        })
 }
 
 fn strip_wake_prefix(text: &str) -> &str {
-    let lower = text.to_lowercase();
+    let trimmed = text.trim_start_matches(WAKE_SEPARATORS);
     for prefix in WAKE_PREFIXES {
-        if lower == *prefix {
-            return "";
-        }
-        if let Some(rest) = lower.strip_prefix(prefix) {
-            if rest.starts_with([' ', ',', ':', ';', '!', '?', '.']) {
-                // Potong dari teks asli sepanjang prefix + pemisahnya.
-                let mut cut = prefix.len();
-                let bytes = text.as_bytes();
-                while cut < bytes.len()
-                    && matches!(bytes[cut], b' ' | b',' | b':' | b';' | b'!' | b'?' | b'.')
-                {
-                    cut += 1;
-                }
-                return text[cut..].trim_start();
+        if let Some(cut) = match_prefix_ci(trimmed, prefix) {
+            if cut == trimmed.len() {
+                return "";
+            }
+            if trimmed[cut..].starts_with(WAKE_SEPARATORS) {
+                return trimmed[cut..]
+                    .trim_start_matches(WAKE_SEPARATORS)
+                    .trim_start();
             }
         }
     }
@@ -127,6 +207,12 @@ pub fn normalize_voice_transcript(raw: &str) -> Result<String, String> {
     if raw.len() > MAX_COMMAND_BYTES {
         return Err("transkrip suara terlalu panjang".to_string());
     }
+    // Darurat diperiksa lebih dulu dan selalu lolos, termasuk bila
+    // transkripnya membawa karakter kontrol/tak terlihat: berhenti
+    // tidak boleh kalah oleh saringan karakter.
+    if utterance_is_stop(raw) {
+        return Ok("berhenti".to_string());
+    }
     if raw
         .chars()
         .any(|c| (c.is_control() && c != '\t') || is_invisible_format(c))
@@ -139,20 +225,15 @@ pub fn normalize_voice_transcript(raw: &str) -> Result<String, String> {
     if trimmed.is_empty() {
         return Err("tidak ada perintah sesudah panggilan Semar".to_string());
     }
-    // Darurat: ucapan yang diawali kata berhenti selalu berarti berhenti.
-    const POLITE: &[&str] = &[
-        "tolong", "ayo", "cepat", "eh", "hei", "hey", "hai", "woi", "sudah", "udah", "please",
-        "semar",
-    ];
-    let lower = trimmed.to_lowercase();
-    let first = lower
-        .split([' ', ',', '.', '!'])
-        .find(|w| !w.is_empty() && !POLITE.contains(w))
-        .unwrap_or("");
-    if ["berhenti", "stop", "setop"].contains(&first) {
-        return Ok("berhenti".to_string());
-    }
     Ok(trimmed.to_string())
+}
+
+/// Ucapan darurat berhenti: satu sumber kebenaran untuk server,
+/// mesin, dan HUD. "jangan berhenti" bukan urgent.
+pub fn is_urgent_voice(raw: &str) -> bool {
+    normalize_voice_transcript(raw)
+        .map(|c| c == "berhenti")
+        .unwrap_or(false)
 }
 
 /// Apakah ucapan ini persetujuan suara Bos: seluruh ucapan hanya
@@ -161,7 +242,12 @@ pub fn normalize_voice_transcript(raw: &str) -> Result<String, String> {
 /// bukan persetujuan kosong — itu perintah, dan parser yang menilai.
 pub fn is_voice_approval(normalized: &str) -> bool {
     let lower = normalized.to_lowercase();
-    let words: Vec<&str> = lower.split_whitespace().collect();
+    // Tanda baca pemisah tidak membatalkan persetujuan Bos:
+    // "ya, oke" sama sahnya dengan "ya oke".
+    let words: Vec<&str> = lower
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | '.' | ':' | ';' | '!' | '?'))
+        .filter(|w| !w.is_empty())
+        .collect();
     !words.is_empty() && words.len() <= 3 && words.iter().all(|w| VOICE_APPROVAL_WORDS.contains(w))
 }
 
@@ -186,6 +272,135 @@ fn truncate_spoken(text: &str) -> String {
     format!("{}…", out.trim_end())
 }
 
+/// Apakah satu kata pantas dibacakan apa adanya. Ini allowlist,
+/// bukan denylist: kata hanya lolos bila bentuknya kata/angka
+/// biasa dalam kalimat Bahasa Indonesia. Apa pun yang berbentuk
+/// path (termasuk `C:\...`), email, domain/berkas bertitik
+/// (TLD/ekstensi apa pun: .id, .co, .app, .dev, .env, .pem,
+/// .key, .rs, .toml, ...), URL/query, JWT/token (campuran
+/// huruf-angka, kapital di tengah, `_`/`-`/`=`/`+`, heksadesimal,
+/// atau terlalu panjang), kutipan isi pengguna, dan kata kunci
+/// rahasia tidak lolos — barisnya diganti kalimat generik utuh,
+/// bukan dibacakan sebagian dengan kata berisiko dibuang.
+fn spoken_word_is_plain(word: &str) -> bool {
+    if word
+        .chars()
+        .any(|c| c.is_control() || is_invisible_format(c))
+    {
+        return false;
+    }
+    // Simbol khas path/URL/token/kutipan tidak pernah ada di kata
+    // kalimat biasa.
+    if word.chars().any(|c| {
+        matches!(
+            c,
+            '@' | '\\'
+                | '/'
+                | '?'
+                | '&'
+                | '='
+                | '#'
+                | '~'
+                | '+'
+                | '*'
+                | '$'
+                | '^'
+                | '|'
+                | '<'
+                | '>'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '"'
+                | '\''
+                | '`'
+                | '_'
+                | '-'
+        )
+    }) {
+        return false;
+    }
+    // Tanda baca kalimat hanya boleh di tepi kata. Titik/koma/
+    // titik dua di tengah berarti domain, nama berkas, alamat IP,
+    // jam, atau pasangan kunci:nilai.
+    let core = word.trim_matches(|c| matches!(c, '.' | ',' | ':' | ';' | '!' | '?' | '(' | ')'));
+    if core.is_empty() {
+        // Kata yang isinya tanda baca saja tidak membawa informasi.
+        return true;
+    }
+    if core
+        .chars()
+        .any(|c| matches!(c, '.' | ',' | ':' | ';' | '!' | '?' | '(' | ')'))
+    {
+        return false;
+    }
+    // Persen biasa: "50%".
+    if let Some(number) = core.strip_suffix('%') {
+        return !number.is_empty()
+            && number.len() <= 4
+            && number.chars().all(|c| c.is_ascii_digit());
+    }
+    if core.chars().all(|c| c.is_ascii_digit()) {
+        // Jumlah/tahun/persen pendek boleh; deret digit panjang
+        // berbentuk nomor/OTP/kode.
+        return core.len() <= 6;
+    }
+    if !core.chars().all(|c| c.is_alphabetic()) {
+        // Campuran huruf-angka/simbol: bentuk token, hash, atau
+        // pengenal, bukan kata kalimat.
+        return false;
+    }
+    if core.chars().count() > 15 {
+        return false;
+    }
+    // Kapital hanya di awal kata atau seluruhnya (akronim).
+    // Kapital di tengah adalah bentuk pengenal/token (camelCase,
+    // segmen JWT).
+    let mut chars = core.chars();
+    let first = chars.next().unwrap_or(' ');
+    let rest: String = chars.collect();
+    let case_ok =
+        rest.chars().all(|c| !c.is_uppercase()) || core.chars().all(|c| !c.is_lowercase());
+    if !case_ok || (first.is_lowercase() && rest.chars().any(|c| c.is_uppercase())) {
+        return false;
+    }
+    let lower = core.to_lowercase();
+    // Potongan heksadesimal yang hanya berisi huruf a-f.
+    if lower.len() >= 8 && lower.chars().all(|c| ('a'..='f').contains(&c)) {
+        return false;
+    }
+    // Kata yang menyebut rahasia membuat seluruh baris generik.
+    const SECRET_STEMS: &[&str] = &[
+        "password",
+        "sandi",
+        "secret",
+        "rahasia",
+        "token",
+        "credential",
+        "bearer",
+        "authorization",
+        "cookie",
+        "session",
+        "private",
+        "apikey",
+        "kunci",
+        "passcode",
+        "passphrase",
+        "mnemonic",
+    ];
+    !(SECRET_STEMS.iter().any(|stem| lower.contains(stem))
+        || matches!(
+            lower.as_str(),
+            "otp" | "pin" | "jwt" | "key" | "api" | "verifikasi" | "verification"
+        ))
+}
+
+/// Baris hanya dibacakan apa adanya bila SEMUA katanya polos.
+fn spoken_line_is_plain(line: &str) -> bool {
+    !line.is_empty() && line.split_whitespace().all(spoken_word_is_plain)
+}
+
 /// Ringkasan lisan yang aman dibacakan keras-keras: tidak pernah
 /// membacakan isi berkas, daftar berkas, teks notifikasi, URL, hash,
 /// atau token. Speaker adalah kanal publik di ruangan.
@@ -198,22 +413,29 @@ pub fn spoken_summary(classification: &str, message: &str, pending: bool) -> Str
     // diucapkan pengguna (termasuk kata sandi yang salah tempat) dan
     // nama dari backend. Speaker adalah kanal publik: generik saja,
     // rincian persisnya tetap tampil di layar.
-    if classification == "BLOCK" || message.starts_with("Ditolak") {
+    let first_line = message.lines().next().unwrap_or("").trim();
+    let first_lower = first_line.to_lowercase();
+    if classification == "BLOCK" || first_lower.starts_with("ditolak") {
         return "Ditolak, Bos. Rinciannya di layar.".to_string();
     }
-    if message.starts_with("Gagal") {
+    if first_lower.starts_with("gagal") {
         return "Gagal, Bos. Rinciannya di layar.".to_string();
     }
-    let first_line = message.lines().next().unwrap_or("").trim();
-    // Judul jendela, nama elemen, dan path tangkapan layar tidak
-    // pernah dibacakan: speaker adalah kanal publik di ruangan.
-    let generic = if classification == "BLOCK" && first_line.contains('\'') {
-        // Alasan yang mengutip ucapan bisa memuat kata sandi.
-        Some("Ditolak, Bos. Rinciannya di layar.")
-    } else if first_line.starts_with("Isi ") {
-        Some("Isi berkas sudah tampil di layar, Bos.")
-    } else if first_line.starts_with("Isi sandbox") || first_line == "Sandbox kosong." {
+    // Hanya klasifikasi yang dikenal yang boleh dibacakan; label
+    // asing diperlakukan generik.
+    if !matches!(classification, "SEPELE" | "BERISIKO") {
+        return "Rinciannya di layar, Bos.".to_string();
+    }
+    // Judul jendela, nama elemen, isi berkas, teks notifikasi, dan
+    // path tangkapan layar tidak pernah dibacakan: speaker adalah
+    // kanal publik di ruangan. Awalan yang dikenal ini diganti
+    // kalimat generik yang tetap memberi tahu Bos hasilnya.
+    let generic = if first_line.starts_with("Isi sandbox")
+        || first_line.starts_with("Sandbox kosong")
+    {
         Some("Daftar berkas sandbox sudah tampil di layar, Bos.")
+    } else if first_line.starts_with("Isi ") || first_line.starts_with("Isi:") {
+        Some("Isi berkas sudah tampil di layar, Bos.")
     } else if first_line.starts_with("Notifikasi") {
         Some("Notifikasi dicatat, Bos.")
     } else if first_line.starts_with("Daftar jendela") || first_line.starts_with("Jendela aktif") {
@@ -224,6 +446,10 @@ pub fn spoken_summary(classification: &str, message: &str, pending: bool) -> Str
         Some("Tombol sudah diaktifkan, Bos. Rinciannya di layar.")
     } else if first_line.starts_with("Dijalankan tetapi tidak terverifikasi: tombol") {
         Some("Tombol dijalankan tetapi belum terverifikasi, Bos. Periksa layar.")
+    } else if first_line.starts_with("Mengetik:") || first_line.starts_with("Mengetik ") {
+        // Teks yang diketik tidak pernah dibacakan ulang: bisa kata
+        // sandi/frasa yang seluruh katanya tampak polos.
+        Some("Teks sudah diketik, Bos.")
     } else if first_line.starts_with("Selesai: teks diketik di kolom") {
         Some("Teks sudah diketik di kolom, Bos.")
     } else if first_line.starts_with("Dijalankan tetapi tidak terverifikasi: teks") {
@@ -236,57 +462,32 @@ pub fn spoken_summary(classification: &str, message: &str, pending: bool) -> Str
         Some("Tangkapan layar tersimpan di sandbox, Bos.")
     } else if first_line.starts_with("Dijalankan tetapi tidak terverifikasi: tangkapan") {
         Some("Tangkapan layar belum terverifikasi, Bos. Periksa layar.")
+    } else if first_line.starts_with("Volume bisu/nyala") {
+        // Label sah satu-satunya yang mengandung garis miring;
+        // garis miring lain tetap dianggap path.
+        Some(if first_line.contains("Tidak terverifikasi") {
+            "Volume bisu atau nyala diubah tetapi belum terverifikasi, Bos. Periksa layar."
+        } else {
+            "Volume bisu atau nyala diubah, Bos."
+        })
+    } else if first_line.starts_with("Dijalankan tetapi tidak terverifikasi: tutup aplikasi") {
+        Some("Aplikasi dijalankan untuk ditutup tetapi belum terverifikasi, Bos. Periksa layar.")
     } else {
         None
     };
     if let Some(text) = generic {
         return text.to_string();
     }
-    // Buang token yang tidak pantas dibacakan: URL, hash/token panjang,
-    // dan path absolut.
-    let cleaned: Vec<&str> = first_line
-        .split_whitespace()
-        .filter(|word| {
-            let long_hex = word.len() >= 32 && word.chars().all(|c| c.is_ascii_hexdigit());
-            // Nama berkas dan URL tanpa skema (example.com/reset?token=)
-            // juga tidak dibacakan: speaker kanal publik.
-            let file_like = word.rsplit('.').next().is_some_and(|ext| {
-                word.contains('.')
-                    && matches!(
-                        ext.trim_end_matches(|c: char| !c.is_ascii_alphanumeric())
-                            .to_ascii_lowercase()
-                            .as_str(),
-                        "txt"
-                            | "png"
-                            | "jpg"
-                            | "jpeg"
-                            | "pdf"
-                            | "md"
-                            | "json"
-                            | "zip"
-                            | "csv"
-                            | "docx"
-                            | "xlsx"
-                            | "log"
-                    )
-            });
-            let url_like = word.contains('?')
-                || word.contains("token=")
-                || word.contains(".com")
-                || word.contains(".io")
-                || word.contains(".net")
-                || word.contains(".org");
-            !(word.contains("://") || word.starts_with('/') || long_hex || file_like || url_like)
-        })
-        .collect();
-    let mut text = cleaned.join(" ");
-    if text.is_empty() {
-        text = match classification {
-            "BLOCK" => "Ditolak, Bos. Rinciannya di layar.".to_string(),
-            _ => "Selesai, Bos.".to_string(),
-        };
+    // Allowlist: baris dibacakan apa adanya hanya bila setiap
+    // katanya kata/angka kalimat biasa (mis. "Volume dinaikkan.",
+    // "Firefox dibuka."). Satu kata berisiko saja — path Windows,
+    // email, domain, nama berkas, token — mengganti SELURUH baris
+    // menjadi generik, supaya sisa kalimat tidak membocorkan
+    // konteks rahasianya.
+    if !spoken_line_is_plain(first_line) {
+        return "Rinciannya di layar, Bos.".to_string();
     }
-    truncate_spoken(&text)
+    truncate_spoken(first_line)
 }
 
 /// Pengaturan TTS sistem yang tervalidasi. Nilai di luar rentang
@@ -392,11 +593,89 @@ pub fn validate_speech_text(text: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
+/// Apakah nilai `SystemRoot` berbentuk akar Windows yang wajar:
+/// huruf drive, lalu satu komponen folder biasa (mis.
+/// `C:\Windows`). Path relatif, `..`, UNC, atau komponen aneh
+/// ditolak supaya variabel lingkungan tidak bisa mengarahkan
+/// SEMAR menjalankan `powershell.exe` dari folder sembarangan.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn valid_system_root(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() < 4 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || bytes[2] != b'\\' {
+        return false;
+    }
+    let folder = value[3..].trim_end_matches('\\');
+    !folder.is_empty()
+        && !folder.contains('\\')
+        && !folder.contains('/')
+        && folder != "."
+        && folder != ".."
+        && folder
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '_' | '-' | '.'))
+}
+
+/// Path `powershell.exe` di bawah `SystemRoot` tervalidasi, atau
+/// `None` bila `SystemRoot` tidak ada/tidak wajar. Keberadaan
+/// berkasnya diperiksa pemanggil.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn powershell_path_from(system_root: Option<&str>) -> Option<std::path::PathBuf> {
+    let root = system_root?;
+    if !valid_system_root(root) {
+        return None;
+    }
+    Some(
+        std::path::Path::new(root.trim_end_matches('\\'))
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe"),
+    )
+}
+
+/// Path PowerShell sistem yang benar-benar ada di mesin ini.
+/// Tanpa ini backend TTS Windows tidak boleh mengaku terdeteksi.
+#[cfg(target_os = "windows")]
+fn windows_powershell_path() -> Option<std::path::PathBuf> {
+    let from_env = std::env::var("SystemRoot").ok();
+    // Cadangan baku hanya bila SystemRoot hilang/tidak wajar;
+    // tetap wajib berkasnya benar-benar ada.
+    let candidates = [
+        powershell_path_from(from_env.as_deref()),
+        powershell_path_from(Some("C:\\Windows")),
+    ];
+    candidates.into_iter().flatten().find(|path| path.is_file())
+}
+
+/// Skrip PowerShell tetap untuk TTS Windows. Encoding stdin
+/// dipaksa UTF-8 SEBELUM dibaca, supaya teks Bahasa Indonesia
+/// beraksen tidak rusak oleh code page konsol. Teks sendiri
+/// dibaca dari stdin dan tidak pernah diinterpolasi ke skrip;
+/// hanya angka kecepatan tervalidasi yang masuk.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn powershell_tts_script(sapi_rate: i32) -> String {
+    format!(
+        "[Console]::InputEncoding=[System.Text.Encoding]::UTF8; \
+         $t=[Console]::In.ReadToEnd(); Add-Type -AssemblyName System.Speech; \
+         $s=New-Object System.Speech.Synthesis.SpeechSynthesizer; $s.Rate={sapi_rate}; \
+         foreach($v in $s.GetInstalledVoices()){{ \
+           if($v.VoiceInfo.Culture.Name -like 'id*'){{ $s.SelectVoice($v.VoiceInfo.Name); break }} \
+         }}; $s.Speak($t)"
+    )
+}
+
 /// Backend TTS sistem yang tersedia di mesin ini, bila ada.
+/// Di Windows backend hanya diakui bila `powershell.exe` sistem
+/// benar-benar ada; voice-check tidak boleh mengaku bisa bicara
+/// di mesin yang PowerShell-nya hilang.
 pub fn system_tts_backend() -> Option<&'static str> {
     #[cfg(target_os = "windows")]
     {
-        Some("SAPI Windows (PowerShell System.Speech)")
+        if windows_powershell_path().is_some() {
+            Some("SAPI Windows (PowerShell System.Speech)")
+        } else {
+            None
+        }
     }
     #[cfg(target_os = "macos")]
     {
@@ -430,19 +709,15 @@ pub fn speak_system_with(text: &str, settings: TtsSettings) -> Result<(), String
     let text = sanitize_speech_text(&validate_speech_text(text)?)?;
     #[cfg(target_os = "windows")]
     let mut command = {
-        // Skrip tetap: teks dibaca dari stdin, memilih suara
-        // Indonesia bila terpasang. Hanya angka tervalidasi yang
-        // masuk skrip; teks tidak pernah diinterpolasi.
+        let Some(powershell) = windows_powershell_path() else {
+            return Err(
+                "TTS sistem tidak ditemukan (PowerShell Windows tidak ada), atau pakai suara di HUD browser"
+                    .to_string(),
+            );
+        };
         let sapi_rate = ((settings.rate_wpm as i32 - 165) / 28).clamp(-10, 10);
-        let script = format!(
-            "$t=[Console]::In.ReadToEnd(); Add-Type -AssemblyName System.Speech; \
-             $s=New-Object System.Speech.Synthesis.SpeechSynthesizer; $s.Rate={sapi_rate}; \
-             foreach($v in $s.GetInstalledVoices()){{ \
-               if($v.VoiceInfo.Culture.Name -like 'id*'){{ $s.SelectVoice($v.VoiceInfo.Name); break }} \
-             }}; $s.Speak($t)"
-        );
-        let mut cmd =
-            Command::new("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+        let script = powershell_tts_script(sapi_rate);
+        let mut cmd = Command::new(powershell);
         cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
         cmd
     };
@@ -590,5 +865,64 @@ mod tests {
         assert!(validate_speech_text("  halo Bos ").is_ok());
         assert!(validate_speech_text("").is_err());
         assert!(validate_speech_text(&"a".repeat(1001)).is_err());
+    }
+
+    #[test]
+    fn strip_wake_unicode_tidak_memotong_tengah_kata() {
+        // Tanda Kelvin: 3 byte, lowercase "k" 1 byte. Potongan
+        // berbasis panjang byte lowercase menghasilkan "ar status".
+        assert_eq!(
+            normalize_voice_transcript("o\u{212a} semar status").unwrap(),
+            "status"
+        );
+        assert!(has_wake_prefix("o\u{212a} semar status"));
+        // İ lowercase mengembang (i + titik gabungan): tidak cocok
+        // sebagai "hei", tidak panic, teks utuh.
+        assert_eq!(
+            normalize_voice_transcript("he\u{130} semar status").unwrap(),
+            "he\u{130} semar status"
+        );
+        // ß tidak menjadi "ss": tidak cocok, tidak panic.
+        assert_eq!(
+            normalize_voice_transcript("ok \u{df}emar status").unwrap(),
+            "ok \u{df}emar status"
+        );
+        // Karakter gabungan sesudah panggilan dipertahankan utuh.
+        assert_eq!(
+            normalize_voice_transcript("semar e\u{301} status").unwrap(),
+            "e\u{301} status"
+        );
+        assert_eq!(
+            normalize_voice_transcript("se\u{301}mar status").unwrap(),
+            "se\u{301}mar status"
+        );
+    }
+
+    #[test]
+    fn powershell_tts_utf8_dan_system_root_tervalidasi() {
+        let script = powershell_tts_script(0);
+        let encoding = script.find("[Console]::InputEncoding").unwrap();
+        let read = script.find("ReadToEnd").unwrap();
+        assert!(encoding < read, "{script}");
+        assert!(script.contains("[System.Text.Encoding]::UTF8"));
+        assert!(valid_system_root("C:\\Windows"));
+        assert!(valid_system_root("D:\\Windows\\"));
+        for bad in [
+            "",
+            "Windows",
+            "C:Windows",
+            "C:\\",
+            "C:\\..\\evil",
+            "C:\\Windows\\System32",
+            "\\\\server\\share",
+            "C:\\Win*dows",
+            "../Windows",
+        ] {
+            assert!(!valid_system_root(bad), "{bad}");
+            assert!(powershell_path_from(Some(bad)).is_none(), "{bad}");
+        }
+        assert!(powershell_path_from(None).is_none());
+        let path = powershell_path_from(Some("C:\\Windows")).unwrap();
+        assert!(path.ends_with("powershell.exe"));
     }
 }

@@ -1,2 +1,9 @@
 /target
 *.log
+__pycache__/
+*.pyc
+token.txt
+.semar-*
+roadmap.py
+roadmap*.png
+hud-*.png

@@ -1,11 +1,19 @@
 [package]
 name = "semar"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 description = "SEMAR: asisten kontrol komputer lokal dengan izin hanya untuk aksi berisiko"
 license = "Apache-2.0"
+repository = "https://github.com/jacksonsaifudin/semar"
+readme = "README.md"
+publish = false
+exclude = ["roadmap.py", "roadmap*.png", "hud-*.png"]
+rust-version = "1.82"
 
 [dependencies]
+
+[profile.release]
+strip = true
 
 [lints.rust]
 unsafe_code = "deny"

@@ -19,10 +19,24 @@ pub const WAKE_WINDOW_MS: u64 = 8_000;
 /// dihitung (menahan gema/transkrip dobel).
 pub const WAKE_COOLDOWN_MS: u64 = 600;
 
-const GREETINGS: &[&str] = &["hei", "hai", "halo", "hey", "ok", "oke", "woi", "eh"];
+use crate::command::is_invisible_format;
+use crate::voice::{utterance_is_stop, WAKE_GREETINGS};
+
 /// Bentuk panggilan yang diterima. "semar" persis selalu; varian
 /// salah dengar hanya yang tidak bertabrakan dengan kata perintah.
+/// Sapaan sebelum panggilan dan kata sopan sebelum "berhenti"
+/// memakai daftar bersama dari `voice.rs`, supaya jalur wake dan
+/// jalur suara tidak pernah berbeda pendapat soal darurat.
 const WAKE_WORDS: &[&str] = &["semar", "semmar", "semahr", "semarrr"];
+
+/// Tanda baca pemisah di sekitar panggilan: "Semar,status",
+/// ", semar status", "hei, semar: status" semua sah.
+const SEPARATORS: &[char] = &[' ', '\t', '\n', '\r', ',', '.', ':', ';', '!', '?'];
+
+fn has_forbidden_chars(raw: &str) -> bool {
+    raw.chars()
+        .any(|c| (c.is_control() && !c.is_whitespace()) || is_invisible_format(c))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WakeState {
@@ -90,39 +104,44 @@ impl WakeWord {
         self.last_command_ms = None;
     }
 
-    fn is_stop(words: &[&str]) -> bool {
-        // Kata sopan/panggilan di depan tidak menghalangi berhenti.
-        let first = words
-            .iter()
-            .find(|w| !GREETINGS.contains(w) && !WAKE_WORDS.contains(w) && **w != "tolong");
-        matches!(first, Some(&"berhenti") | Some(&"stop") | Some(&"setop"))
-    }
-
     /// Pisahkan panggilan dari sisa perintah. Mengembalikan sisa
-    /// bila ucapan diawali panggilan yang sah.
+    /// bila ucapan diawali panggilan yang sah. Koma/tanda baca di
+    /// awal dan panggilan yang menempel tanda baca ("Semar,status")
+    /// ditangani; karakter kontrol/tak terlihat membuat ucapan
+    /// bukan panggilan sama sekali.
     pub fn split_wake(raw: &str) -> Option<String> {
-        let collapsed: Vec<&str> = raw.split_whitespace().collect();
-        if collapsed.is_empty() {
+        if has_forbidden_chars(raw) {
             return None;
         }
-        let norm: Vec<String> = collapsed
-            .iter()
-            .map(|w| {
-                w.trim_matches(|c: char| matches!(c, ',' | '.' | '!' | '?' | ':' | ';'))
-                    .to_lowercase()
-            })
-            .collect();
-        let mut idx = 0;
-        if GREETINGS.contains(&norm[0].as_str()) {
-            idx = 1;
+        // Baca kata demi kata dari teks asli berbasis char_indices,
+        // supaya sisa perintah mempertahankan kapital/isi persisnya
+        // dan potongan tidak pernah di tengah karakter Unicode.
+        fn next_word(text: &str, from: usize) -> Option<(String, usize)> {
+            let rest = &text[from..];
+            let start = rest.find(|c: char| !SEPARATORS.contains(&c))?;
+            let word_start = from + start;
+            let word_end = text[word_start..]
+                .find(|c: char| SEPARATORS.contains(&c) || c.is_whitespace())
+                .map(|offset| word_start + offset)
+                .unwrap_or(text.len());
+            Some((text[word_start..word_end].to_lowercase(), word_end))
         }
-        if idx >= norm.len() || !WAKE_WORDS.contains(&norm[idx].as_str()) {
+        let (first, after_first) = next_word(raw, 0)?;
+        let after_wake = if WAKE_GREETINGS.contains(&first.as_str()) {
+            let (second, after_second) = next_word(raw, after_first)?;
+            if !WAKE_WORDS.contains(&second.as_str()) {
+                return None;
+            }
+            after_second
+        } else if WAKE_WORDS.contains(&first.as_str()) {
+            after_first
+        } else {
             return None;
-        }
-        let rest = collapsed[idx + 1..].join(" ");
+        };
+        let rest = raw[after_wake..].trim_start_matches(SEPARATORS);
         Some(
             rest.trim()
-                .trim_end_matches(['.', '!', '?'])
+                .trim_end_matches(['.', '!', '?', ',', ':', ';'])
                 .trim()
                 .to_string(),
         )
@@ -130,17 +149,17 @@ impl WakeWord {
 
     /// Nilai satu transkrip final pada cap waktu ini.
     pub fn hear(&mut self, raw: &str, now_ms: u64) -> WakeDecision {
-        let words: Vec<String> = raw
-            .split_whitespace()
-            .map(|w| {
-                w.trim_matches(|c: char| matches!(c, ',' | '.' | '!' | '?' | ':' | ';'))
-                    .to_lowercase()
-            })
-            .collect();
-        let word_refs: Vec<&str> = words.iter().map(|s| s.as_str()).collect();
-        if Self::is_stop(&word_refs) {
+        // Darurat satu grammar bersama jalur suara dan selalu
+        // lolos: dari keadaan mana pun, saat SEMAR bicara, dan
+        // walau transkripnya membawa karakter kontrol/tak terlihat.
+        if utterance_is_stop(raw) {
             self.emergency_stop();
             return WakeDecision::Stop;
+        }
+        // Selain darurat, ucapan berkarakter kontrol/tak terlihat
+        // disaring habis: tidak menjadi panggilan maupun perintah.
+        if has_forbidden_chars(raw) {
+            return WakeDecision::Ignore;
         }
         if self.state == WakeState::Stopped || self.speaking {
             return WakeDecision::Ignore;
@@ -175,7 +194,8 @@ impl WakeWord {
             }
             let command = raw
                 .trim()
-                .trim_end_matches(['.', '!', '?'])
+                .trim_start_matches(SEPARATORS)
+                .trim_end_matches(['.', '!', '?', ',', ':', ';'])
                 .trim()
                 .to_string();
             if command.is_empty() {

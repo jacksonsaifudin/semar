@@ -125,6 +125,14 @@ fn validate_component(name: &str) -> Result<(), String> {
     if name.contains(':') {
         return Err("path mengandung ':' (aliran data alternatif) ditolak".to_string());
     }
+    // Karakter ilegal Windows: gagal membingungkan di sana dan
+    // menciptakan berkas tak portabel di Unix.
+    if name
+        .chars()
+        .any(|c| matches!(c, '<' | '>' | '"' | '|' | '?' | '*'))
+    {
+        return Err("path mengandung karakter ilegal Windows ditolak".to_string());
+    }
     if name.ends_with('.') || name.ends_with(' ') {
         return Err("komponen path berakhir titik/spasi ditolak".to_string());
     }
@@ -169,6 +177,9 @@ fn validate_component(name: &str) -> Result<(), String> {
         "lpt\u{b3}",
         "conin$",
         "conout$",
+        "clock$",
+        "com0",
+        "lpt0",
         "lpt1",
         "lpt2",
         "lpt3",
@@ -189,7 +200,7 @@ fn validate_component(name: &str) -> Result<(), String> {
 /// hardlink di dalam sandbox bisa menunjuk berkas di luar sandbox.
 /// Di Unix cek nlink dilakukan pemanggil lewat metadata handle.
 #[cfg(not(unix))]
-fn reject_hardlink(file: &fs::File) -> Result<(), String> {
+pub(crate) fn reject_hardlink(file: &fs::File) -> Result<(), String> {
     #[cfg(windows)]
     {
         use std::os::windows::io::AsRawHandle;
@@ -244,9 +255,57 @@ fn reject_hardlink(file: &fs::File) -> Result<(), String> {
     Ok(())
 }
 
+/// Windows: path akhir dari handle yang benar-benar terbuka harus di
+/// dalam root sandbox. Menutup celah tukar komponen antara cek path
+/// dan open() (junction folder induk) sebelum isi dibaca/ditulis.
+#[cfg(windows)]
+pub(crate) fn verify_handle_inside_root(file: &fs::File, root: &Path) -> Result<(), String> {
+    use std::os::windows::io::AsRawHandle;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFinalPathNameByHandleW(
+            handle: *mut std::ffi::c_void,
+            path: *mut u16,
+            len: u32,
+            flags: u32,
+        ) -> u32;
+    }
+    let mut buf = vec![0u16; 1024];
+    #[allow(unsafe_code)]
+    let written = unsafe {
+        GetFinalPathNameByHandleW(file.as_raw_handle(), buf.as_mut_ptr(), buf.len() as u32, 0)
+    };
+    if written == 0 || written as usize >= buf.len() {
+        return Err("tidak bisa memeriksa path berkas".to_string());
+    }
+    buf.truncate(written as usize);
+    let final_path = PathBuf::from(String::from_utf16_lossy(&buf));
+    // Bentuk \\?\C:\... disamakan dengan root kanonik.
+    let stripped = final_path
+        .to_string_lossy()
+        .strip_prefix(r"\\?\")
+        .map(|rest| PathBuf::from(rest.to_string()))
+        .unwrap_or(final_path);
+    if stripped.starts_with(root) {
+        Ok(())
+    } else {
+        Err("path keluar dari sandbox".to_string())
+    }
+}
+
+#[cfg(all(not(unix), not(windows)))]
+pub(crate) fn verify_handle_inside_root(_file: &fs::File, _root: &Path) -> Result<(), String> {
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 pub struct Sandbox {
     root: PathBuf, // sudah dikanonikalisasi
+    /// Identitas folder root saat dibuka (dev, ino) di Unix: root
+    /// yang di-rename lalu diganti folder lain terdeteksi, bukan
+    /// diam-diam berpindah pohon.
+    #[cfg(unix)]
+    root_id: (u64, u64),
 }
 
 impl Sandbox {
@@ -254,6 +313,8 @@ impl Sandbox {
     pub fn open(dir: &Path) -> Result<Self, String> {
         // Root sandbox tidak boleh symlink: targetnya bisa folder
         // lain yang tidak dimaksud pemilik.
+        #[cfg(unix)]
+        let mut created = false;
         match fs::symlink_metadata(dir) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
@@ -263,22 +324,75 @@ impl Sandbox {
                     return Err("sandbox bukan folder".to_string());
                 }
             }
-            Err(_) => {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                #[cfg(unix)]
+                {
+                    created = true;
+                    // Lahir 0o700 sejak awal, tanpa jendela umask.
+                    use std::os::unix::fs::DirBuilderExt;
+                    fs::DirBuilder::new()
+                        .recursive(true)
+                        .mode(0o700)
+                        .create(dir)
+                        .map_err(|e| format!("tidak bisa membuat folder sandbox: {e}"))?;
+                }
+                #[cfg(not(unix))]
                 fs::create_dir_all(dir)
                     .map_err(|e| format!("tidak bisa membuat folder sandbox: {e}"))?;
+            }
+            Err(e) => {
+                return Err(format!("tidak bisa memeriksa folder sandbox: {e}"));
             }
         }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+            if created {
+                fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+                    .map_err(|e| format!("tidak bisa mengunci izin folder sandbox: {e}"))?;
+            } else if let Ok(meta) = fs::metadata(dir) {
+                // Folder yang sudah ada tidak diubah izinnya diam-diam
+                // (salah ketik ke folder rumah tidak boleh chmod rumah);
+                // cukup peringatkan bila terlalu terbuka.
+                if meta.permissions().mode() & 0o077 != 0 {
+                    eprintln!(
+                        "Peringatan: folder sandbox {} bisa diakses pengguna lain; pertimbangkan chmod 700.",
+                        dir.display()
+                    );
+                }
+            }
         }
         let root =
             fs::canonicalize(dir).map_err(|e| format!("tidak bisa membuka folder sandbox: {e}"))?;
         if !root.is_dir() {
             return Err("sandbox bukan folder".to_string());
         }
-        Ok(Self { root })
+        #[cfg(windows)]
+        {
+            // Junction/mount point sebagai root ditolak eksplisit,
+            // bukan hanya symlink.
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+            if let Ok(meta) = fs::symlink_metadata(dir) {
+                if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                    return Err(
+                        "folder sandbox tidak boleh berupa junction/reparse point".to_string()
+                    );
+                }
+            }
+        }
+        #[cfg(unix)]
+        let root_id = {
+            use std::os::unix::fs::MetadataExt;
+            let meta = fs::metadata(&root)
+                .map_err(|e| format!("tidak bisa membuka folder sandbox: {e}"))?;
+            (meta.dev(), meta.ino())
+        };
+        Ok(Self {
+            root,
+            #[cfg(unix)]
+            root_id,
+        })
     }
 
     pub fn root(&self) -> &Path {
@@ -304,6 +418,14 @@ impl Sandbox {
                 Ok(meta) => {
                     if meta.file_type().is_symlink() {
                         return Err("path melewati symlink, ditolak".to_string());
+                    }
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::fs::MetadataExt;
+                        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+                        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                            return Err("path melewati junction/reparse point, ditolak".to_string());
+                        }
                     }
                 }
                 Err(_) => {
@@ -334,7 +456,12 @@ impl Sandbox {
         let entries =
             fs::read_dir(&self.root).map_err(|e| format!("tidak bisa membaca sandbox: {e}"))?;
         let mut names = Vec::new();
+        let mut scanned = 0usize;
         for entry in entries {
+            scanned += 1;
+            if scanned > 100_000 {
+                break;
+            }
             let entry = entry.map_err(|e| format!("tidak bisa membaca sandbox: {e}"))?;
             let name = entry.file_name().to_string_lossy().into_owned();
             // Semua berkas internal SEMAR (.semar-*) tidak tampil.
@@ -381,6 +508,7 @@ impl Sandbox {
             return Err("bukan berkas biasa".to_string());
         }
         reject_hardlink(&file)?;
+        verify_handle_inside_root(&file, &self.root)?;
         if meta.len() > MAX_READ_BYTES {
             return Err(format!(
                 "berkas terlalu besar (batas {MAX_READ_BYTES} byte)"
@@ -452,6 +580,7 @@ impl Sandbox {
         let mut file = options
             .open(&target)
             .map_err(|e| format!("tidak bisa membuat berkas: {e}"))?;
+        verify_handle_inside_root(&file, &self.root)?;
         file.write_all(content.as_bytes())
             .map_err(|e| format!("tidak bisa menulis berkas: {e}"))?;
         file.flush()
@@ -490,6 +619,24 @@ impl Sandbox {
         };
         if dir_fd < 0 {
             return Err("folder sandbox tidak bisa dibuka aman".to_string());
+        }
+        // Identitas root harus sama dengan saat Sandbox dibuka:
+        // folder yang diganti di tengah jalan ditolak.
+        {
+            use std::os::unix::fs::MetadataExt;
+            #[allow(unsafe_code)]
+            let borrowed =
+                std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(dir_fd) });
+            match borrowed.metadata() {
+                Ok(meta) if (meta.dev(), meta.ino()) == self.root_id => {}
+                _ => {
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        close(dir_fd);
+                    }
+                    return Err("folder sandbox berubah sejak dibuka, ditolak".to_string());
+                }
+            }
         }
         let parts: Vec<_> = rel.components().collect();
         let mut result: Result<std::fs::File, String> = Err("path kosong".to_string());
@@ -606,6 +753,7 @@ impl Sandbox {
             let mut file = options
                 .open(&target)
                 .map_err(|e| format!("tidak bisa membuat berkas: {e}"))?;
+            verify_handle_inside_root(&file, &self.root)?;
             file.write_all(bytes)
                 .map_err(|e| format!("tidak bisa menulis berkas: {e}"))?;
             file.flush()
@@ -638,7 +786,10 @@ impl Sandbox {
             }
         }
         #[cfg(not(unix))]
-        reject_hardlink(&file)?;
+        {
+            reject_hardlink(&file)?;
+            verify_handle_inside_root(&file, &self.root)?;
+        }
         Ok(meta.len())
     }
 

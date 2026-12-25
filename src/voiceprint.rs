@@ -47,6 +47,11 @@ pub fn normalize_features(raw: &[f64]) -> Result<Features, String> {
             raw.len()
         ));
     }
+    for v in raw {
+        if !v.is_finite() || *v < -4.0 || *v > 8.0 {
+            return Err("ciri suara di luar rentang wajar".to_string());
+        }
+    }
     // Pusatkan rata-rata dulu: ciri pita log semuanya positif,
     // tanpa pemusatan semua suara terlihat mirip (kosinus ~1).
     // Yang membedakan pembicara adalah bentuk spektrumnya.
@@ -54,9 +59,6 @@ pub fn normalize_features(raw: &[f64]) -> Result<Features, String> {
     let mut out = [0.0f64; FEATURE_DIMS];
     let mut norm = 0.0f64;
     for (i, v) in raw.iter().enumerate() {
-        if !v.is_finite() || *v < -4.0 || *v > 8.0 {
-            return Err("ciri suara di luar rentang wajar".to_string());
-        }
         out[i] = *v - mean;
         norm += out[i] * out[i];
     }
@@ -117,6 +119,14 @@ impl VoiceProfile {
                 *c += v;
             }
         }
+        // Rata-rata, bukan jumlah: jumlah 5-8 contoh identik yang
+        // satu dimensinya dominan negatif menabrak batas bawah
+        // rentang wajar normalize_features (-4) dan pendaftaran
+        // sah ditolak. Dibagi jumlah contoh, centroid tetap dalam
+        // rentang satu contoh berapa pun contohnya.
+        for c in centroid.iter_mut() {
+            *c /= samples.len() as f64;
+        }
         let centroid = normalize_features(&centroid)?;
         Ok(Self {
             centroid,
@@ -147,34 +157,87 @@ impl VoiceProfile {
     }
 
     pub fn deserialize(text: &str) -> Result<Self, String> {
-        let (body, checksum) = text
-            .rsplit_once("sha256=")
-            .ok_or("profil suara rusak: tanpa checksum")?;
-        let checksum = checksum.trim();
-        if sha256_hex(body.as_bytes()) != checksum {
-            return Err("profil suara rusak: checksum tidak cocok".to_string());
+        // Whitespace wajar boleh: CRLF, baris kosong, spasi di tepi
+        // baris / sekitar "=" / sesudah koma. Selain itu formatnya
+        // persis yang ditulis serialize(): tepat empat baris
+        // bermakna, angka centroid enam desimal, checksum 64 heksa
+        // kecil, dan checksum dihitung atas bentuk kanoniknya.
+        // Baris sampah, baris ganda, atau nilai yang tidak pernah
+        // dihasilkan serialize() ditolak, bukan ditoleransi.
+        let lines: Vec<&str> = text
+            .lines()
+            .map(|line| line.trim())
+            .filter(|line| !line.is_empty())
+            .collect();
+        if lines.len() != 4 {
+            return Err("profil suara rusak: jumlah baris".to_string());
         }
-        let mut lines = body.lines();
-        if lines.next() != Some("semar-voiceprint-v1") {
+        if lines[0] != "semar-voiceprint-v1" {
             return Err("profil suara rusak: versi tidak dikenal".to_string());
         }
-        let samples: usize = lines
-            .next()
-            .and_then(|l| l.strip_prefix("samples="))
-            .and_then(|v| v.parse().ok())
-            .ok_or("profil suara rusak: samples")?;
-        if !(MIN_ENROLL_SAMPLES..=MAX_ENROLL_SAMPLES).contains(&samples) {
+        let field = |line: &str, key: &str| -> Result<String, String> {
+            let (name, value) = line
+                .split_once('=')
+                .ok_or_else(|| "profil suara rusak: baris tanpa =".to_string())?;
+            if name.trim() != key {
+                return Err("profil suara rusak: baris tidak dikenal".to_string());
+            }
+            Ok(value.trim().to_string())
+        };
+        let samples_text = field(lines[1], "samples")?;
+        let samples: usize = samples_text
+            .parse()
+            .map_err(|_| "profil suara rusak: samples".to_string())?;
+        if samples_text != samples.to_string()
+            || !(MIN_ENROLL_SAMPLES..=MAX_ENROLL_SAMPLES).contains(&samples)
+        {
             return Err("profil suara rusak: samples di luar rentang".to_string());
         }
-        let values: Vec<f64> = lines
-            .next()
-            .and_then(|l| l.strip_prefix("centroid="))
-            .ok_or("profil suara rusak: centroid")?
-            .split(',')
-            .map(|v| v.parse::<f64>().map_err(|_| "profil suara rusak: angka"))
-            .collect::<Result<_, _>>()?;
-        if lines.next().is_some() {
-            return Err("profil suara rusak: baris berlebih".to_string());
+        let centroid_text = field(lines[2], "centroid")?;
+        let mut values = Vec::with_capacity(FEATURE_DIMS);
+        for part in centroid_text.split(',') {
+            let part = part.trim();
+            let value: f64 = part
+                .parse()
+                .map_err(|_| "profil suara rusak: angka".to_string())?;
+            // Persis enam desimal seperti serialize(): menolak
+            // "1e-1", "+0.100000", "NaN", dan presisi liar.
+            if !value.is_finite() || part != format!("{value:.6}") {
+                return Err("profil suara rusak: angka".to_string());
+            }
+            values.push(value);
+        }
+        if values.len() != FEATURE_DIMS {
+            return Err("profil suara rusak: centroid".to_string());
+        }
+        // Centroid sah adalah vektor satuan terpusat: komponen di
+        // [-1, 1], rata-rata ~0, norma ~1 (longgar sebatas galat
+        // pembulatan enam desimal). Vektor sembarang yang
+        // checksum-nya kebetulan cocok tetap ditolak di sini.
+        let mean = values.iter().sum::<f64>() / FEATURE_DIMS as f64;
+        let norm = values.iter().map(|v| v * v).sum::<f64>().sqrt();
+        if values.iter().any(|v| v.abs() > 1.0)
+            || mean.abs() > 0.001
+            || !(0.99..=1.01).contains(&norm)
+        {
+            return Err("profil suara rusak: centroid bukan vektor satuan".to_string());
+        }
+        let checksum = field(lines[3], "sha256")?;
+        if checksum.len() != 64
+            || !checksum
+                .chars()
+                .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+        {
+            return Err("profil suara rusak: checksum".to_string());
+        }
+        let canonical_values: Vec<String> = values.iter().map(|v| format!("{v:.6}")).collect();
+        let body = format!(
+            "semar-voiceprint-v1\nsamples={}\ncentroid={}\n",
+            samples,
+            canonical_values.join(",")
+        );
+        if sha256_hex(body.as_bytes()) != checksum {
+            return Err("profil suara rusak: checksum tidak cocok".to_string());
         }
         Ok(Self {
             centroid: normalize_features(&values)?,
@@ -255,7 +318,15 @@ impl VoiceGuard {
         if now_ms < self.locked_until_ms {
             return (VoiceDecision::LockedOut, None);
         }
-        let score = features.and_then(|f| profile.score(f).ok());
+        // Tanpa ciri sama sekali (klien/HUD yang tidak mengirim
+        // features): perintah suara tetap ditolak, tetapi TIDAK
+        // dihitung kegagalan. Klien tanpa ciri tidak boleh bisa
+        // mengunci suara Bos hanya dengan mengulang request kosong.
+        // Ciri yang ada tetapi salah/rusak tetap kegagalan penuh.
+        let Some(features) = features else {
+            return (VoiceDecision::Rejected, None);
+        };
+        let score = profile.score(features).ok();
         match score {
             Some(s) if s >= ACCEPT_SCORE => {
                 self.failures = 0;

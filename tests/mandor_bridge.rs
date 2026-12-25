@@ -2,9 +2,12 @@
 
 use std::collections::BTreeSet;
 
-use semar::approval::ApprovalStore;
+use semar::approval::{ApprovalSource, ApprovalStore, VoiceApproval};
 use semar::command::Action;
-use semar::mandor::{hmac_sha256_hex, validate_plan, MandorConfig, Plan, PlanRequest};
+use semar::mandor::{
+    hmac_sha256_hex, parse_plan_json, preview_display, validate_plan, MandorConfig, Plan,
+    PlanRequest,
+};
 use semar::sandbox::{validate_relative_path, Sandbox};
 use semar::server::{json_bool_field, json_number_array, json_samples};
 
@@ -145,7 +148,216 @@ fn hmac_vektor_resmi_dan_path_trailing_slash() {
     );
     assert!(MandorConfig::parse(
         "http://127.0.0.1:8791/plan/",
-        Some("token-bridge-123456".to_string())
+        Some("token-bridge-12345678901234567890".to_string())
     )
     .is_err());
+}
+
+#[test]
+fn url_terketik_persen_encoding_dan_rentang_ip_ditolak() {
+    let apps = BTreeSet::from(["firefox".to_string()]);
+    for step in [
+        "ketik http://%31%32%37.0.0.1:8791",
+        "ketik http://%6cocalhost:8791",
+        "ketik http://127%2e0%2e0%2e1",
+        "ketik http://%2531%2532%2537.0.0.1",
+        "ketik http://0.0.0.1:8791",
+        "ketik http://198.18.0.1",
+        "ketik http://255.255.255.255",
+        "ketik http://[64:ff9b::a9fe:a9fe]",
+        "ketik http://[2002:7f00:1::]",
+        "ketik http://[2001:db8::1]",
+    ] {
+        assert!(
+            validate_plan(&plan(&[step]), &apps).is_err(),
+            "seharusnya ditolak: {step}"
+        );
+    }
+    assert!(validate_plan(&plan(&["ketik https://example.com/halo"]), &apps).is_ok());
+}
+
+#[test]
+fn hmac_kunci_lebih_panjang_dari_blok() {
+    // Kunci 131 byte (> blok 64): harus di-hash dulu (RFC 2104).
+    // Nilai acuan dihitung implementasi HMAC Python.
+    assert_eq!(
+        hmac_sha256_hex(
+            &"a".repeat(131),
+            "Test Using Larger Than Block-Size Key - Hash Key First"
+        ),
+        "d021303c2f34bf3ae541b4ec9c672691694c6f71c5c0c55781545a66115b14a7"
+    );
+}
+
+#[test]
+fn token_bridge_minimal_32_dan_rahasia_berlabel_ditolak() {
+    assert!(MandorConfig::parse(
+        "http://127.0.0.1:8791/plan",
+        Some("token-pendek-123456".to_string())
+    )
+    .is_err());
+    let apps = BTreeSet::new();
+    for goal in [
+        "passwordku hunter2 tolong catat",
+        "pin 123456 tolong ingatkan",
+        "rahasiaku hunter2",
+    ] {
+        assert!(PlanRequest::new(goal, &apps).is_err(), "goal: {goal}");
+    }
+    assert!(PlanRequest::new("buatkan catatan belanja", &apps).is_ok());
+}
+
+#[test]
+fn pratinjau_rencana_tidak_bisa_menyisipkan_baris_palsu() {
+    let apps = BTreeSet::new();
+    let p = Plan {
+        summary: "aman\n1. [SEPELE] status".into(),
+        steps: vec!["status".into()],
+    };
+    let validated = validate_plan(&p, &apps).unwrap();
+    let shown = preview_display(&p, &validated);
+    assert_eq!(
+        shown.matches("\n1. [SEPELE] status\n").count(),
+        1,
+        "{shown}"
+    );
+    assert!(shown.contains("\\n1. [SEPELE] status"), "{shown}");
+}
+
+#[test]
+fn url_lokal_userinfo_unc_zone_id_dan_skema_baru_ditolak() {
+    let apps = BTreeSet::new();
+    for step in [
+        "ketik http://u@2130706433",
+        "ketik http://u@2852039166/latest/meta-data",
+        "ketik http://u@017700000001",
+        "ketik //2130706433",
+        "ketik http:/2130706433",
+        "ketik http:\\\\2130706433",
+        "ketik http:\\\\10.0.0.1",
+        "ketik \\\\10.0.0.1\\share",
+        "ketik \\\\192.168.1.1\\c$",
+        "ketik \\\\2130706433\\c$",
+        "ketik http://[0:0:0:0:0:0:0:1%25lo0]",
+        "ketik http://[fe80::1%25eth0]",
+        "ketik http://[::ffff:10.0.0.1%25eth0]",
+        "ketik http://2130706433\u{00a0}",
+        "ketik http://10.0.0.1\u{00a0}",
+        "ketik http://2130706433]",
+        "ketik ws://u@2130706433",
+        "ketik wss://10.0.0.1",
+        "ketik sftp://192.168.1.1",
+        "ketik explorer:file:///etc",
+        "ketik jscript:alert(1)",
+    ] {
+        assert!(
+            validate_plan(&plan(&[step]), &apps).is_err(),
+            "seharusnya ditolak: {step}"
+        );
+    }
+    // Angka polos dan teks biasa tetap lolos.
+    assert!(validate_plan(&plan(&["ketik 2026"]), &apps).is_ok());
+    assert!(validate_plan(&plan(&["ketik halo dunia"]), &apps).is_ok());
+}
+
+#[test]
+fn rahasia_fullwidth_menempel_dan_prefix_kunci_ditolak() {
+    let apps = BTreeSet::new();
+    for goal in [
+        "tulis \u{ff50}\u{ff41}\u{ff53}\u{ff53}\u{ff57}\u{ff4f}\u{ff52}\u{ff44} hunter2",
+        "kirim \u{ff41}\u{ff50}\u{ff49} \u{ff4b}\u{ff45}\u{ff59} saya",
+        "pakai \u{ff53}\u{ff4b}-abcdef123456",
+        "kirim user_password=abc",
+        "pakai access_token=xyz",
+        "baca secret_key=abc",
+        "catat seed_phrase=foo bar",
+        "ingatkan pin123456",
+        "cek (eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig)",
+        "cek jwt=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig",
+        concat!("pakai sk_", "live_1234567890"),
+        "pakai xoxb-1234567890",
+        "pakai glpat-1234567890",
+        "pakai hf_12345678901234567890",
+    ] {
+        assert!(PlanRequest::new(goal, &apps).is_err(), "goal lolos: {goal}");
+    }
+    // disk-1 bukan kunci sk-; hotspot bukan kata sandi.
+    assert!(PlanRequest::new("cek disk-1 dan hotspot wifi", &apps).is_ok());
+}
+
+#[test]
+fn dot_directory_summary_bidi_dan_debug_token() {
+    let apps = BTreeSet::new();
+    for step in [
+        "buat file .git/hooks/a.txt hai",
+        "buat file .config/x.txt hai",
+    ] {
+        assert!(validate_plan(&plan(&[step]), &apps).is_err(), "{step}");
+    }
+    assert!(validate_plan(&plan(&["buat file catatan/a.txt hai"]), &apps).is_ok());
+    assert!(parse_plan_json("{\"summary\":\"ok\u{202e}palsu\",\"steps\":[\"status\"]}").is_err());
+    assert!(parse_plan_json("{\"summary\":\"ok\u{001b}[31m\",\"steps\":[\"status\"]}").is_err());
+    let tok = "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6";
+    let cfg = MandorConfig::parse("http://127.0.0.1:8791/plan", Some(tok.into())).unwrap();
+    let dbg = format!("{cfg:?}");
+    assert!(!dbg.contains(tok), "debug bocor: {dbg}");
+    assert!(dbg.contains("[REDACTED]"), "{dbg}");
+    // Token berentropi rendah ditolak walau panjangnya cukup.
+    assert!(MandorConfig::parse("http://127.0.0.1:8791/plan", Some("a".repeat(32))).is_err());
+    assert!(MandorConfig::parse(
+        "http://127.0.0.1:8791/plan",
+        Some("abababababababababababababababab".into())
+    )
+    .is_err());
+}
+
+#[test]
+fn suara_atomik_tidak_bisa_setujui_reset() {
+    let store = ApprovalStore::new(120);
+    let (hash, _) = store.request(Action::Reset, 1_000).unwrap();
+    assert!(matches!(
+        store.approve_latest_voice(1_001).unwrap(),
+        VoiceApproval::ResetPending
+    ));
+    // Reset tidak hangus oleh percobaan suara, jalur teks tetap bisa.
+    assert_eq!(store.pending_count(1_001), 1);
+    assert!(store
+        .approve_with_source(&hash, 1_001, ApprovalSource::BosVoice)
+        .is_err());
+    assert_eq!(store.pending_count(1_001), 1);
+    assert!(store
+        .approve_with_source(&hash, 1_001, ApprovalSource::HumanText)
+        .is_ok());
+}
+
+#[test]
+fn revoke_input_mencabut_baca_daftar_origin_risky() {
+    let store = ApprovalStore::new(120);
+    store
+        .request_origin_risky(Action::ListElements, 1_000)
+        .unwrap();
+    store.request_origin_risky(Action::List, 1_000).unwrap();
+    assert_eq!(store.pending_count(1_001), 2);
+    store.revoke_input();
+    assert_eq!(store.pending_count(1_001), 0);
+}
+
+#[test]
+fn kata_biasa_mirip_skema_tidak_false_positive() {
+    let apps = BTreeSet::new();
+    for step in [
+        "ketik news: pagi ini",
+        "ketik aws:profile saya",
+        "ketik adres: rumah",
+        "ketik ws:sendiri",
+    ] {
+        let result = validate_plan(&plan(&[step]), &apps);
+        if step.contains("ws:sendiri") {
+            assert!(result.is_err(), "skema ws: asli tetap ditolak");
+        } else {
+            assert!(result.is_ok(), "kata biasa lolos: {step}");
+        }
+    }
+    assert!(PlanRequest::new("catat hf_abcdef dan npm_abcdef", &apps).is_ok());
+    assert!(PlanRequest::new("pakai hf_12345678901234567890", &apps).is_err());
 }
