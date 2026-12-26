@@ -127,9 +127,10 @@ fn perintah_berbahaya_lewat_suara_jalan_atas_persetujuan_ucapan() {
     let out =
         engine.handle_command_source("Semar buka https://127.0.0.1/admin", CommandSource::Voice);
     assert_eq!(out.classification, "BERISIKO", "{}", out.message);
-    // Uang tanpa nominal/tujuan persis: klarifikasi, bukan blok.
+    // Uang tanpa nominal/tujuan persis: diteruskan ke Muse AI.
     let out = engine.handle_command_source("Semar transfer uang sekarang", CommandSource::Voice);
-    assert_eq!(out.classification, "KLARIFIKASI", "{}", out.message);
+    assert_eq!(out.classification, "DITERUSKAN", "{}", out.message);
+    assert!(out.miss.expect("miss").offer_bridge);
     std::fs::remove_dir_all(&dir).ok();
 }
 

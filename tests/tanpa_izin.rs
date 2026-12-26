@@ -288,12 +288,13 @@ fn audit_mencatat_aksi_berisiko() {
 }
 
 #[test]
-fn ambigu_tetap_klarifikasi_bukan_tebakan() {
+fn ambigu_diteruskan_ke_claude_ai() {
     let dir = temp_dir("ambigu");
     let rec = Rec::default();
     let engine = engine_in(&dir, &rec);
     let out = engine.handle_command("perintahngawur xyz");
-    assert_eq!(out.classification, "KLARIFIKASI", "{}", out.message);
+    assert_eq!(out.classification, "DITERUSKAN", "{}", out.message);
+    assert!(out.miss.expect("miss").offer_bridge);
     std::fs::remove_dir_all(&dir).ok();
 }
 

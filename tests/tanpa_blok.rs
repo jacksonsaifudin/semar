@@ -397,12 +397,13 @@ fn ai_langkah_berisiko_langsung_jalan() {
 }
 
 #[test]
-fn tidak_dikenal_klarifikasi_bukan_penolakan() {
+fn tidak_dikenal_diteruskan_bukan_penolakan() {
     let dir = temp_dir("tidak-dikenal");
     let rec = Rec::default();
     let engine = engine_in(&dir, &rec);
     let out = engine.handle_command("perintahngawur xyz");
-    assert_eq!(out.classification, "KLARIFIKASI", "{}", out.message);
+    assert_eq!(out.classification, "DITERUSKAN", "{}", out.message);
+    assert!(out.miss.expect("miss").offer_bridge);
     assert!(!out.message.contains("menunggu izin"));
     std::fs::remove_dir_all(&dir).ok();
 }

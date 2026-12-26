@@ -43,6 +43,20 @@ const INVENTORY: &[(&str, &str, usize, usize)] = &[
     ("verify.rs", include_str!("../src/verify.rs"), 0, 0),
     ("voice.rs", include_str!("../src/voice.rs"), 0, 0),
     ("voiceprint.rs", include_str!("../src/voiceprint.rs"), 0, 0),
+    ("bestn.rs", include_str!("../src/bestn.rs"), 0, 0),
+    ("cropzoom.rs", include_str!("../src/cropzoom.rs"), 0, 0),
+    ("dag.rs", include_str!("../src/dag.rs"), 0, 0),
+    (
+        "ground_router.rs",
+        include_str!("../src/ground_router.rs"),
+        0,
+        0,
+    ),
+    ("interrupt.rs", include_str!("../src/interrupt.rs"), 0, 0),
+    ("learn.rs", include_str!("../src/learn.rs"), 0, 0),
+    ("mcp.rs", include_str!("../src/mcp.rs"), 0, 0),
+    ("proactive.rs", include_str!("../src/proactive.rs"), 0, 0),
+    ("semantic.rs", include_str!("../src/semantic.rs"), 0, 0),
     ("wake.rs", include_str!("../src/wake.rs"), 0, 0),
 ];
 
