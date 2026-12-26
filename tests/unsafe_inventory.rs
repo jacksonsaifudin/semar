@@ -8,6 +8,12 @@
 /// (nama berkas, isi, jumlah blok unsafe, jumlah izin)
 const INVENTORY: &[(&str, &str, usize, usize)] = &[
     ("alias.rs", include_str!("../src/alias.rs"), 0, 0),
+    (
+        "avatar_data.rs",
+        include_str!("../src/avatar_data.rs"),
+        0,
+        0,
+    ),
     ("atspi.rs", include_str!("../src/atspi.rs"), 0, 0),
     ("catalog.rs", include_str!("../src/catalog.rs"), 0, 0),
     ("command.rs", include_str!("../src/command.rs"), 0, 0),

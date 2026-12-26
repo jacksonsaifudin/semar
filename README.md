@@ -28,12 +28,32 @@ memerintah apa pun. Jangan bagikan token HUD. Yang tetap ada:
 audit log semua aksi dan tombol Berhenti Darurat yang memblokir
 aksi baru sampai reset — reset sendiri langsung jalan.
 
+## Panel dan avatar
+
+Panel HUD lokal menampilkan avatar SEMAR: cyborg wayang beranimasi
+berlapis (badan, kepala, rahang, dan iris mata) di depan matriks
+aksara Jawa yang mengalir, gunungan, dan halo cahaya. Avatar
+bereaksi terhadap keadaan SEMAR — mendengar, berpikir, bicara,
+berhenti darurat — dengan gerakan kepala, rahang mengikuti suara,
+kedipan, dan arah pandang iris. Di atas panggung hanya ada dua
+penanda: indikator **Mikrofon ON/OFF** dan **subtitle** ucapan
+SEMAR; tidak ada teks lain di panggung.
+
+Tampilan bawaan panggung: saturasi 150%, bayangan 130%, dan
+kontras 150%. Ketiganya bisa diubah lewat slider di bawah
+panggung dan tersimpan di browser; mode avatar (penuh, kecil,
+sembunyi) juga tersimpan. Aset gambar dan font aksara Jawa
+tertanam di dalam binary, jadi panel tidak mengambil sumber daya
+dari jaringan dan tidak butuh berkas pendamping.
+
 ## Unduh
 
 Rilis tersedia di
 [halaman rilis GitHub](https://github.com/jacksonsaifudin/semar/releases):
 binary Linux x86_64 (`.tar.gz`) dan pratinjau Windows x86_64
-(`.zip`, hasil cross-compile, belum teruji di Windows asli),
+(`.zip`, hasil cross-compile; uji terbatas di laptop Windows
+pemilik menunjukkan elemen jendela terbaca, tetapi pengenalan
+suara di sana belum konsisten dan belum teruji menyeluruh),
 beserta `SHA256SUMS` untuk memeriksa unduhan tidak berubah:
 
 Linux (butuh glibc 2.39 atau lebih baru, mis. Ubuntu 24.04+;
@@ -849,7 +869,10 @@ Berkas audit sendiri tidak bisa dibaca/ditulis lewat perintah.
 - Header `Origin`, bila ada, harus persis asal HUD ini (anti CSRF).
 - POST wajib `application/json`; header dan body dibatasi ukurannya.
 - CSP ketat dengan nonce per halaman, tanpa sumber daya luar; semua
-  teks dinamis dirender sebagai teks, bukan HTML.
+  teks dinamis dirender sebagai teks, bukan HTML. Aset avatar dan
+  font aksara disajikan dari binary sendiri lewat rute tetap
+  `/avatar/*.webp` dan `/avatar/aksara.woff2` (nama di luar daftar
+  tetap ditolak), dengan `nosniff` dan CSP `default-src 'none'`.
 - Aplikasi dibuka langsung tanpa shell: path absolut dari konfigurasi
   ditambah argumen tetap dari konfigurasi. Pengguna tidak bisa
   menambah argumen. URL dibuka lewat pembuka bawaan sistem sebagai
@@ -876,10 +899,12 @@ Berkas audit sendiri tidak bisa dibaca/ditulis lewat perintah.
   on-device hanya ada di browser modern yang menyediakan paket
   bahasa Indonesia. Kualitas pengenalan dan suara `id-ID` di laptop
   Windows perlu dibuktikan di mesin itu sendiri.
-- **Windows belum teruji.** Kode ditulis portabel sebisa mungkin dan
-  penolakan path gaya Windows sudah ada, tetapi pembuka URL,
-  SendInput, dan perilaku symlink di sana belum diverifikasi di
-  mesin Windows.
+- **Windows baru teruji terbatas.** Binary Windows hasil
+  cross-compile sudah dicoba di laptop Windows pemilik: backend
+  elemen (UIA) membaca elemen jendela Chrome, tetapi suara kadang
+  terdengar kadang tidak dan aktivasi elemen belum andal. Pembuka
+  URL, SendInput menyeluruh, dan perilaku symlink di sana belum
+  terverifikasi tuntas; perlakukan rilis Windows sebagai pratinjau.
 - **Tanpa izin berarti tanpa rem.** Ketik/tekan/klik/shell/hapus
   yang persis langsung berdampak seperti tangan sendiri —
   menghapus, mengisi sandi, atau membayar. Langkah yang
@@ -1086,7 +1111,9 @@ jendela.
 
 ## Lisensi
 
-Apache-2.0. Lihat berkas `LICENSE`.
+Apache-2.0. Lihat berkas `LICENSE`. Font aksara Jawa tertanam
+(subset Noto Sans Javanese) berlisensi SIL Open Font License 1.1;
+lihat `src/avatar/OFL.txt`.
 
 ## Catatan keamanan
 

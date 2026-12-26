@@ -1,6 +1,25 @@
 # Catatan perubahan
 
-## Belum dirilis
+## 0.7.0 — 26 Desember 2026
+
+- Avatar panel HUD: SEMAR cyborg wayang beranimasi berlapis
+  (badan, kepala, rahang, iris) di depan matriks aksara Jawa,
+  gunungan, dan halo; bereaksi terhadap keadaan mendengar,
+  berpikir, bicara, dan berhenti darurat (gerakan kepala, rahang
+  mengikuti suara, kedipan, arah pandang). Di atas panggung hanya
+  indikator Mikrofon ON/OFF dan subtitle ucapan. Tampilan bawaan
+  saturasi 150%, bayangan 130%, kontras 150%, bisa diubah lewat
+  slider dan tersimpan di browser beserta mode penuh/kecil/
+  sembunyi. Aset gambar WebP dan font aksara Jawa subset
+  (Noto Sans Javanese, OFL 1.1 di `src/avatar/OFL.txt`) tertanam
+  sebagai teks base64 di sumber Rust dan didekode di memori saat
+  dipakai, jadi binary tetap satu berkas dan panel tidak mengambil
+  sumber daya dari jaringan. Rute aset tetap di loopback HUD
+  dengan CSP ketat dan `nosniff`.
+- Windows: binary pratinjau cross-compile teruji terbatas di
+  laptop Windows pemilik (elemen jendela terbaca lewat UIA, suara
+  belum konsisten); belum teruji menyeluruh, dinyatakan jujur di
+  README.
 
 - Rute modul terhubung ke perintah nyata: `baca teks layar` /
   `cari teks layar <teks>` / `tandai layar` (OCR + tanda visual),

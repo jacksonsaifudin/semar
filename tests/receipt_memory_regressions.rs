@@ -16,7 +16,7 @@ use semar::wave::WaveState;
 
 fn temp_dir(label: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "semar-gemini-{label}-{}-{}",
+        "semar-uji-{label}-{}-{}",
         std::process::id(),
         semar::sha256::random_hex(4)
     ));

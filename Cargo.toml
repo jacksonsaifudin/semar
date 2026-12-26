@@ -1,6 +1,6 @@
 [package]
 name = "semar"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
 description = "SEMAR: asisten kontrol komputer lokal tanpa izin, semua perintah persis langsung jalan"
 license = "Apache-2.0"
@@ -14,7 +14,7 @@ rust-version = "1.82"
 
 [profile.release]
 strip = true
-# Binary target <= 2 MB: optimasi ukuran + LTO.
+# Binary saat ini sekitar 3,4 MB (aset avatar WebP tertanam di dalamnya); optimasi ukuran + LTO.
 opt-level = "s"
 lto = true
 codegen-units = 1

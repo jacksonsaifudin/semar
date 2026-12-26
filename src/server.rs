@@ -12,6 +12,7 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::avatar_data::{avatar_asset, avatar_font};
 use crate::engine::Engine;
 use crate::engine::LoopCarry;
 use crate::mandor::{
@@ -691,6 +692,46 @@ fn respond(
     stream.flush()
 }
 
+fn http_reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        404 => "Not Found",
+        _ => "Error",
+    }
+}
+
+fn respond_bytes(
+    stream: &mut TcpStream,
+    status: u16,
+    content_type: &str,
+    body: &[u8],
+) -> std::io::Result<()> {
+    let head = format!(
+        "HTTP/1.1 {status} {}\r\n\
+         Content-Type: {content_type}\r\n\
+         Content-Length: {}\r\n\
+         Cache-Control: private, max-age=86400\r\n\
+         X-Content-Type-Options: nosniff\r\n\
+         Referrer-Policy: no-referrer\r\n\
+         Content-Security-Policy: default-src 'none'; frame-ancestors 'none'\r\n\
+         Connection: close\r\n\r\n",
+        http_reason(status),
+        body.len()
+    );
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
+    stream.write_all(head.as_bytes())?;
+    stream.write_all(body)?;
+    stream.flush()
+}
+
+fn hud_csp(nonce: &str) -> String {
+    format!(
+        "default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; \
+         img-src 'self'; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; \
+         frame-ancestors 'none'"
+    )
+}
+
 pub fn escape_html(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
@@ -1228,10 +1269,7 @@ fn handle_connection(
     if request.method == "GET" {
         if path_only == "/" {
             let nonce = random_hex(16);
-            let csp = format!(
-                "default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; \
-                 connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
-            );
+            let csp = hud_csp(&nonce);
             let page = hud_page(&nonce);
             return respond(
                 &mut stream,
@@ -1240,6 +1278,17 @@ fn handle_connection(
                 &page,
                 Some(&csp),
             );
+        }
+        if path_only == "/avatar/aksara.woff2" {
+            return respond_bytes(&mut stream, 200, "font/woff2", avatar_font());
+        }
+        if let Some(name) = path_only
+            .strip_prefix("/avatar/")
+            .and_then(|rest| rest.strip_suffix(".webp"))
+        {
+            if let Some(bytes) = avatar_asset(name) {
+                return respond_bytes(&mut stream, 200, "image/webp", bytes);
+            }
         }
         return respond(
             &mut stream,
@@ -1860,6 +1909,150 @@ fn hud_page(nonce: &str) -> String {
   .check input {{ width:18px; height:18px; }}
   .hint {{ color:#c9a86a; font-size:14px; }}
   code {{ color:#ffd97a; }}
+  @font-face {{ font-family:'Noto Sans Javanese';
+    src:url(/avatar/aksara.woff2) format('woff2');
+    font-weight:700; font-display:swap; }}
+  /* Panggung avatar: wayang teknologi berlapis kedalaman.
+     Jauh (matriks) - tengah-belakang (gunungan/halo/cincin) -
+     avatar - depan (partikel/bingkai). */
+  #avatar-stage {{ position:relative; box-sizing:border-box; width:min(560px,100%); aspect-ratio:16/10;
+    margin:10px auto 0; border-radius:18px; overflow:hidden; isolation:isolate;
+    background:radial-gradient(ellipse 78% 92% at 50% 38%, #2c2113 0%, #181008 55%, #070503 100%);
+    border:1px solid rgba(232,184,75,.38);
+    transition:width .35s ease, filter .4s ease; }}
+  #avatar-stage.kecil {{ width:168px; }}
+  #avatar-stage.sembunyi {{ display:none; }}
+  #avatar-stage img {{ position:absolute; pointer-events:none; user-select:none; }}
+  .avatar-layer {{ position:absolute; inset:0; pointer-events:none;
+    will-change:transform,opacity; }}
+  #layer-far {{ z-index:1; }}
+  #layer-mid {{ z-index:2; }}
+  #layer-glow {{ position:absolute; inset:0; z-index:2;
+    pointer-events:none; }}
+  #avatar-vignette {{ position:absolute; inset:0; z-index:0; pointer-events:none;
+    background:radial-gradient(ellipse 74% 80% at 50% 42%, transparent 52%, rgba(0,0,0,.55) 100%); }}
+  #layer-avatar {{ z-index:4; }}
+  #layer-front {{ z-index:5; }}
+  #avatar-bg {{ position:absolute; inset:0; width:100%; height:100%; opacity:.5;
+    pointer-events:none; }}
+  #avatar-aksara {{ position:absolute; inset:0; z-index:1; width:100%; height:100%;
+    pointer-events:none; }}
+  /* Halo blencong: gradien statis, hanya opacity/skala dianimasikan. */
+  #avatar-halo {{ position:absolute; left:6%; right:6%; top:-8%; height:84%;
+    pointer-events:none; transform-origin:50% 40%;
+    will-change:transform,opacity; opacity:.42;
+    background:
+      radial-gradient(ellipse 34% 42% at 50% 42%, rgba(255,236,180,.95) 0%, rgba(245,196,81,.48) 48%, transparent 74%),
+      radial-gradient(ellipse 58% 66% at 50% 46%, rgba(245,196,81,.42) 0%, rgba(201,140,40,.16) 56%, transparent 80%); }}
+  .avatar-rim {{ position:absolute; bottom:6%; width:44%; height:46%;
+    border-radius:50%; pointer-events:none; will-change:opacity; opacity:.4; }}
+  #rim-l {{ left:-6%;
+    background:radial-gradient(ellipse at 62% 42%, rgba(255,205,105,.72) 0%, rgba(245,170,60,.26) 52%, transparent 72%); }}
+  #rim-r {{ right:-6%;
+    background:radial-gradient(ellipse at 38% 42%, rgba(110,205,255,.46) 0%, rgba(57,198,255,.15) 52%, transparent 72%); }}
+  #avatar-floor {{ position:absolute; left:16%; right:16%; bottom:0; height:13%;
+    pointer-events:none;
+    background:radial-gradient(ellipse at 50% 88%, rgba(0,0,0,.62) 0%, transparent 68%); }}
+  #avatar-gunungan {{ position:absolute; inset:0; width:100%; height:100%;
+    pointer-events:none; }}
+  #avatar-body {{ inset:0; width:100%; height:100%; transform-origin:50% 100%;
+    will-change:transform; }}
+  #avatar-headwrap {{ position:absolute; inset:0; z-index:2; transform-origin:50% 62%;
+    will-change:transform; }}
+  #avatar-head {{ inset:0; width:100%; height:100%; }}
+  #avatar-mouth {{ position:absolute; left:42%; top:47.5%; width:16%; height:4.9%;
+    transform-origin:50% 15%; will-change:transform,opacity; }}
+  #avatar-jaw {{ left:37.5%; top:47.5%; width:25%; will-change:transform; }}
+  .avatar-iris {{ width:4.5%; aspect-ratio:1; border-radius:50%;
+    transform:translate(-50%,-50%); will-change:transform;
+    filter:drop-shadow(0 0 5px rgba(255,190,60,.95)); }}
+  #iris-l {{ left:44.75%; top:35.7%; }}
+  #iris-r {{ left:55.3%; top:35.7%; }}
+  .avatar-lid {{ position:absolute; width:6.4%; height:10%; border-radius:50%;
+    transform:translate(-50%,-56%) scaleY(0); transform-origin:50% 0%;
+    background:linear-gradient(#e9b075,#c97f47 72%,#a86432);
+    will-change:transform; pointer-events:none; }}
+  #lid-l {{ left:44.75%; top:35.7%; }}
+  #lid-r {{ left:55.3%; top:35.7%; }}
+  #avatar-rays {{ position:absolute; inset:0; z-index:3; width:100%; height:100%;
+    transform-origin:50% 9.1%; will-change:transform,opacity; pointer-events:none; }}
+  #avatar-ring {{ position:absolute; inset:0; width:100%; height:100%;
+    pointer-events:none; will-change:opacity; }}
+  #ring-spin {{ transform-origin:280px 142px; will-change:transform; }}
+  /* Kanvas depan: partikel orbit, aliran data, busur titik suara. */
+  #avatar-tech {{ position:absolute; inset:0; width:100%; height:100%;
+    pointer-events:none; }}
+  /* Bingkai lengkung gunungan + ornamen sulur + cahaya berjalan. */
+  #avatar-frame {{ position:absolute; inset:0; width:100%; height:100%;
+    z-index:6; pointer-events:none; }}
+  #avatar-scrim {{ position:absolute; left:0; right:0; bottom:0; height:20%;
+    z-index:6; pointer-events:none;
+    background:linear-gradient(180deg, transparent, rgba(0,0,0,.52)); }}
+  /* Panggung hanya indikator mikrofon ON/OFF dan subtitle. */
+  #mic-indicator {{ position:absolute; top:3%; left:2.2%; z-index:7;
+    display:flex; align-items:center; gap:7px; pointer-events:none;
+    padding:6px 12px; border-radius:999px;
+    background:rgba(12,9,5,.72); border:1px solid rgba(245,196,81,.38);
+    box-shadow:inset 0 1px 0 rgba(255,246,220,.14);
+    color:#e8d9ae; font-size:12px; font-weight:700; letter-spacing:.06em;
+    font-family:ui-monospace,Menlo,Consolas,monospace; }}
+  #mic-pulse {{ position:absolute; inset:-1px; border-radius:999px;
+    border:1.5px solid rgba(64,224,140,.8); opacity:0; pointer-events:none;
+    will-change:transform,opacity; }}
+  #mic-dot {{ width:8px; height:8px; border-radius:50%; flex:none;
+    background:#8a7a55; box-shadow:0 0 0 2px rgba(138,122,85,.25); }}
+  #mic-indicator.on {{ color:#d8ffe9; border-color:rgba(64,224,140,.65); }}
+  #mic-indicator.on #mic-dot {{ background:#2ee66b;
+    box-shadow:0 0 10px 3px rgba(46,230,107,.75); }}
+  #avatar-subtitle {{ position:absolute; left:50%; bottom:3%; z-index:7;
+    transform:translate(-50%,6px); opacity:0; width:max-content; max-width:86%;
+    box-sizing:border-box; pointer-events:none; text-align:center;
+    padding:9px 16px; border-radius:14px;
+    background:rgba(12,9,5,.72); border:1px solid rgba(245,196,81,.32);
+    box-shadow:inset 0 1px 0 rgba(255,246,220,.14), 0 6px 18px rgba(0,0,0,.45);
+    color:#fff6e5; font-size:16.5px; line-height:1.38; font-weight:600;
+    text-shadow:0 1px 3px rgba(0,0,0,.9);
+    transition:opacity .24s cubic-bezier(.22,1,.36,1),
+               transform .24s cubic-bezier(.22,1,.36,1); }}
+  #avatar-subtitle.tampil {{ opacity:1; transform:translate(-50%,0); }}
+  #avatar-stage.kecil #avatar-aksara,
+  #avatar-stage.kecil #layer-front,
+  #avatar-stage.kecil #avatar-subtitle {{ display:none; }}
+  #avatar-stage.kecil #mic-indicator {{ font-size:9px; padding:4px 8px; }}
+  @media (max-width:480px) {{
+    #mic-indicator {{ font-size:10.5px; padding:5px 9px; }}
+    #avatar-subtitle {{ font-size:14.5px; padding:8px 12px; max-width:90%; }}
+  }}
+  @media (prefers-reduced-motion: reduce) {{
+    #avatar-subtitle {{ transition:none; }}
+  }}
+  .avatar-lamp {{ position:absolute; z-index:3; width:2.3%; aspect-ratio:1; border-radius:50%;
+    pointer-events:none; will-change:opacity; }}
+  .lamp-oranye {{ background:radial-gradient(circle,#ffd9a0,#ff7a1a 65%,transparent 72%);
+    box-shadow:0 0 10px 3px rgba(255,122,26,.75); }}
+  .lamp-biru {{ background:radial-gradient(circle,#cfeeff,#2ea8ff 65%,transparent 72%);
+    box-shadow:0 0 10px 3px rgba(46,168,255,.75); }}
+  /* Posisi lampu di kelas CSS ber-nonce: atribut style inline
+     diblokir style-src 'nonce-...' (tanpa unsafe-inline). */
+  .lamp-pos-1 {{ left:36.1%; top:68.4%; }}
+  .lamp-pos-2 {{ left:39.3%; top:71.6%; }}
+  .lamp-pos-3 {{ left:61.9%; top:68.4%; }}
+  .lamp-pos-4 {{ left:58.7%; top:71.6%; }}
+  .lamp-pos-5 {{ left:48.9%; top:75.4%; }}
+  /* Bawaan tampilan: saturasi 150%, bayangan 130%,
+     kontras 150%. Basis bayangan 100% = box-shadow 0 10px 30px
+     rgba(0,0,0,.55); 130% menskalakan blur-nya jadi 39px. */
+  #avatar-stage {{ filter:saturate(1.5) contrast(1.5);
+    box-shadow:0 0 34px rgba(232,184,75,.18) inset,
+    0 10px 39px rgba(0,0,0,.55); }}
+  .avatar-controls {{ display:flex; flex-wrap:wrap; gap:6px 14px;
+    justify-content:center; margin-top:8px; font-size:13px; color:#e8b84b; }}
+  .avatar-controls label {{ display:flex; align-items:center; gap:6px;
+    margin:0; }}
+  .avatar-controls input[type=range] {{ width:92px; accent-color:#e8b84b; }}
+  .avatar-controls output {{ min-width:42px; text-align:left; color:#ffe9a8;
+    font-family:ui-monospace,Menlo,Consolas,monospace; }}
+  #avatar-mode {{ margin-top:8px; padding:6px 12px; font-size:13px; }}
 </style>
 </head>
 <body>
@@ -1874,6 +2067,176 @@ fn hud_page(nonce: &str) -> String {
       <path d="M45 70 L45 96 M32 84 L58 84" stroke="#c9a86a" stroke-width="2"/>
       <circle cx="45" cy="52" r="3" fill="#e8b84b"/>
     </svg>
+    <div id="avatar-stage" data-state="idle" role="img"
+         aria-label="Avatar SEMAR cyborg beranimasi">
+      <div class="avatar-layer" id="layer-far">
+      <svg id="avatar-bg" viewBox="0 0 560 350" preserveAspectRatio="none" aria-hidden="true">
+        <g fill="none" stroke="#8a6420" stroke-width="1" opacity=".45">
+          <path d="M0 52 H110 L142 84 H215 M560 44 H450 L418 76 H345"/>
+          <path d="M0 128 H74 L108 160 H168 M560 136 H486 L452 168 H392"/>
+          <path d="M0 238 H96 L130 208 H182 M560 230 H464 L430 200 H378"/>
+          <path d="M0 312 H120 L152 284 H205 M560 306 H440 L408 278 H355"/>
+          <circle cx="110" cy="52" r="3"/><circle cx="450" cy="44" r="3"/>
+          <circle cx="74" cy="128" r="3"/><circle cx="486" cy="136" r="3"/>
+          <circle cx="96" cy="238" r="3"/><circle cx="464" cy="230" r="3"/>
+        </g>
+      </svg>
+      </div>
+      <div id="layer-glow">
+      <div id="avatar-halo"></div>
+      <div class="avatar-rim" id="rim-l"></div>
+      <div class="avatar-rim" id="rim-r"></div>
+      <div id="avatar-floor"></div>
+      </div>
+      <div class="avatar-layer" id="layer-mid">
+      <svg id="avatar-gunungan" viewBox="0 0 560 350" preserveAspectRatio="none" aria-hidden="true">
+        <defs>
+          <linearGradient id="gold-grad" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#ffe9a8"/>
+            <stop offset="55%" stop-color="#f5c451"/>
+            <stop offset="100%" stop-color="#9a6b1e"/>
+          </linearGradient>
+        </defs>
+        <path d="M280 4 C385 60 442 130 442 214 C442 286 366 332 280 346
+                 C194 332 118 286 118 214 C118 130 175 60 280 4 Z"
+              fill="#f5c451" fill-opacity=".09" stroke="url(#gold-grad)"
+              stroke-width="2.2" opacity=".95"/>
+        <path d="M280 18 C374 70 428 136 428 214 C428 278 358 320 280 333
+                 C202 320 132 278 132 214 C132 136 186 70 280 18 Z"
+              fill="none" stroke="url(#gold-grad)" stroke-width="1" opacity=".55"/>
+        <g fill="none" stroke="#ffd98a" stroke-width="1.3" opacity=".65">
+          <path d="M252 30 q-16-12-28-2 q10 10 22 5"/>
+          <path d="M308 30 q16-12 28-2 q-10 10-22 5"/>
+          <path d="M142 296 q-14 4-12 16 q10 6 16-3 q5-8-4-13"/>
+          <path d="M418 296 q14 4 12 16 q-10 6-16-3 q-5-8 4-13"/>
+        </g>
+        <g stroke="#f5c451" stroke-width="1.4" opacity=".5">
+          <path d="M192 84 L179 71 M368 84 L381 71 M152 158 L137 151
+                   M408 158 L423 151 M170 250 L155 257 M390 250 L405 257"/>
+        </g>
+        <circle cx="280" cy="13" r="3" fill="#ffe9a8" opacity=".9"/>
+      </svg>
+      <svg id="avatar-ring" viewBox="0 0 560 350" aria-hidden="true">
+        <g id="ring-spin">
+          <circle cx="280" cy="142" r="122" fill="none" stroke="#c9a86a"
+                  stroke-width="5" stroke-dasharray="2 9.6" opacity=".8"/>
+          <circle cx="280" cy="142" r="113" fill="none" stroke="#f5c451"
+                  stroke-width="1.2" stroke-dasharray="34 18" opacity=".5"/>
+        </g>
+        <circle cx="280" cy="142" r="131" fill="none" stroke="#8a6420"
+                stroke-width="1" opacity=".6"/>
+        <path id="arc-mic" d="M280 20 A122 122 0 0 0 280 264" fill="none"
+              stroke="#35c4ff" stroke-width="4" stroke-linecap="round"
+              stroke-dasharray="0 384" opacity="0"/>
+        <path id="arc-mouth" d="M280 20 A122 122 0 0 1 280 264" fill="none"
+              stroke="#ffd24a" stroke-width="4" stroke-linecap="round"
+              stroke-dasharray="0 384" opacity="0"/>
+      </svg>
+      </div>
+      <div id="avatar-vignette"></div>
+      <div class="avatar-layer" id="layer-avatar">
+      <img id="avatar-body" src="/avatar/badan.webp" alt="">
+      <canvas id="avatar-aksara" aria-hidden="true"></canvas>
+      <div id="avatar-headwrap">
+        <img id="avatar-head" src="/avatar/kepala.webp" alt="">
+        <svg id="avatar-mouth" viewBox="0 0 100 34" aria-hidden="true">
+          <path d="M4 8 Q50 26 96 8 Q88 30 50 32 Q12 30 4 8 Z" fill="#200905"/>
+          <path d="M18 11 Q50 23 82 11 L78 16 Q50 26 22 16 Z" fill="#b8a888" opacity=".8"/>
+          <ellipse cx="50" cy="27" rx="22" ry="4.5" fill="#6b241c"/>
+        </svg>
+        <img id="avatar-jaw" src="/avatar/rahang.webp" alt="">
+        <img class="avatar-iris" id="iris-l" src="/avatar/iris.webp" alt="">
+        <img class="avatar-iris" id="iris-r" src="/avatar/iris.webp" alt="">
+        <div class="avatar-lid" id="lid-l"></div>
+        <div class="avatar-lid" id="lid-r"></div>
+      </div>
+      <svg id="avatar-rays" viewBox="0 0 560 350" aria-hidden="true">
+        <defs><radialGradient id="ray-glow"><stop offset="0%" stop-color="#fff3c4" stop-opacity=".5"/><stop offset="55%" stop-color="#ffd24a" stop-opacity=".15"/><stop offset="100%" stop-color="#ffd24a" stop-opacity="0"/></radialGradient></defs>
+        <ellipse cx="280" cy="20" rx="50" ry="20" fill="url(#ray-glow)"/>
+        <g fill="none" stroke="#ffedb0" stroke-linecap="round">
+          <path d="M280 32 Q255 4 168 64" stroke-width="1.2" opacity="0.53"/>
+          <path d="M280 32 Q258 3 178 54" stroke-width="1.3" opacity="0.57"/>
+          <path d="M280 32 Q260 2 187 44" stroke-width="1.5" opacity="0.60"/>
+          <path d="M280 32 Q262 1 197 36" stroke-width="1.6" opacity="0.64"/>
+          <path d="M280 32 Q264 1 207 28" stroke-width="1.7" opacity="0.68"/>
+          <path d="M280 32 Q266 -0 217 22" stroke-width="1.9" opacity="0.71"/>
+          <path d="M280 32 Q268 -1 226 16" stroke-width="2.0" opacity="0.75"/>
+          <path d="M280 32 Q270 -2 236 11" stroke-width="2.1" opacity="0.79"/>
+          <path d="M280 32 Q273 -3 246 8" stroke-width="2.2" opacity="0.82"/>
+          <path d="M280 32 Q275 -4 256 5" stroke-width="2.4" opacity="0.86"/>
+          <path d="M280 32 Q277 -5 265 3" stroke-width="2.5" opacity="0.90"/>
+          <path d="M280 32 Q279 -6 275 2" stroke-width="2.6" opacity="0.93"/>
+          <path d="M280 32 Q281 -6 285 2" stroke-width="2.6" opacity="0.93"/>
+          <path d="M280 32 Q283 -5 295 3" stroke-width="2.5" opacity="0.90"/>
+          <path d="M280 32 Q285 -4 304 5" stroke-width="2.4" opacity="0.86"/>
+          <path d="M280 32 Q287 -3 314 8" stroke-width="2.2" opacity="0.82"/>
+          <path d="M280 32 Q290 -2 324 11" stroke-width="2.1" opacity="0.79"/>
+          <path d="M280 32 Q292 -1 334 16" stroke-width="2.0" opacity="0.75"/>
+          <path d="M280 32 Q294 -0 343 22" stroke-width="1.9" opacity="0.71"/>
+          <path d="M280 32 Q296 1 353 28" stroke-width="1.7" opacity="0.68"/>
+          <path d="M280 32 Q298 1 363 36" stroke-width="1.6" opacity="0.64"/>
+          <path d="M280 32 Q300 2 373 44" stroke-width="1.5" opacity="0.60"/>
+          <path d="M280 32 Q302 3 382 54" stroke-width="1.3" opacity="0.57"/>
+          <path d="M280 32 Q305 4 392 64" stroke-width="1.2" opacity="0.53"/>
+        </g>
+        <g fill="#fff3c4">
+          <circle cx="168" cy="64" r="1.9" opacity="0.53"/><circle cx="187" cy="44" r="2.1" opacity="0.60"/><circle cx="207" cy="28" r="2.4" opacity="0.68"/><circle cx="226" cy="16" r="2.6" opacity="0.75"/><circle cx="246" cy="8" r="2.8" opacity="0.82"/><circle cx="265" cy="3" r="3.0" opacity="0.90"/><circle cx="285" cy="2" r="3.1" opacity="0.93"/><circle cx="304" cy="5" r="2.9" opacity="0.86"/><circle cx="324" cy="11" r="2.7" opacity="0.79"/><circle cx="343" cy="22" r="2.5" opacity="0.71"/><circle cx="363" cy="36" r="2.2" opacity="0.64"/><circle cx="382" cy="54" r="2.0" opacity="0.57"/>
+          <circle cx="280" cy="30" r="5" opacity="0.95"/>
+        </g>
+      </svg>
+      <div class="avatar-lamp lamp-oranye lamp-pos-1"></div>
+      <div class="avatar-lamp lamp-biru lamp-pos-2"></div>
+      <div class="avatar-lamp lamp-oranye lamp-pos-3"></div>
+      <div class="avatar-lamp lamp-biru lamp-pos-4"></div>
+      <div class="avatar-lamp lamp-biru lamp-pos-5"></div>
+      </div>
+      <div class="avatar-layer" id="layer-front">
+      <canvas id="avatar-tech" aria-hidden="true"></canvas>
+      </div>
+      <svg id="avatar-frame" viewBox="0 0 560 350" preserveAspectRatio="none" aria-hidden="true">
+        <defs>
+          <g id="sulur">
+            <path d="M5 46 C5 22 22 5 46 5" fill="none" stroke="#ffd98a"
+                  stroke-width="1.7" opacity=".85"/>
+            <path d="M12 46 C12 29 29 12 46 12" fill="none" stroke="#f5c451"
+                  stroke-width=".8" opacity=".55"/>
+            <path d="M46 5 q11 0 11 9 q0 8-8 8 q-6 0-6-6" fill="none"
+                  stroke="#ffd98a" stroke-width="1.3" opacity=".8"/>
+            <path d="M5 46 q0 11 9 11 q8 0 8-8 q0-6-6-6" fill="none"
+                  stroke="#ffd98a" stroke-width="1.3" opacity=".8"/>
+            <path d="M17 17 l8 0 l-8 8 Z" fill="#f5c451" opacity=".75"/>
+            <circle cx="46" cy="46" r="1.8" fill="#ffe9a8" opacity=".8"/>
+          </g>
+        </defs>
+        <rect x="2" y="2" width="556" height="346" rx="16" fill="none"
+              stroke="#f5c451" stroke-opacity=".16" stroke-width="1"/>
+        <rect id="frame-beam-glow" x="2" y="2" width="556" height="346" rx="16"
+              fill="none" stroke="#f5c451" stroke-width="5" stroke-linecap="round"
+              pathLength="100" stroke-dasharray="13 87" opacity=".16"/>
+        <rect id="frame-beam" x="2" y="2" width="556" height="346" rx="16"
+              fill="none" stroke="#ffe9a8" stroke-width="2" stroke-linecap="round"
+              pathLength="100" stroke-dasharray="13 87" opacity=".85"/>
+        <use href="#sulur"/>
+        <use href="#sulur" transform="translate(560 0) scale(-1 1)"/>
+        <use href="#sulur" transform="translate(0 350) scale(1 -1)"/>
+        <use href="#sulur" transform="translate(560 350) scale(-1 -1)"/>
+      </svg>
+      <div id="avatar-scrim"></div>
+      <div id="mic-indicator" class="off"><span id="mic-pulse"></span><span id="mic-dot"></span><span id="mic-label">Mikrofon OFF</span></div>
+      <div id="avatar-subtitle"></div>
+    </div>
+    <button id="avatar-mode" type="button">Avatar: penuh</button>
+    <div class="avatar-controls">
+      <label>Saturasi
+        <input id="av-sat" type="range" min="50" max="200" step="5" value="150">
+        <output id="av-sat-val">150%</output></label>
+      <label>Bayangan
+        <input id="av-shadow" type="range" min="0" max="200" step="5" value="130">
+        <output id="av-shadow-val">130%</output></label>
+      <label>Kontras
+        <input id="av-contrast" type="range" min="50" max="200" step="5" value="150">
+        <output id="av-contrast-val">150%</output></label>
+    </div>
     <h1>SEMAR</h1>
     <p class="sub">Punakawan penjaga komputer: semua perintah persis
     langsung jalan, tanpa izin apa pun.</p>
@@ -1996,6 +2359,25 @@ var commandInput = document.getElementById('command');
 var output = document.getElementById('output');
 var sendTimer = null;
 var stopEpoch = 0;
+// Avatar SEMAR cyborg: keadaan diturunkan dari peristiwa nyata
+// panel (TTS, mikrofon, permintaan perintah), bukan animasi lepas.
+var avatarStopped = false;
+var thinkCount = 0;
+var micLevel = 0;
+var avatarChunks = [];
+var avatarChunkAt = -1;
+var avatarChunkStart = 0;
+// Cadangan visual bila mesin TTS gagal seketika tanpa onstart
+// (mis. tidak ada suara terpasang): avatar tetap mengucapkan
+// teksnya secara visual selama durasi perkiraan, supaya mulut
+// tidak membeku. speaking sendiri TIDAK dipalsukan, jadi logika
+// gema/barge-in tetap jujur soal audio yang benar-benar bunyi.
+var avatarFallbackText = '';
+var avatarFallbackStart = 0;
+var avatarFallbackUntil = 0;
+// Bangunkan mesin avatar satu frame (dipakai saat reduced-motion:
+// loop rAF berhenti, transisi keadaan/suara membangunkan sekali).
+function avatarWake() {{ if (window.__avatarWake) window.__avatarWake(); }}
 var micLocked = false;
 function cancelDelayed() {{
   if (sendTimer !== null) {{ clearTimeout(sendTimer); sendTimer = null; return true; }}
@@ -2011,6 +2393,9 @@ function show(text) {{ output.textContent = text; }}
 
 function post(path, payload) {{
   var epoch = stopEpoch;
+  var thinking = (path === '/command' || path === '/muse');
+  if (thinking) {{ thinkCount++; avatarWake(); }}
+  var doneThinking = function () {{ if (thinking) {{ thinkCount = Math.max(0, thinkCount - 1); avatarWake(); }} }};
   return fetch(path, {{
     method: 'POST',
     headers: {{
@@ -2019,9 +2404,10 @@ function post(path, payload) {{
     }},
     body: JSON.stringify(payload)
   }}).then(function (res) {{ return res.json(); }}).then(function (data) {{
+    doneThinking();
     data._epoch = epoch;
     return data;
-  }});
+  }}, function (err) {{ doneThinking(); throw err; }});
 }}
 
 function render(data) {{
@@ -2293,6 +2679,7 @@ function cancelSpeakingNow(status) {{
   if ('speechSynthesis' in window) window.speechSynthesis.cancel();
   speakGen++;
   speaking = false;
+  avatarWake();
   speakingText = '';
   setVoiceStatus(status);
 }}
@@ -2443,6 +2830,9 @@ var voiceWanted = false;
 // berhenti (berhenti darurat). Gunungan menyala saat mendengar
 // dan memucat merah saat berhenti.
 function setVisual(state) {{
+  avatarStopped = state === 'berhenti';
+  if (avatarStopped) avatarFallbackUntil = 0;
+  avatarWake();
   gunungan.className.baseVal = state;
   document.title = state === 'dengar' ? 'SEMAR ● Mendengar' :
     state === 'berhenti' ? 'SEMAR ■ Berhenti' : 'SEMAR';
@@ -2537,6 +2927,7 @@ function speakAloud(text) {{
   var chunks = (text.match(/[^.!?]+[.!?]?/g) || [text]).filter(function (c) {{ return c.trim(); }});
   if (!chunks.length) {{
     speaking = false;
+    avatarWake();
     speakingEndedAt = Date.now();
     if (wakeMode) startListening(true);
     return;
@@ -2547,6 +2938,12 @@ function speakAloud(text) {{
   if (privacyOn && !voice) return;
   speakingRemote = !voice || !voice.localService;
   speaking = true;
+  avatarWake();
+  avatarChunks = chunks.map(function (c) {{ return c.trim().slice(0, 180); }});
+  avatarChunkAt = -1;
+  avatarFallbackUntil = 0;
+  var speakCalledAt = performance.now();
+  var utterStarted = false;
   speakingText = text;
   lastSpeakingText = text;
   // Full-duplex: mikrofon TIDAK dimatikan saat SEMAR bicara.
@@ -2561,7 +2958,7 @@ function speakAloud(text) {{
   }}
   if (robotVoice()) servoBlip();
   var done = 0;
-  chunks.forEach(function (chunk) {{
+  chunks.forEach(function (chunk, chunkIndex) {{
     var trimmed = chunk.trim();
     if (!trimmed) return;
     var utter = new SpeechSynthesisUtterance(trimmed.slice(0, 180));
@@ -2574,12 +2971,33 @@ function speakAloud(text) {{
       utter.pitch = 0.9;
     }}
     if (voice) utter.voice = voice;
+    utter.onstart = function () {{
+      if (gen !== speakGen) return;
+      utterStarted = true;
+      avatarFallbackUntil = 0;
+      avatarChunkAt = chunkIndex;
+      avatarChunkStart = performance.now();
+      avatarWake();
+    }};
     utter.onend = utter.onerror = function () {{
       if (gen !== speakGen) return;
       done++;
       if (done >= chunks.length) {{
         speaking = false;
         speakingEndedAt = Date.now();
+        avatarWake();
+        // Semua chunk gagal sebelum sempat mulai dan kegagalannya
+        // seketika (<800 ms): mesin suara tidak tersedia. Avatar
+        // mengucapkan teksnya secara visual; audio memang tidak
+        // bunyi dan speaking tetap false.
+        if (!utterStarted && !avatarStopped &&
+            performance.now() - speakCalledAt < 800) {{
+          avatarFallbackText = avatarChunks.join(' ');
+          avatarFallbackStart = performance.now();
+          var cps = 13.5 * (robotVoice() ? 0.88 : 0.98);
+          avatarFallbackUntil = avatarFallbackStart + Math.min(30000,
+            avatarFallbackText.length / cps * 1000);
+        }}
         if (wakeMode) startListening(true);
       }}
     }};
@@ -2594,7 +3012,9 @@ hushBtn.addEventListener('click', function () {{
   if ('speechSynthesis' in window) window.speechSynthesis.cancel();
   speakGen++;
   speaking = false;
+  avatarFallbackUntil = 0;
   speakingText = '';
+  avatarWake();
   setVoiceStatus('Suara SEMAR didiamkan.');
 }});
 
@@ -2647,6 +3067,7 @@ function startFeatures() {{
         var v = n ? sum / n : 0;
         frame.push(v); total += v;
       }}
+      micLevel = Math.min(1, total * 6);
       var now = Date.now();
       if (total > 0.001) featRing.push({{ t: now, v: frame }});
       while (featRing.length && now - featRing[0].t > 2000) featRing.shift();
@@ -2863,6 +3284,7 @@ function buildRecognition() {{
   }};
   rec.onend = function () {{
     listening = false;
+    avatarWake();
     if (recognition === rec && listenTimer !== null) {{
       clearTimeout(listenTimer); listenTimer = null;
     }}
@@ -2909,6 +3331,7 @@ function startListening(fromWake) {{
     recognition.start();
     startFeatures();
     listening = true;
+    avatarWake();
     if (listenTimer !== null) {{ clearTimeout(listenTimer); listenTimer = null; }}
     // Sesi dengar biasa (tombol mik / tahan-untuk-bicara) mati
     // sendiri sesudah 30 detik supaya mikrofon tidak terbuka lupa.
@@ -2953,6 +3376,7 @@ function stopListening() {{
     }} catch (e) {{}}
   }}
   listening = false;
+  avatarWake();
   micBtn.classList.remove('listening');
   micBtn.textContent = 'Bicara ke SEMAR';
   setVoiceStatus('Mikrofon berhenti.');
@@ -3102,6 +3526,774 @@ micBtn.addEventListener('click', function () {{
     }}
   }});
 }}
+// ---- Avatar SEMAR cyborg: panggung wayang teknologi berlapis.
+// Satu rAF untuk semua; animasi hanya transform/opacity, kanvas
+// latar+depan 30fps. Keadaan dari peristiwa nyata panel
+// (micLevel, mouthAmp, thinkCount, speaking/listening) dan
+// pergantian keadaan ditransisikan lewat cahaya yang dilunakkan,
+// bukan lompatan. Wajah dan asetnya tidak disentuh.
+(function avatarEngine() {{
+  var stage = document.getElementById('avatar-stage');
+  if (!stage) return;
+  var layerFar = document.getElementById('layer-far');
+  var layerMid = document.getElementById('layer-mid');
+  var layerAvatar = document.getElementById('layer-avatar');
+  var layerFront = document.getElementById('layer-front');
+  var halo = document.getElementById('avatar-halo');
+  var rimL = document.getElementById('rim-l');
+  var rimR = document.getElementById('rim-r');
+  var body = document.getElementById('avatar-body');
+  var head = document.getElementById('avatar-headwrap');
+  var jaw = document.getElementById('avatar-jaw');
+  var mouth = document.getElementById('avatar-mouth');
+  var irisL = document.getElementById('iris-l');
+  var irisR = document.getElementById('iris-r');
+  var lidL = document.getElementById('lid-l');
+  var lidR = document.getElementById('lid-r');
+  var rays = document.getElementById('avatar-rays');
+  var ring = document.getElementById('avatar-ring');
+  var ringSpin = document.getElementById('ring-spin');
+  var arcMic = document.getElementById('arc-mic');
+  var arcMouth = document.getElementById('arc-mouth');
+  var beam = document.getElementById('frame-beam');
+  var beamGlow = document.getElementById('frame-beam-glow');
+  var micIndicator = document.getElementById('mic-indicator');
+  var micPulse = document.getElementById('mic-pulse');
+  var micLabel = document.getElementById('mic-label');
+  var subtitleEl = document.getElementById('avatar-subtitle');
+  var lamps = stage.querySelectorAll('.avatar-lamp');
+  var modeBtn = document.getElementById('avatar-mode');
+  var techCanvas = document.getElementById('avatar-tech');
+  var techCtx = techCanvas && techCanvas.getContext ?
+    techCanvas.getContext('2d') : null;
+
+  var reduced = window.matchMedia &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  var mode = 'penuh';
+  try {{
+    var saved = window.localStorage.getItem('semar.avatar.mode');
+    if (saved === 'penuh' || saved === 'kecil' || saved === 'sembunyi') mode = saved;
+  }} catch (e) {{}}
+  function applyMode() {{
+    stage.className = mode === 'penuh' ? '' : mode;
+    modeBtn.textContent = 'Avatar: ' + mode;
+    try {{ window.localStorage.setItem('semar.avatar.mode', mode); }} catch (e) {{}}
+    wake();
+  }}
+  modeBtn.addEventListener('click', function () {{
+    mode = mode === 'penuh' ? 'kecil' : mode === 'kecil' ? 'sembunyi' : 'penuh';
+    applyMode();
+  }});
+
+  var cursorX = 0, cursorY = 0, cursorAt = -1e9;
+  document.addEventListener('pointermove', function (ev) {{
+    var r = stage.getBoundingClientRect();
+    if (!r.width) return;
+    cursorX = ((ev.clientX - (r.left + r.width / 2)) / (r.width / 2));
+    cursorY = ((ev.clientY - (r.top + r.height / 2)) / (r.height / 2));
+    cursorAt = performance.now();
+  }}, {{ passive: true }});
+
+  var inView = true;
+  if ('IntersectionObserver' in window) {{
+    new IntersectionObserver(function (entries) {{
+      inView = entries[0].isIntersecting;
+      wake();
+    }}).observe(stage);
+  }}
+  document.addEventListener('visibilitychange', wake);
+
+  function clamp(v, lo, hi) {{ return v < lo ? lo : v > hi ? hi : v; }}
+  function dead(v) {{ return Math.abs(v) < 0.045 ? 0 : v; }}
+  // Amplitudo mulut sintetis dari teks: speechSynthesis tidak
+  // bisa dianalisis WebAudio, jadi viseme dijadwalkan dari chunk
+  // yang sedang diucapkan dan disinkronkan ulang di onstart.
+  var VISEME = {{ a:1, o:.85, e:.62, i:.42, u:.74, m:.05, b:.05, p:.05,
+                 s:.3, f:.3, v:.3, ' ':0.08 }};
+  function mouthTarget(now) {{
+    if (avatarStopped) return 0;
+    var text, startAt;
+    if (speaking && avatarChunkAt >= 0) {{
+      text = (avatarChunks[avatarChunkAt] || '').toLowerCase();
+      startAt = avatarChunkStart;
+    }} else if (now < avatarFallbackUntil) {{
+      text = avatarFallbackText.toLowerCase();
+      startAt = avatarFallbackStart;
+    }} else return 0;
+    if (!text) return 0;
+    var rate = robotVoice() ? 0.88 : 0.98;
+    var charsPerSec = 13.5 * rate;
+    var pos = (now - startAt) / 1000 * charsPerSec;
+    var i = Math.floor(pos);
+    if (i >= text.length) return 0;
+    var ch = text[i];
+    if ('.!?'.indexOf(ch) >= 0) return 0;
+    if (',;:'.indexOf(ch) >= 0) return 0.04;
+    var v = VISEME[ch];
+    if (v === undefined) v = 0.5;
+    if (i === 0 || text[i - 1] === ' ') v = Math.min(1.3, v * 1.3);
+    return v;
+  }}
+
+  // ---- Matriks aksara Jawa berlapis kedalaman: kolom jauh kecil
+  // redup lambat, kolom dekat hanya di tepi, masker elips wajah
+  // memudarkan glyph sampai nol di zona wajah.
+  var AKSARA = 'ꦲꦤꦕꦫꦏꦢꦠꦱꦮꦭꦥꦝꦗꦪꦚꦩꦒꦧꦛꦔ';
+  var aksaraCanvas = document.getElementById('avatar-aksara');
+  var aksaraCtx = aksaraCanvas && aksaraCanvas.getContext ?
+    aksaraCanvas.getContext('2d') : null;
+  var fontReady = false;
+  if (document.fonts && document.fonts.load) {{
+    document.fonts.load('700 16px "Noto Sans Javanese"').then(function () {{
+      fontReady = true; wake();
+    }}, function () {{ fontReady = true; }});
+    setTimeout(function () {{ fontReady = true; }}, 1500);
+  }} else fontReady = true;
+  var columns = [];
+  (function buatKolom() {{
+    // [posisi x, kedalaman 0 jauh / 1 tengah / 2 dekat tepi]
+    var defs = [[.03,2],[.075,1],[.12,1],[.165,0],[.21,0],[.255,0],
+                [.30,0],[.345,0],[.655,0],[.70,0],[.745,0],[.79,0],
+                [.835,0],[.88,1],[.925,1],[.97,2]];
+    for (var i = 0; i < defs.length; i++) {{
+      columns.push({{ x: defs[i][0], depth: defs[i][1],
+                     y: Math.random() * 350,
+                     speed: 20 + Math.random() * 20,
+                     seed: Math.floor(Math.random() * 20),
+                     seq: Math.floor(Math.random() * 20) }});
+    }}
+  }})();
+  var DEPTH_PX = [13, 17, 23], DEPTH_A = [0.32, 0.54, 0.72];
+  var DEPTH_V = [0.55, 0.85, 1.15], DEPTH_TRAIL = [7, 9, 11];
+  // Sprite glyph sekali render: drawImage jauh lebih ringan
+  // daripada fillText ratusan kali per frame.
+  var glyphSprites = null;
+  function buatSprite() {{
+    var colors = ['#f5c451', '#fff3c4', '#c4785a'];
+    glyphSprites = [];
+    for (var d = 0; d < 3; d++) {{
+      glyphSprites.push([]);
+      for (var ci = 0; ci < colors.length; ci++) {{
+        var set = [];
+        for (var gi = 0; gi < 20; gi++) {{
+          var cv = document.createElement('canvas');
+          cv.width = 64; cv.height = 64;
+          var c2 = cv.getContext('2d');
+          c2.font = '700 44px "Noto Sans Javanese"';
+          c2.textAlign = 'center'; c2.textBaseline = 'middle';
+          c2.fillStyle = colors[ci];
+          c2.fillText(AKSARA.charAt(gi), 32, 34);
+          set.push(cv);
+        }}
+        glyphSprites[d].push(set);
+      }}
+    }}
+  }}
+  var lastMatrix = 0, matrixDrawnStatic = false;
+  function drawMatrix(now, state) {{
+    if (!aksaraCtx || mode !== 'penuh' || !fontReady) return;
+    if (now - lastMatrix < 33) return;
+    var mdt = lastMatrix ? Math.min(120, now - lastMatrix) : 33;
+    lastMatrix = now;
+    var w = stage.clientWidth, h = stage.clientHeight;
+    if (!w || !h) return;
+    var dpr = Math.min(w > 480 ? 1.25 : 1.5, window.devicePixelRatio || 1);
+    var pw = Math.round(w * dpr), ph = Math.round(h * dpr);
+    if (aksaraCanvas.width !== pw || aksaraCanvas.height !== ph) {{
+      aksaraCanvas.width = pw; aksaraCanvas.height = ph;
+      matrixDrawnStatic = false;
+    }}
+    if (reduced && matrixDrawnStatic) return;
+    var ctx = aksaraCtx;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+    ctx.textAlign = 'center';
+    var sf = clamp(w / 560, 0.62, 1);
+    var hp = w < 480;
+    if (!glyphSprites) buatSprite();
+    var speedF = reduced ? 0 : cur.matrixSpeed;
+    for (var c = 0; c < columns.length; c++) {{
+      // HP: 12 kolom, kolom jauh terdalam dilewati.
+      if (hp && (c === 5 || c === 6 || c === 9 || c === 10)) continue;
+      var col = columns[c], d = col.depth;
+      var glyphPx = DEPTH_PX[d] * sf;
+      var spacing = glyphPx * 1.25, trail = DEPTH_TRAIL[d];
+      if (speedF > 0) {{
+        col.y += col.speed * DEPTH_V[d] * speedF * mdt / 1000;
+        if (col.y - trail * spacing > h + spacing) {{
+          col.y = -Math.random() * 60;
+          col.seed = Math.floor(Math.random() * 20);
+        }}
+        if (state === 'pikir') col.seq = (col.seq + mdt / 90) % 20;
+      }}
+      var x = col.x * w;
+      if (state === 'dengar' && !reduced) {{
+        x += (w / 2 - x) * 0.04 * ringAmp;
+      }}
+      ctx.font = '700 ' + glyphPx.toFixed(1) + 'px "Noto Sans Javanese"';
+      for (var i = 0; i < trail; i++) {{
+        var y = col.y - i * spacing;
+        if (y < -spacing || y > h + spacing) continue;
+        // Masker wajah: nol di dalam elips, memudar masuk perlahan.
+        var ex = (x / w - 0.5) / 0.20, ey = (y / h - 0.39) / 0.26;
+        var dist = Math.sqrt(ex * ex + ey * ey);
+        if (dist < 1) continue;
+        var mask = clamp((dist - 1) / 0.5, 0, 1);
+        var fade = 1 - i / trail;
+        var alpha = DEPTH_A[d] * cur.matrixAlpha *
+          (0.22 + 0.78 * fade) * mask;
+        if (alpha < 0.012) continue;
+        var giRaw = state === 'pikir' ? Math.floor(col.seq) - i :
+          col.seed + i * 7 + Math.floor(col.y / spacing);
+        var gi = ((giRaw % 20) + 20) % 20;
+        var colorIdx = state === 'berhenti' ? 2 : i === 0 ? 1 : 0;
+        var drawA = i === 0 && state !== 'berhenti' ?
+          clamp(alpha * 1.5, 0, 0.95) : alpha;
+        ctx.globalAlpha = clamp(drawA, 0, 1);
+        var gs = glyphPx * 1.45;
+        ctx.drawImage(glyphSprites[d][colorIdx][gi],
+          x - gs / 2, y - gs / 2, gs, gs);
+      }}
+    }}
+    ctx.globalAlpha = 1;
+    if (reduced) matrixDrawnStatic = true;
+  }}
+
+  var stageTextCache = {{}};
+  function stageSet(key, el, text) {{
+    if (el && stageTextCache[key] !== text) {{
+      stageTextCache[key] = text; el.textContent = text;
+    }}
+  }}
+
+  // Filter tampilan: bawaan Bos saturasi 150%, bayangan 130%
+  // (basis 100% = blur box-shadow 30px), kontras 150%.
+  var satSlider = document.getElementById('av-sat');
+  var shadowSlider = document.getElementById('av-shadow');
+  var contrastSlider = document.getElementById('av-contrast');
+  // Nilai slider tampilan dipersistensi; tanpa simpanan yang
+  // sah, bawaan HTML tetap 150/130/150.
+  [[satSlider, 'semar.avatar.sat', 50, 200],
+   [shadowSlider, 'semar.avatar.shadow', 0, 200],
+   [contrastSlider, 'semar.avatar.contrast', 50, 200]].forEach(function (cfg) {{
+    if (!cfg[0]) return;
+    try {{
+      var savedVal = parseFloat(window.localStorage.getItem(cfg[1]));
+      if (isFinite(savedVal)) {{
+        cfg[0].value = String(Math.min(cfg[3], Math.max(cfg[2], savedVal)));
+      }}
+    }} catch (e) {{}}
+  }});
+  function applyFilter() {{
+    var sat = satSlider ? Number(satSlider.value) : 150;
+    var shadow = shadowSlider ? Number(shadowSlider.value) : 130;
+    var con = contrastSlider ? Number(contrastSlider.value) : 150;
+    var berhenti = shownState === 'berhenti';
+    stage.style.filter =
+      'saturate(' + ((sat / 100) * (berhenti ? 0.55 : 1)).toFixed(3) + ') ' +
+      'contrast(' + ((con / 100) * (berhenti ? 0.95 : 1)).toFixed(3) + ') ' +
+      'brightness(' + (berhenti ? 0.82 : 1) + ')';
+    stage.style.boxShadow =
+      '0 0 34px rgba(232,184,75,.18) inset, 0 10px ' +
+      (30 * shadow / 100).toFixed(1) + 'px rgba(0,0,0,.55)';
+    try {{
+      window.localStorage.setItem('semar.avatar.sat', String(sat));
+      window.localStorage.setItem('semar.avatar.shadow', String(shadow));
+      window.localStorage.setItem('semar.avatar.contrast', String(con));
+    }} catch (e) {{}}
+    var pairs = [['av-sat-val', sat], ['av-shadow-val', shadow],
+                 ['av-contrast-val', con]];
+    for (var i = 0; i < pairs.length; i++) {{
+      var el = document.getElementById(pairs[i][0]);
+      if (el) el.textContent = pairs[i][1] + '%';
+    }}
+  }}
+  [satSlider, shadowSlider, contrastSlider].forEach(function (el) {{
+    if (el) el.addEventListener('input', function () {{
+      applyFilter(); wake();
+    }});
+  }});
+
+  // ---- Lapisan depan: cincin orbit beruas, partikel menempel
+  // geometri orbit, paket data di jalur sirkuit tepi, busur titik
+  // suara di bawah dada, sapuan sheen zirah di bawah dagu.
+  // Semua dari keadaan nyata; berhenti = redup diam;
+  // reduced-motion = gambar statis sekali per keadaan.
+  var particles = [];
+  for (var pi0 = 0; pi0 < 38; pi0++) {{
+    particles.push({{ ring: pi0 % 2, ang: pi0 * 2.39996,
+      size: 1.5 + (pi0 % 4) * 0.5, phase: pi0 * 1.37,
+      tw: 1.4 + (pi0 % 5) * 0.35 }});
+  }}
+  var voiceDots = [];
+  for (var vd = 0; vd < 27; vd++) voiceDots.push(0);
+  var lastTech = 0, techStaticDrawn = false;
+  var orbitAng = 0, dashOff1 = 0, dashOff2 = 0;
+  function drawTech(now, state, micAmp, amp) {{
+    if (!techCtx || mode !== 'penuh') return;
+    if (now - lastTech < 33) return;
+    var mdt = lastTech ? Math.min(120, now - lastTech) : 33;
+    lastTech = now;
+    var w = stage.clientWidth, h = stage.clientHeight;
+    if (!w || !h) return;
+    var dpr = Math.min(w > 480 ? 1.25 : 1.5, window.devicePixelRatio || 1);
+    var pw = Math.round(w * dpr), ph = Math.round(h * dpr);
+    if (techCanvas.width !== pw || techCanvas.height !== ph) {{
+      techCanvas.width = pw; techCanvas.height = ph;
+      techStaticDrawn = false;
+    }}
+    if (reduced && techStaticDrawn) return;
+    var ctx = techCtx;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+    var stopped = state === 'berhenti';
+    var t = reduced || stopped ? 0 : now / 1000;
+    var energy = cur.energy;
+    var gold = stopped ? '196,120,90' : '255,210,74';
+    var cyan = stopped ? '150,100,88' : '57,198,255';
+    var cx = w / 2, cy = h * 0.406, sf = clamp(w / 560, 0.62, 1);
+    if (!reduced && !stopped) {{
+      orbitAng += mdt / 1000 * 0.055 * cur.orbit;
+      dashOff1 += mdt / 1000 * 9 * cur.orbit;
+      dashOff2 -= mdt / 1000 * 6 * cur.orbit;
+    }}
+    // Dua cincin elips beruas berputar berlawanan sangat lambat.
+    var rings = [
+      {{ rx: 0.315, ry: 0.485, dash: [30, 16], off: dashOff1, col: gold, a: 0.30 }},
+      {{ rx: 0.352, ry: 0.528, dash: [3, 11], off: dashOff2, col: cyan, a: 0.34 }}
+    ];
+    for (var ri = 0; ri < rings.length; ri++) {{
+      var rg = rings[ri];
+      ctx.save();
+      ctx.strokeStyle = 'rgba(' + rg.col + ',' +
+        (rg.a * (0.45 + energy * 0.75)).toFixed(3) + ')';
+      ctx.lineWidth = ri === 1 ? 1.6 : 1.2;
+      ctx.setLineDash(rg.dash);
+      ctx.lineDashOffset = rg.off;
+      ctx.beginPath();
+      ctx.ellipse(cx, cy, rg.rx * w, rg.ry * h, 0, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }}
+    // Partikel data rapi di orbit, tidak melintasi zona wajah.
+    var pCount = w < 480 ? 20 : particles.length;
+    for (var qi = 0; qi < pCount; qi++) {{
+      var p = particles[qi], pr = rings[p.ring];
+      var ang = p.ang + orbitAng * (p.ring ? -1.4 : 1);
+      var px = cx + Math.cos(ang) * pr.rx * w;
+      var py = cy + Math.sin(ang) * pr.ry * h;
+      var ex2 = (px / w - 0.5) / 0.21, ey2 = (py / h - 0.39) / 0.27;
+      if (ex2 * ex2 + ey2 * ey2 < 1.1) continue;
+      var tw = reduced || stopped ? 0.6 :
+        0.5 + 0.5 * Math.sin(t * p.tw + p.phase);
+      var pa = (0.14 + tw * 0.6) * (0.3 + energy * 0.85);
+      ctx.fillStyle = 'rgba(' + (p.ring ? cyan : gold) + ',' +
+        clamp(pa, 0, 0.85).toFixed(3) + ')';
+      ctx.beginPath();
+      ctx.arc(px, py, p.size * sf * (0.8 + tw * 0.4), 0, Math.PI * 2);
+      ctx.fill();
+    }}
+    // Paket data mengalir di jalur sirkuit tepi kiri/kanan.
+    var paths = [
+      [[0, .15], [.20, .15], [.25, .24], [.38, .24]],
+      [[1, .13], [.80, .13], [.75, .22], [.62, .22]],
+      [[0, .68], [.17, .68], [.23, .60], [.33, .60]],
+      [[1, .66], [.83, .66], [.77, .58], [.67, .58]],
+      [[0, .89], [.21, .89], [.27, .81], [.37, .81]],
+      [[1, .88], [.79, .88], [.73, .80], [.63, .80]]
+    ];
+    var speed = stopped || reduced ? 0 :
+      state === 'pikir' ? 0.34 : state === 'bicara' ? 0.27 : 0.17;
+    for (var pi = 0; pi < paths.length; pi++) {{
+      var pts = paths[pi], segs = [], total = 0;
+      for (var si = 1; si < pts.length; si++) {{
+        var dx = (pts[si][0] - pts[si-1][0]) * w;
+        var dy = (pts[si][1] - pts[si-1][1]) * h;
+        var len = Math.sqrt(dx * dx + dy * dy);
+        segs.push(len); total += len;
+      }}
+      for (var pk = 0; pk < 3; pk++) {{
+        var frac = ((t * speed + pi * 0.173) % 1) - pk * 0.012;
+        if (frac < 0) continue;
+        var dist = frac * total, qx = pts[0][0] * w, qy = pts[0][1] * h;
+        for (var sj = 0; sj < segs.length; sj++) {{
+          if (dist <= segs[sj]) {{
+            var f = segs[sj] ? dist / segs[sj] : 0;
+            qx = (pts[sj][0] + (pts[sj+1][0] - pts[sj][0]) * f) * w;
+            qy = (pts[sj][1] + (pts[sj+1][1] - pts[sj][1]) * f) * h;
+            break;
+          }}
+          dist -= segs[sj];
+          qx = pts[sj+1][0] * w; qy = pts[sj+1][1] * h;
+        }}
+        var fade = Math.sin(frac * Math.PI) * (1 - pk * 0.32);
+        ctx.fillStyle = 'rgba(' + (pi % 2 ? cyan : gold) + ',' +
+          ((0.12 + energy * 0.7) * fade).toFixed(3) + ')';
+        ctx.beginPath();
+        ctx.arc(qx, qy, (2.1 - pk * 0.5) * sf, 0, Math.PI * 2);
+        ctx.fill();
+      }}
+    }}
+    // Sapuan sheen logam di zirah saja, terpotong di bawah dagu.
+    if (!reduced && !stopped) {{
+      var sheenCycle = t % 7;
+      if (sheenCycle < 0.9) {{
+        var sp = sheenCycle / 0.9;
+        var sx = w * (0.18 + sp * 0.64);
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(w * 0.14, h * 0.58, w * 0.72, h * 0.42);
+        ctx.clip();
+        var grad = ctx.createLinearGradient(sx - w * 0.09, h, sx + w * 0.09, h * 0.55);
+        var sa = Math.sin(sp * Math.PI) * 0.10;
+        grad.addColorStop(0, 'rgba(255,246,220,0)');
+        grad.addColorStop(0.5, 'rgba(255,246,220,' + sa.toFixed(3) + ')');
+        grad.addColorStop(1, 'rgba(255,246,220,0)');
+        ctx.fillStyle = grad;
+        ctx.fillRect(w * 0.14, h * 0.58, w * 0.72, h * 0.42);
+        ctx.restore();
+      }}
+    }}
+    // Busur titik suara di bawah dada: naik cepat, turun lambat,
+    // dari amplitudo nyata yang sama dengan lip-sync.
+    ctx.strokeStyle = 'rgba(' + gold + ',' +
+      (0.14 + energy * 0.14).toFixed(3) + ')';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (var ai = 0; ai < voiceDots.length; ai++) {{
+      var af = ai / (voiceDots.length - 1);
+      var ax = w * (0.285 + af * 0.43);
+      var ay = h * (0.802 + 0.018 * Math.sin(af * Math.PI));
+      if (ai === 0) ctx.moveTo(ax, ay); else ctx.lineTo(ax, ay);
+    }}
+    ctx.stroke();
+    for (var vi = 0; vi < voiceDots.length; vi++) {{
+      var vf = vi / (voiceDots.length - 1);
+      var env = Math.sin(vf * Math.PI);
+      var target;
+      if (stopped) target = 0.02;
+      else if (state === 'bicara') {{
+        target = clamp(amp, 0, 1) * (0.35 + 0.65 * env) *
+          (0.78 + 0.22 * Math.sin(t * 9 - vi * 0.55));
+      }} else if (state === 'dengar') {{
+        target = micAmp * (0.35 + 0.65 * env) *
+          (0.78 + 0.22 * Math.sin(t * 7 - vi * 0.5));
+      }} else if (state === 'pikir') {{
+        target = 0.16 + 0.13 * Math.sin(t * 3.2 - vi * 0.42);
+      }} else target = reduced ? 0.06 : 0.05 + 0.03 * Math.sin(t * 1.3 + vi * 0.3);
+      var coeff = target > voiceDots[vi] ? 0.55 : 0.16;
+      voiceDots[vi] += (target - voiceDots[vi]) * coeff;
+      var lvl = clamp(voiceDots[vi], 0, 1);
+      var vx = w * (0.285 + vf * 0.43);
+      var vy = h * (0.802 + 0.018 * Math.sin(vf * Math.PI)) - lvl * h * 0.05;
+      var vr = (2.2 + lvl * 3.4) * sf;
+      ctx.fillStyle = 'rgba(0,0,0,0.5)';
+      ctx.beginPath();
+      ctx.arc(vx, vy, vr + 1.3 * sf, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = 'rgba(' + (state === 'dengar' ? cyan : gold) + ',' +
+        (0.45 + lvl * 0.55).toFixed(3) + ')';
+      ctx.beginPath();
+      ctx.arc(vx, vy, vr, 0, Math.PI * 2);
+      ctx.fill();
+    }}
+    if (reduced) techStaticDrawn = true;
+  }}
+
+  var raf = 0, last = 0;
+  var eyeX = 0, eyeY = 0, headX = 0, headY = 0, headRot = 0;
+  var bodyX = 0, mouthAmp = 0, ringAmp = 0, ringRot = 0;
+  var parX = 0, parY = 0, beamOff = 0, lastBeam = 0;
+  var nextBlink = performance.now() + 1800, blinkStart = -1;
+  var shownState = '';
+  var introStart = performance.now();
+  var subtitleShown = '', subtitleHideAt = 0;
+  // Parameter cahaya keadaan yang dilunakkan (transisi 350-600ms).
+  var cur = {{ energy: 0.35, glow: 0.42, rim: 0.5, matrixSpeed: 0.8,
+               matrixAlpha: 0.95, beamSpeed: 11, beamAlpha: 0.85, orbit: 1 }};
+
+  function frame(now) {{
+    raf = 0;
+    if (mode === 'sembunyi' || document.hidden || !inView) {{ last = 0; return; }}
+    // Reduced-motion: gambar satu frame statis lalu berhenti;
+    // wake() dari transisi keadaan/input/suara membangunkan lagi.
+    if (!reduced) raf = requestAnimationFrame(frame);
+    var dt = last ? Math.min(80, now - last) : 16.7;
+    last = now;
+    var t = now / 1000;
+    var scale = (stage.clientWidth || 560) / 560;
+
+    var state = avatarStopped ? 'berhenti' :
+      (speaking || now < avatarFallbackUntil) ? 'bicara' :
+      listening ? 'dengar' : thinkCount > 0 ? 'pikir' : 'idle';
+    if (state !== shownState) {{
+      shownState = state;
+      stage.setAttribute('data-state', state);
+      stage.classList.toggle('berhenti', state === 'berhenti');
+      matrixDrawnStatic = false;
+      techStaticDrawn = false;
+      applyFilter();
+    }}
+
+    // Tatapan: kursor bila baru bergerak, selain itu mengembara.
+    var gx, gy, cursorFresh = now - cursorAt < 6000;
+    if (!reduced && state !== 'berhenti' && cursorFresh) {{
+      gx = dead(clamp(cursorX, -1, 1));
+      gy = dead(clamp(cursorY, -1, 1));
+    }} else if (reduced || state === 'berhenti') {{ gx = 0; gy = 0; }}
+    else {{
+      gx = Math.sin(t * 0.37) * 0.55 + Math.sin(t * 0.13 + 1.7) * 0.3;
+      gy = Math.sin(t * 0.29 + 0.6) * 0.4;
+      if (state === 'dengar') {{ gx *= 0.35; gy = 0.18; }}
+      if (state === 'pikir') {{ gx = Math.sin(t * 0.9) * 0.5; gy = -0.35; }}
+    }}
+    var aEye = 1 - Math.exp(-dt / 80);
+    var aHead = 1 - Math.exp(-dt / 210);
+    eyeX += (gx * 2.2 * scale - eyeX) * aEye;
+    eyeY += (gy * 1.8 * scale - eyeY) * aEye;
+    headX += (gx * 7 * scale - headX) * aHead;
+    headY += (gy * 4.5 * scale - headY) * aHead;
+    headRot += (gx * 3 - headRot) * aHead;
+    bodyX += (headX * 0.35 - bodyX) * (1 - Math.exp(-dt / 320));
+
+    var breath = reduced ? 1 : 1 + 0.0025 * (1 - Math.cos(t * Math.PI * 2 / 4.8));
+    body.style.transform = 'translateX(' + bodyX.toFixed(2) + 'px) scaleY(' +
+      breath.toFixed(4) + ')';
+    head.style.transform = 'translate(' + headX.toFixed(2) + 'px,' +
+      headY.toFixed(2) + 'px) rotate(' + headRot.toFixed(2) + 'deg)';
+    var irisT = 'translate(calc(-50% + ' + eyeX.toFixed(2) + 'px), calc(-50% + ' +
+      eyeY.toFixed(2) + 'px))';
+    irisL.style.transform = irisT;
+    irisR.style.transform = irisT;
+
+    // Kedip acak 2,8-5,5 detik, kelopak gradien kulit karikatur.
+    if (!reduced && blinkStart < 0 && now >= nextBlink && state !== 'berhenti') blinkStart = now;
+    var lid = 0;
+    if (blinkStart >= 0) {{
+      var bp = (now - blinkStart) / 170;
+      if (bp >= 1) {{
+        blinkStart = -1;
+        nextBlink = now + 2800 + Math.random() * 2700;
+      }} else lid = Math.sin(bp * Math.PI);
+    }}
+    var lidT = 'translate(-50%,-56%) scaleY(' + lid.toFixed(3) + ')';
+    lidL.style.transform = lidT;
+    lidR.style.transform = lidT;
+
+    // Lip-sync: attack cepat, decay lebih lambat. Bukaan rahang
+    // maks 8px pada panggung 560px; sudut senyum tetap naik.
+    var target = mouthTarget(now);
+    var tau = target > mouthAmp ? 32 : 105;
+    mouthAmp = reduced ? target :
+      mouthAmp + (target - mouthAmp) * (1 - Math.exp(-dt / tau));
+    var open = Math.min(8, mouthAmp * 8.4) * scale;
+    jaw.style.transform = 'translateY(' + open.toFixed(2) + 'px)';
+    mouth.style.opacity = clamp(mouthAmp * 1.9, 0, 1).toFixed(3);
+    mouth.style.transform = 'scaleY(' + (0.25 + mouthAmp * 1.05).toFixed(3) + ')';
+
+    // Level mikrofon nyata, meluruh halus.
+    micLevel *= Math.exp(-dt / 180);
+    var micTarget = listening && state !== 'berhenti' ? clamp(micLevel, 0, 1) : 0;
+    ringAmp += (micTarget - ringAmp) * (1 - Math.exp(-dt / 90));
+
+    // Bahasa keadaan: target cahaya/gerak per keadaan, dilunakkan
+    // satu kali untuk semua pemakai (halo, rim, matriks, orbit,
+    // cahaya bingkai) supaya transisi mulus tanpa lompatan.
+    var amp = clamp(mouthAmp, 0, 1);
+    var tg;
+    if (state === 'berhenti') {{
+      tg = {{ energy: 0, glow: 0.16, rim: 0.14, matrixSpeed: 0,
+              matrixAlpha: 0.45, beamSpeed: 0, beamAlpha: 0.15, orbit: 0.08 }};
+    }} else if (state === 'bicara') {{
+      tg = {{ energy: 0.5 + amp * 0.5, glow: 0.55 + amp * 0.22, rim: 0.65 + amp * 0.3,
+              matrixSpeed: 1.15, matrixAlpha: 1.05, beamSpeed: 25,
+              beamAlpha: 0.95, orbit: 1.4 }};
+    }} else if (state === 'dengar') {{
+      tg = {{ energy: 0.45 + ringAmp * 0.55, glow: 0.58 + ringAmp * 0.16,
+              rim: 0.7 + ringAmp * 0.25, matrixSpeed: 1 + ringAmp * 0.5,
+              matrixAlpha: 1 + ringAmp * 0.3, beamSpeed: 16,
+              beamAlpha: 0.9, orbit: 1.15 }};
+    }} else if (state === 'pikir') {{
+      var pulse = reduced ? 0.5 :
+        0.5 + 0.5 * Math.sin(t * Math.PI * 2 / 1.8);
+      tg = {{ energy: 0.85, glow: 0.46 + pulse * 0.18, rim: 0.72,
+              matrixSpeed: 1.6, matrixAlpha: 1.25, beamSpeed: 20,
+              beamAlpha: 0.9, orbit: 2.5 }};
+    }} else {{
+      var napas = reduced ? 0 : Math.sin(t * Math.PI * 2 / 4.8);
+      tg = {{ energy: 0.35, glow: 0.42 + napas * 0.07, rim: 0.5 + napas * 0.06,
+              matrixSpeed: 0.8, matrixAlpha: 0.95, beamSpeed: 11,
+              beamAlpha: 0.8, orbit: 1 }};
+    }}
+    if (reduced) {{
+      tg.matrixSpeed = 0; tg.beamSpeed = 0; tg.orbit = 0;
+      tg.beamAlpha = Math.min(tg.beamAlpha, 0.3);
+    }}
+    var aState = reduced ? 1 : 1 - Math.exp(-dt / 190);
+    for (var key in tg) cur[key] += (tg[key] - cur[key]) * aState;
+
+    // Paralaks berlapis mengikuti kursor; tanpa kursor hanyut
+    // kamera otomatis sangat lambat (14 detik, 40% amplitudo).
+    var parTx, parTy;
+    if (reduced) {{ parTx = 0; parTy = 0; }}
+    else if (cursorFresh && state !== 'berhenti') {{
+      parTx = clamp(cursorX, -1, 1); parTy = clamp(cursorY, -1, 1);
+    }} else {{
+      var drift = state === 'berhenti' ? 0.1 : 0.4;
+      parTx = Math.sin(t * Math.PI * 2 / 14) * drift;
+      parTy = Math.cos(t * Math.PI * 2 / 14) * drift * 0.7;
+    }}
+    var aPar = 1 - Math.exp(-dt / 270);
+    parX += (parTx - parX) * aPar;
+    parY += (parTy - parY) * aPar;
+    layerFar.style.transform = 'translate(' + (-4 * parX * scale).toFixed(2) +
+      'px,' + (-2.6 * parY * scale).toFixed(2) + 'px) scale(1.045)';
+    layerMid.style.transform = 'translate(' + (-7 * parX * scale).toFixed(2) +
+      'px,' + (-4.5 * parY * scale).toFixed(2) + 'px) scale(1.025)';
+    layerAvatar.style.transform = 'translate(' + (3 * parX * scale).toFixed(2) +
+      'px,' + (2 * parY * scale).toFixed(2) + 'px) scale(1.008)';
+    layerFront.style.transform = 'translate(' + (9 * parX * scale).toFixed(2) +
+      'px,' + (5.5 * parY * scale).toFixed(2) + 'px) scale(1.03)';
+
+    // Iris masuk sekali saat panel dibuka: lapisan muncul
+    // berurutan jauh ke depan selama 900ms.
+    var introP = reduced ? 1 : clamp((now - introStart) / 900, 0, 1);
+    if (introP < 1) {{
+      layerFar.style.opacity = clamp(introP * 1.5, 0, 1).toFixed(3);
+      layerMid.style.opacity = clamp(introP * 1.5 - 0.18, 0, 1).toFixed(3);
+      layerAvatar.style.opacity = clamp(introP * 1.5 - 0.36, 0, 1).toFixed(3);
+      layerFront.style.opacity = clamp(introP * 1.5 - 0.54, 0, 1).toFixed(3);
+    }} else if (layerFar.style.opacity !== '1') {{
+      layerFar.style.opacity = '1'; layerMid.style.opacity = '1';
+      layerAvatar.style.opacity = '1'; layerFront.style.opacity = '1';
+    }}
+
+    // Halo blencong + rim light bahu mengikuti keadaan.
+    var haloScale = 1 + (state === 'bicara' ? amp * 0.03 :
+      state === 'dengar' ? ringAmp * 0.02 : 0);
+    halo.style.opacity = clamp(cur.glow, 0, 0.8).toFixed(3);
+    halo.style.transform = 'scale(' + haloScale.toFixed(4) + ')';
+    rimL.style.opacity = clamp(cur.rim, 0, 1).toFixed(3);
+    rimR.style.opacity = clamp(cur.rim * 0.8, 0, 1).toFixed(3);
+
+    // Cahaya berjalan mengelilingi bingkai gunungan.
+    if (!reduced) beamOff = (beamOff - cur.beamSpeed * dt / 1000) % 100;
+    if (beam && now - lastBeam >= 33) {{
+      lastBeam = now;
+      beam.setAttribute('stroke-dashoffset', beamOff.toFixed(2));
+      beam.setAttribute('opacity', cur.beamAlpha.toFixed(3));
+      if (beamGlow) {{
+        beamGlow.setAttribute('stroke-dashoffset', beamOff.toFixed(2));
+        beamGlow.setAttribute('opacity', (cur.beamAlpha * 0.2).toFixed(3));
+      }}
+    }}
+
+    // Air mancur sinar kuncung mengikuti keadaan.
+    var rayOpacity, raySpread = 1;
+    if (state === 'berhenti') rayOpacity = 0;
+    else if (state === 'bicara') {{
+      rayOpacity = 0.62 + mouthAmp * 0.38;
+      raySpread = 1 + mouthAmp * 0.05;
+    }} else if (state === 'dengar') {{
+      rayOpacity = 0.78 + ringAmp * 0.22;
+      raySpread = 1 + ringAmp * 0.08;
+    }} else if (state === 'pikir') {{
+      rayOpacity = 0.45 + 0.5 * Math.pow(Math.max(0, Math.sin(t * Math.PI * 2 * 0.8)), 3);
+      raySpread = 1 + 0.04 * Math.sin(t * Math.PI * 2 * 0.8);
+    }} else rayOpacity = reduced ? 0.6 : 0.68 + 0.14 * Math.sin(t * Math.PI * 2 / 4.8);
+    var sway = reduced || state === 'berhenti' ? 0 : Math.sin(t * 0.9) * 1.6;
+    rays.style.opacity = clamp(rayOpacity, 0, 1).toFixed(3);
+    rays.style.transform = 'rotate(' + sway.toFixed(2) + 'deg) scaleX(' +
+      raySpread.toFixed(3) + ')';
+
+    // Cincin HUD beruas: berputar lambat selalu, busur kiri level
+    // mikrofon nyata, busur kanan amplitudo bicara.
+    if (!reduced) ringRot = (ringRot + dt * 0.006 * cur.orbit) % 360;
+    ringSpin.style.transform = 'rotate(' + ringRot.toFixed(2) + 'deg)';
+    arcMic.setAttribute('stroke-dasharray',
+      (ringAmp * 384).toFixed(1) + ' 384');
+    arcMic.setAttribute('opacity',
+      (listening && state !== 'berhenti' ? 0.35 + ringAmp * 0.65 : 0).toFixed(3));
+    arcMouth.setAttribute('stroke-dasharray',
+      (amp * 384).toFixed(1) + ' 384');
+    arcMouth.setAttribute('opacity',
+      (state === 'bicara' ? 0.4 + mouthAmp * 0.6 : 0).toFixed(3));
+    ring.style.opacity = (0.55 + cur.energy * 0.45).toFixed(3);
+
+    // Panggung hanya memuat mikrofon ON/OFF dan subtitle.
+    // ON hanya saat pengenalan suara benar-benar mendengar.
+    var micOn = listening && state !== 'berhenti';
+    if (stageTextCache.micOn !== micOn) {{
+      stageTextCache.micOn = micOn;
+      micIndicator.className = micOn ? 'on' : 'off';
+    }}
+    stageSet('mic', micLabel, micOn ? 'Mikrofon ON' : 'Mikrofon OFF');
+    if (micPulse) {{
+      if (micOn && !reduced) {{
+        var phase = (now % 1600) / 1600;
+        micPulse.style.opacity = (0.55 * (1 - phase)).toFixed(3);
+        micPulse.style.transform = 'scale(' + (1 + phase * 0.16).toFixed(3) +
+          ',' + (1 + phase * 0.55).toFixed(3) + ')';
+      }} else micPulse.style.opacity = '0';
+    }}
+    // Subtitle pill kaca: muncul naik+fade, bertahan 900ms sesudah
+    // ucapan selesai untuk dibaca, lalu fade hilang.
+    var subtitle = state !== 'bicara' ? '' :
+      avatarChunkAt >= 0 ? (avatarChunks[avatarChunkAt] || '') :
+      now < avatarFallbackUntil ? avatarFallbackText : '';
+    if (subtitle) {{
+      subtitleHideAt = 0;
+      if (subtitle !== subtitleShown) {{
+        subtitleShown = subtitle;
+        subtitleEl.textContent = subtitle;
+      }}
+      if (!subtitleEl.classList.contains('tampil')) {{
+        subtitleEl.classList.add('tampil');
+      }}
+    }} else if (subtitleShown) {{
+      if (!subtitleHideAt) subtitleHideAt = now + 900;
+      if (now >= subtitleHideAt) {{
+        subtitleShown = '';
+        subtitleHideAt = 0;
+        subtitleEl.classList.remove('tampil');
+        subtitleEl.textContent = '';
+      }}
+    }}
+
+    drawMatrix(now, state);
+    drawTech(now, state, ringAmp, mouthAmp);
+
+    // Lampu zirah berdenyut halus mengikuti keadaan.
+    for (var i = 0; i < lamps.length; i++) {{
+      var base = state === 'berhenti' ? 0.12 :
+        state === 'bicara' ? 0.68 + mouthAmp * 0.28 :
+        state === 'dengar' ? 0.64 + ringAmp * 0.32 : 0.66;
+      lamps[i].style.opacity = clamp(
+        base + (reduced ? 0 : 0.09 * Math.sin(t * Math.PI * 2 * 0.7 + i * 1.9)),
+        0.05, 1).toFixed(3);
+    }}
+    if (reduced) {{
+      last = 0;
+      var wakeAt = 0;
+      if (subtitleHideAt > now) wakeAt = subtitleHideAt;
+      if (avatarFallbackUntil > now) {{
+        wakeAt = wakeAt ? Math.min(wakeAt, avatarFallbackUntil)
+          : avatarFallbackUntil;
+      }}
+      if (wakeAt) setTimeout(wake, Math.max(0, wakeAt - now));
+    }}
+  }}
+  function wake() {{
+    if (!raf && mode !== 'sembunyi' && !document.hidden && inView) {{
+      last = 0;
+      raf = requestAnimationFrame(frame);
+    }}
+  }}
+  window.__avatarWake = wake;
+  applyMode();
+  applyFilter();
+}})();
 </script>
 </body>
 </html>
@@ -3125,6 +4317,120 @@ mod loop_panel_tests {
         // Alasan lain yang membocorkan awalan kunci ikut digenerikkan.
         let leaked = safe_bridge_reason(&format!("bridge error {synthetic}"));
         assert!(!leaked.contains(&synthetic), "{leaked}");
+    }
+
+    #[test]
+    fn avatar_aset_dikenal_dan_tak_dikenal() {
+        for name in ["badan", "kepala", "rahang", "iris"] {
+            let bytes = avatar_asset(name).expect(name);
+            assert!(bytes.len() > 1000, "{name} terlalu kecil");
+            assert_eq!(&bytes[0..4], b"RIFF", "{name} bukan WebP");
+            assert_eq!(&bytes[8..12], b"WEBP", "{name} bukan WebP");
+        }
+        assert!(avatar_asset("tidak-ada").is_none());
+        assert!(avatar_asset("../server").is_none());
+        let total: usize = ["badan", "kepala", "rahang", "iris"]
+            .iter()
+            .map(|n| avatar_asset(n).unwrap().len())
+            .sum();
+        assert!(total <= 600_000, "aset avatar {total} byte melebihi 600 KB");
+        // Font aksara Jawa subset: WOFF2 kecil, 20 nglegena saja.
+        let font = avatar_font();
+        assert_eq!(&font[0..4], b"wOF2", "aksara bukan WOFF2");
+        assert!(font.len() < 8_000, "font aksara {} byte", font.len());
+        assert!(total + font.len() <= 600_000);
+    }
+
+    #[test]
+    fn hud_memuat_avatar_dan_csp_img_self() {
+        let page = hud_page("nonce-uji");
+        for needle in [
+            "id=\"avatar-stage\"",
+            "/avatar/badan.webp",
+            "/avatar/kepala.webp",
+            "/avatar/rahang.webp",
+            "/avatar/iris.webp",
+            "semar.avatar.mode",
+            "semar.avatar.sat",
+            "semar.avatar.shadow",
+            "semar.avatar.contrast",
+            "if (!reduced) raf = requestAnimationFrame(frame);",
+            "window.__avatarWake = wake;",
+            "function avatarWake()",
+            "id=\"visual-state\"",
+            "avatarStopped",
+            "avatarFallbackUntil",
+            "thinkCount",
+            "micLevel",
+            "id=\"avatar-aksara\"",
+            "id=\"avatar-tech\"",
+            "id=\"layer-far\"",
+            "id=\"layer-mid\"",
+            "id=\"layer-avatar\"",
+            "id=\"layer-front\"",
+            "id=\"avatar-halo\"",
+            "id=\"avatar-gunungan\"",
+            "id=\"avatar-frame\"",
+            "id=\"frame-beam\"",
+            "id=\"mic-pulse\"",
+            "id=\"mic-indicator\"",
+            "id=\"avatar-subtitle\"",
+            "Mikrofon OFF",
+            "Mikrofon ON",
+            "/avatar/aksara.woff2",
+            "@font-face",
+            "id=\"arc-mic\"",
+            "id=\"arc-mouth\"",
+            "ꦲꦤꦕꦫꦏ",
+            "aspect-ratio:16/10",
+            "id=\"av-sat\" type=\"range\" min=\"50\" max=\"200\" step=\"5\" value=\"150\"",
+            "id=\"av-shadow\" type=\"range\" min=\"0\" max=\"200\" step=\"5\" value=\"130\"",
+            "id=\"av-contrast\" type=\"range\" min=\"50\" max=\"200\" step=\"5\" value=\"150\"",
+            "saturate(1.5) contrast(1.5)",
+            "0 10px 39px rgba(0,0,0,.55)",
+        ] {
+            assert!(page.contains(needle), "HUD kehilangan {needle}");
+        }
+        assert!(hud_csp("n").contains("img-src 'self'"));
+        assert!(hud_csp("n").contains("font-src 'self'"));
+        // HUD teknologi tanpa angka karangan.
+        assert!(!page.contains("CPU"), "angka karangan di HUD");
+        // Panggung avatar hanya mikrofon ON/OFF + subtitle:
+        // panel teks terlampir lama tidak boleh kembali.
+        for gone in [
+            "hud-panel",
+            "hud-state",
+            "hud-think",
+            "hud-voice",
+            "hud-mic-state",
+            "hud-chunk",
+            "hud-tech",
+            "PROGRAM SEMAR",
+            "Suara: ROBOT",
+            "Perintah: 0",
+            "hud-corner",
+            "avatar-scan",
+        ] {
+            assert!(
+                !page.contains(gone),
+                "panel teks panggung masih ada: {gone}"
+            );
+        }
+        // Regresi CSP: posisi lampu wajib kelas CSS ber-nonce,
+        // bukan atribut style inline yang diblokir style-src.
+        assert!(!page.contains(" style=\""), "style inline di HUD");
+        for pos in 1..=5 {
+            assert!(page.contains(&format!("lamp-pos-{pos}")), "lamp-pos-{pos}");
+        }
+        assert!(!hud_csp("n").contains("unsafe-inline"));
+    }
+
+    #[test]
+    fn http_reason_sesuai_status() {
+        assert_eq!(http_reason(200), "OK");
+        assert_eq!(http_reason(404), "Not Found");
+        assert_eq!(http_reason(500), "Error");
+        assert_eq!(http_reason(301), "Error");
     }
 
     #[test]

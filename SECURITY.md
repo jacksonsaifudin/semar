@@ -86,6 +86,19 @@ Melapor celah sensitif: pakai fitur laporan kerentanan privat
 GitHub pada repositori ini bila tersedia; bila tidak, buka issue
 tanpa langkah eksploitasi dan sebutkan area + versi saja.
 
+Aset avatar panel (lapisan gambar WebP dan font aksara Jawa
+WOFF2) tertanam sebagai teks base64 di `src/avatar_data.rs`,
+didekode sekali di memori proses, dan hash SHA-256-nya diperiksa
+tes. Panel menyajikannya hanya lewat rute tetap
+`/avatar/badan.webp`, `/avatar/kepala.webp`, `/avatar/rahang.webp`,
+`/avatar/iris.webp`, dan `/avatar/aksara.woff2` di loopback yang
+sama dengan HUD; nama lain (termasuk traversal) tidak menghasilkan
+apa pun. Responsnya berheader `X-Content-Type-Options: nosniff`
+dan CSP `default-src 'none'`, dan CSP halaman HUD hanya mengizinkan
+gambar/font dari asal sendiri (`img-src 'self'`, `font-src 'self'`).
+Tidak ada sumber daya avatar dari jaringan. Lisensi font:
+`src/avatar/OFL.txt` (SIL Open Font License 1.1).
+
 ## Routing, anggaran token, dan mode privasi
 
 Routing tujuan (lokal/lokal-sensitif/klarifikasi/model kecil/

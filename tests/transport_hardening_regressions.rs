@@ -16,7 +16,7 @@ use semar::sandbox::Sandbox;
 
 fn temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "semar-gemini-{tag}-{}-{}",
+        "semar-uji-{tag}-{}-{}",
         std::process::id(),
         semar::sha256::random_hex(8)
     ));

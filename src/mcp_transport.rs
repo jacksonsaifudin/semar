@@ -1235,7 +1235,7 @@ impl<B: DesktopBackend> McpTransportServer<B> {
                             "serverInfo",
                             Value::obj(vec![
                                 ("name", Value::Str("semar".into())),
-                                ("version", Value::Str("0.6.0".into())),
+                                ("version", Value::Str(env!("CARGO_PKG_VERSION").into())),
                             ]),
                         ),
                     ]),
