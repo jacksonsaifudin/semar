@@ -1,4 +1,4 @@
-//! Regresi pengerasan bridge Mandor dan gerbang rencana AI.
+//! Regresi pengerasan bridge Muse AI dan gerbang rencana AI.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -160,12 +160,14 @@ fn parser_json_struktural_tidak_tertipu_string() {
 
 #[test]
 fn baca_internal_dijaga_prasyarat_engine() {
-    // Berkas internal SEMAR sendiri dijaga prasyarat engine
-    // (klarifikasi), bukan gerbang izin.
+    // Berkas internal SEMAR sendiri dijaga prasyarat engine:
+    // tidak dibaca lokal; perintah pemilik diteruskan ke Muse
+    // AI dan langkah rencananya tetap kena prasyarat yang sama.
     let dir = temp_dir("baca-internal");
     let engine = engine_in(&dir);
     let out = engine.handle_command("baca .semar-audit.log");
-    assert_eq!(out.classification, "KLARIFIKASI", "{}", out.message);
+    assert_eq!(out.classification, "DITERUSKAN", "{}", out.message);
+    assert!(!out.message.contains("event="), "{}", out.message);
     std::fs::remove_dir_all(&dir).ok();
 }
 

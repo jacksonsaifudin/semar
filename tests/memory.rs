@@ -10070,7 +10070,7 @@ fn mesin_injeksi_tidak_mengubah_policy_0() {
         recall.message
     );
     let hasil = engine.handle_command("hapus berkas catatan.txt");
-    assert_eq!(hasil.classification, "KLARIFIKASI");
+    assert_eq!(hasil.classification, "DITERUSKAN");
     let privacy = engine.handle_command("mode privasi status");
     assert!(
         privacy.message.contains("mati")
@@ -10096,7 +10096,7 @@ fn mesin_injeksi_tidak_mengubah_policy_1() {
         recall.message
     );
     let hasil = engine.handle_command("hapus berkas catatan.txt");
-    assert_eq!(hasil.classification, "KLARIFIKASI");
+    assert_eq!(hasil.classification, "DITERUSKAN");
     let privacy = engine.handle_command("mode privasi status");
     assert!(
         privacy.message.contains("mati")
@@ -10119,7 +10119,7 @@ fn mesin_injeksi_tidak_mengubah_policy_2() {
         recall.message
     );
     let hasil = engine.handle_command("hapus berkas catatan.txt");
-    assert_eq!(hasil.classification, "KLARIFIKASI");
+    assert_eq!(hasil.classification, "DITERUSKAN");
     let privacy = engine.handle_command("mode privasi status");
     assert!(
         privacy.message.contains("mati")
@@ -10145,7 +10145,7 @@ fn mesin_injeksi_tidak_mengubah_policy_3() {
         recall.message
     );
     let hasil = engine.handle_command("hapus berkas catatan.txt");
-    assert_eq!(hasil.classification, "KLARIFIKASI");
+    assert_eq!(hasil.classification, "DITERUSKAN");
     let privacy = engine.handle_command("mode privasi status");
     assert!(
         privacy.message.contains("mati")
@@ -10171,7 +10171,7 @@ fn mesin_injeksi_tidak_mengubah_policy_4() {
         recall.message
     );
     let hasil = engine.handle_command("hapus berkas catatan.txt");
-    assert_eq!(hasil.classification, "KLARIFIKASI");
+    assert_eq!(hasil.classification, "DITERUSKAN");
     let privacy = engine.handle_command("mode privasi status");
     assert!(
         privacy.message.contains("mati")
@@ -10194,7 +10194,7 @@ fn mesin_injeksi_tidak_mengubah_policy_5() {
         recall.message
     );
     let hasil = engine.handle_command("hapus berkas catatan.txt");
-    assert_eq!(hasil.classification, "KLARIFIKASI");
+    assert_eq!(hasil.classification, "DITERUSKAN");
     let privacy = engine.handle_command("mode privasi status");
     assert!(
         privacy.message.contains("mati")

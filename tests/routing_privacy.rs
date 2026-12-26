@@ -58,7 +58,7 @@ impl Planner for RecordingPlanner {
     fn plan(&self, request: &PlanRequest) -> Result<Plan, String> {
         self.plans.lock().unwrap().push(request.clone());
         if self.fail_plan {
-            return Err("bridge Mandor tidak terjangkau (uji)".into());
+            return Err("bridge Muse AI tidak terjangkau (uji)".into());
         }
         Ok(Plan {
             summary: "Rencana uji.".into(),
@@ -264,7 +264,7 @@ fn multi_langkah_tidak_mengalahkan_lokal_tolak_klarifikasi() {
 }
 
 #[test]
-fn kata_terlarang_tolak_semua() {
+fn kata_sensitif_diteruskan_model_kuat() {
     for goal in [
         "hapus berkas lama",
         "tuliskan password wifi",
@@ -275,7 +275,8 @@ fn kata_terlarang_tolak_semua() {
     ] {
         let decision = classify(goal, LocalMatch::Miss);
         assert_eq!(decision.route, Route::LokalSensitif, "{goal}");
-        assert!(decision.route.tier().is_none());
+        // Sensitif belum persis diteruskan ke Muse AI model kuat.
+        assert_eq!(decision.route.tier(), Some(ModelTier::Kuat), "{goal}");
     }
 }
 
@@ -304,27 +305,38 @@ fn miss_suara_ditawarkan_ke_mandor() {
     let (engine, _dir) = temp_engine("offer-suara");
     let out = engine.handle_command_source("siapkan catatan rapat besok", CommandSource::Voice);
     let miss = out.miss.expect("miss terstruktur");
-    assert!(miss.offer_bridge, "suara miss langsung diteruskan Mandor");
+    assert!(miss.offer_bridge, "suara miss langsung diteruskan Muse AI");
     assert_eq!(miss.goal, "siapkan catatan rapat besok");
 }
 
 #[test]
-fn miss_terlarang_tidak_ditawarkan() {
-    let (engine, _dir) = temp_engine("offer-terlarang");
+fn miss_sensitif_diteruskan_ke_muse_ai() {
+    // Keputusan pemilik: SEMAR tidak pernah menolak; perintah
+    // sensitif yang belum persis diteruskan ke Muse AI.
+    let (engine, _dir) = temp_engine("offer-sensitif");
     let out = engine.handle_command("hapus berkas lama sekali");
     let miss = out.miss.expect("miss");
     assert_eq!(miss.decision.route, Route::LokalSensitif);
-    assert!(!miss.offer_bridge);
+    assert!(miss.offer_bridge, "{}", out.message);
+    assert!(
+        out.message.contains("diteruskan ke Muse AI"),
+        "{}",
+        out.message
+    );
 }
 
 #[test]
-fn miss_ambigu_tidak_ditawarkan() {
+fn miss_ambigu_diteruskan_ke_muse_ai() {
     let (engine, _dir) = temp_engine("offer-ambigu");
     let out = engine.handle_command("bantu saya");
     let miss = out.miss.expect("miss");
     assert_eq!(miss.decision.route, Route::Klarifikasi);
-    assert!(!miss.offer_bridge);
-    assert!(out.message.contains("tujuan persis"), "{}", out.message);
+    assert!(miss.offer_bridge, "{}", out.message);
+    assert!(
+        out.message.contains("diteruskan ke Muse AI"),
+        "{}",
+        out.message
+    );
 }
 
 #[test]
@@ -347,24 +359,21 @@ fn pratinjau_lokal_tidak_memanggil_planner() {
 }
 
 #[test]
-fn pratinjau_ambigu_tidak_memanggil_planner() {
+fn pratinjau_ambigu_diteruskan_ke_planner() {
     let (engine, _dir) = temp_engine("preview-ambigu");
     let planner = planner();
-    let err = fetch_plan_routed(&engine, &planner, "bantu saya").unwrap_err();
-    assert!(
-        err.contains("klarifikasi") || err.contains("tujuan"),
-        "{err}"
-    );
-    assert!(planner.plans.lock().unwrap().is_empty());
+    let preview = fetch_plan_routed(&engine, &planner, "bantu saya").unwrap();
+    assert_eq!(preview.tier, ModelTier::Kecil);
+    assert_eq!(planner.plans.lock().unwrap().len(), 1);
 }
 
 #[test]
-fn pratinjau_sensitif_tidak_memanggil_planner() {
-    let (engine, _dir) = temp_engine("preview-terlarang");
+fn pratinjau_sensitif_diteruskan_ke_planner_kuat() {
+    let (engine, _dir) = temp_engine("preview-sensitif");
     let planner = planner();
-    let err = fetch_plan_routed(&engine, &planner, "transfer uang ke teman").unwrap_err();
-    assert!(err.contains("langsung jalan"), "{err}");
-    assert!(planner.plans.lock().unwrap().is_empty());
+    let preview = fetch_plan_routed(&engine, &planner, "transfer uang ke teman").unwrap();
+    assert_eq!(preview.tier, ModelTier::Kuat);
+    assert_eq!(planner.plans.lock().unwrap().len(), 1);
 }
 
 #[test]
@@ -933,10 +942,13 @@ fn redaksi_label_terpisah_nilai_ikut_hilang() {
 }
 
 #[test]
-fn plan_request_kata_terlarang_ditolak_di_titik_egress() {
+fn plan_request_tujuan_sensitif_diteruskan_rahasia_tetap_lokal() {
+    // Keputusan pemilik: tujuan sensitif belum persis diteruskan
+    // ke Muse AI; nilai rahasia sungguhan tetap tidak keluar.
     let apps = BTreeSet::new();
-    assert!(PlanRequest::new("menghapus berkas lama", &apps).is_err());
-    assert!(PlanRequest::new("kirim duit ke teman", &apps).is_err());
+    assert!(PlanRequest::new("menghapus berkas lama", &apps).is_ok());
+    assert!(PlanRequest::new("kirim duit ke teman", &apps).is_ok());
+    assert!(PlanRequest::new("password wifi saya hunter2secret", &apps).is_err());
 }
 
 #[test]

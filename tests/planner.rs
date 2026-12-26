@@ -1,4 +1,4 @@
-//! Mandor: rencana AI divalidasi lokal, langkah berisiko
+//! Muse AI: rencana AI divalidasi lokal, langkah berisiko
 //! berhenti menunggu Bos, AI tidak menyetujui langkahnya sendiri.
 
 use std::collections::BTreeMap;
@@ -360,7 +360,7 @@ fn bridge_mati_gagal_jelas_tanpa_menjalankan() {
     let planner = HttpPlanner::new(config);
     let (engine, _dir, _launcher) = engine();
     let err = ask_and_execute(&engine, &planner, "siapkan catatan rapat").unwrap_err();
-    assert!(err.contains("bridge Mandor"), "pesan jelas: {err}");
+    assert!(err.contains("bridge Muse AI"), "pesan jelas: {err}");
 }
 
 #[test]

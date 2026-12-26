@@ -1,4 +1,4 @@
-//! Rencana Mandor lewat loop observasi: integrasi persetujuan HUD,
+//! Rencana Muse AI lewat loop observasi: integrasi persetujuan HUD,
 //! taint/anggaran terbawa kelanjutan, dan corpus adversarial atas
 //! fitur loop, receipt, konteks, dan kunci penghubung.
 
