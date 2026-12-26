@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Regresi ucapan HUD: callback ucapan lama tidak boleh mematikan
-keadaan bicara atau membuka mikrofon saat SEMAR masih bicara,
-karena gemanya bisa terdengar sebagai perintah.
+"""Regresi ucapan HUD full-duplex: mikrofon tetap mendengar saat
+SEMAR bicara (barge-in), callback ucapan lama tidak boleh
+mematikan keadaan bicara, dan gema dirutekan ke /interrupt.
 
 Butuh node. Jalankan dari akar repo:
 
@@ -29,8 +29,11 @@ gen_decl = re.search(r"^var speakGen.*$", src, re.M)
 
 harness = r"""
 var speaking = false, speakingRemote = false, listening = false, wakeMode = true;
+var speakingText = '', lastSpeakingText = '', speakingEndedAt = 0;
 var privacyOn = false;
 var recognition = { stop() { listening = false; } };
+function robotVoice() { return true; }
+function servoBlip() {}
 var speakToggle = { checked: true };
 var micStarts = [];
 var queue = [];
@@ -63,15 +66,16 @@ speakAloud('Status aman, Bos.');
 speakAloud('Aksi berisiko langsung dijalankan, Bos.');
 setTimeout(() => {
   check('masih bicara sesudah callback lama', speaking === true);
-  check('mikrofon belum dibuka callback lama', micStarts.length === 0);
+  check('full-duplex: mikrofon mendengar saat bicara', listening === true);
+  check('mikrofon dibuka sekali untuk barge-in', micStarts.length === 1);
   check('potongan ucapan baru masih antre', queue.length >= 1);
 
-  // Selesaikan ucapan baru: keadaan bicara mati dan mikrofon
-  // dengar-terus dibuka tepat sekali.
+  // Selesaikan ucapan baru: keadaan bicara mati, mikrofon
+  // dengar-terus tetap hidup tanpa dibuka ulang.
   const current = queue; queue = [];
   current.forEach(u => u.onend && u.onend());
   check('selesai bicara mematikan keadaan bicara', speaking === false);
-  check('mikrofon dibuka tepat sekali', micStarts.length === 1);
+  check('mikrofon tetap hidup tepat sekali', micStarts.length === 1 && listening === true);
 
   // Teks tanpa potongan ucapan tetap menghidupkan lagi
   // dengar-terus, bukan meninggalkannya mati.

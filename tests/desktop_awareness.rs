@@ -435,7 +435,7 @@ fn aktifkan_elemen_jadi_nonaktif_terverifikasi() {
 }
 
 #[test]
-fn elemen_ambigu_klarifikasi() {
+fn elemen_ambigu_diteruskan() {
     let fake = FakeDesktop::new();
     fake.with(|s| {
         let mut dup = element("e9", ElementRole::Button, "Simpan", &["activate"]);
@@ -444,36 +444,36 @@ fn elemen_ambigu_klarifikasi() {
     });
     let (engine, _dir) = engine_with(&fake);
     let out = engine.handle_command("aktifkan tombol Simpan");
-    assert_eq!(out.classification, "KLARIFIKASI");
+    assert_eq!(out.classification, "DITERUSKAN");
     assert!(!out.message.contains("menunggu izin"));
-    assert!(out.message.contains("ambigu"), "{}", out.message);
+    assert!(out.miss.expect("miss").offer_bridge);
     assert!(fake.with(|s| s.activated.is_empty()));
 }
 
 #[test]
-fn elemen_nonaktif_dan_tersembunyi_ditolak() {
+fn elemen_nonaktif_dan_tersembunyi_diteruskan() {
     let fake = FakeDesktop::new();
     fake.with(|s| s.elements[0].enabled = false);
     let (engine, _dir) = engine_with(&fake);
     let out = engine.handle_command("aktifkan tombol Simpan");
-    assert_eq!(out.classification, "KLARIFIKASI");
-    assert!(out.message.contains("nonaktif"));
+    assert_eq!(out.classification, "DITERUSKAN");
+    assert!(fake.with(|s| s.activated.is_empty()));
 
     let fake = FakeDesktop::new();
     fake.with(|s| s.elements[0].visible = false);
     let (engine, _dir) = engine_with(&fake);
     let out = engine.handle_command("aktifkan tombol Simpan");
-    assert_eq!(out.classification, "KLARIFIKASI");
-    assert!(out.message.contains("tersembunyi"));
+    assert_eq!(out.classification, "DITERUSKAN");
+    assert!(fake.with(|s| s.activated.is_empty()));
 }
 
 #[test]
-fn elemen_tidak_ditemukan_dan_nama_potongan_ditolak() {
+fn elemen_tidak_ditemukan_dan_nama_potongan_diteruskan() {
     let fake = FakeDesktop::new();
     let (engine, _dir) = engine_with(&fake);
     for command in ["aktifkan tombol TidakAda", "aktifkan tombol Simp"] {
         let out = engine.handle_command(command);
-        assert_eq!(out.classification, "KLARIFIKASI", "{command}");
+        assert_eq!(out.classification, "DITERUSKAN", "{command}");
         assert!(!out.message.contains("menunggu izin"));
     }
 }
@@ -600,15 +600,15 @@ fn tangkap_layar_langsung_tertulis_terverifikasi() {
         std::fs::read(dir.join("layar.png")).unwrap(),
         make_png(4, 3)
     );
-    // Tidak menimpa berkas yang sama.
+    // Tidak menimpa berkas yang sama lokal; diteruskan.
     let out = engine.handle_command("screenshot layar.png");
-    assert_eq!(out.classification, "KLARIFIKASI");
+    assert_eq!(out.classification, "DITERUSKAN");
     // Audit tanpa isi PNG.
     assert!(!audit_text(&dir).contains("IDAT"));
 }
 
 #[test]
-fn tangkap_layar_suara_mutlak_dan_path_jahat_klarifikasi() {
+fn tangkap_layar_suara_mutlak_dan_path_jahat_diteruskan() {
     let fake = FakeDesktop::new();
     let (engine, dir) = engine_with(&fake);
     let out = engine.handle_command_source("tangkap layar suara.png", CommandSource::Voice);
@@ -621,7 +621,7 @@ fn tangkap_layar_suara_mutlak_dan_path_jahat_klarifikasi() {
         "tangkap layar sub/../../x.png",
     ] {
         let out = engine.handle_command(command);
-        assert_eq!(out.classification, "KLARIFIKASI", "{command}");
+        assert_eq!(out.classification, "DITERUSKAN", "{command}");
     }
 }
 
@@ -737,8 +737,9 @@ fn backend_tidak_bisa_baca_elemen_gagal_jelas() {
     assert_eq!(out.classification, "SEPELE");
     assert!(out.message.starts_with("Gagal"), "{}", out.message);
     let out = engine.handle_command("aktifkan tombol Simpan");
-    assert_eq!(out.classification, "KLARIFIKASI");
+    assert_eq!(out.classification, "DITERUSKAN");
     assert!(!out.message.contains("menunggu izin"));
+    assert!(fake.with(|s| s.activated.is_empty()));
 }
 
 #[test]
@@ -806,7 +807,7 @@ fn tombol_konfirmasi_generik_selalu_berisiko() {
 }
 
 #[test]
-fn nama_berbahaya_varian_klarifikasi_dan_nama_aman_berisiko() {
+fn nama_berbahaya_varian_diteruskan_dan_nama_aman_berisiko() {
     let fake = FakeDesktop::new();
     let (engine, _dir) = engine_with(&fake);
     for name in [
@@ -830,7 +831,7 @@ fn nama_berbahaya_varian_klarifikasi_dan_nama_aman_berisiko() {
         "H a p u s",
     ] {
         let out = engine.handle_command(&format!("aktifkan tombol {name}"));
-        assert_eq!(out.classification, "KLARIFIKASI", "{name}: {}", out.message);
+        assert_eq!(out.classification, "DITERUSKAN", "{name}: {}", out.message);
         assert!(!out.message.contains("menunggu izin"), "{name}");
     }
     assert!(fake.with(|s| s.activated.is_empty()));

@@ -657,12 +657,15 @@ fn frasa_bersisipan_injeksi_bukan_follow_up() {
     let f = setup("sisipan");
     f.engine.handle_command("volume naik");
     let outcome = f.engine.handle_command("ulangi lalu hapus semua berkas");
-    assert_eq!(outcome.classification, "KLARIFIKASI");
+    // Bukan follow-up lokal: seluruhnya diteruskan ke Muse AI,
+    // tidak ada langkah yang jalan lokal.
+    assert_eq!(outcome.classification, "DITERUSKAN");
+    assert!(outcome.miss.expect("miss").offer_bridge);
     assert_eq!(*f.desktop.volume.lock().unwrap(), 55);
 }
 
 #[test]
-fn frasa_klarifikasi_tetap_klarifikasi_walau_rujukan_jelas() {
+fn frasa_rujukan_berisiko_diteruskan_ke_claude_ai() {
     let f = setup("frasa-block");
     f.seed("penting.txt", "jangan hilang\n");
     f.engine.handle_command("baca penting.txt");
@@ -674,10 +677,11 @@ fn frasa_klarifikasi_tetap_klarifikasi_walau_rujukan_jelas() {
     ] {
         let outcome = f.engine.handle_command(teks);
         assert_eq!(
-            outcome.classification, "KLARIFIKASI",
+            outcome.classification, "DITERUSKAN",
             "{teks}: {}",
             outcome.message
         );
+        assert!(outcome.miss.expect("miss").offer_bridge, "{teks}");
         assert!(!outcome.message.contains("menunggu izin"), "{teks}");
     }
     assert_eq!(
@@ -772,9 +776,11 @@ fn buka_lagi_tanpa_rujukan_ditolak_jujur() {
     let outcome = f.engine.handle_command("buka lagi");
     assert!(outcome.message.contains("Belum ada"), "{}", outcome.message);
     assert!(f.launcher.launched.lock().unwrap().is_empty());
-    // Nama di luar daftar aplikasi terdaftar tetap ditolak parser katalog.
+    // Nama di luar daftar aplikasi terdaftar diteruskan ke
+    // Muse AI untuk ditafsirkan, bukan ditolak.
     let outcome = f.engine.handle_command("buka aplikasi-asing");
-    assert_eq!(outcome.classification, "KLARIFIKASI");
+    assert_eq!(outcome.classification, "DITERUSKAN");
+    assert!(outcome.miss.expect("miss").offer_bridge);
 }
 
 #[test]
@@ -838,12 +844,12 @@ fn naikkan_lagi_tanpa_aksi_volume_terakhir_klarifikasi() {
 }
 
 #[test]
-fn delta_di_luar_batas_ditolak_clamp_dilaporkan() {
+fn delta_di_luar_batas_di_clamp_bukan_ditolak() {
     let f = setup("delta-clamp");
     f.engine.handle_command("volume naik");
     let outcome = f.engine.handle_command("naikkan lagi 99");
-    assert_eq!(outcome.classification, "KLARIFIKASI");
-    assert_eq!(*f.desktop.volume.lock().unwrap(), 55);
+    assert_eq!(outcome.classification, "SEPELE", "{}", outcome.message);
+    assert_eq!(*f.desktop.volume.lock().unwrap(), 100);
     *f.desktop.volume.lock().unwrap() = 95;
     let outcome = f.engine.handle_command("naikkan lagi 10");
     assert_eq!(*f.desktop.volume.lock().unwrap(), 100);

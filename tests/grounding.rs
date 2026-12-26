@@ -692,19 +692,15 @@ fn mesin_terpilih_langsung_aktivasi_persis_tanpa_izin() {
 }
 
 #[test]
-fn mesin_ambigu_klarifikasi_lalu_nomor() {
+fn mesin_ambigu_diteruskan_lalu_nomor() {
     let fake = FakeDesktop::new(vec![
         ground(el("a", ElementRole::Button, "Simpan", 100, 100)).with_panel("formulir"),
         ground(el("b", ElementRole::Button, "Simpan", 100, 200)).with_panel("dialog"),
     ]);
     let (engine, _dir) = engine_with(&fake);
     let out = engine.handle_command("klik tombol simpan");
-    assert_eq!(out.classification, "KLARIFIKASI");
-    assert!(
-        out.message.contains("1. tombol 'Simpan'"),
-        "{}",
-        out.message
-    );
+    assert_eq!(out.classification, "DITERUSKAN");
+    assert!(out.miss.expect("miss").offer_bridge);
     assert!(fake.with(|s| s.activated.is_empty()));
     let chosen = engine.handle_command("yang kedua");
     assert_eq!(chosen.classification, "BERISIKO", "{}", chosen.message);
@@ -794,21 +790,21 @@ fn mesin_tidak_ketemu_tanpa_screenshot_otomatis() {
     let fake = FakeDesktop::new(save_tree());
     let (engine, _dir) = engine_with(&fake);
     let out = engine.handle_command("klik tombol pratinjau di kanan bawah");
-    assert!(out.message.contains("Tidak ketemu"), "{}", out.message);
-    assert!(out.message.contains("Screenshot tidak diambil otomatis"));
+    assert_eq!(out.classification, "DITERUSKAN", "{}", out.message);
+    assert!(out.miss.expect("miss").offer_bridge);
     assert_eq!(fake.with(|s| s.screenshots), 0);
     assert!(fake.with(|s| s.activated.is_empty()));
 }
 
 #[test]
-fn mesin_berbahaya_klarifikasi_tanpa_aktivasi() {
+fn mesin_berbahaya_diteruskan_tanpa_aktivasi() {
     let fake = FakeDesktop::new(vec![
         ground(el("danger", ElementRole::Button, "Hapus Akun", 820, 700)),
         ground(el("save", ElementRole::Button, "Simpan", 100, 700)),
     ]);
     let (engine, _dir) = engine_with(&fake);
     let out = engine.handle_command("klik tombol di kanan bawah");
-    assert_eq!(out.classification, "KLARIFIKASI");
+    assert_eq!(out.classification, "DITERUSKAN");
     assert!(fake.with(|s| s.activated.is_empty()));
 }
 

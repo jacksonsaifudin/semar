@@ -309,11 +309,11 @@ fn kembaran_persis_muncul_sesudah_aktivasi_langsung() {
 }
 
 #[test]
-fn klarifikasi_nomor_dua_nama_sama_langsung_persis() {
+fn ambigu_nomor_dua_nama_sama_langsung_persis() {
     let fake = FakeDesktop::new(dua_simpan());
     let (engine, _dir) = engine_with(&fake);
     let out = engine.handle_command("klik tombol simpan");
-    assert_eq!(out.classification, "KLARIFIKASI", "{}", out.message);
+    assert_eq!(out.classification, "DITERUSKAN", "{}", out.message);
     assert!(fake.with(|s| s.activated.is_empty()));
     let chosen = engine.handle_command("yang kedua");
     assert_eq!(chosen.classification, "BERISIKO", "{}", chosen.message);
@@ -641,11 +641,11 @@ fn klik_yang_itu_tanpa_perubahan_langsung_jalan() {
 }
 
 #[test]
-fn klarifikasi_warna_berubah_sebelum_jawaban_tidak_mengaktifkan() {
+fn ambigu_warna_berubah_sebelum_jawaban_tidak_mengaktifkan() {
     let fake = FakeDesktop::new(dua_simpan());
     let (engine, _dir) = engine_with(&fake);
     let out = engine.handle_command("klik tombol simpan");
-    assert_eq!(out.classification, "KLARIFIKASI", "{}", out.message);
+    assert_eq!(out.classification, "DITERUSKAN", "{}", out.message);
     fake.with(|s| {
         s.elements[1].color = Some(ElementColor::Red);
     });
