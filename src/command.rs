@@ -7,8 +7,9 @@
 //! terikat aksi/perintah persisnya.
 //! Semua perintah persis (suara/ketik/CLI/AI) langsung jalan tanpa izin,
 //! termasuk langkah susunan AI.
-//! Masukan yang tidak dikenal/ambigu adalah KLARIFIKASI: tidak
-//! ditebak, tidak dijalankan, pemilik diminta menyebut persisnya.
+//! Masukan yang tidak dikenal/ambigu diteruskan mesin ke Muse
+//! AI (bridge) dan rencananya langsung dijalankan: SEMAR tidak
+//! pernah menolak permintaan pemilik.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -1436,6 +1437,7 @@ fn shell_risk_reason_inner(command: &str, cwd: Option<&str>) -> Option<String> {
         || padded.contains("/.azure/")
         || padded.contains("/.kube/")
         || padded.contains("private-keys")
+        || padded.contains("semar_muse_")
         || padded.contains("semar_mandor_")
         || padded.contains("mandor-token")
         || padded.contains("semar-token")
@@ -2141,6 +2143,16 @@ pub fn wake_call_rest(input: &str) -> Option<(&str, bool)> {
     if EXACT.contains(&call.as_str()) {
         return Some((rest, true));
     }
+    // Nama asisten di SEMAR adalah Muse AI: "Muse AI, ..." dan
+    // "Muse ..." adalah panggilan yang sama sahnya dengan Semar.
+    if call == "muse" {
+        if let Some((second, rest2)) = next_word(rest) {
+            if second == "ai" {
+                return Some((rest2, true));
+            }
+        }
+        return Some((rest, true));
+    }
     if CONTEXTUAL.contains(&call.as_str()) && is_known_command_start(rest) {
         // "smart check/select" juga frasa Inggris/nama fitur:
         // objeknya tidak boleh ditelan grounding jadi klik
@@ -2195,7 +2207,7 @@ pub fn strip_wake_call(input: &str) -> &str {
 /// darurat.
 pub(crate) const STOP_PREFIX_WORDS: &[&str] = &[
     "halo", "ok", "oke", "ayo", "cepat", "sudah", "udah", "please", "tolong", "hei", "hai", "hey",
-    "eh", "woi", "semar", "semmar", "semahr", "semarrr", "smart", "semart",
+    "eh", "woi", "semar", "semmar", "semahr", "semarrr", "smart", "semart", "muse",
 ];
 
 /// Kata berhenti darurat. Berhenti selalu lolos dari keadaan mana pun.
@@ -3471,9 +3483,12 @@ fn parse_daily_phrase(
         | "mode privasi"
         | "privacy mode status"
         | "privacy status" => return daily(DailyAction::PrivacyStatus),
-        "pemakaian token" | "token usage" | "laporan pemakaian token" | "pemakaian mandor" => {
-            return daily(DailyAction::TokenUsage)
-        }
+        "pemakaian token"
+        | "token usage"
+        | "laporan pemakaian token"
+        | "pemakaian muse ai"
+        | "pemakaian muse"
+        | "pemakaian mandor" => return daily(DailyAction::TokenUsage),
         _ => {}
     }
 

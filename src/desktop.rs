@@ -240,6 +240,14 @@ pub trait Desktop: Send + Sync {
     fn screenshot_png(&self) -> Result<Vec<u8>, String> {
         Err("tangkap layar belum tersedia di backend desktop ini".to_string())
     }
+    /// Screenshot grayscale untuk grounding visual/OCR, hanya
+    /// dipanggil sesudah perintah tangkap layar eksplisit
+    /// pemilik (hasilnya diproses di RAM, tidak disimpan).
+    /// `Ok(None)` = backend ini tidak menyediakannya; bukan
+    /// galat dan tidak pernah memicu tangkapan otomatis.
+    fn screenshot_gray(&self) -> Result<Option<crate::visual::GrayImage>, String> {
+        Ok(None)
+    }
     /// Keadaan volume keluaran saat ini.
     fn volume_status(&self) -> Result<VolumeStatus, String> {
         Err("keadaan volume belum tersedia di backend desktop ini".to_string())
@@ -1141,6 +1149,19 @@ impl Desktop for SystemDesktop {
             &["-window", "root", "png:-"],
             crate::desktop_state::MAX_SCREENSHOT_BYTES,
         )
+    }
+    fn screenshot_gray(&self) -> Result<Option<crate::visual::GrayImage>, String> {
+        reject_wayland("tangkap layar")?;
+        // ImageMagick `import` menulis PGM ke stdout: format yang
+        // dibaca decoder visual murni Rust tanpa dependensi PNG.
+        let bytes = capture_bytes(
+            "import",
+            &["-window", "root", "pgm:-"],
+            crate::desktop_state::MAX_SCREENSHOT_BYTES,
+        )?;
+        crate::visual::decode_pgm(&bytes)
+            .map(Some)
+            .map_err(|e| format!("screenshot grayscale tidak terbaca: {e}"))
     }
     fn volume_status(&self) -> Result<VolumeStatus, String> {
         use crate::desktop_state::{parse_pactl_mute, parse_pactl_volume};

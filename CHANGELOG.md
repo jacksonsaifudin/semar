@@ -1,6 +1,125 @@
 # Catatan perubahan
 
+## Belum dirilis
+
+- Rute modul terhubung ke perintah nyata: `baca teks layar` /
+  `cari teks layar <teks>` / `tandai layar` (OCR + tanda visual),
+  `alat mcp` / `snapshot mcp` plus endpoint HUD `POST /mcp` dan
+  CLI `semar mcp --sandbox DIR` (transport MCP JSON-RPC),
+  `sambung browser ws://127.0.0.1:9222/devtools/page/<id>` lalu
+  `dom browser` / `klik dom <n>` / `ketik dom <n> <teks>` /
+  `navigasi browser <url>` / `teks halaman browser` (CDP),
+  `transkrip offline <berkas.wav>` dan CLI
+  `semar transkrip-offline` (suara lokal), `ingat fakta` /
+  `fakta` / `cari fakta` / `riwayat fakta` / `lupakan fakta` /
+  `profil fakta` (fakta bi-temporal persisten di sandbox), dan
+  `benchmark semar [jumlah]` / CLI `semar benchmark` (benchmark
+  + red-team deterministik). CLI tambahan: `semar ocr-layar`,
+  `semar dom-browser <ws-url>`. Semua langsung jalan tanpa izin;
+  kegagalan teknis dilaporkan jujur.
+- Keamanan transport diperketat: endpoint CDP hanya menerima
+  host loopback persis (`127.0.0.1`, `localhost`, `::1`) dan
+  menyambung ke alamat IP literal tanpa resolusi DNS; handshake
+  WebSocket menolak spasi/karakter kontrol/percent-encoding
+  kontrol di host, path, dan kunci; perakit pesan WebSocket
+  memeriksa batas ukuran sebelum menggabungkan fragment; body
+  HTTP MCP yang terpotong dari Content-Length dibalas 400 dan
+  tidak diteruskan; Content-Type wajib tepat
+  `application/json` (parameter sah boleh); body galat HTTP
+  di-escape sebagai JSON yang benar.
+
+- Integrasi fitur: backend visual/OCR piksel murni Rust
+  (PGM/PPM/PBM/BMP, deteksi wilayah, OCR templat 5x7, template
+  matching, crop-zoom rekursif atas piksel nyata) dan persist
+  snapshot atomik ber-checksum terhubung ke engine. Learn dan
+  memori semantik dimuat dari sandbox (`.semar-wave/`) saat
+  start, disimpan saat berubah, dan ikut terhapus dari disk
+  pada lupakan/hapus semua memori; memori sesi tetap RAM saja
+  dan tidak bocor ke disk. Kandidat visual/OCR digabung dengan
+  kandidat struktural hanya dari screenshot eksplisit pemilik
+  yang masih segar (diproses di RAM, tidak diambil otomatis).
+  Allowlist MCP/A2A berasal dari konfigurasi pemilik
+  (`--mcp-allow`/`--a2a-allow`/`--mcp-budget`/`--a2a-budget`
+  atau env `SEMAR_MCP_ALLOW`/`SEMAR_A2A_ALLOW`/
+  `SEMAR_MCP_BUDGET`/`SEMAR_A2A_BUDGET`), pin hash tetap wajib
+  cocok; transport server/agen belum menjalankan aksi dari
+  jalur ini. HUD full-duplex: mikrofon tetap mendengar saat
+  SEMAR bicara (barge-in), gema suara sendiri diabaikan, dan
+  ringkasan status tampil di panel.
+
+- Selaan suara: transkrip sementara saat SEMAR bicara kini hanya
+  menghentikan ucapan, tidak pernah dieksekusi sebagai perintah
+  terpotong; transkrip final diteruskan tepat sekali dan tidak
+  tertelan dedupe interim berteks sama. Frasa kendali bicara
+  ("stop bicara", "diam", dan variannya) menghentikan ucapan
+  tanpa menjadi perintah mesin atau berhenti darurat, majemuknya
+  ("stop bicara lalu buka chrome") hanya sisa perintah yang
+  jalan, dan negasi ("jangan berhenti dulu", "terus bicara")
+  tidak menghentikan ucapan. "stop musik" tetap perintah mesin
+  dan "berhenti darurat" tetap jalur darurat.
+
 ## 0.6.0 — 25 Desember 2026
+
+- Evaluasi adversarial pembaruan besar: duplikat grounding tidak
+  lagi menggelembungkan skor, predikat vakum/kontradiktif DAG
+  ditolak validasi, kunci kanonik/sidik keadaan berawalan
+  panjang, negasi memori semantik tidak ditelan stopword,
+  kueri as-of tidak melihat update masa depan, skill yang rusak
+  dicabut promosinya, antrean frame suara terbatas, kandidat
+  wake palsu ditolak, saran proaktif turun tingkat saat skor
+  turun, flow MCP kebal overflow biaya/verify kosong/idempotency
+  beda isi, JSON kunci dobel dan angka tak hingga ditolak,
+  URL Agent Card loopback palsu ditolak, preset bridge salah
+  ketik tidak mengirim kunci ke penyedia lain. Modul baru
+  kini terhubung bertahap ke engine/HUD lewat panel status,
+  diagnosis rencana, saran pengingat tampilan-saja, cermin
+  memori semantik/learn RAM, catatan grounding, dan endpoint
+  keputusan selaan suara; MCP/A2A jujur belum terhubung
+  (allowlist kosong). Panggilan "Muse AI" dikenali suara.
+- Kepintaran: crop-zoom rekursif target kecil, router
+  Mixture-of-Grounding, verifikasi DAG + read-back, replan
+  proaktif + Best-of-N, belajar dari koreksi bi-temporal +
+  skill deklaratif, memori semantik lokal BM25/n-gram +
+  konsolidasi sleep-time, suara interruptible + wake dua
+  tahap, proaktif trigger deterministik, MCP client + A2A.
+- Preset bridge Rewind AI (`MUSE_PRESET=rewind`): base
+  `https://api.rewind.ai/v1`, model gratis
+  `deepseek/deepseek-v4-flash-0731`, kuota gratis
+  5.000 token/hari; kunci ditempel pemilik sendiri.
+
+- SEMAR tidak pernah menolak permintaan Bos: perintah asing,
+  tidak dikenal, ambigu, atau sensitif yang belum persis
+  diteruskan ke Muse AI dan rencananya langsung dijalankan;
+  bridge belum dipasang dijawab cara memasangnya
+  (KLARIFIKASI konfigurasi), GAGAL hanya kegagalan teknis
+  nyata. Nilai rahasia sungguhan tetap tidak dikirim keluar,
+  perintah memori dan elemen bernomor tetap lokal, dan mode
+  privasi yang Bos nyalakan sendiri tetap menutup egress.
+- Suara robot bawaan: HUD speechSynthesis pitch 0,3 rate 0,88
+  plus bunyi servo WebAudio pendek, bisa diganti suara normal
+  lewat pemilih profil suara HUD (tersimpan di browser); TTS
+  sistem robot di espeak-ng (`id+m1`, nada 12), SAPI Windows
+  (SSML prosody nada sangat rendah, teks di-escape XML), dan
+  `say` macOS, dipilih lewat `semar say --suara robot|normal`
+  atau `SEMAR_SUARA`. Audio speechSynthesis tidak bisa diakses
+  WebAudio, jadi ring modulator atas suara HUD memang mustahil
+  dan tidak diklaim.
+- Nama asisten AI di semua teks pengguna kini **Muse AI**:
+  HUD, CLI, dokumen, pesan bridge, dan prompt bridge. Nama
+  baru `semar muse`, `--muse-url`, `--muse-token-file`,
+  `SEMAR_MUSE_TOKEN`, variabel bridge `MUSE_*`, format kunci
+  `semar_muse_` + 64 hex, endpoint HUD `/muse`. Nama lama
+  (`semar mandor`, `--mandor-url`, `--mandor-token-file`,
+  `SEMAR_MANDOR_TOKEN`, `MANDOR_*`, `semar_mandor_`, `/mandor`)
+  tetap jalan sebagai alias kompatibilitas; nama berkas/fungsi
+  internal dan header protokol bridge tidak berubah.
+- Varian perintah elemen bernomor yang dipakai pemilik kini
+  jalan lokal: "Aktifkan Elemen 38", "Aktifkan Element Nomor
+  38", tanpa/dengan kata nomor/number, ejaan elemen/element
+  campur, kapitalisasi bebas, digit dan kata bilangan
+  Indonesia/Inggris 1–60 ("tiga puluh delapan",
+  "thirty-eight"), untuk aktivasi dan isi. Bentuk cacatnya
+  klarifikasi lokal; routing tidak meneruskannya ke bridge.
 
 - Pengerasan lanjutan backend elemen: teks `isi elemen
   nomor` yang mengandung kata "dengan"/"with" utuh tidak
@@ -60,7 +179,7 @@
   setuju, hash persetujuan, TTL persetujuan, panel persetujuan
   HUD, atau pratinjau rencana menunggu klik. Semua perintah
   persis langsung jalan dari suara yang terdengar, ketikan
-  panel, CLI, dan rencana AI/bridge/Mandor — termasuk hapus,
+  panel, CLI, dan rencana AI/bridge/Muse AI — termasuk hapus,
   kata sandi/OTP, uang/transfer, URL lokal/privat, berkas
   operasional Windows, elemen berbahaya, shell
   destruktif/eskalasi/encoded, DevTools, terminal, reset, mode
@@ -232,7 +351,7 @@
   yang targetnya wilayah sistem.
 - Replan patch terbatas + taint penuh: langkah non-destruktif yang
   gagal verifikasi sesudah retry deterministik bisa meminta patch
-  pengganti sufiks ke bridge Mandor, maks 2 kali per run dalam
+  pengganti sufiks ke bridge Muse AI, maks 2 kali per run dalam
   anggaran yang sama (8 percobaan/2 berisiko/60 detik, deadline
   bridge min(15 detik, sisa)). Patch wajib berada di dalam amplop
   tuple persis rencana asli tervalidasi (campuran bidang
@@ -413,7 +532,7 @@ dilonggarkan.
   suara antre kini menolak perintah itu, dengan penolakan yang
   sama persis. Pra-cek di luar gerbang dan pengecualian berhenti
   darurat tetap seperti sebelumnya.
-- Alamat bridge Mandor dipersempit ke tepat `127.0.0.1` dengan
+- Alamat bridge Muse AI dipersempit ke tepat `127.0.0.1` dengan
   port bebas (bukan 0); loopback lain seperti `::1` dan
   `127.0.0.2` kini ditolak dengan pesan yang menyebut alamat
   yang benar.
@@ -432,7 +551,7 @@ dilonggarkan.
 
 Rilis pertama SEMAR.
 
-- Loop observasi rencana Mandor: satu langkah sekali jalan,
+- Loop observasi rencana Muse AI: satu langkah sekali jalan,
   keadaan dibaca sebelum/sesudah, hasil diverifikasi terhadap
   invariant langkah itu. Langkah gagal/tidak terverifikasi
   menghentikan sisa rencana apa adanya; retry hanya aksi sepele
@@ -448,7 +567,7 @@ Rilis pertama SEMAR.
   berkedaluwarsa: `ulangi`, `batalkan` (hanya volume/fokus yang
   reversibel; menimpa keadaan lebih baru wajib izin), `yang tadi`
   (ambigu/basi = klarifikasi, bukan tebakan).
-- Kunci penghubung Mandor: bentuk `semar_mandor_` + 64
+- Kunci penghubung Muse AI: bentuk `semar_mandor_` + 64
   heksadesimal acak, satu per mesin, berkas 0600 menang atas
   lingkungan, perbandingan waktu tetap, kunci lemah/kamus/pola
   ditolak, rotasi kunci berikutnya dan pencabutan lewat
@@ -482,7 +601,7 @@ Rilis pertama SEMAR.
   dengan persetujuan.
 - Mikrofon sesi biasa berhenti sendiri sesudah 30 detik, dan
   ketukan tahan-untuk-bicara di bawah 50 ms dibuang utuh.
-- Bridge Mandor: koneksi belum-autentikasi tidak bisa menahan
+- Bridge Muse AI: koneksi belum-autentikasi tidak bisa menahan
   semua slot; yang tertua dikorbankan untuk SEMAR yang sah.
 - Berhenti darurat tidak lagi mengantre di belakang banjir
   koneksi: jalur penuh server ditangani paralel berkuota, jadi
@@ -509,7 +628,7 @@ Rilis pertama SEMAR.
   SEMAR sendiri tidak memegang kunci API dan tidak bicara ke
   internet; bridge lokal yang memegangnya.
 - `semar --version` untuk melaporkan versi binary.
-- Pengerasan bridge Mandor: autentikasi dua arah terikat endpoint
+- Pengerasan bridge Muse AI: autentikasi dua arah terikat endpoint
   persis, deadline total anti slow-drip, token acak wajib, dan
   filter URL lokal/rahasia rencana AI diperketat.
 - Pengerasan server HUD: kuota koneksi keras tanpa memutus koneksi

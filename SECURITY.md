@@ -22,7 +22,7 @@ Versi yang didukung: rilis terbaru saja.
 SEMAR mengendalikan keyboard, mouse, dan aplikasi pemiliknya.
 Keputusan pemilik: **tidak perlu izin apa pun.** Semua perintah
 persis langsung jalan dari suara yang terdengar, ketikan panel,
-CLI, dan rencana AI/bridge/Mandor. Tidak ada pending
+CLI, dan rencana AI/bridge/Muse AI. Tidak ada pending
 persetujuan, klik setuju, hash persetujuan, atau TTL
 persetujuan; klasifikasi SEPELE/BERISIKO hanya label audit.
 Shell, hapus, kata sandi/OTP, uang/transfer, URL lokal/privat,

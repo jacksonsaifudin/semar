@@ -544,7 +544,7 @@ impl DailyAction {
                     .to_string()
             }
             DailyAction::PrivacyStatus => "status mode privasi lokal".to_string(),
-            DailyAction::TokenUsage => "laporan pemakaian token estimasi Mandor".to_string(),
+            DailyAction::TokenUsage => "laporan pemakaian token estimasi Muse AI".to_string(),
             DailyAction::Memory(memory) => memory.display_exact(),
         }
     }
@@ -1144,6 +1144,67 @@ pub fn miss_reason_code(input: &str) -> &'static str {
     } else {
         "tidak_dikenal"
     }
+}
+
+/// Jarak sunting kecil untuk usaha lokal terakhir sebelum
+/// perintah diteruskan ke Muse AI: satu sisip/hapus/ganti, atau
+/// satu transposisi huruf bersebelahan (salah ketik paling umum).
+/// Sengaja sempit: kemiripan longgar adalah urusan tafsir bridge,
+/// bukan tebakan lokal.
+pub fn near_miss_word(a: &str, b: &str) -> bool {
+    if a == b || a.is_empty() || b.is_empty() {
+        return false;
+    }
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    if a.len().abs_diff(b.len()) > 1 {
+        return false;
+    }
+    if a.len() == b.len() {
+        let diff: Vec<usize> = (0..a.len()).filter(|&i| a[i] != b[i]).collect();
+        return diff.len() == 1
+            || (diff.len() == 2
+                && diff[1] == diff[0] + 1
+                && a[diff[0]] == b[diff[1]]
+                && a[diff[1]] == b[diff[0]]);
+    }
+    let (short, long) = if a.len() < b.len() {
+        (&a, &b)
+    } else {
+        (&b, &a)
+    };
+    let mut i = 0;
+    let mut skipped = false;
+    for c in long.iter() {
+        if i < short.len() && *c == short[i] {
+            i += 1;
+        } else if skipped {
+            return false;
+        } else {
+            skipped = true;
+        }
+    }
+    true
+}
+
+/// Kata kerja katalog yang nyaris sama dengan `word` (salah ketik
+/// satu huruf), unik dan terurut. Pemanggil wajib memastikan hasil
+/// parse-nya tunggal dan sepele sebelum menjalankannya lokal.
+pub fn fuzzy_catalog_verbs(word: &str) -> Vec<&'static str> {
+    let word = word.to_ascii_lowercase();
+    if word.chars().count() < 3 || !word.chars().all(|c| c.is_alphabetic()) {
+        return Vec::new();
+    }
+    let mut out: Vec<&'static str> = Vec::new();
+    for entry in CATALOG {
+        for verb in entry.verbs {
+            if near_miss_word(&word, verb) && !out.contains(verb) {
+                out.push(verb);
+            }
+        }
+    }
+    out.sort_unstable();
+    out
 }
 
 /// Satu entri tabel katalog: sumber tunggal bantuan.
@@ -1775,12 +1836,60 @@ pub const CATALOG: &[CatalogEntry] = &[
         "-",
         &["perbaiki", "memori", "repair"],
     ),
+    entry(
+        "visual_ocr",
+        "Modul",
+        "baca teks layar / cari teks layar <teks> / tandai layar (OCR + tanda visual)",
+        "SEPELE",
+        "-",
+        &["baca", "ocr", "tandai"],
+    ),
+    entry(
+        "mcp_tools",
+        "Modul",
+        "alat mcp / snapshot mcp (transport MCP desktop, endpoint POST /mcp)",
+        "SEPELE",
+        "-",
+        &["alat", "snapshot", "mcp"],
+    ),
+    entry(
+        "cdp_dom",
+        "Modul",
+        "sambung browser ws://127.0.0.1:9222/devtools/page/<id> lalu dom browser / klik dom <n> / ketik dom <n> <teks> / navigasi browser <url> (CDP loopback persis)",
+        "BERISIKO",
+        "-",
+        &["sambung", "dom", "browser"],
+    ),
+    entry(
+        "voice_offline",
+        "Modul",
+        "transkrip offline <berkas.wav> (suara lokal tanpa jaringan)",
+        "SEPELE",
+        "-",
+        &["transkrip", "offline"],
+    ),
+    entry(
+        "temporal_fact",
+        "Modul",
+        "ingat fakta <subjek> <predikat> <nilai> / fakta <subjek> <predikat> / cari fakta <kata> / riwayat fakta <subjek> <predikat> / lupakan fakta <subjek> <predikat> / profil fakta",
+        "BERISIKO",
+        "lupakan fakta",
+        &["fakta"],
+    ),
+    entry(
+        "bench_harness",
+        "Modul",
+        "benchmark semar [jumlah] (benchmark + red-team deterministik)",
+        "SEPELE",
+        "-",
+        &["benchmark"],
+    ),
 ];
 
 /// Render penjelajah katalog dari tabel yang sama.
 pub fn render_catalog() -> String {
     let mut out = String::from(
-        "Katalog perintah SEMAR (offline, deterministik). Semua perintah persis langsung jalan tanpa izin; BERISIKO hanya label audit. Tidak ada klasifikasi penolakan; yang tidak dikenal/ambigu adalah KLARIFIKASI.\n",
+        "Katalog perintah SEMAR (offline, deterministik). Semua perintah persis langsung jalan tanpa izin; BERISIKO hanya label audit. SEMAR tidak pernah menolak permintaan Bos; yang tidak dikenal/ambigu diteruskan ke Muse AI.\n",
     );
     let mut group = "";
     for entry in CATALOG {
@@ -1794,7 +1903,7 @@ pub fn render_catalog() -> String {
         ));
     }
     out.push_str(
-        "\nMajemuk: pisah dengan \" lalu \" / \" kemudian \" / \" dan \" (maks 4 langkah; ada KLARIFIKASI = berhenti meminta kejelasan; semua langkah langsung jalan tanpa izin).\n\
+        "\nMajemuk: pisah dengan \" lalu \" / \" kemudian \" / \" dan \" (maks 4 langkah lokal; langkah yang belum persis membuat seluruh perintah diteruskan ke Muse AI untuk ditafsirkan dan dijalankan; semua langkah langsung jalan tanpa izin).\n\
          Alias: nama alias persis menjalankan ekspansinya sesudah parse+klasifikasi ulang; tanpa rantai.\n\
          Playbook ditunda dan belum tersedia.\n",
     );
