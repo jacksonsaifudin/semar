@@ -474,7 +474,7 @@ macro_rules! symlink_cases {
             assert!(out.message.contains("symlink"), "{}", out.message);
             assert!(!out.message.contains("di luar sandbox"));
             let out = engine.handle_command(&format!("buat file {} timpa", $link));
-            assert_eq!(out.classification, "KLARIFIKASI");
+            assert_eq!(out.classification, "DITERUSKAN");
             std::fs::remove_dir_all(&dir).ok();
             std::fs::remove_dir_all(&outside).ok();
         })*

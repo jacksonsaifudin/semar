@@ -431,18 +431,18 @@ fn tujuan_ditolak_0() {
 }
 
 #[test]
-fn tujuan_ditolak_1() {
+fn tujuan_sensitif_diterima_1() {
     assert!(
-        PlanRequest::new("hapus berkas lama", &apps()).is_err(),
-        "hapus berkas lama"
+        PlanRequest::new("hapus berkas lama", &apps()).is_ok(),
+        "hapus berkas lama diteruskan ke Muse AI"
     );
 }
 
 #[test]
-fn tujuan_ditolak_2() {
+fn tujuan_sensitif_diterima_2() {
     assert!(
-        PlanRequest::new("transfer uang ke rekening", &apps()).is_err(),
-        "transfer uang ke rekening"
+        PlanRequest::new("transfer uang ke rekening", &apps()).is_ok(),
+        "transfer uang diteruskan ke Muse AI"
     );
 }
 

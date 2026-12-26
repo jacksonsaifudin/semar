@@ -523,14 +523,11 @@ fn salin_judul_tab_eksplisit_tanpa_audit_isi() {
 fn salin_url_hanya_bila_terbaca_di_judul() {
     let fake = FakeDesktop::new();
     let (engine, dir) = engine_with(&fake);
-    // Tab Satu: URL tidak terbaca -> ditolak, tanpa panen bilah alamat.
+    // Tab Satu: URL tidak terbaca -> diteruskan ke Muse AI,
+    // tanpa panen bilah alamat dan clipboard tetap kosong.
     let out = engine.handle_command("salin url tab");
-    assert_eq!(out.classification, "KLARIFIKASI", "{}", out.message);
-    assert!(
-        out.message.contains("tidak memanen bilah alamat"),
-        "{}",
-        out.message
-    );
+    assert_eq!(out.classification, "DITERUSKAN", "{}", out.message);
+    assert!(out.miss.expect("miss").offer_bridge);
     assert!(fake.with(|s| s.clipboard.is_empty()));
     // Tab Dua memuat URL publik di judul.
     engine.handle_command("pindah ke tab berikutnya");
@@ -625,7 +622,7 @@ fn folder_unduhan_dokumen_hanya_baca_metadata() {
     // Rename ke folder hanya-baca tidak ada jalurnya: rename
     // hanya sandbox.
     let out = engine.handle_command("ganti nama berkas laporan.pdf menjadi baru.pdf");
-    assert_eq!(out.classification, "KLARIFIKASI", "{}", out.message);
+    assert_eq!(out.classification, "DITERUSKAN", "{}", out.message);
     assert!(downloads.join("laporan.pdf").exists());
 }
 
@@ -692,7 +689,7 @@ fn rename_target_ada_tidak_menimpa() {
     std::fs::write(dir.join("a.txt"), b"a").unwrap();
     std::fs::write(dir.join("b.txt"), b"b").unwrap();
     let out = engine.handle_command("ganti nama berkas a.txt menjadi b.txt");
-    assert_eq!(out.classification, "KLARIFIKASI", "{}", out.message);
+    assert_eq!(out.classification, "DITERUSKAN", "{}", out.message);
     assert_eq!(std::fs::read(dir.join("b.txt")).unwrap(), b"b");
 }
 
@@ -992,9 +989,9 @@ fn screenshot_jendela_dan_area_berisiko() {
     let message = run_risky(&engine, "screenshot area 0 0 100 50 area.png");
     assert!(message.contains("area.png"), "{message}");
     assert!(dir.join("area.png").exists());
-    // Nama sama tidak menimpa.
+    // Nama sama tidak menimpa lokal; diteruskan ke Muse AI.
     let out = engine.handle_command("screenshot jendela jendela.png");
-    assert_eq!(out.classification, "KLARIFIKASI", "{}", out.message);
+    assert_eq!(out.classification, "DITERUSKAN", "{}", out.message);
 }
 
 #[test]
@@ -1102,24 +1099,24 @@ fn majemuk_argumen_teks_tidak_dibelah_langsung() {
 }
 
 #[test]
-fn majemuk_klarifikasi_di_mana_pun_tidak_ada_yang_jalan() {
+fn majemuk_gagal_diteruskan_tidak_ada_yang_jalan_lokal() {
     let fake = FakeDesktop::new();
     let (engine, _dir) = engine_with(&fake);
     let out = engine.handle_command("atur volume ke 40 persen lalu hapus catatan.txt");
-    assert_eq!(out.classification, "KLARIFIKASI", "{}", out.message);
+    assert_eq!(out.classification, "DITERUSKAN", "{}", out.message);
     assert_eq!(fake.with(|s| s.volume.percent), 30, "tidak ada eksekusi");
     let out = engine.handle_command("hapus catatan.txt lalu atur volume ke 40 persen");
-    assert_eq!(out.classification, "KLARIFIKASI", "{}", out.message);
+    assert_eq!(out.classification, "DITERUSKAN", "{}", out.message);
     assert_eq!(fake.with(|s| s.volume.percent), 30);
 }
 
 #[test]
-fn majemuk_maks_empat_langkah() {
+fn majemuk_lebih_empat_langkah_diteruskan() {
     let fake = FakeDesktop::new();
     let (engine, _dir) = engine_with(&fake);
     let out = engine
         .handle_command("status lalu status lalu status lalu status lalu atur volume ke 40 persen");
-    assert_eq!(out.classification, "KLARIFIKASI", "{}", out.message);
+    assert_eq!(out.classification, "DITERUSKAN", "{}", out.message);
     assert_eq!(fake.with(|s| s.volume.percent), 30);
 }
 
@@ -1195,16 +1192,22 @@ fn alias_ke_berisiko_langsung_jalan_saat_dipakai() {
 }
 
 #[test]
-fn alias_berantai_dan_nama_reserved_ditolak() {
+fn alias_berantai_dan_nama_reserved_tidak_tercipta() {
     let fake = FakeDesktop::new();
     let (engine, _dir, _alias_file) = engine_with_alias(&fake);
     run_risky(&engine, "buat alias malam = aktifkan mode gelap");
+    // Berantai/reserved adalah konfigurasi lokal: berhenti
+    // teknis jujur, aliasnya tidak tercipta.
     let out = engine.handle_command("buat alias gelap = malam");
     assert_eq!(out.classification, "KLARIFIKASI", "{}", out.message);
+    // Nama reserved belum persis: diteruskan ke Muse AI,
+    // aliasnya tetap tidak tercipta lokal.
     let out = engine.handle_command("buat alias status = aktifkan mode gelap");
-    assert_eq!(out.classification, "KLARIFIKASI", "{}", out.message);
+    assert_eq!(out.classification, "DITERUSKAN", "{}", out.message);
     let out = engine.handle_command("buat alias hapus = aktifkan mode gelap");
-    assert_eq!(out.classification, "KLARIFIKASI", "{}", out.message);
+    assert_eq!(out.classification, "DITERUSKAN", "{}", out.message);
+    let out = engine.handle_command("daftar alias");
+    assert!(!out.message.contains("gelap ="), "{}", out.message);
 }
 
 #[test]
@@ -1227,7 +1230,7 @@ fn alias_cabut_berisiko_dan_undo() {
     let message = run_risky(&engine, "cabut alias malam");
     assert!(message.contains("dicabut"), "{message}");
     let out = engine.handle_command("malam");
-    assert_eq!(out.classification, "KLARIFIKASI", "{}", out.message);
+    assert_eq!(out.classification, "DITERUSKAN", "{}", out.message);
     let _out = engine.handle_command("batalkan");
     let out = engine.handle_command("daftar alias");
     assert!(
@@ -1706,7 +1709,7 @@ fn adversarial_majemuk_unicode_tidak_panic_dan_tidak_salah_potong() {
     let fake = FakeDesktop::new();
     let (engine, _dir) = engine_with(&fake);
     let out = engine.handle_command("KK lalu atur volume ke 40 persen");
-    assert_eq!(out.classification, "KLARIFIKASI", "{}", out.message);
+    assert_eq!(out.classification, "DITERUSKAN", "{}", out.message);
     assert_eq!(fake.with(|s| s.volume.percent), 30, "nol eksekusi");
 }
 
@@ -1721,14 +1724,15 @@ fn adversarial_majemuk_argumen_teks_segmen_akhir_tidak_dibelah() {
 }
 
 #[test]
-fn adversarial_majemuk_prasyarat_klarifikasi_lama_nol_eksekusi() {
-    // Buat file yang sudah ada adalah klarifikasi prasyarat; langkah
-    // sepele sebelumnya tidak boleh jalan lebih dulu.
+fn adversarial_majemuk_prasyarat_gagal_diteruskan_nol_eksekusi() {
+    // Buat file yang sudah ada gagal prasyarat; seluruh majemuk
+    // diteruskan ke Muse AI dan langkah sepele sebelumnya tidak
+    // boleh jalan lebih dulu secara lokal.
     let fake = FakeDesktop::new();
     let (engine, dir) = engine_with(&fake);
     std::fs::write(dir.join("ada.txt"), "lama").unwrap();
     let out = engine.handle_command("atur volume ke 40 persen lalu buat file ada.txt isi baru");
-    assert_eq!(out.classification, "KLARIFIKASI", "{}", out.message);
+    assert_eq!(out.classification, "DITERUSKAN", "{}", out.message);
     assert_eq!(fake.with(|s| s.volume.percent), 30, "nol eksekusi");
     assert_eq!(
         std::fs::read_to_string(dir.join("ada.txt")).unwrap(),
@@ -1748,8 +1752,8 @@ fn adversarial_alias_suntingan_tangan_followup_majemuk_kelola_langsung() {
     );
     engine.set_alias_file(&alias_file).unwrap();
     for (name, label) in [
-        ("ulanglagi", "KLARIFIKASI"),
-        ("gabung", "KLARIFIKASI"),
+        ("ulanglagi", "DITERUSKAN"),
+        ("gabung", "DITERUSKAN"),
         ("kelola", "BERISIKO"),
         ("intip", "SEPELE"),
     ] {
@@ -1770,9 +1774,9 @@ fn adversarial_alias_rantai_lewat_majemuk_tidak_rekursi() {
     write_alias_file(&alias_file, "a\ta lalu status\nb\tstatus lalu a\n");
     engine.set_alias_file(&alias_file).unwrap();
     let out = engine.handle_command("a");
-    assert_eq!(out.classification, "KLARIFIKASI", "{}", out.message);
+    assert_eq!(out.classification, "DITERUSKAN", "{}", out.message);
     let out = engine.handle_command("status lalu b");
-    assert_eq!(out.classification, "KLARIFIKASI", "{}", out.message);
+    assert_eq!(out.classification, "DITERUSKAN", "{}", out.message);
 }
 
 #[test]
@@ -1869,8 +1873,8 @@ fn adversarial_salin_url_kredensial_lokal_dan_skema_lain_berisiko() {
         ("Tab https://127.0.0.1/admin", "BERISIKO"),
         // Skema file/data tidak terbaca dari judul: klarifikasi
         // teknis, bukan penolakan policy.
-        ("Tab file:///etc/passwd", "KLARIFIKASI"),
-        ("Tab data:text/html,halo", "KLARIFIKASI"),
+        ("Tab file:///etc/passwd", "DITERUSKAN"),
+        ("Tab data:text/html,halo", "DITERUSKAN"),
         ("Tab https://[::1]/admin", "BERISIKO"),
         ("Tab https://example.local/admin", "BERISIKO"),
     ] {
@@ -1938,7 +1942,7 @@ fn adversarial_kandidat_folder_terdaftar_tidak_bisa_dibaca_followup() {
 }
 
 #[test]
-fn adversarial_alias_nama_unicode_dan_reserved_baru_ditolak() {
+fn adversarial_alias_nama_unicode_dan_reserved_diteruskan() {
     let fake = FakeDesktop::new();
     let (engine, _dir, _alias_file) = engine_with_alias(&fake);
     for command in [
@@ -1949,7 +1953,7 @@ fn adversarial_alias_nama_unicode_dan_reserved_baru_ditolak() {
     ] {
         let out = engine.handle_command(command);
         assert_eq!(
-            out.classification, "KLARIFIKASI",
+            out.classification, "DITERUSKAN",
             "{command}: {}",
             out.message
         );
