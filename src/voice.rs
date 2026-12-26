@@ -28,7 +28,7 @@ use crate::command::{
 pub enum CommandSource {
     Text,
     Voice,
-    /// Langkah rencana Mandor (AI). Internal saja: tidak bisa
+    /// Langkah rencana Muse AI (AI). Internal saja: tidak bisa
     /// dipilih dari JSON/HUD.
     AiPlan,
 }
@@ -482,6 +482,70 @@ pub fn spoken_summary(classification: &str, message: &str) -> String {
     truncate_spoken(first_line)
 }
 
+/// Profil suara SEMAR. Bawaan robot: nada rendah dan tempo
+/// sedikit lambat seperti mesin yang bicara, tetap jelas.
+/// Normal adalah suara TTS apa adanya. Pilihan HUD tersimpan
+/// di browser; TTS sistem dipilih lewat `semar say --suara`
+/// atau variabel SEMAR_SUARA.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VoiceProfile {
+    #[default]
+    Robot,
+    Normal,
+}
+
+impl VoiceProfile {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "robot" => Some(Self::Robot),
+            "normal" => Some(Self::Normal),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Robot => "robot",
+            Self::Normal => "normal",
+        }
+    }
+
+    /// Nada speechSynthesis HUD (skala 0..2). Audio keluaran
+    /// speechSynthesis tidak bisa diakses WebAudio, jadi efek
+    /// ring modulator atas suara TTS browser memang mustahil;
+    /// karakter robot HUD datang dari nada sangat rendah ini
+    /// plus bunyi servo WebAudio pendamping yang sangat pendek.
+    pub fn hud_pitch(self) -> f32 {
+        match self {
+            Self::Robot => 0.3,
+            Self::Normal => 0.9,
+        }
+    }
+
+    /// Tempo speechSynthesis HUD (1 = normal).
+    pub fn hud_rate(self) -> f32 {
+        match self {
+            Self::Robot => 0.88,
+            Self::Normal => 0.98,
+        }
+    }
+
+    pub fn settings(self) -> TtsSettings {
+        match self {
+            Self::Robot => TtsSettings {
+                rate_wpm: 138,
+                pitch: 12,
+                profile: self,
+            },
+            Self::Normal => TtsSettings {
+                rate_wpm: 165,
+                pitch: 50,
+                profile: self,
+            },
+        }
+    }
+}
+
 /// Pengaturan TTS sistem yang tervalidasi. Nilai di luar rentang
 /// ditolak, bukan dijepit diam-diam, supaya yang dibacakan sesuai
 /// yang diminta.
@@ -491,22 +555,32 @@ pub struct TtsSettings {
     pub rate_wpm: u16,
     /// Nada espeak-ng 0-99 (50 bawaan).
     pub pitch: u8,
+    /// Profil asal pengaturan ini (robot memakai perlakuan
+    /// tambahan per backend, mis. SSML nada sangat rendah di
+    /// SAPI Windows).
+    pub profile: VoiceProfile,
 }
 
 impl Default for TtsSettings {
     fn default() -> Self {
-        Self {
-            rate_wpm: 165,
-            pitch: 50,
-        }
+        VoiceProfile::default().settings()
     }
 }
 
 impl TtsSettings {
     pub fn new(rate_wpm: u16, pitch: u8) -> Result<Self, String> {
-        let settings = Self { rate_wpm, pitch };
+        let settings = Self {
+            rate_wpm,
+            pitch,
+            profile: VoiceProfile::Normal,
+        };
         settings.validate()?;
         Ok(settings)
+    }
+
+    pub fn with_profile(mut self, profile: VoiceProfile) -> Self {
+        self.profile = profile;
+        self
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -533,7 +607,7 @@ impl TtsSettings {
     }
 
     pub fn spd_pitch(&self) -> i32 {
-        (self.pitch as i32 - 50) * 2
+        ((self.pitch as i32 - 50) * 2).clamp(-100, 100)
     }
 }
 
@@ -550,19 +624,20 @@ pub fn sanitize_speech_text(text: &str) -> Result<String, String> {
         .collect();
     // Markup tertanam TTS ([[slnc 5000]] macOS say, mnemonik
     // espeak-ng) dibuang: teks dibacakan apa adanya, bukan perintah.
-    let mut no_markup = String::with_capacity(cleaned.len());
-    let mut rest = cleaned.as_str();
-    while let Some(start) = rest.find("[[") {
-        no_markup.push_str(&rest[..start]);
-        match rest[start..].find("]]") {
-            Some(end) => rest = &rest[start + end + 2..],
+    // Ulangi sampai bersih: markup bersarang "[[a[[b]]c]]" tidak
+    // boleh menyisakan potongan markup yang bisa dibaca backend.
+    let mut no_markup = cleaned;
+    while let Some(start) = no_markup.find("[[") {
+        match no_markup[start..].find("]]") {
+            Some(end) => {
+                no_markup.replace_range(start..start + end + 2, " ");
+            }
             None => {
-                rest = "";
+                no_markup.truncate(start);
                 break;
             }
         }
     }
-    no_markup.push_str(rest);
     let collapsed = no_markup.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.is_empty() {
         return Err("teks suara kosong".to_string());
@@ -657,14 +732,30 @@ fn windows_powershell_path() -> Option<std::path::PathBuf> {
 /// dibaca dari stdin dan tidak pernah diinterpolasi ke skrip;
 /// hanya angka kecepatan tervalidasi yang masuk.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 fn powershell_tts_script(sapi_rate: i32) -> String {
+    powershell_tts_script_profile(sapi_rate, VoiceProfile::Normal)
+}
+
+/// Skrip SAPI per profil. Robot memakai SSML prosody nada
+/// sangat rendah; teks pemilik di-escape XML oleh PowerShell
+/// sendiri (SecurityElement.Escape) sebelum masuk SSML, jadi
+/// teks tidak pernah menjadi markup. Teks tetap dari stdin.
+fn powershell_tts_script_profile(sapi_rate: i32, profile: VoiceProfile) -> String {
+    let speak = match profile {
+        VoiceProfile::Normal => "$s.Speak($t)".to_string(),
+        VoiceProfile::Robot => "$e=[System.Security.SecurityElement]::Escape($t); \
+             $s.SpeakSsml(\"<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' \
+             xml:lang='id-ID'><prosody pitch='x-low' rate='-15%'>$e</prosody></speak>\")"
+            .to_string(),
+    };
     format!(
         "[Console]::InputEncoding=[System.Text.Encoding]::UTF8; \
          $t=[Console]::In.ReadToEnd(); Add-Type -AssemblyName System.Speech; \
          $s=New-Object System.Speech.Synthesis.SpeechSynthesizer; $s.Rate={sapi_rate}; \
          foreach($v in $s.GetInstalledVoices()){{ \
            if($v.VoiceInfo.Culture.Name -like 'id*'){{ $s.SelectVoice($v.VoiceInfo.Name); break }} \
-         }}; $s.Speak($t)"
+         }}; {speak}"
     )
 }
 
@@ -750,16 +841,31 @@ pub fn system_tts_backend() -> Option<&'static str> {
     }
 }
 
-/// Bacakan teks lewat TTS sistem. Teks selalu lewat stdin proses
-/// langsung tanpa shell, tidak pernah diinterpolasi ke perintah.
+/// Bacakan teks lewat TTS sistem dengan profil bawaan robot.
+/// Teks selalu lewat stdin proses langsung tanpa shell, tidak
+/// pernah diinterpolasi ke perintah.
 pub fn speak_system(text: &str) -> Result<(), String> {
     speak_system_with(text, TtsSettings::default())
+}
+
+/// Bacakan teks lewat TTS sistem dengan profil pilihan.
+pub fn speak_system_profile(text: &str, profile: VoiceProfile) -> Result<(), String> {
+    speak_system_with(text, profile.settings())
 }
 
 /// Sama seperti `speak_system`, dengan kecepatan/nada tervalidasi.
 pub fn speak_system_with(text: &str, settings: TtsSettings) -> Result<(), String> {
     settings.validate()?;
     let text = sanitize_speech_text(&validate_speech_text(text)?)?;
+    // macOS say: nada dasar sangat rendah untuk robot. Markup
+    // ini ditambah sesudah sanitasi teks pemilik (markup dari
+    // teks pemilik sendiri sudah dibuang sanitasi).
+    #[cfg(target_os = "macos")]
+    let text = if settings.profile == VoiceProfile::Robot {
+        format!("[[pbas 25]] {text}")
+    } else {
+        text
+    };
     #[cfg(target_os = "windows")]
     let mut command = {
         let Some(powershell) = windows_powershell_path() else {
@@ -769,7 +875,7 @@ pub fn speak_system_with(text: &str, settings: TtsSettings) -> Result<(), String
             );
         };
         let sapi_rate = ((settings.rate_wpm as i32 - 165) / 28).clamp(-10, 10);
-        let script = powershell_tts_script(sapi_rate);
+        let script = powershell_tts_script_profile(sapi_rate, settings.profile);
         let mut cmd = Command::new(powershell);
         cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
         cmd
@@ -790,9 +896,18 @@ pub fn speak_system_with(text: &str, settings: TtsSettings) -> Result<(), String
     let mut command = {
         if let Some(espeak) = find_tts_program("espeak-ng") {
             let mut cmd = Command::new(espeak);
+            // Robot: varian suara laki-laki dalam m1 + nada
+            // sangat rendah. Varian tak dikenal diabaikan
+            // espeak-ng dengan aman (tetap bicara), jadi mesin
+            // tanpa data varian tidak kehilangan suara.
+            let voice = if settings.profile == VoiceProfile::Robot {
+                "id+m1"
+            } else {
+                "id"
+            };
             cmd.args([
                 "-v",
-                "id",
+                voice,
                 "-s",
                 &settings.rate_wpm.to_string(),
                 "-p",

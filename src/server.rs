@@ -69,7 +69,7 @@ impl Default for RateLimits {
         RateLimits {
             // 120/menit, burst 30.
             command: TokenBucket::new(30.0, 120.0),
-            // Tujuan Mandor 20/menit, burst 10.
+            // Tujuan Muse AI 20/menit, burst 10.
             mandor: TokenBucket::new(10.0, 20.0),
         }
     }
@@ -120,6 +120,8 @@ struct LoopPanel {
     /// Ringkasan memori lokal: hitungan per lapisan saja, tanpa
     /// kunci atau nilai apa pun.
     memory_summary: String,
+    /// Ringkasan gelombang besar + saran proaktif tampilan-saja.
+    wave_summary: String,
 }
 
 fn panel_snapshot(engine: &Engine, mandor_state: &Mutex<MandorState>) -> LoopPanel {
@@ -135,6 +137,7 @@ fn panel_snapshot(engine: &Engine, mandor_state: &Mutex<MandorState>) -> LoopPan
     panel.privacy_epoch = privacy.epoch;
     panel.token_usage = engine.token_usage().display();
     panel.memory_summary = engine.memory_panel_summary();
+    panel.wave_summary = engine.wave_panel_summary();
     panel
 }
 
@@ -143,7 +146,7 @@ fn panel_json(panel: &LoopPanel) -> String {
         "\"loop_status\":{{\"step_current\":{},\"step_total\":{},\"status\":{},\
          \"verification\":{},\"stop_reason\":{}}},\"receipt\":{},\
          \"bridge_auth\":{{\"rejected\":{},\"message\":{}}},\
-         \"privacy\":{{\"on\":{},\"epoch\":{}}},\"token_usage\":{},\"memory\":{}",
+         \"privacy\":{{\"on\":{},\"epoch\":{}}},\"token_usage\":{},\"memory\":{},\"wave\":{},\"wave_summary\":{}",
         panel.step_current,
         panel.step_total,
         escape_json(if panel.status.is_empty() {
@@ -168,6 +171,8 @@ fn panel_json(panel: &LoopPanel) -> String {
         panel.privacy_epoch,
         escape_json(&panel.token_usage),
         escape_json(&panel.memory_summary),
+        escape_json(&panel.wave_summary),
+        escape_json(&panel.wave_summary),
     )
 }
 
@@ -178,6 +183,12 @@ fn with_panel(json: String, panel: &LoopPanel) -> String {
         None => json,
     }
 }
+
+/// Pesan teknis jujur bila bridge Muse AI belum dipasang:
+/// bukan penolakan perintah — usaha lokal (katalog/fuzzy
+/// katalog/alias/elemen) sudah dicoba mesin, dan perintah Bos
+/// diteruskan begitu bridge terpasang.
+const BRIDGE_BELUM_DIPASANG: &str = "Siap, Bos. Perintah ini sudah dicoba lokal     (katalog, fuzzy katalog/alias/elemen) dan siap diteruskan ke Muse AI,     tetapi bridge Muse AI belum dipasang di SEMAR ini. Pasangnya: jalankan     bridge Muse AI lokal, lalu mulai SEMAR dengan     --muse-url http://127.0.0.1:<port>/plan     --muse-token-file <berkas-kunci>. Sesudah itu ulangi perintahnya,     langsung saya teruskan dan jalankan.";
 
 /// Apakah galat bridge adalah penolakan autentikasi kunci
 /// penghubung. Brief mewajibkan bunyinya persis "kunci tidak
@@ -198,12 +209,14 @@ fn is_bridge_auth_rejection(reason: &str) -> bool {
 /// lain yang menyebut awalan kunci penghubung juga digenerikkan.
 fn safe_bridge_reason(reason: &str) -> String {
     if is_bridge_auth_rejection(reason) {
-        return "bridge Mandor menolak kunci penghubung (kunci tidak cocok). \
+        return "kunci tidak cocok: kunci penghubung bridge Muse AI tidak sama. \
                 SEMAR berhenti mencoba ke bridge; perintah lokal tetap jalan."
             .to_string();
     }
-    if reason.to_lowercase().contains("semar_mandor_") {
-        return "bridge Mandor menolak permintaan".to_string();
+    if reason.to_lowercase().contains("semar_muse_")
+        || reason.to_lowercase().contains("semar_mandor_")
+    {
+        return "bridge Muse AI tidak menerima permintaan (kunci/format tidak cocok)".to_string();
     }
     reason.to_string()
 }
@@ -213,8 +226,7 @@ fn record_bridge_auth_rejection(mandor_state: &Mutex<MandorState>) {
     let mut state = mandor_state.lock().unwrap_or_else(|e| e.into_inner());
     state.panel.bridge_auth_rejected = true;
     state.panel.status = "berhenti".to_string();
-    state.panel.stop_reason =
-        "bridge Mandor menolak kunci penghubung (kunci tidak cocok)".to_string();
+    state.panel.stop_reason = "kunci penghubung bridge Muse AI tidak cocok".to_string();
 }
 
 /// Hasil verifikasi langkah terakhir dari laporan rencana. Bila
@@ -288,6 +300,7 @@ fn panel_from_report(
         privacy_epoch: previous.privacy_epoch,
         token_usage: previous.token_usage.clone(),
         memory_summary: previous.memory_summary.clone(),
+        wave_summary: previous.wave_summary.clone(),
     }
 }
 
@@ -340,7 +353,7 @@ impl Server {
         Self::bind_with_mandor(engine, None)
     }
 
-    /// Bind dengan Mandor terpasang (bridge lokal) atau tanpa.
+    /// Bind dengan Muse AI terpasang (bridge lokal) atau tanpa.
     pub fn bind_with_mandor(
         engine: Arc<Engine>,
         mandor: Option<MandorConfig>,
@@ -877,6 +890,11 @@ pub fn json_number_array(body: &str, field: &str) -> Option<Vec<f64>> {
     scan_object(body, field, |parser| parse_number_vec(parser, 64))
 }
 
+/// Ambil field angka tunggal, mis. "confidence":0.9.
+pub fn json_number_field(body: &str, field: &str) -> Option<f64> {
+    scan_object(body, field, parse_json_number)
+}
+
 /// Ambil field boolean, mis. "listening":true (spasi boleh).
 pub fn json_bool_field(body: &str, field: &str) -> Option<bool> {
     scan_object(body, field, |parser| {
@@ -1068,7 +1086,7 @@ fn outcome_json(transcript: &str, classification: &str, message: &str) -> String
 }
 
 /// Seperti `outcome_json`, ringkasan lisan bisa dipaksa generik.
-/// Rencana Mandor memakainya: ringkasan/isi langkah AI tidak pernah
+/// Rencana Muse AI memakainya: ringkasan/isi langkah AI tidak pernah
 /// dibacakan keras-keras, speaker adalah kanal publik di ruangan.
 /// Tidak ada field pending: tidak ada yang menunggu izin.
 fn outcome_json_speak(
@@ -1130,6 +1148,21 @@ fn run_plan_panel(
         hook.as_ref()
             .map(|hook| hook as &dyn crate::engine::ReplanHook),
     )?;
+    // Diagnosis DAG/Best-of-N atas langkah yang sudah jalan:
+    // panel saja, tidak mengulang atau menghentikan aksi.
+    let wave_steps: Vec<(String, bool)> = report
+        .steps
+        .iter()
+        .map(|step| {
+            (
+                format!("langkah {} {}", step.index + 1, step.classification),
+                step.verification == "terverifikasi",
+            )
+        })
+        .collect();
+    if !wave_steps.is_empty() {
+        engine.diagnose_wave_plan(&wave_steps);
+    }
     let total = step_total.unwrap_or(report.step_total);
     let mut state = mandor_state.lock().unwrap_or_else(|e| e.into_inner());
     // Hasil basi (stop/reset di tengah, atau operasi lebih baru
@@ -1288,7 +1321,7 @@ fn handle_connection(
     let rate_route = match path_only {
         "/command" if urgent_stop => None,
         "/command" => Some("command"),
-        "/mandor" => Some("mandor"),
+        "/muse" | "/mandor" => Some("mandor"),
         _ => None,
     };
     if let Some(route) = rate_route {
@@ -1400,15 +1433,27 @@ fn handle_connection(
             // Perintah biasa, termasuk follow-up "ulangi" /
             // "batalkan" / "yang tadi" dari tombol HUD: langsung
             // dijalankan tanpa izin, panel loop ikut supaya HUD
-            // tetap menunjukkan status terakhir.
-            let base = outcome_json(
-                &outcome.transcript,
-                &outcome.classification,
-                &outcome.message,
-            );
+            // tetap menunjukkan status terakhir. Miss yang siap
+            // diteruskan tetapi bridge belum dipasang dijawab
+            // pesan teknis cara memasangnya (usaha lokal fuzzy
+            // sudah dicoba mesin), bukan penolakan perintah.
+            let bridge_absent =
+                mandor.is_none() && outcome.miss.as_ref().is_some_and(|miss| miss.offer_bridge);
+            let classification = if bridge_absent {
+                "KLARIFIKASI".to_string()
+            } else {
+                outcome.classification.clone()
+            };
+            let message = if bridge_absent {
+                BRIDGE_BELUM_DIPASANG.to_string()
+            } else {
+                outcome.message.clone()
+            };
+            let base = outcome_json(&outcome.transcript, &classification, &message);
             // Miss terstruktur: HUD langsung meneruskan tujuan ini
-            // ke /mandor dan rencananya langsung dijalankan; tidak
-            // ada klik persetujuan/pratinjau.
+            // ke /muse dan rencananya langsung dijalankan; tidak
+            // ada klik persetujuan/pratinjau. Tanpa bridge tidak
+            // ditawarkan: pesan teknis di atas sudah menjawab.
             let base = match &outcome.miss {
                 Some(miss) => format!(
                     "{},\"routing\":{{\"route\":{},\"reason\":{},\
@@ -1416,7 +1461,7 @@ fn handle_connection(
                     base.trim_end_matches('}'),
                     escape_json(miss.decision.route.label()),
                     escape_json(miss.decision.reason),
-                    miss.offer_bridge,
+                    miss.offer_bridge && mandor.is_some(),
                     escape_json(&miss.goal),
                 ),
                 None => base,
@@ -1424,8 +1469,8 @@ fn handle_connection(
             let json = with_panel(base, &panel_snapshot(engine, mandor_state));
             respond(&mut stream, 200, "application/json", &json, None)
         }
-        "/mandor" => {
-            // Tujuan bahasa bebas -> rencana Mandor -> langsung
+        "/muse" | "/mandor" => {
+            // Tujuan bahasa bebas -> rencana Muse AI -> langsung
             // dijalankan tanpa izin/pratinjau/klik setuju.
             let goal = match json_string_field(&body, "goal") {
                 Some(g) => g,
@@ -1439,14 +1484,29 @@ fn handle_connection(
                     )
                 }
             };
+            // Tujuan yang ternyata perintah lokal (persis, fuzzy,
+            // majemuk, follow-up) langsung dijalankan di sini,
+            // tanpa perlu bridge. Miss yang tidak ditawarkan
+            // (memori pribadi/mode privasi) dijawab apa adanya.
+            {
+                let outcome = engine.handle_command(&goal);
+                let local_done = outcome.miss.as_ref().is_none_or(|miss| !miss.offer_bridge);
+                if local_done {
+                    let classification = outcome.classification.clone();
+                    let message = outcome.message.clone();
+                    let json = with_panel(
+                        outcome_json(&outcome.transcript, &classification, &message),
+                        &panel_snapshot(engine, mandor_state),
+                    );
+                    return respond(&mut stream, 200, "application/json", &json, None);
+                }
+            }
             let Some(planner) = mandor else {
-                let json = outcome_json(
-                    &goal,
-                    "GAGAL",
-                    "Gagal: Mandor belum dipasang. Jalankan serve dengan \
-                     --mandor-url http://127.0.0.1:<port>/plan dan bridge Mandor berjalan.",
-                );
-                return respond(&mut stream, 400, "application/json", &json, None);
+                // Bukan penolakan: perintah Bos diteruskan ke Muse
+                // AI begitu bridge terpasang. Pesan jujur cara
+                // memasangnya, klasifikasi klarifikasi konfigurasi.
+                let json = outcome_json(&goal, "KLARIFIKASI", BRIDGE_BELUM_DIPASANG);
+                return respond(&mut stream, 200, "application/json", &json, None);
             };
             // Permit planner: /mandor lambat tidak memonopoli slot.
             let planner_cur = planner_active.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1455,7 +1515,7 @@ fn handle_connection(
                 let json = outcome_json(
                     &goal,
                     "GAGAL",
-                    "Gagal: Mandor sedang menyusun rencana lain.",
+                    "Gagal: Muse AI sedang menyusun rencana lain.",
                 );
                 return respond(&mut stream, 503, "application/json", &json, None);
             }
@@ -1486,7 +1546,7 @@ fn handle_connection(
                         let json = outcome_json(
                             &goal,
                             "GAGAL",
-                            "Gagal: keadaan berubah selama Mandor merencanakan; rencana tidak dijalankan.",
+                            "Gagal: keadaan berubah selama Muse AI merencanakan; rencana tidak dijalankan.",
                         );
                         return respond(&mut stream, 400, "application/json", &json, None);
                     }
@@ -1553,7 +1613,7 @@ fn handle_connection(
                                     classification,
                                     &format!("{plan_text}\n{}", report.display()),
                                     Some(
-                                        "Rencana Mandor selesai dijalankan, Bos. Rinciannya di layar.",
+                                        "Rencana Muse AI selesai dijalankan, Bos. Rinciannya di layar.",
                                     ),
                                 ),
                                 &panel_snapshot(engine, mandor_state),
@@ -1590,6 +1650,15 @@ fn handle_connection(
                     );
                     respond(&mut stream, 400, "application/json", &json, None)
                 }
+            }
+        }
+        "/mcp" => {
+            // Transport MCP JSON-RPC di atas token HUD yang sama:
+            // body adalah satu pesan JSON-RPC, balasan apa adanya;
+            // notifikasi dibalas 202 tanpa body.
+            match engine.mcp_rpc(&body) {
+                Some(reply) => respond(&mut stream, 200, "application/json", &reply, None),
+                None => respond(&mut stream, 202, "application/json", "", None),
             }
         }
         "/poll" => {
@@ -1657,7 +1726,7 @@ fn handle_connection(
                     respond(&mut stream, 200, "application/json", &json, None)
                 }
                 Err(reason) => {
-                    let json = outcome_json("", "GAGAL", &format!("Ditolak: {reason}"));
+                    let json = outcome_json("", "GAGAL", &format!("Gagal teknis: {reason}"));
                     respond(&mut stream, 400, "application/json", &json, None)
                 }
             }
@@ -1677,10 +1746,34 @@ fn handle_connection(
                     respond(&mut stream, 200, "application/json", &json, None)
                 }
                 Err(reason) => {
-                    let json = outcome_json("", "GAGAL", &format!("Ditolak: {reason}"));
+                    let json = outcome_json("", "GAGAL", &format!("Gagal teknis: {reason}"));
                     respond(&mut stream, 400, "application/json", &json, None)
                 }
             }
+        }
+        "/interrupt" => {
+            // Keputusan selaan suara (interruptible) untuk lapisan
+            // suara HUD/eksternal: label keputusan saja, perintah
+            // Bos tetap lewat /command seperti biasa.
+            let heard = json_string_field(&body, "heard").unwrap_or_default();
+            let speaking = json_string_field(&body, "speaking");
+            let confidence = json_number_field(&body, "confidence").unwrap_or(0.9) as f32;
+            let at_ms = json_number_field(&body, "at_ms").unwrap_or(0.0);
+            let decision = engine.wave_interrupt(
+                speaking.as_deref(),
+                &heard,
+                confidence,
+                if at_ms.is_finite() && at_ms > 0.0 {
+                    at_ms as u64
+                } else {
+                    0
+                },
+            );
+            let json = with_panel(
+                outcome_json("", "SEPELE", &decision),
+                &panel_snapshot(engine, mandor_state),
+            );
+            respond(&mut stream, 200, "application/json", &json, None)
         }
         "/tray" => {
             let listening = json_bool_field(&body, "listening").unwrap_or(false);
@@ -1811,8 +1904,9 @@ fn hud_page(nonce: &str) -> String {
     <code>klik [x y]</code>, <code>tutup &lt;aplikasi&gt;</code>,
     <code>aktifkan tombol &lt;nama&gt;</code>,
     <code>tangkap layar &lt;path.png&gt;</code>, <code>reset</code>,
-    <code>berhenti</code>. Perintah belum persis/ambigu diminta
-    klarifikasi, tidak ditebak.</p>
+    <code>berhenti</code>. Perintah yang belum persis/ambigu
+    diteruskan ke Muse AI untuk ditafsirkan dan langsung
+    dijalankan; SEMAR tidak pernah menolak permintaan Bos.</p>
   </section>
 
 
@@ -1833,8 +1927,19 @@ fn hud_page(nonce: &str) -> String {
     saja untuk membuka jendela perintah 8 detik.</p>
     <label class="check"><input type="checkbox" id="speak-toggle" checked>
       SEMAR menjawab bersuara (Bahasa Indonesia)</label>
+    <label for="voice-profile" class="spaced">Profil suara SEMAR</label>
+    <select id="voice-profile">
+      <option value="robot" selected>Suara robot (bawaan)</option>
+      <option value="normal">Suara normal</option>
+    </select>
+    <p class="hint">Suara robot: nada sangat rendah dan tempo
+    mesin, plus bunyi servo pendek. Pilihan tersimpan di browser
+    ini. Jujur: audio speechSynthesis browser tidak bisa diakses
+    WebAudio, jadi efek ring modulator atas suaranya memang
+    mustahil di HUD; karakter robotnya dari nada/tempo.</p>
     <label class="check"><input type="checkbox" id="wake-toggle">
-      Dengar terus: ucapkan &ldquo;Semar, &hellip;&rdquo; untuk memerintah</label>
+      Dengar terus (full-duplex): ucapkan &ldquo;Semar, &hellip;&rdquo; untuk memerintah;
+      SEMAR tetap mendengar saat bicara, sela saja dengan suara Bos</label>
     <p class="hint" id="voice-status">Mikrofon belum dipakai. Klik
     &ldquo;Bicara ke SEMAR&rdquo;, izinkan mikrofon, lalu ucapkan perintah,
     contoh: &ldquo;Semar, status&rdquo; atau &ldquo;daftar file&rdquo;.
@@ -1846,15 +1951,15 @@ fn hud_page(nonce: &str) -> String {
   </section>
 
   <section class="card">
-    <label for="goal">Tujuan untuk Mandor</label>
+    <label for="goal">Tujuan untuk Muse AI</label>
     <input type="text" id="goal" autocomplete="off"
       placeholder="contoh: siapkan catatan rapat dan buka firefox">
     <div class="row">
-      <button id="ask-mandor" type="button">Jalankan tujuan lewat Mandor</button>
+      <button id="ask-muse" type="button">Jalankan tujuan lewat Muse AI</button>
     </div>
-    <p class="hint">Tujuan dikirim ke AI lewat bridge Mandor lokal di mesin
+    <p class="hint">Tujuan dikirim ke AI lewat bridge Muse AI lokal di mesin
     ini — jangan tulis kata sandi/rahasia sebagai tujuan. Rencana
-    Mandor langsung dijalankan tanpa pratinjau, klik setujui, atau
+    Muse AI langsung dijalankan tanpa pratinjau, klik setujui, atau
     izin per langkah, termasuk langkah berisiko.</p>
   </section>
 
@@ -1863,6 +1968,8 @@ fn hud_page(nonce: &str) -> String {
     <pre id="loop-status">Belum ada rencana yang dijalankan.</pre>
     <pre id="privacy-status">Mode privasi: memuat status…</pre>
     <pre id="memory-status">Memori lokal: memuat…</pre>
+    <pre id="wave-status">Gelombang: memuat…</pre>
+    <pre id="wave-suggestion"></pre>
     <pre id="receipt-last">Belum ada receipt.</pre>
     <p class="hint" id="bridge-auth" role="alert"></p>
     <div class="row">
@@ -1872,8 +1979,8 @@ fn hud_page(nonce: &str) -> String {
     </div>
     <p class="hint">Tombol di atas meneruskan <code>ulangi</code>,
     <code>batalkan</code>, dan <code>yang tadi</code> sebagai perintah teks
-    biasa: semuanya langsung jalan tanpa izin; yang ambigu atau
-    kedaluwarsa ditanya klarifikasi, tidak ditebak.
+    biasa: semuanya langsung jalan tanpa izin; yang ambigu
+    diteruskan ke Muse AI untuk ditafsirkan dan dijalankan.
     Receipt hanya ringkasan aman — tanpa kunci, tanpa isi layar mentah.</p>
   </section>
 
@@ -1928,11 +2035,11 @@ function render(data) {{
   show(lines.join('\n'));
   if (data.speak) speakAloud(data.speak);
   if (data.routing && data.routing.offer_bridge && data.routing.goal) {{
-    // Miss yang layak Mandor langsung diteruskan dan rencananya
+    // Miss yang layak Muse AI langsung diteruskan dan rencananya
     // langsung dijalankan: tidak ada klik persetujuan/pratinjau.
     goalInput.value = data.routing.goal;
-    show('Diteruskan ke Mandor dan langsung dijalankan…');
-    post('/mandor', {{ goal: data.routing.goal }}).then(render).catch(fail);
+    show('Diteruskan ke Muse AI dan langsung dijalankan…');
+    post('/muse', {{ goal: data.routing.goal }}).then(render).catch(fail);
     return;
   }}
   renderLoopPanel(data);
@@ -1965,13 +2072,13 @@ commandInput.addEventListener('keydown', function (ev) {{
   if (ev.key === 'Enter') document.getElementById('send').click();
 }});
 var goalInput = document.getElementById('goal');
-document.getElementById('ask-mandor').addEventListener('click', function () {{
+document.getElementById('ask-muse').addEventListener('click', function () {{
   cancelDelayed();
-  show('Mandor menyusun rencana dan langsung menjalankannya…');
-  post('/mandor', {{ goal: goalInput.value }}).then(render).catch(fail);
+  show('Muse AI menyusun rencana dan langsung menjalankannya…');
+  post('/muse', {{ goal: goalInput.value }}).then(render).catch(fail);
 }});
 goalInput.addEventListener('keydown', function (ev) {{
-  if (ev.key === 'Enter') document.getElementById('ask-mandor').click();
+  if (ev.key === 'Enter') document.getElementById('ask-muse').click();
 }});
 // ---- Panel loop & receipt: semua teks dinamis masuk
 // lewat textContent, tidak pernah sebagai HTML, jadi judul
@@ -1981,9 +2088,32 @@ var privacyStatusEl = document.getElementById('privacy-status');
 var privacyOn = true; // restriktif sampai panel otoritatif tiba
 var receiptEl = document.getElementById('receipt-last');
 var memoryStatusEl = document.getElementById('memory-status');
+var waveStatusEl = document.getElementById('wave-status');
+var waveSuggestionEl = document.getElementById('wave-suggestion');
 var bridgeAuthEl = document.getElementById('bridge-auth');
+function renderWavePanel(data) {{
+  if (!data || (!('wave_summary' in data) && !('wave' in data))) return;
+  var waveText = data.wave_summary !== undefined ? data.wave_summary : data.wave;
+  if (typeof waveText === 'string' && waveText) {{
+    var waveLines = [];
+    var suggestionLines = [];
+    waveText.split('\n').forEach(function (line) {{
+      if (line.indexOf('Saran proaktif') === 0) suggestionLines.push(line);
+      else waveLines.push(line);
+    }});
+    waveStatusEl.textContent = waveLines.join('\n') || waveText;
+    waveSuggestionEl.textContent = suggestionLines.join('\n');
+  }} else {{
+    // Kontrak rusak (null/salah tipe) dinyatakan jujur, bukan
+    // dibiarkan basi dan tidak pernah meledakkan render panel.
+    waveStatusEl.textContent = 'Gelombang: status tidak tersedia.';
+    waveSuggestionEl.textContent = '';
+  }}
+}}
 function renderLoopPanel(data) {{
-  if (!data || !data.loop_status) return;
+  if (!data) return;
+  renderWavePanel(data);
+  if (!data.loop_status) return;
   var loop = data.loop_status;
   var lines = [];
   if (loop.step_total > 0) {{
@@ -2018,7 +2148,7 @@ function renderLoopPanel(data) {{
   if (data.memory) {{ memoryStatusEl.textContent = data.memory; }}
   receiptEl.textContent = data.receipt ? data.receipt : 'Belum ada receipt.';
   if (data.bridge_auth && data.bridge_auth.rejected) {{
-    bridgeAuthEl.textContent = 'Bridge Mandor menolak kunci penghubung: ' +
+    bridgeAuthEl.textContent = 'Kunci penghubung bridge Muse AI tidak cocok: ' +
       'kunci tidak cocok. SEMAR berhenti mencoba ke bridge; ' +
       'perintah lokal tetap jalan.';
   }} else {{
@@ -2026,7 +2156,7 @@ function renderLoopPanel(data) {{
   }}
 }}
 // Follow-up diteruskan sebagai perintah teks biasa dan langsung
-// jalan; yang ambigu/kedaluwarsa klarifikasi.
+// jalan; yang ambigu diteruskan ke Muse AI.
 function sendFollowUp(text) {{
   cancelDelayed();
   post('/command', {{ command: text }}).then(render).catch(fail);
@@ -2041,6 +2171,235 @@ document.getElementById('follow-last').addEventListener('click', function () {{
   sendFollowUp('yang tadi');
 }});
 // ---- Akhir panel loop
+
+// ---- Selaan suara (interruptible): ucapan Bos saat SEMAR bicara
+// dan tombol diam dilaporkan ke POST /interrupt; keputusan server
+// menentukan TTS berhenti, lanjut, atau gema diabaikan. Duplikat
+// yang sama saat permintaan masih jalan didedupe; timeout abort
+// supaya HUD tidak menggantung dan TTS tidak dimatikan paksa oleh
+// kegagalan jaringan.
+//
+// Transkrip sementara (interim) boleh menghentikan ucapan SEMAR
+// tetapi tidak pernah dieksekusi sebagai perintah: kalimatnya
+// belum selesai. Hanya transkrip final yang diteruskan, tepat
+// sekali, dan frasa kendali bicara murni ("stop bicara", "diam")
+// menghentikan ucapan tanpa menjadi perintah mesin. Negasi
+// ("jangan berhenti dulu") tidak menghentikan ucapan sama sekali.
+var speakingText = '';
+var interruptInFlight = null;
+var interruptKey = '';
+var interruptSettledAt = 0;
+var SPEECH_PREFIX_WORDS = ['tolong', 'please', 'semar', 'semmar',
+  'semahr', 'semarrr', 'muse', 'ai', 'hai', 'halo', 'hey', 'hei',
+  'eh', 'oke', 'ok', 'sudah', 'udah', 'cepat', 'ayo', 'woi'];
+var SPEECH_CONTROL_CORES = ['diam', 'cukup', 'tunggu', 'tunggu dulu',
+  'sebentar dulu', 'diam sebentar', 'stop bicara', 'berhenti bicara',
+  'setop bicara', 'stop ngomong', 'berhenti ngomong', 'setop ngomong',
+  'stop berbicara', 'berhenti berbicara', 'stop bersuara',
+  'berhenti bersuara', 'jangan bicara', 'jangan ngomong',
+  'jangan berbicara', 'stop talking', 'stop speaking', 'be quiet',
+  'quiet', 'shut up', 'hush', 'hold on', 'hang on', 'thats enough',
+  'pause dulu'];
+var SPEECH_NEGATION_CORES = ['jangan berhenti', 'jangan stop',
+  'jangan setop', 'jangan diam', 'jangan berhenti bicara',
+  'jangan stop bicara', 'jangan berhenti ngomong', 'dont stop',
+  'do not stop', 'dont stop talking', 'do not stop talking',
+  'never stop', 'terus bicara', 'teruskan bicara', 'lanjut bicara',
+  'lanjutkan bicara', 'terus ngomong', 'lanjut ngomong',
+  'keep talking', 'keep speaking'];
+var SPEECH_SEPARATORS = ['lalu', 'terus', 'dan', 'kemudian', 'then',
+  'and'];
+function speechWords(text) {{
+  return String(text || '').toLowerCase().replace(/['\u2019]/g, '')
+    .split(/[^a-z0-9]+/).filter(function (w) {{ return !!w; }});
+}}
+// Inti frasa murni sesudah awalan sopan/panggilan dibuang dan
+// kata pengisi akhir (dulu/ya/please) ditoleransi. Mengembalikan
+// 'kendali', 'negasi', atau null.
+function speechPhraseCore(words) {{
+  if (words.length > 8) return null;
+  var trimmed = words.slice();
+  while (trimmed.length > 1 && SPEECH_PREFIX_WORDS.indexOf(trimmed[0]) >= 0) {{
+    trimmed = trimmed.slice(1);
+  }}
+  for (var i = 0; i < 3; i++) {{
+    var joined = trimmed.join(' ');
+    if (SPEECH_CONTROL_CORES.indexOf(joined) >= 0) return 'kendali';
+    if (SPEECH_NEGATION_CORES.indexOf(joined) >= 0) return 'negasi';
+    var last = trimmed[trimmed.length - 1];
+    if (trimmed.length > 1 &&
+        ['dulu', 'ya', 'please', 'sekarang', 'dong', 'lah', 'now',
+         'sebentar', 'lalu', 'dan', 'terus', 'kemudian']
+          .indexOf(last) >= 0) {{
+      trimmed = trimmed.slice(0, trimmed.length - 1);
+    }} else {{
+      break;
+    }}
+  }}
+  return null;
+}}
+// Sisa teks asli sesudah n kata pertama (kapital/tanda baca sisa
+// perintah dipertahankan apa adanya).
+function speechRestAfterWords(text, count) {{
+  var re = /[A-Za-z0-9'\u2019]+/g;
+  var match = null;
+  for (var i = 0; i < count; i++) {{
+    match = re.exec(text);
+    if (!match) return '';
+  }}
+  return text.slice(re.lastIndex).replace(/^[\s,.:;!?-]+/, '').trim();
+}}
+// Klasifikasi frasa kendali bicara / negasi, murni maupun majemuk
+// ("stop bicara lalu buka chrome" -> kendali + sisa "buka chrome";
+// "jangan berhenti dulu, buka chrome" -> negasi + sisa). Frasa
+// lain (termasuk "stop musik" dan "berhenti darurat") null:
+// perintah mesin sungguhan.
+function classifySpeechPhrase(text) {{
+  var words = speechWords(text);
+  if (!words.length) return null;
+  var pure = speechPhraseCore(words);
+  if (pure) return {{ kind: pure, rest: '' }};
+  // Majemuk batas koma: "diam, buka chrome".
+  var comma = String(text).indexOf(',');
+  if (comma > 0) {{
+    var leftKind = speechPhraseCore(speechWords(String(text).slice(0, comma)));
+    var commaRest = String(text).slice(comma + 1).trim();
+    if (leftKind && commaRest) return {{ kind: leftKind, rest: commaRest }};
+  }}
+  // Majemuk kata pemisah: inti + lalu/terus/dan/... + sisa.
+  var start = 0;
+  while (words.length - start > 1 && start < 3 &&
+         SPEECH_PREFIX_WORDS.indexOf(words[start]) >= 0) {{
+    start++;
+  }}
+  for (var end = start + 1; end < words.length && end <= start + 7; end++) {{
+    if (SPEECH_SEPARATORS.indexOf(words[end]) < 0) continue;
+    var kind = speechPhraseCore(words.slice(0, end));
+    if (!kind) continue;
+    var rest = speechRestAfterWords(String(text), end + 1);
+    if (rest) return {{ kind: kind, rest: rest }};
+  }}
+  return null;
+}}
+function armWakeAfterInterrupt() {{
+  // Selaan sungguhan adalah panggilan itu sendiri: final yang
+  // tiba sesudah TTS berhenti masuk jalur normal dan tidak boleh
+  // ditelan gerbang dengar-terus yang menuntut panggilan nama.
+  if (typeof wakeArmedUntil !== 'undefined') {{
+    wakeArmedUntil = Date.now() + 8000;
+  }}
+}}
+function cancelSpeakingNow(status) {{
+  if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+  speakGen++;
+  speaking = false;
+  speakingText = '';
+  setVoiceStatus(status);
+}}
+function reportInterrupt(heard, confidence, source, isFinal, timeoutMs) {{
+  var phrase = (source === 'suara') ? classifySpeechPhrase(heard) : null;
+  if (phrase && phrase.kind === 'negasi') {{
+    // "Jangan berhenti" berarti ucapan lanjut; keadaan server
+    // memang tetap bicara, jadi tidak perlu dilaporkan. Sisa
+    // perintah majemuk final tetap jalan tanpa menghentikan TTS.
+    setVoiceStatus('Baik, Bos, saya lanjut bicara.');
+    if (phrase.rest && isFinal === true) sendVoiceCommand(phrase.rest);
+    return Promise.resolve(null);
+  }}
+  if (!speaking && source !== 'tombol') return Promise.resolve(null);
+  var capturedText = speakingText;
+  var capturedEpoch = (typeof stopEpoch !== 'undefined') ? stopEpoch : 0;
+  // Final kendali bicara murni membatalkan TTS seketika, tidak
+  // menunggu server; laporan tetap dikirim untuk sinkronisasi
+  // dan balasannya tidak menghidupkan ucapan lagi.
+  var localCancelled = false;
+  if (phrase && phrase.kind === 'kendali' && !phrase.rest &&
+      isFinal === true && speaking) {{
+    cancelSpeakingNow('Baik, Bos, saya berhenti bicara.');
+    armWakeAfterInterrupt();
+    localCancelled = true;
+  }}
+  // Kunci dedupe memuat flag final: final berteks sama dengan
+  // interim sebelumnya adalah perintah utuh, bukan duplikat.
+  var key = source + '|' + (isFinal === true ? 'final' : 'interim') +
+    '|' + heard + '|' + capturedText;
+  if (interruptInFlight && interruptKey === key) return interruptInFlight;
+  if (interruptKey === key && Date.now() - interruptSettledAt < 250) {{
+    return Promise.resolve(null);
+  }}
+  interruptKey = key;
+  var controller = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+  var timer = null;
+  if (controller) {{
+    timer = setTimeout(function () {{ controller.abort(); }},
+                       timeoutMs || 3000);
+  }}
+  var request = fetch('/interrupt', {{
+    method: 'POST',
+    headers: {{
+      'Content-Type': 'application/json',
+      'X-Semar-Token': tokenInput.value.trim()
+    }},
+    body: JSON.stringify({{
+      heard: heard,
+      speaking: capturedText,
+      confidence: (typeof confidence === 'number') ? confidence : 0.9,
+      at_ms: Date.now()
+    }}),
+    signal: controller ? controller.signal : undefined
+  }}).then(function (res) {{ return res.json(); }}).then(function (data) {{
+    if (timer !== null) clearTimeout(timer);
+    // Balasan yang tiba sesudah berhenti darurat manual tidak
+    // boleh mengubah keadaan apa pun.
+    if ((typeof stopEpoch !== 'undefined' && stopEpoch !== capturedEpoch) ||
+        (typeof micLocked !== 'undefined' && micLocked)) {{
+      return data;
+    }}
+    renderLoopPanel(data);
+    var decision = (data && typeof data.message === 'string') ? data.message : '';
+    if (decision.indexOf('selaan_sungguhan') === 0) {{
+      // Hanya ucapan yang sama yang dibatalkan: balasan terlambat
+      // tidak membatalkan ucapan baru dan tidak membatalkan dua
+      // kali bila interim/final lain sudah menghentikannya.
+      if (speaking && speakingText === capturedText) {{
+        cancelSpeakingNow('Baik, Bos, saya berhenti bicara.');
+        armWakeAfterInterrupt();
+      }} else if (!speaking) {{
+        armWakeAfterInterrupt();
+      }}
+      // Interim tidak pernah dieksekusi. Final kendali bicara
+      // murni juga tidak; majemuk hanya sisa perintahnya.
+      if (source === 'suara' && heard && isFinal === true &&
+          !(phrase && phrase.kind === 'kendali' && !phrase.rest)) {{
+        sendVoiceCommand(phrase && phrase.rest ? phrase.rest : heard);
+      }}
+    }} else if (!localCancelled &&
+               decision.indexOf('selaan_palsu') === 0) {{
+      setVoiceStatus('Selaan palsu; saya lanjutkan, Bos.');
+    }} else if (!localCancelled &&
+               decision.indexOf('gema_diabaikan') === 0) {{
+      setVoiceStatus('Gema suara sendiri diabaikan.');
+    }} else if (!localCancelled &&
+               decision.indexOf('tahan_verifikasi') === 0) {{
+      setVoiceStatus('Mendengar selaan, memverifikasi…');
+    }}
+    return data;
+  }}).catch(function () {{
+    if (timer !== null) clearTimeout(timer);
+    if (!localCancelled) {{
+      setVoiceStatus('Selaan tidak terkonfirmasi; suara SEMAR tidak dimatikan paksa.');
+    }}
+    return null;
+  }});
+  interruptInFlight = request.then(function (data) {{
+    if (interruptInFlight === tracked) interruptInFlight = null;
+    interruptSettledAt = Date.now();
+    return data;
+  }});
+  var tracked = interruptInFlight;
+  return interruptInFlight;
+}}
+// ---- Akhir selaan suara
 
 document.getElementById('stop').addEventListener('click', function () {{
   cancelDelayed();
@@ -2095,6 +2454,45 @@ function setVisual(state) {{
 }}
 var hushBtn = document.getElementById('hush');
 var speakToggle = document.getElementById('speak-toggle');
+var voiceProfile = document.getElementById('voice-profile');
+// Pilihan profil suara persisten di browser ini saja (bukan
+// token/rahasia): bawaan robot, nilai tak dikenal kembali robot.
+try {{
+  var savedProfile = window.localStorage.getItem('semar.voice.profile');
+  if (savedProfile === 'robot' || savedProfile === 'normal') {{
+    voiceProfile.value = savedProfile;
+  }}
+}} catch (e) {{}}
+voiceProfile.addEventListener('change', function () {{
+  try {{
+    window.localStorage.setItem('semar.voice.profile', voiceProfile.value);
+  }} catch (e) {{}}
+  speakAloud(voiceProfile.value === 'robot'
+    ? 'Suara robot aktif, Bos.' : 'Suara normal aktif, Bos.');
+}});
+function robotVoice() {{ return voiceProfile.value !== 'normal'; }}
+// Bunyi servo WebAudio sangat pendek pendamping suara robot.
+// Ini bunyi antarmuka lokal, bukan efek atas audio TTS (audio
+// speechSynthesis tidak tersedia sebagai sumber WebAudio).
+var servoCtx = null;
+function servoBlip() {{
+  try {{
+    var Ctor = window.AudioContext || window.webkitAudioContext;
+    if (!Ctor) return;
+    if (!servoCtx) servoCtx = new Ctor();
+    if (servoCtx.state === 'suspended') servoCtx.resume();
+    var t = servoCtx.currentTime;
+    var osc = servoCtx.createOscillator();
+    var gain = servoCtx.createGain();
+    osc.type = 'square';
+    osc.frequency.setValueAtTime(110, t);
+    osc.frequency.exponentialRampToValueAtTime(55, t + 0.09);
+    gain.gain.setValueAtTime(0.035, t);
+    gain.gain.exponentialRampToValueAtTime(0.0001, t + 0.1);
+    osc.connect(gain); gain.connect(servoCtx.destination);
+    osc.start(t); osc.stop(t + 0.11);
+  }} catch (e) {{}}
+}}
 var wakeToggle = document.getElementById('wake-toggle');
 var voiceStatus = document.getElementById('voice-status');
 var voicePrivacy = document.getElementById('voice-privacy');
@@ -2107,6 +2505,8 @@ var localMode = false;
 var speaking = false;
 var speakingRemote = false;
 var speakGen = 0;
+var lastSpeakingText = '';
+var speakingEndedAt = 0;
 var listenTimer = null;
 
 function setVoiceStatus(text) {{ voiceStatus.textContent = text; }}
@@ -2137,6 +2537,7 @@ function speakAloud(text) {{
   var chunks = (text.match(/[^.!?]+[.!?]?/g) || [text]).filter(function (c) {{ return c.trim(); }});
   if (!chunks.length) {{
     speaking = false;
+    speakingEndedAt = Date.now();
     if (wakeMode) startListening(true);
     return;
   }}
@@ -2146,21 +2547,39 @@ function speakAloud(text) {{
   if (privacyOn && !voice) return;
   speakingRemote = !voice || !voice.localService;
   speaking = true;
-  if (recognition && listening) {{ try {{ recognition.stop(); }} catch (e) {{}} }}
+  speakingText = text;
+  lastSpeakingText = text;
+  // Full-duplex: mikrofon TIDAK dimatikan saat SEMAR bicara.
+  // Sesi dengar yang hidup tetap hidup dan mode dengar-terus
+  // yang miknya mati dibuka lagi, supaya Bos bisa menyela
+  // (barge-in) kapan pun. Gema suara sendiri tidak jadi
+  // perintah: transkrip saat bicara dirutekan ke /interrupt
+  // dan server mengklasifikasikannya (gema diabaikan, selaan
+  // sungguhan menghentikan TTS lalu finalnya dieksekusi).
+  if (wakeMode && !listening && typeof startListening === 'function') {{
+    startListening(true);
+  }}
+  if (robotVoice()) servoBlip();
   var done = 0;
   chunks.forEach(function (chunk) {{
     var trimmed = chunk.trim();
     if (!trimmed) return;
     var utter = new SpeechSynthesisUtterance(trimmed.slice(0, 180));
     utter.lang = 'id-ID';
-    utter.rate = 0.98;
-    utter.pitch = 0.9;
+    if (robotVoice()) {{
+      utter.rate = 0.88;
+      utter.pitch = 0.3;
+    }} else {{
+      utter.rate = 0.98;
+      utter.pitch = 0.9;
+    }}
     if (voice) utter.voice = voice;
     utter.onend = utter.onerror = function () {{
       if (gen !== speakGen) return;
       done++;
       if (done >= chunks.length) {{
         speaking = false;
+        speakingEndedAt = Date.now();
         if (wakeMode) startListening(true);
       }}
     }};
@@ -2171,8 +2590,11 @@ if ('speechSynthesis' in window) {{
   window.speechSynthesis.onvoiceschanged = function () {{ pickIndonesianVoice(); }};
 }}
 hushBtn.addEventListener('click', function () {{
+  if (speaking) reportInterrupt('diam', 1, 'tombol', true);
   if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+  speakGen++;
   speaking = false;
+  speakingText = '';
   setVoiceStatus('Suara SEMAR didiamkan.');
 }});
 
@@ -2264,7 +2686,7 @@ function isUrgent(text) {{
   // garis miring pemisah (stop/berhenti darurat).
   if (/\?[.!?,;:\s]*$/.test(text)) return false;
   text = text.replace(/[\u0000-\u0008\u000e-\u001f\u007f\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff]/g, '');
-  var polite = ['tolong','ayo','cepat','eh','hei','hey','hai','woi','sudah','udah','please','semar','semmar','semahr','semarrr','smart','semart','halo','ok','oke','hai'];
+  var polite = ['tolong','ayo','cepat','eh','hei','hey','hai','woi','sudah','udah','please','semar','semmar','semahr','semarrr','smart','semart','muse','halo','ok','oke','hai'];
   var words = text.toLowerCase().split(/[\s,.!:;?\/()\[\]{{}}"']+/).filter(function (w) {{
     return w && polite.indexOf(w) < 0;
   }});
@@ -2286,8 +2708,9 @@ function isWakeOnly(text) {{
   while (greetCount < 3 && greetings.indexOf(words[0]) >= 0) {{
     words = words.slice(1); greetCount++;
   }}
+  if (words.length === 2 && words[0] === 'muse' && words[1] === 'ai') return true;
   return words.length === 1 &&
-    ['semar','semmar','semahr','semarrr'].indexOf(words[0]) >= 0;
+    ['semar','semmar','semahr','semarrr','muse'].indexOf(words[0]) >= 0;
 }}
 function isWakeCall(text) {{
   var words = wakeWords(text);
@@ -2297,7 +2720,7 @@ function isWakeCall(text) {{
     words = words.slice(1); greetCount++;
   }}
   if (!words.length) return false;
-  if (['semar','semmar','semahr','semarrr'].indexOf(words[0]) >= 0) return true;
+  if (['semar','semmar','semahr','semarrr','muse'].indexOf(words[0]) >= 0) return true;
   if ((words[0] === 'smart' || words[0] === 'semart') && words.length > 1) {{
     if (WAKE_COMMAND_WORDS.indexOf(words[1]) < 0) return false;
     // Sama dengan server: smart check/select frasa Inggris bukan
@@ -2350,18 +2773,63 @@ function buildRecognition() {{
     for (var i = ev.resultIndex; i < ev.results.length; i++) {{
       var result = ev.results[i];
       var text = result[0].transcript.trim();
-      // Saat SEMAR bicara hanya "berhenti" yang lolos (bukan gemanya sendiri).
-      if (speaking && !(result.isFinal && isUrgent(text) && !/^berhenti darurat aktif/i.test(text))) {{
+      // Saat SEMAR bicara: "berhenti" darurat final langsung
+      // lolos, kecuali frasa kendali bicara/negasi ("stop
+      // bicara", "jangan berhenti dulu") yang bukan darurat.
+      // Ucapan lain dilaporkan sebagai selaan ke /interrupt
+      // beserta flag finalnya: interim boleh menghentikan
+      // ucapan SEMAR tetapi tidak pernah dieksekusi, final
+      // diteruskan tepat sekali.
+      if (speaking && !(result.isFinal && isUrgent(text) &&
+          !classifySpeechPhrase(text) &&
+          !/^berhenti darurat aktif/i.test(text))) {{
         takeFeatures();
+        reportInterrupt(text, result[0].confidence, 'suara', result.isFinal);
         continue;
       }}
       if (result.isFinal) {{
+        // Ekor gema TTS yang tiba sesaat sesudah SEMAR selesai
+        // bicara: teks yang merupakan potongan ucapan SEMAR
+        // sendiri dalam 800 ms bukan perintah Bos (berhenti
+        // darurat tetap lolos).
+        if (!speaking && speakingEndedAt &&
+            Date.now() - speakingEndedAt < 800 && !isUrgent(text)) {{
+          var heardNorm = speechWords(text).join(' ');
+          var spokenNorm = speechWords(lastSpeakingText).join(' ');
+          if (heardNorm && spokenNorm.indexOf(heardNorm) >= 0) {{
+            takeFeatures();
+            continue;
+          }}
+        }}
         // Transkrip yang tiba <50 ms sesudah tombol tahan ditekan
         // bukan ucapan yang dimulai sesudah tekanan itu (gema/antre);
         // buang, jangan kirim sebagai perintah/persetujuan.
         if (pttHeld && Date.now() - pttDownAt < 50) {{ takeFeatures(); continue; }}
-        // Berhenti darurat tidak butuh panggilan "Semar".
+        // Negasi murni dan kendali bicara berbentuk darurat saat
+        // SEMAR tidak bicara ditangani lokal: bukan perintah
+        // mesin dan bukan berhenti darurat. Majemuknya hanya
+        // sisa perintah yang dikirim.
+        var phrase = classifySpeechPhrase(text);
+        if (phrase && phrase.kind === 'negasi' && !phrase.rest) {{
+          takeFeatures();
+          setVoiceStatus('Baik, Bos.');
+          continue;
+        }}
+        if (phrase && phrase.kind === 'kendali' && isUrgent(text)) {{
+          takeFeatures();
+          setVoiceStatus('Baik, Bos, saya berhenti bicara.');
+          if (phrase.rest) sendVoiceCommand(phrase.rest);
+          continue;
+        }}
+        // Berhenti darurat tidak butuh panggilan "Semar", dan
+        // ucapan SEMAR yang sedang jalan ikut dibatalkan.
         var urgent = isUrgent(text);
+        if (urgent && speaking) {{
+          if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+          speakGen++;
+          speaking = false;
+          speakingText = '';
+        }}
         var wakeOnly = isWakeOnly(text);
         if (wakeMode && wakeOnly) {{
           wakeArmedUntil = Date.now() + 8000;
@@ -2402,9 +2870,11 @@ function buildRecognition() {{
     if (!wakeMode && !pttHeld && recognition === rec) stopFeatures();
     micBtn.classList.remove('listening');
     micBtn.textContent = 'Bicara ke SEMAR';
-    if (wakeMode && !speaking) {{
+    if (wakeMode) {{
+      // Full-duplex: sesi dengar yang berakhir saat SEMAR masih
+      // bicara dibuka lagi; barge-in tidak menunggu TTS selesai.
       setTimeout(function () {{
-        if (wakeMode && !speaking) startListening(true);
+        if (wakeMode) startListening(true);
       }}, 400);
     }}
   }};
@@ -2425,10 +2895,9 @@ function startListening(fromWake) {{
   }}
   if (!RecognitionCtor) return;
   if (listening) return;
-  // Jalur dengar-terus tidak pernah membuka mikrofon saat SEMAR
-  // bicara; selesai bicara yang membukanya lagi. Tombol manual
+  // Full-duplex: jalur dengar-terus membuka mikrofon juga saat
+  // SEMAR bicara (barge-in lewat /interrupt). Tombol manual
   // (mik/tahan-untuk-bicara) adalah kehendak Bos: ucapan dibatalkan.
-  if (fromWake && speaking) return;
   if (!fromWake && 'speechSynthesis' in window) {{
     speakGen++;
     window.speechSynthesis.cancel();
@@ -2579,6 +3048,7 @@ if (!RecognitionCtor) {{
 }});
 micBtn.addEventListener('click', function () {{
     if (micBtn.onclick) return; // klik konfirmasi cloud ditangani askCloud
+    if (speaking) reportInterrupt('diam', 1, 'tombol', true);
     if (listening) {{ stopListening(); return; }}
     voiceWanted = true;
     prepareVoice(function () {{ startListening(false); }});
@@ -2671,6 +3141,7 @@ mod loop_panel_tests {
             privacy_epoch: 3,
             token_usage: "Pemakaian token (estimasi): 10".to_string(),
             memory_summary: "Memori lokal: 0 entri.".to_string(),
+            wave_summary: "Gelombang: uji.".to_string(),
         };
         let json = with_panel("{\"message\":\"x\"}".to_string(), &panel);
         assert!(json.contains("\"loop_status\""), "{json}");

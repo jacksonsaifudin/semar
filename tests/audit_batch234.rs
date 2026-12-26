@@ -148,10 +148,12 @@ fn bukain_dihitung_kata_aksi_routing() {
 
 #[test]
 fn pesan_plan_request_eksekusi_langsung() {
-    let err = PlanRequest::new("hapus berkas lama", &BTreeSet::new()).unwrap_err();
-    assert!(!err.contains("setuju"), "{err}");
-    assert!(!err.contains("persetujuan"), "{err}");
-    assert!(err.contains("langsung"), "{err}");
+    // Tujuan sensitif belum persis diterima bridge untuk
+    // ditafsirkan dan langsung dijalankan, tanpa persetujuan.
+    let req = PlanRequest::new("hapus berkas lama", &BTreeSet::new()).unwrap();
+    let json = req.to_json();
+    assert!(!json.contains("setuju"), "{json}");
+    assert!(json.contains("langsung"), "{json}");
 }
 
 #[test]

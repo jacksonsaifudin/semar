@@ -180,7 +180,8 @@ impl ReceiptStack {
 /// diganti label generik. Kata biasa dibiarkan supaya receipt tetap
 /// terbaca manusia.
 pub fn sanitize_text(text: &str) -> String {
-    let without_quotes = generalize_long_quotes(text);
+    let redacted = redact_sensitive_quoted_values(text);
+    let without_quotes = generalize_long_quotes(&redacted);
     let tokens: Vec<&str> = without_quotes.split_whitespace().collect();
     // Rangkaian grup angka (mis. nomor kartu/OTP yang dipecah spasi)
     // digenerikkan utuh bila total digitnya panjang.
@@ -369,6 +370,210 @@ fn is_sensitive_label(lower_token: &str) -> bool {
     false
 }
 
+/// Pasangan kutip pembuka -> penutup yang dikenali untuk nilai
+/// label sensitif: lurus, lengkung, dan guillemet.
+fn quote_close(c: char) -> Option<char> {
+    match c {
+        '"' => Some('"'),
+        '\'' => Some('\''),
+        '`' => Some('`'),
+        '\u{201c}' => Some('\u{201d}'),
+        '\u{2018}' => Some('\u{2019}'),
+        '«' => Some('»'),
+        _ => None,
+    }
+}
+
+/// Apakah token label (huruf kecil) adalah label sensitif,
+/// termasuk bentuk posesif menempel dan label dua kata.
+fn quoted_label_is_sensitive(label: &str) -> bool {
+    if matches!(label, "api key" | "kata sandi" | "kata-sandi") {
+        return true;
+    }
+    if SENSITIVE_LABELS
+        .iter()
+        .any(|word| label_matches(label, word))
+    {
+        return true;
+    }
+    for suffix in ["ku", "mu", "nya"] {
+        if let Some(head) = label.strip_suffix(suffix) {
+            if SENSITIVE_LABELS
+                .iter()
+                .any(|word| label_matches(head, word))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Redaksi nilai berkutip sesudah label sensitif sampai kutip
+/// penutupnya, utuh termasuk spasi/tab/baris baru di dalamnya:
+/// `password="my secret pass"` tidak boleh membocorkan kata
+/// sesudah spasi pertama. Placeholder tetap `[rahasia]` tanpa
+/// membocorkan panjang nilai. Kutip tak tertutup diredaksi
+/// sampai akhir teks. Escape `\"`/`\'` tidak menutup nilai;
+/// apostrof di tengah kata (`don't`) bukan penutup kutip tunggal.
+fn redact_sensitive_quoted_values(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        // Label hanya mulai di batas kata (atau sesudah kutip
+        // pembuka label gaya JSON: "password": "...").
+        let boundary =
+            i == 0 || !(chars[i - 1].is_alphanumeric() || matches!(chars[i - 1], '_' | '-' | '.'));
+        let mut matched = false;
+        if boundary {
+            let mut j = i;
+            // Kutip pembuka label opsional.
+            let label_quote = quote_close(chars[j]).map(|close| (chars[j], close));
+            if label_quote.is_some() {
+                j += 1;
+            }
+            // Token label: alfanumerik + _-. (x-api-key, user_password).
+            let label_start = j;
+            while j < chars.len()
+                && (chars[j].is_alphanumeric() || matches!(chars[j], '_' | '-' | '.'))
+            {
+                j += 1;
+            }
+            if j > label_start {
+                let mut label: String = chars[label_start..j]
+                    .iter()
+                    .collect::<String>()
+                    .to_lowercase();
+                // Label dua kata: "api key", "kata sandi".
+                if matches!(label.as_str(), "api" | "kata") {
+                    let mut k = j;
+                    while k < chars.len() && matches!(chars[k], ' ' | '\t') {
+                        k += 1;
+                    }
+                    let second_start = k;
+                    while k < chars.len() && chars[k].is_alphabetic() {
+                        k += 1;
+                    }
+                    let second: String = chars[second_start..k]
+                        .iter()
+                        .collect::<String>()
+                        .to_lowercase();
+                    if (label == "api" && second == "key") || (label == "kata" && second == "sandi")
+                    {
+                        label = format!("{label} {second}");
+                        j = k;
+                    }
+                }
+                if quoted_label_is_sensitive(&label) {
+                    let mut k = j;
+                    // Kutip penutup label opsional.
+                    if let Some((_, close)) = label_quote {
+                        if chars.get(k) == Some(&close) {
+                            k += 1;
+                        }
+                    }
+                    // Separator = / : / := / => dan kata pengantar
+                    // terbatas (saya/adalah/Bearer/...) boleh
+                    // mendahului kutip nilai.
+                    let mut intros = 0usize;
+                    loop {
+                        while k < chars.len() && chars[k].is_whitespace() {
+                            k += 1;
+                        }
+                        if k < chars.len() && matches!(chars[k], '=' | ':') {
+                            k += 1;
+                            if chars.get(k) == Some(&'=') {
+                                k += 1;
+                            }
+                            continue;
+                        }
+                        if chars.get(k) == Some(&'>') && intros == 0 {
+                            k += 1;
+                            continue;
+                        }
+                        // Kata pengantar hanya bila sesudahnya
+                        // masih ada kutip nilai; cek tanpa makan.
+                        let word_start = k;
+                        while k < chars.len() && chars[k].is_alphabetic() {
+                            k += 1;
+                        }
+                        if k > word_start && intros < 3 {
+                            let word: String = chars[word_start..k]
+                                .iter()
+                                .collect::<String>()
+                                .to_lowercase();
+                            if matches!(
+                                word.as_str(),
+                                "saya"
+                                    | "aku"
+                                    | "adalah"
+                                    | "is"
+                                    | "milik"
+                                    | "untuk"
+                                    | "buat"
+                                    | "the"
+                                    | "my"
+                                    | "bearer"
+                                    | "basic"
+                            ) {
+                                intros += 1;
+                                continue;
+                            }
+                        }
+                        k = word_start;
+                        break;
+                    }
+                    while k < chars.len() && chars[k].is_whitespace() {
+                        k += 1;
+                    }
+                    if let Some(&open) = chars.get(k) {
+                        if let Some(close) = quote_close(open) {
+                            // Cari penutup: escape hanya untuk kutip
+                            // lurus; apostrof tengah kata bukan penutup.
+                            let mut end = None;
+                            let mut m = k + 1;
+                            while m < chars.len() {
+                                if chars[m] == '\\'
+                                    && matches!(open, '"' | '\'' | '`')
+                                    && m + 1 < chars.len()
+                                {
+                                    m += 2;
+                                    continue;
+                                }
+                                if chars[m] == close {
+                                    let closes = open != '\''
+                                        || chars
+                                            .get(m + 1)
+                                            .is_none_or(|next| !next.is_alphanumeric());
+                                    if closes {
+                                        end = Some(m);
+                                        break;
+                                    }
+                                }
+                                m += 1;
+                            }
+                            out.extend(&chars[i..=k]);
+                            out.push_str("[rahasia]");
+                            out.push(close);
+                            i = match end {
+                                Some(end) => end + 1,
+                                None => chars.len(),
+                            };
+                            matched = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !matched {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
 fn sanitize_token(token: &str, lower: &str) -> String {
     // Nilai menempel label: "password_hunter2", "token-abc123",
     // "passwordhunter2". Sufiks nama label ("password_hash",
@@ -461,7 +666,8 @@ fn looks_like_token(token: &str, lower: &str) -> bool {
     // Buang tanda baca pembungkus seperti (token) atau token,
     let core = token.trim_matches(|c: char| !c.is_ascii_alphanumeric());
     let core_lower = lower.trim_matches(|c: char| !c.is_ascii_alphanumeric());
-    const PREFIXES: [&str; 6] = [
+    const PREFIXES: [&str; 7] = [
+        "semar_muse_",
         "semar_mandor_",
         "sk-",
         "ghp_",

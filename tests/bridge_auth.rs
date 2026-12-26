@@ -1,4 +1,4 @@
-//! Kunci penghubung SEMAR-Mandor dan protokol bridge: HMAC dua
+//! Kunci penghubung SEMAR-Muse AI dan protokol bridge: HMAC dua
 //! arah dipertahankan (kunci mentah tidak pernah dikirim), kunci
 //! lemah ditolak, rotasi current+next, fail-closed sesudah tolak
 //! autentikasi, versi/id_tugas/anggaran eksplisit, ringkasan

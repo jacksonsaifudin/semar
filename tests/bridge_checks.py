@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cek defensif bridge Mandor: jalankan bridge dengan env uji dulu.
+"""Cek defensif bridge Muse AI: jalankan bridge dengan env uji dulu.
 
     MANDOR_API_KEY=uji MANDOR_MODEL=uji MANDOR_TOKEN=token-uji-1234567890123456789012 \
     MANDOR_PORT=18791 python3 examples/mandor-bridge.py &

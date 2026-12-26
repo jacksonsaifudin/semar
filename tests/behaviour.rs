@@ -110,9 +110,10 @@ fn tulis_berisiko_langsung_jalan_tanpa_izin() {
         "isi rahasia"
     );
 
-    // Menimpa file yang sudah ada ditolak sejak awal.
+    // Menimpa file yang sudah ada tidak jalan lokal; diteruskan
+    // ke Muse AI dan isi lama utuh.
     let out = engine.handle_command("buat file baru.txt timpa");
-    assert_eq!(out.classification, "KLARIFIKASI");
+    assert_eq!(out.classification, "DITERUSKAN");
     assert_eq!(
         std::fs::read_to_string(dir.join("baru.txt")).unwrap(),
         "isi rahasia"
@@ -148,7 +149,7 @@ fn perintah_paralel_sama_hanya_satu_berhasil() {
 }
 
 #[test]
-fn traversal_berisiko_internal_klarifikasi() {
+fn traversal_berisiko_internal_diteruskan() {
     let dir = temp_dir("traversal");
     std::fs::write(dir.join("rahasia.txt"), "rahasia").unwrap();
     let sub = dir.join("sub");
@@ -159,8 +160,8 @@ fn traversal_berisiko_internal_klarifikasi() {
         ("baca /etc/passwd", "BERISIKO"),
         ("baca ../sub/../rahasia.txt", "BERISIKO"),
         ("buat file ../keluar.txt isi", "BERISIKO"),
-        ("baca .semar-audit.log", "KLARIFIKASI"),
-        ("buat file .semar-audit.log palsu", "KLARIFIKASI"),
+        ("baca .semar-audit.log", "DITERUSKAN"),
+        ("buat file .semar-audit.log palsu", "DITERUSKAN"),
     ] {
         let out = engine.handle_command(command);
         assert_eq!(out.classification, label, "{command}: {}", out.message);
@@ -184,7 +185,7 @@ fn traversal_berisiko_internal_klarifikasi() {
 
 #[cfg(unix)]
 #[test]
-fn symlink_baca_gagal_tulis_klarifikasi_target_persis() {
+fn symlink_baca_gagal_tulis_diteruskan_target_persis() {
     let dir = temp_dir("symlink");
     let outside = temp_dir("symlink-luar");
     std::fs::write(outside.join("rahasia.txt"), "di luar").unwrap();
@@ -199,52 +200,52 @@ fn symlink_baca_gagal_tulis_klarifikasi_target_persis() {
         out.message
     );
     let out = engine.handle_command("buat file folder-tautan/baru.txt isi");
-    assert_eq!(out.classification, "KLARIFIKASI", "{}", out.message);
+    assert_eq!(out.classification, "DITERUSKAN", "{}", out.message);
     assert!(!outside.join("baru.txt").exists());
     let out = engine.handle_command("buat file tautan.txt isi");
-    assert_eq!(out.classification, "KLARIFIKASI", "{}", out.message);
+    assert_eq!(out.classification, "DITERUSKAN", "{}", out.message);
     std::fs::remove_dir_all(&dir).ok();
     std::fs::remove_dir_all(&outside).ok();
 }
 
 #[test]
-fn url_berisiko_bentuk_belum_persis_klarifikasi() {
+fn url_berisiko_bentuk_belum_persis_diteruskan() {
     let dir = temp_dir("url");
     let (engine, launcher) = engine_in(&dir);
     for (command, label) in [
         ("buka http://example.com/", "BERISIKO"),
         ("buka https://pengguna:sandi@example.com/", "BERISIKO"),
-        ("buka https://example.com/a b", "KLARIFIKASI"),
-        ("buka https://example.com\\@jahat.example/", "KLARIFIKASI"),
-        ("buka javascript://example.com/%0aalert(1)", "KLARIFIKASI"),
-        ("buka https://", "KLARIFIKASI"),
-        ("buka https://exa mple.com/", "KLARIFIKASI"),
-        ("buka https://example.com:99999/", "KLARIFIKASI"),
-        ("buka aplikasi-asing", "KLARIFIKASI"),
-        ("buka /bin/sh", "KLARIFIKASI"),
-        ("open --help", "KLARIFIKASI"),
+        ("buka https://example.com/a b", "DITERUSKAN"),
+        ("buka https://example.com\\@jahat.example/", "DITERUSKAN"),
+        ("buka javascript://example.com/%0aalert(1)", "DITERUSKAN"),
+        ("buka https://", "DITERUSKAN"),
+        ("buka https://exa mple.com/", "DITERUSKAN"),
+        ("buka https://example.com:99999/", "DITERUSKAN"),
+        ("buka aplikasi-asing", "DITERUSKAN"),
+        ("buka /bin/sh", "DITERUSKAN"),
+        ("open --help", "DITERUSKAN"),
     ] {
         let out = engine.handle_command(command);
         assert_eq!(out.classification, label, "{command}: {}", out.message);
     }
     // URL berisiko langsung dibuka lewat launcher tanpa izin;
-    // yang klarifikasi tidak membuka apa pun.
+    // yang diteruskan tidak membuka apa pun lokal.
     assert_eq!(launcher.calls.lock().unwrap().len(), 2);
     std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
-fn kata_berbahaya_berisiko_bentuk_belum_persis_klarifikasi() {
+fn kata_berbahaya_bentuk_belum_persis_diteruskan() {
     let dir = temp_dir("shell");
     std::fs::write(dir.join("ada.txt"), "ada").unwrap();
     let (engine, launcher) = engine_in(&dir);
     for (command, label) in [
-        ("status; rm -rf /", "KLARIFIKASI"),
-        ("status && cat /etc/passwd", "KLARIFIKASI"),
-        ("daftar file | sh", "KLARIFIKASI"),
-        ("transfer uang 100", "KLARIFIKASI"),
-        ("bayar sekarang", "KLARIFIKASI"),
-        ("perintah-asing apa pun", "KLARIFIKASI"),
+        ("status; rm -rf /", "DITERUSKAN"),
+        ("status && cat /etc/passwd", "DITERUSKAN"),
+        ("daftar file | sh", "DITERUSKAN"),
+        ("transfer uang 100", "DITERUSKAN"),
+        ("bayar sekarang", "DITERUSKAN"),
+        ("perintah-asing apa pun", "DITERUSKAN"),
     ] {
         let out = engine.handle_command(command);
         assert_eq!(out.classification, label, "{command}: {}", out.message);
@@ -366,7 +367,7 @@ fn batas_ukuran_ditegakkan() {
 
     let long_command = format!("notifikasi {}", "a".repeat(5000));
     let out = engine.handle_command(&long_command);
-    assert_eq!(out.classification, "KLARIFIKASI");
+    assert_eq!(out.classification, "DITERUSKAN");
     std::fs::remove_dir_all(&dir).ok();
 }
 

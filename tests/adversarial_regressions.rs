@@ -363,11 +363,8 @@ fn alias_dipanggil_dengan_teks_panggilan_dan_majemuk_tidak_parsial() {
     let engine2 = engine_in(&dir.join("kedua"));
     engine2.set_alias_file(&alias_file).unwrap();
     let out = engine2.handle_command("daftar file lalu gabung");
-    assert!(
-        out.message.contains("Belum jalan") || out.classification == "KLARIFIKASI",
-        "{}",
-        out.message
-    );
+    assert_eq!(out.classification, "DITERUSKAN", "{}", out.message);
+    assert!(out.miss.expect("miss").offer_bridge);
     assert!(
         !out.message.contains("Langkah 1/2"),
         "langkah parsial alias majemuk jalan: {}",

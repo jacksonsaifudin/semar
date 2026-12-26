@@ -438,12 +438,12 @@ fn konfirmasi_kosong_batas_dan_jalankan() {
     assert!(!is_voice_confirm_word("jalankan"));
     assert!(!is_voice_confirm_word("oke ya oke gas ya"));
     // Jalur suara: "Semar jalankan" bukan konfirmasi kosong,
-    // melainkan perintah belum persis (jalankan apa?).
+    // melainkan perintah belum persis yang diteruskan ke Muse AI.
     let dir = temp_dir("jalankan");
     let rec = Rec::default();
     let engine = engine_in(&dir, &rec);
     let out = engine.handle_command_source("Semar jalankan", CommandSource::Voice);
-    assert_eq!(out.classification, "KLARIFIKASI", "{}", out.message);
+    assert_eq!(out.classification, "DITERUSKAN", "{}", out.message);
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -681,7 +681,7 @@ fn berkas_internal_semar_lain_ditolak() {
     assert!(action.is_some());
 }
 
-// Replan nyata: hook Mandor asli di atas Planner, dijalankan
+// Replan nyata: hook Muse AI asli di atas Planner, dijalankan
 // lewat loop observasi sungguhan sampai patch-nya tereksekusi.
 
 struct PatchPlanner {

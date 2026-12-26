@@ -4,14 +4,17 @@
 //! tidak memuat status izin dan tidak pernah melonggarkan policy.
 //! Semua jalur (lokal, model kecil, model kuat) sama: semua aksi
 //! persis langsung jalan tanpa izin, dan mode privasi menutup
-//! egress bridge tanpa
-//! mematikan perintah lokal. Tujuan berisiko/sensitif (hapus,
-//! sandi, uang, URL lokal, shell) tidak diteruskan diam-diam ke
-//! bridge: ia tetap lokal sensitif atau klarifikasi bentuk persis.
+//! egress bridge tanpa mematikan perintah lokal. Keputusan
+//! pemilik: SEMAR tidak pernah menolak permintaannya. Tujuan
+//! yang belum persis — asing, ambigu, maupun berisiko/sensitif
+//! (hapus, sandi, uang, URL lokal, shell) — diteruskan ke Muse
+//! AI bridge untuk ditafsirkan dan rencananya langsung
+//! dijalankan; label rute di sini hanya memilih tingkat model
+//! (ambigu model kecil, sensitif model kuat), bukan vonis.
 //!
-//! Prioritas keputusan: lokal-sensitif (kata sensitif) > privasi
-//! (di pemanggil, sebelum egress) > klarifikasi (ambiguitas) >
-//! jalan. Ambiguitas tidak ditebak AI.
+//! Prioritas keputusan: privasi (di pemanggil, sebelum egress,
+//! saklar pemilik sendiri) > tingkat model dari fitur tujuan >
+//! jalan.
 
 use std::collections::BTreeMap;
 
@@ -22,15 +25,16 @@ pub enum Route {
     LokalKatalog,
     /// Follow-up konteks lokal (ulangi/batalkan/yang tadi/dll).
     LokalFollowUp,
-    /// Ambigu/kurang jelas: tanya pemilik, jangan tebak AI.
+    /// Ambigu/kurang jelas: diteruskan ke Muse AI (model kecil)
+    /// untuk ditafsirkan dan dijalankan, bukan ditolak.
     Klarifikasi,
     /// Tujuan bahasa bebas sederhana: model kecil cukup.
     ModelKecil,
     /// Tujuan multi-tujuan/berkendala/perencanaan: model kuat.
     ModelKuat,
-    /// Tujuan sensitif/berisiko: tetap lokal sensitif atau
-    /// klarifikasi bentuk persis, tidak diteruskan diam-diam ke
-    /// bridge (perlindungan data, bukan penolakan aksi).
+    /// Tujuan sensitif/berisiko yang belum persis: diteruskan ke
+    /// Muse AI (model kuat); target persisnya datang dari
+    /// rencana yang divalidasi lokal lalu langsung dijalankan.
     LokalSensitif,
 }
 
@@ -46,12 +50,14 @@ impl Route {
         }
     }
 
-    /// Tingkat model bridge untuk rute ini, bila ada.
+    /// Tingkat model bridge untuk rute ini, bila ada. Ambigu dan
+    /// sensitif sama-sama diteruskan ke bridge: ambigu cukup
+    /// model kecil, sensitif model kuat.
     pub fn tier(self) -> Option<ModelTier> {
         match self {
-            Route::ModelKecil => Some(ModelTier::Kecil),
-            Route::ModelKuat => Some(ModelTier::Kuat),
-            _ => None,
+            Route::Klarifikasi | Route::ModelKecil => Some(ModelTier::Kecil),
+            Route::LokalSensitif | Route::ModelKuat => Some(ModelTier::Kuat),
+            Route::LokalKatalog | Route::LokalFollowUp => None,
         }
     }
 }
@@ -1459,12 +1465,12 @@ const VAGUE: &[&str] = &[
 
 /// Klasifikasi kesulitan deterministik ID/EN.
 ///
-/// Urutan: kosong -> Klarifikasi; parse lokal kena -> lokal
-/// (policy lokal tetap berlaku, routing tidak mengubahnya); kata
-/// sensitif -> LokalSensitif; ambigu -> Klarifikasi; sisanya model
-/// kecil/kuat dari fitur struktural (jumlah tujuan, kendala,
-/// ketergantungan, kata perencanaan). Panjang teks hanya sinyal
-/// tambahan, bukan penentu tunggal.
+/// Urutan: kosong -> Klarifikasi (bukan perintah); parse lokal
+/// kena -> lokal; kata sensitif -> LokalSensitif (bridge model
+/// kuat); ambigu -> Klarifikasi (bridge model kecil); sisanya
+/// model kecil/kuat dari fitur struktural (jumlah tujuan,
+/// kendala, ketergantungan, kata perencanaan). Semua miss
+/// non-kosong diteruskan ke bridge; tidak ada vonis penolakan.
 pub fn classify(text: &str, local: LocalMatch) -> RouteDecision {
     let words = words_of(text);
     let goals = 1 + count_in(&words, CONJUNCTIONS);
@@ -1507,9 +1513,10 @@ pub fn classify(text: &str, local: LocalMatch) -> RouteDecision {
             ..base
         };
     }
-    // Ambiguitas -> klarifikasi, bukan tebakan AI: rujukan kabur
-    // tanpa isi, pilihan "atau" yang belum diputuskan, atau
-    // permintaan bantuan tanpa tujuan.
+    // Ambiguitas -> label Klarifikasi = diteruskan ke Muse AI
+    // model kecil untuk ditafsirkan: rujukan kabur tanpa isi,
+    // pilihan "atau" yang belum diputuskan, atau permintaan
+    // bantuan tanpa tujuan. Bukan penolakan.
     let vague = count_in(&words, VAGUE);
     let joined = words.join(" ");
     if joined == "bantu saya"
@@ -1538,8 +1545,9 @@ pub fn classify(text: &str, local: LocalMatch) -> RouteDecision {
             ..base
         };
     }
-    // Pilihan "atau/or" yang belum diputuskan selalu klarifikasi,
-    // sepanjang apa pun kalimatnya: AI tidak memilihkan untuk Bos.
+    // Pilihan "atau/or" yang belum diputuskan diteruskan ke
+    // Muse AI untuk ditafsirkan dari konteks, sepanjang apa pun
+    // kalimatnya.
     if words.iter().any(|w| w == "atau" || w == "or") {
         return RouteDecision {
             route: Route::Klarifikasi,
@@ -1559,8 +1567,8 @@ pub fn classify(text: &str, local: LocalMatch) -> RouteDecision {
     // minimal dua aksi, tiga aksi atau lebih, atau menyusun isi
     // lalu mengirim/mengunggahnya. Satu aksi sederhana (dan dua
     // aksi sejajar tanpa urutan) tetap model kecil di bawah.
-    // Pemeriksaan ini sesudah lokal-sensitif/klarifikasi di atas,
-    // jadi kata sensitif dan ambiguitas tidak ikut naik kelas.
+    // Pemeriksaan ini sesudah sensitif/ambigu di atas, jadi
+    // keduanya memakai tingkat model labelnya sendiri.
     let action_verbs = count_in(&words, ACTION_VERBS);
     let compose_then_send = count_in(&words, COMPOSE_VERBS) > 0 && count_in(&words, SEND_VERBS) > 0;
     if compose_then_send || action_verbs >= 3 || (has_sequence(&words) && action_verbs >= 2) {
@@ -1677,7 +1685,7 @@ impl UsageSnapshot {
     pub fn display(&self) -> String {
         let tier = self.tier.map(|t| t.label()).unwrap_or("-");
         format!(
-            "Pemakaian Mandor (estimasi token = byte payload/4 + plafon keluaran; \
+            "Pemakaian Muse AI (estimasi token = byte payload/4 + plafon keluaran; \
              bukan token penyedia): tugas terakhir {reserved} dari anggaran {budget} \
              token estimasi (sisa {remaining}), {calls} panggilan, {bytes} byte payload, \
              tingkat {tier}. Total sesi: {total_calls} panggilan, {total_bytes} byte, \
@@ -1964,7 +1972,7 @@ impl PrivacyState {
                 .to_string()
         } else {
             "Mode privasi lokal mati: tujuan bahasa bebas diteruskan ke \
-             bridge Mandor lokal dan rencananya langsung dijalankan tanpa izin."
+             bridge Muse AI lokal dan rencananya langsung dijalankan tanpa izin."
                 .to_string()
         }
     }
@@ -2606,6 +2614,7 @@ pub fn redact_sensitive(text: &str) -> String {
                 "ghp_",
                 "gho_",
                 "github_pat_",
+                "semar_muse_",
                 "semar_mandor_",
                 "akia",
                 "aiza",
@@ -3006,7 +3015,7 @@ mod tests {
     }
 
     #[test]
-    fn kata_sensitif_tetap_lokal_sensitif() {
+    fn kata_sensitif_label_model_kuat_bridge() {
         for goal in [
             "hapus berkas lama di folder unduhan",
             "tolong carikan kata sandi wifi",
@@ -3021,7 +3030,7 @@ mod tests {
     }
 
     #[test]
-    fn ambigu_klarifikasi_bukan_tebakan() {
+    fn ambigu_label_model_kecil_bridge() {
         for goal in [
             "urus itu",
             "bantu saya",
