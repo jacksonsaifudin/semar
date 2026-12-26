@@ -1300,63 +1300,193 @@ const STOPWORDS: &[&str] = &[
     "samping", "area", "saya", "bos",
 ];
 
-/// Urai perintah deskriptif ID/EN menjadi deskripsi elemen.
-/// `None` berarti perintah ini bukan bentuk grounding (parser
-/// perintah biasa yang menilai); `Some(Err)` berarti bentuknya
-/// grounding tetapi kurang persis (mis. memuat koordinat). Nama
-/// Bentuk elemen bernomor kontrak bridge/pemilik:
-/// `aktifkan elemen nomor <n> [snapshot <token>]` dan
-/// `isi elemen nomor <n> [snapshot <token>] dengan <teks>`
-/// (padanan Inggris activate/fill element number ...).
-/// Nomor 1..=60, token 16 hex bila disebut. Bentuk yang
-/// menyinggung "elemen nomor"/"element number" tetapi cacat
-/// adalah galat jelas, bukan deskripsi tebakan.
+/// Kata bilangan satu kata Indonesia/Inggris 0..=19 dan puluhan.
+/// Campuran bahasa dalam satu bilangan tidak diterima parser:
+/// sesudah kata pertama, kelanjutannya wajib bahasa yang sama.
+fn number_word(word: &str) -> Option<(u16, bool)> {
+    // (nilai, bahasa Indonesia?)
+    Some(match word {
+        "nol" => (0, true),
+        "satu" => (1, true),
+        "dua" => (2, true),
+        "tiga" => (3, true),
+        "empat" => (4, true),
+        "lima" => (5, true),
+        "enam" => (6, true),
+        "tujuh" => (7, true),
+        "delapan" => (8, true),
+        "sembilan" => (9, true),
+        "sepuluh" => (10, true),
+        "sebelas" => (11, true),
+        "zero" => (0, false),
+        "one" => (1, false),
+        "two" => (2, false),
+        "three" => (3, false),
+        "four" => (4, false),
+        "five" => (5, false),
+        "six" => (6, false),
+        "seven" => (7, false),
+        "eight" => (8, false),
+        "nine" => (9, false),
+        "ten" => (10, false),
+        "eleven" => (11, false),
+        "twelve" => (12, false),
+        "thirteen" => (13, false),
+        "fourteen" => (14, false),
+        "fifteen" => (15, false),
+        "sixteen" => (16, false),
+        "seventeen" => (17, false),
+        "eighteen" => (18, false),
+        "nineteen" => (19, false),
+        _ => return None,
+    })
+}
+
+fn tens_word(word: &str) -> Option<u16> {
+    Some(match word {
+        "twenty" => 20,
+        "thirty" => 30,
+        "forty" => 40,
+        "fifty" => 50,
+        "sixty" => 60,
+        "seventy" => 70,
+        "eighty" => 80,
+        "ninety" => 90,
+        _ => return None,
+    })
+}
+
+/// Urai bilangan kata di posisi `at`: digit, kata Indonesia
+/// (tiga puluh delapan, dua belas, sebelas), atau kata Inggris
+/// (thirty-eight/thirty eight). Mengembalikan nilai dan jumlah
+/// token yang dikonsumsi. Nilai di atas 60 tetap dikembalikan
+/// supaya pemanggil memberi galat rentang yang jelas, bukan
+/// galat bentuk. `None` bila token pertama bukan bilangan.
+fn parse_number_words(words: &[String], at: usize) -> Option<(u32, usize)> {
+    let first = words.get(at)?.as_str();
+    if !first.is_empty() && first.bytes().all(|b| b.is_ascii_digit()) {
+        // Digit sangat panjang: nilai jenuh, tetap galat rentang.
+        let value = first.parse::<u32>().unwrap_or(u32::MAX);
+        return Some((value, 1));
+    }
+    if first == "seratus" {
+        return Some((100, 1));
+    }
+    if let Some(tens) = tens_word(first) {
+        if let Some((unit, false)) = words.get(at + 1).and_then(|w| number_word(w)) {
+            if (1..=9).contains(&unit) {
+                return Some((u32::from(tens + unit), 2));
+            }
+        }
+        return Some((u32::from(tens), 1));
+    }
+    let (value, indonesian) = number_word(first)?;
+    if indonesian && (2..=9).contains(&value) {
+        match words.get(at + 1).map(String::as_str) {
+            Some("belas") => return Some((u32::from(value + 10), 2)),
+            Some("puluh") => {
+                if let Some((unit, true)) = words.get(at + 2).and_then(|w| number_word(w)) {
+                    if (1..=9).contains(&unit) {
+                        return Some((u32::from(value * 10 + unit), 3));
+                    }
+                }
+                return Some((u32::from(value * 10), 2));
+            }
+            _ => {}
+        }
+    }
+    Some((u32::from(value), 1))
+}
+
+/// Apakah teks ini upaya perintah elemen bernomor (sah atau
+/// cacat)? Dipakai routing: bentuk ini perintah lokal persis,
+/// tidak pernah diteruskan ke bridge walaupun cacat.
+pub fn is_numbered_element_command(input: &str) -> bool {
+    parse_numbered_command(input).is_some()
+}
+
+/// Bentuk elemen bernomor kontrak bridge/pemilik, longgar di
+/// permukaan yang dipakai pemilik sungguhan:
+///
+/// `aktifkan elemen 38`, `Aktifkan Element Nomor 38`,
+/// `activate element number thirty-eight`,
+/// `aktifkan elemen tiga puluh delapan`,
+/// `isi elemen 38 dengan <teks>`, `fill element 38 with <text>`,
+/// masing-masing boleh memakai `[snapshot <token 16 hex>]`
+/// sesudah nomor. Kata nomor/number boleh ada atau tidak,
+/// ejaan elemen/element boleh campur bahasa, kapitalisasi bebas.
+///
+/// Nomor 1..=60 (digit atau kata bilangan ID/EN). Begitu bentuk
+/// `<kata kerja> elemen|element` dikenali, perintah ini milik
+/// parser lokal: bentuk cacat adalah galat klarifikasi jelas,
+/// bukan deskripsi tebakan dan bukan tujuan bridge.
 pub fn parse_numbered_command(input: &str) -> Option<Result<ElementDescription, String>> {
     let trimmed = input.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    let words: Vec<&str> = lower.split_whitespace().collect();
-    let mentions = words
-        .windows(2)
-        .any(|w| (w[0] == "elemen" && w[1] == "nomor") || (w[0] == "element" && w[1] == "number"));
-    if !mentions {
-        return None;
+    // Token huruf kecil + rentang byte aslinya. Tanda hubung
+    // memisahkan kata bilangan Inggris (thirty-eight) tetapi
+    // rentang tiap potongan tetap menunjuk teks asli, supaya
+    // teks isi sesudah penanda diambil persis apa adanya.
+    let mut words: Vec<String> = Vec::new();
+    let mut word_ends: Vec<usize> = Vec::new();
+    let mut cursor = 0usize;
+    for word in trimmed.split_whitespace() {
+        let Some(found) = trimmed[cursor..].find(word) else {
+            break;
+        };
+        let begin = cursor + found;
+        cursor = begin + word.len();
+        let mut piece_start = 0usize;
+        for piece in word.split('-') {
+            let piece_begin = begin + piece_start;
+            piece_start += piece.len() + 1;
+            let cleaned = piece
+                .trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '"' | '\'' | '.' | '!'))
+                .to_ascii_lowercase();
+            if cleaned.is_empty() {
+                continue;
+            }
+            words.push(cleaned);
+            word_ends.push(piece_begin + piece.len());
+        }
     }
-    let verb = words.first().copied().unwrap_or("");
+    let verb = words.first().map(String::as_str).unwrap_or("");
     let intent = match verb {
-        "aktifkan" | "activate" | "klik" | "click" | "pilih" | "select" => {
+        "aktifkan" | "activate" | "klik" | "click" | "pilih" | "select" | "tekan" | "press" => {
             GroundingIntent::Activate
         }
         "isi" | "fill" => GroundingIntent::Type,
-        _ => {
-            return Some(Err(
-                "bentuknya 'aktifkan elemen nomor <n> snapshot <token>' atau 'isi elemen nomor <n> snapshot <token> dengan <teks>'"
-                    .to_string(),
-            ))
-        }
+        _ => return None,
     };
-    // posisi kata nomor/number
-    let at = words.windows(2).position(|w| {
-        (w[0] == "elemen" && w[1] == "nomor") || (w[0] == "element" && w[1] == "number")
-    })?;
-    if at != 1 {
-        return Some(Err(
-            "bentuknya 'aktifkan elemen nomor <n> snapshot <token>'".to_string(),
-        ));
+    // Hanya bentuk "<kerja> elemen|element ..." yang diklaim.
+    // "aktifkan tombol simpan" / "isi kolom email ..." tetap
+    // milik parser lain.
+    if !matches!(words.get(1).map(String::as_str), Some("elemen" | "element")) {
+        return None;
     }
-    let Some(number_word) = words.get(at + 2) else {
-        return Some(Err("nomor elemen belum disebut".to_string()));
-    };
-    let Ok(number) = number_word.parse::<u16>() else {
+    let bentuk = "bentuknya 'aktifkan elemen 38' / 'aktifkan elemen nomor 38' atau \
+                  'isi elemen 38 dengan <teks persis>'";
+    let mut index = 2usize;
+    // Kata nomor/number/nomornya opsional; "no" hanya bila
+    // langsung diikuti bilangan ("elemen no 38").
+    match words.get(index).map(String::as_str) {
+        Some("nomor" | "number" | "nomornya") => index += 1,
+        Some("no") if parse_number_words(&words, index + 1).is_some() => index += 1,
+        _ => {}
+    }
+    let Some((value, consumed)) = parse_number_words(&words, index) else {
         return Some(Err(format!(
-            "nomor elemen '{number_word}' bukan angka 1..=60"
+            "nomor elemen belum disebut atau bukan bilangan; {bentuk}"
         )));
     };
-    if !(1..=60).contains(&number) {
-        return Some(Err(format!("nomor elemen {number} di luar 1..=60")));
+    if !(1..=60).contains(&value) {
+        return Some(Err(format!(
+            "nomor elemen {value} di luar 1..=60; daftar elemen dulu untuk melihat nomornya"
+        )));
     }
-    let mut index = at + 3;
+    let number = value as u16;
+    index += consumed;
     let mut snapshot = String::new();
-    if words.get(index) == Some(&"snapshot") {
+    if words.get(index).map(String::as_str) == Some("snapshot") {
         let Some(token) = words.get(index + 1) else {
             return Some(Err("token snapshot belum disebut".to_string()));
         };
@@ -1366,52 +1496,35 @@ pub fn parse_numbered_command(input: &str) -> Option<Result<ElementDescription, 
                     .to_string(),
             ));
         }
-        snapshot = (*token).to_string();
+        snapshot = token.clone();
         index += 2;
     }
     let mut text = None;
     if intent == GroundingIntent::Type {
-        if !matches!(words.get(index), Some(&"dengan") | Some(&"with")) {
+        if !matches!(
+            words.get(index).map(String::as_str),
+            Some("dengan" | "with")
+        ) {
             return Some(Err(
-                "bentuknya 'isi elemen nomor <n> snapshot <token> dengan <teks persis>'"
-                    .to_string(),
+                "bentuknya 'isi elemen 38 dengan <teks persis>'".to_string()
             ));
         }
-        // Teks persis dari masukan asli sesudah penanda
-        // pertama yang terikat posisi kata penanda dalam
-        // tata bahasa perintah: teks isi yang sendiri
-        // mengandung "dengan"/"with" tidak terpotong.
-        let marker = words[index];
-        // Rentang byte tiap kata dari split_whitespace yang
-        // sama dengan penguraian kata di atas: kata berikutnya
-        // adalah kemunculan pertama sesudah kursor karena di
-        // antaranya hanya ada spasi pemisah.
-        let mut word_ranges = Vec::new();
-        let mut cursor = 0usize;
-        for word in trimmed.split_whitespace() {
-            let Some(found) = trimmed[cursor..].find(word) else {
-                break;
-            };
-            let begin = cursor + found;
-            word_ranges.push((begin, begin + word.len()));
-            cursor = begin + word.len();
-        }
-        let Some(&(_, marker_end)) = word_ranges.get(index) else {
+        // Teks persis dari masukan asli sesudah penanda pertama
+        // yang terikat posisi tata bahasa: teks isi yang sendiri
+        // mengandung "dengan"/"with"/kata bilangan tidak terpotong
+        // dan kapitalisasinya utuh.
+        let Some(&marker_end) = word_ends.get(index) else {
             return Some(Err("teks isi belum disebut".to_string()));
         };
-        debug_assert_eq!(
-            trimmed[word_ranges[index].0..marker_end].to_ascii_lowercase(),
-            marker
-        );
         let raw = trimmed[marker_end..].trim();
         if raw.is_empty() {
             return Some(Err("teks isi belum disebut".to_string()));
         }
         text = Some(raw.to_string());
     } else if index != words.len() {
-        return Some(Err(
-            "aktifkan elemen nomor tidak memakai argumen sesudah nomor/token".to_string(),
-        ));
+        return Some(Err(format!(
+            "aktifkan elemen bernomor tidak memakai argumen sesudah nomor/token; {bentuk}"
+        )));
     }
     Some(Ok(ElementDescription {
         intent,

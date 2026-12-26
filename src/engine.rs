@@ -2,8 +2,12 @@
 //! apa pun kelas risikonya dan dari jalur mana pun (suara, ketik,
 //! CLI, rencana bridge/AI). Keputusan pemilik: tidak ada izin,
 //! persetujuan, atau klik setuju di jalur mana pun. Klasifikasi
-//! sepele/berisiko hanya label audit. Yang belum persis/ambigu
-//! adalah klarifikasi jujur, bukan tebakan. Berhenti darurat
+//! sepele/berisiko hanya label audit. SEMAR tidak pernah menolak
+//! permintaan pemilik: yang belum persis/ambigu dicoba lokal
+//! (fuzzy katalog/alias/elemen) lalu diteruskan ke Muse AI
+//! bridge untuk ditafsirkan dan dijalankan; hanya kegagalan
+//! teknis jujur sesudah usaha nyata yang berhenti. Berhenti
+//! darurat
 //! tetap menghentikan aksi baru sampai reset, dan semua aksi
 //! tercatat di audit log.
 
@@ -16,10 +20,10 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::catalog::{
-    format_clock_date, format_date_short, format_size, list_dir_meta, miss_reason_code,
-    next_clock_unix, render_catalog, search_files_meta, search_files_root, split_compound,
-    validate_allow_dir, AllowDir, DailyAction, ReminderKind, ScreenshotScope, WindowBound,
-    BRIGHTNESS_FLOOR,
+    format_clock_date, format_date_short, format_size, fuzzy_catalog_verbs, list_dir_meta,
+    miss_reason_code, near_miss_word, next_clock_unix, render_catalog, search_files_meta,
+    search_files_root, split_compound, validate_allow_dir, AllowDir, DailyAction, ReminderKind,
+    ScreenshotScope, WindowBound, BRIGHTNESS_FLOOR,
 };
 use crate::command::{
     classify_action, classify_command_with_context, is_destructive_or_external, normalize_ref_name,
@@ -44,8 +48,8 @@ use crate::memory::{MemoryAction, MemoryKind, MemoryLayer, MemoryStore};
 use crate::observe::{Observation, Origin, StateDiff, Taint};
 use crate::receipt::{Receipt, ReceiptStack, Reversibility};
 use crate::routing::{
-    classify as route_classify, CallKind, LocalMatch, ModelTier, PrivacyState, Route,
-    RouteDecision, TokenLedger, UsageSnapshot,
+    classify as route_classify, CallKind, LocalMatch, ModelTier, PrivacyState, RouteDecision,
+    TokenLedger, UsageSnapshot,
 };
 use crate::sandbox::Sandbox;
 use crate::tray::{tray_summary, TrayState};
@@ -56,6 +60,7 @@ use crate::verify::{
 };
 use crate::voice::{is_voice_confirm_word, prepare_voice_command, spoken_summary, CommandSource};
 use crate::voiceprint::{VoiceGuard, VoiceProfile};
+use crate::wave::WaveState;
 
 /// Aplikasi yang boleh dibuka: nama -> path absolut + argumen tetap.
 /// Pengguna tidak pernah bisa menambah argumen sendiri.
@@ -513,10 +518,13 @@ pub struct Outcome {
     pub miss: Option<MissInfo>,
 }
 
-/// Miss parse lokal + keputusan routingnya. `offer_bridge` hanya
-/// true untuk teks pemilik langsung, rute model, privasi mati;
-/// tujuan diteruskan ke bridge dan rencananya langsung dijalankan
-/// tanpa izin/pratinjau. Suara tidak pernah ditawarkan.
+/// Miss parse lokal + keputusan routingnya. Keputusan pemilik:
+/// SEMAR tidak pernah menolak permintaannya, jadi `offer_bridge`
+/// true untuk setiap perintah pemilik langsung (teks maupun
+/// suara) yang belum persis — asing, ambigu, sensitif — selama
+/// mode privasi mati dan isinya bukan data memori pribadi;
+/// tujuan diteruskan ke bridge dan rencananya langsung
+/// dijalankan tanpa izin/pratinjau.
 #[derive(Debug, Clone)]
 pub struct MissInfo {
     pub decision: RouteDecision,
@@ -685,6 +693,184 @@ fn fingerprint_app(path: &Path) -> Option<PinIdentity> {
     })
 }
 
+/// Registry eksplisit rute modul: frasa perintah pemilik ->
+/// modul yang menjalankannya. Katalog, bantuan CLI, dan tes
+/// smoke membaca daftar ini; handler-nya `handle_module_command`.
+pub const MODULE_ROUTES: &[(&str, &str)] = &[
+    ("baca teks layar", "visual2"),
+    ("cari teks layar <teks>", "visual2"),
+    ("tandai layar", "visual2"),
+    ("alat mcp", "mcp_transport"),
+    ("snapshot mcp", "mcp_transport"),
+    (
+        "sambung browser ws://127.0.0.1:9222/devtools/page/<id>",
+        "cdp",
+    ),
+    ("dom browser", "cdp"),
+    ("klik dom <indeks>", "cdp"),
+    ("ketik dom <indeks> <teks>", "cdp"),
+    ("navigasi browser <url>", "cdp"),
+    ("teks halaman browser", "cdp"),
+    ("transkrip offline <berkas.wav>", "voice_offline"),
+    ("ingat fakta <subjek> <predikat> <nilai>", "memory_temporal"),
+    ("fakta <subjek> <predikat>", "memory_temporal"),
+    ("cari fakta <kata>", "memory_temporal"),
+    ("riwayat fakta <subjek> <predikat>", "memory_temporal"),
+    ("lupakan fakta <subjek> <predikat>", "memory_temporal"),
+    ("profil fakta", "memory_temporal"),
+    ("benchmark semar [jumlah]", "bench_harness"),
+];
+
+/// Rute modul untuk satu frasa perintah, bila ada:
+/// (frasa registry, modul, berisiko). Dipakai `semar check`
+/// supaya klasifikasi kering sama dengan jalur jalan.
+pub fn module_route_for(input: &str) -> Option<(&'static str, &'static str, bool)> {
+    let lower = crate::command::strip_wake_call(input.trim())
+        .trim()
+        .to_lowercase();
+    for (phrase, module) in MODULE_ROUTES {
+        let head = phrase.split(" <").next().unwrap_or(phrase);
+        let head = head.split(" [").next().unwrap_or(head);
+        if lower == head || lower.starts_with(&format!("{head} ")) {
+            let risky = *module == "cdp"
+                || head.starts_with("ingat fakta")
+                || head.starts_with("lupakan fakta");
+            return Some((phrase, module, risky));
+        }
+    }
+    if lower.starts_with("fakta ") {
+        return Some(("fakta <subjek> <predikat>", "memory_temporal", false));
+    }
+    None
+}
+
+/// Cari ulang elemen snapshot MCP pada pohon segar tepat sebelum
+/// aksi. Kecocokan wajib utuh: role, nama, aplikasi (leluhur
+/// pertama snapshot), dan bounds persis — termasuk beda antara
+/// tidak punya bounds dan bounds bernilai nol. Nol kandidat =
+/// elemen hilang/berubah; lebih dari satu kandidat persis sama =
+/// ambigu dan tidak ada yang dieksekusi (yang pertama tidak
+/// pernah ditebak), pemanggil harus snapshot ulang.
+fn resolve_mcp_element<'a>(
+    elements: &'a [crate::desktop_state::ElementSnapshot],
+    el: &crate::mcp_transport::SnapElement,
+) -> Result<&'a crate::desktop_state::ElementSnapshot, String> {
+    let app = el.raw.ancestors.first().ok_or_else(|| {
+        format!(
+            "elemen {:?} tanpa leluhur aplikasi; snapshot ulang",
+            el.raw.name
+        )
+    })?;
+    let mut matches = elements.iter().filter(|e| {
+        if e.role.key() != el.raw.role || e.name != el.raw.name || e.app != *app {
+            return false;
+        }
+        match (el.raw.has_bounds, e.bounds) {
+            (false, None) => true,
+            (true, Some(b)) => {
+                b.x == el.raw.x
+                    && b.y == el.raw.y
+                    && i32::try_from(b.width).unwrap_or(i32::MAX) == el.raw.w
+                    && i32::try_from(b.height).unwrap_or(i32::MAX) == el.raw.h
+            }
+            _ => false,
+        }
+    });
+    let found = matches.next().ok_or_else(|| {
+        format!(
+            "elemen {:?} sudah tidak ada atau berubah; snapshot ulang",
+            el.raw.name
+        )
+    })?;
+    if matches.next().is_some() {
+        let total = 2 + matches.count();
+        return Err(format!(
+            "elemen {:?} ambigu: {total} kandidat persis sama (role, nama, aplikasi, bounds); tidak ada aksi yang dikirim, snapshot ulang",
+            el.raw.name
+        ));
+    }
+    Ok(found)
+}
+
+/// Sisa teks sesudah `prefix` (bentuk huruf kecil) dicocokkan
+/// tanpa peka huruf besar/kecil, aman Unicode. Offset tidak
+/// pernah diambil dari string hasil `to_lowercase` — panjang
+/// byte-nya bisa berubah (U+212A KELVIN SIGN 3 byte menjadi
+/// `k` 1 byte, U+0130 mengembang jadi dua scalar) sehingga
+/// memotong teks asli pada offset itu salah hasil atau panik.
+/// Di sini tiap karakter asli di-lowercase dan dicocokkan satu
+/// per satu; sisa hanya dikembalikan pada batas karakter asli,
+/// dan awalan yang berakhir di tengah ekspansi lowercase satu
+/// karakter (mis. `i` pada `İ`) tidak dianggap cocok.
+fn arg_after_prefix<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let mut wanted = prefix.chars().peekable();
+    if wanted.peek().is_none() {
+        return Some(text);
+    }
+    for (index, ch) in text.char_indices() {
+        for lowered in ch.to_lowercase() {
+            match wanted.next() {
+                Some(expected) if expected == lowered => {}
+                _ => return None,
+            }
+        }
+        if wanted.peek().is_none() {
+            return Some(&text[index + ch.len_utf8()..]);
+        }
+    }
+    None
+}
+
+/// Backend desktop nyata untuk server MCP transport: snapshot
+/// dari pohon elemen mesin, klik/ketik lewat aktivasi elemen
+/// beridentitas persis yang dicari ulang saat aksi.
+pub struct EngineMcpBackend {
+    desktop: Arc<dyn Desktop>,
+}
+
+impl crate::mcp_transport::DesktopBackend for EngineMcpBackend {
+    fn snapshot(&mut self) -> Result<Vec<crate::mcp_transport::RawElement>, String> {
+        let elements = self.desktop.elements()?;
+        Ok(elements
+            .iter()
+            .map(|el| {
+                let mut raw = crate::mcp_transport::RawElement::new(el.role.key(), &el.name)
+                    .with_ancestors(&[el.app.as_str()]);
+                if let Some(b) = el.bounds {
+                    raw = raw.with_bounds(
+                        b.x,
+                        b.y,
+                        i32::try_from(b.width).unwrap_or(i32::MAX),
+                        i32::try_from(b.height).unwrap_or(i32::MAX),
+                    );
+                }
+                raw.enabled = el.enabled;
+                raw
+            })
+            .collect())
+    }
+    fn click(&mut self, el: &crate::mcp_transport::SnapElement) -> Result<String, String> {
+        let elements = self.desktop.elements()?;
+        let found = resolve_mcp_element(&elements, el)?;
+        self.desktop.activate_element(&found.identity())?;
+        Ok(format!("klik {} {:?}", el.raw.role, el.raw.name))
+    }
+    fn type_text(
+        &mut self,
+        el: &crate::mcp_transport::SnapElement,
+        text: &str,
+    ) -> Result<String, String> {
+        let elements = self.desktop.elements()?;
+        let found = resolve_mcp_element(&elements, el)?;
+        self.desktop.type_in_element(&found.identity(), text)?;
+        Ok(format!(
+            "ketik {} karakter di {:?}",
+            text.chars().count(),
+            el.raw.name
+        ))
+    }
+}
+
 pub struct Engine {
     sandbox: Sandbox,
     apps: BTreeMap<String, AllowApp>,
@@ -771,6 +957,23 @@ pub struct Engine {
     /// Cache pohon elemen 300 ms untuk daftar/bridge
     /// beruntun; aksi tidak pernah memakai cache ini.
     element_tree_cache: Mutex<Option<ElementTreeCache>>,
+    /// Fasad gelombang besar (diagnostik/saran panel saja, tanpa
+    /// gerbang apa pun): crop-zoom/router/DAG/Best-of-N/learn/
+    /// semantik/interrupt/proaktif/MCP-A2A.
+    wave: Mutex<WaveState>,
+    /// Screenshot grayscale terakhir dari perintah tangkap layar
+    /// eksplisit pemilik (RAM saja, segar <=60 detik): sumber
+    /// kandidat visual/OCR grounding. Tidak pernah diambil
+    /// otomatis, tidak disimpan, tidak dikirim ke bridge.
+    last_screenshot_gray: Mutex<Option<(std::sync::Arc<crate::visual::GrayImage>, u64)>>,
+    /// Fakta bi-temporal pemilik (persisten di sandbox).
+    temporal: Mutex<crate::memory_temporal::TemporalMemory>,
+    /// Sesi browser CDP loopback yang sedang tersambung.
+    browser: Mutex<Option<crate::cdp::BrowserSession<crate::cdp::TcpWsTransport>>>,
+    /// Snapshot MCP terakhir untuk diff perintah snapshot mcp.
+    mcp_snapshot: Mutex<Option<crate::mcp_transport::Snapshot>>,
+    /// Server MCP transport (endpoint HUD /mcp + CLI stdio).
+    mcp_server: Mutex<crate::mcp_transport::McpTransportServer<EngineMcpBackend>>,
 }
 
 /// Satu timer/alarm/pengingat deklaratif: hanya notifikasi lokal
@@ -1430,23 +1633,51 @@ fn save_small_state_file(
         }
     }
     static SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let tmp = root.join(format!("{tmp_prefix}.tmp-{}-{seq}", std::process::id()));
-    let _ = std::fs::remove_file(&tmp);
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+    // Tmp dibuat create_new 0600; nama yang sudah ada (sisa crash
+    // atau tanam symlink) tidak pernah dibuka/diikuti, dicoba
+    // nama berikutnya.
+    let mut tmp = PathBuf::new();
+    let mut write_result: Result<(), std::io::Error> =
+        Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
+    for _ in 0..16 {
+        let seq = SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        tmp = root.join(format!("{tmp_prefix}.tmp-{}-{seq}", std::process::id()));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&tmp) {
+            Ok(mut file) => {
+                write_result = file
+                    .write_all(text.as_bytes())
+                    .and_then(|()| file.sync_all());
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                write_result = Err(e);
+                continue;
+            }
+            Err(e) => {
+                write_result = Err(e);
+                break;
+            }
+        }
     }
-    let write_result = options.open(&tmp).and_then(|mut file| {
-        file.write_all(text.as_bytes())?;
-        file.sync_all()
-    });
     if let Err(e) = write_result {
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("{file_name} tidak bisa disimpan: {e}"));
+    }
+    // Cek ulang tepat sebelum rename: target yang berubah jadi
+    // symlink/bukan berkas biasa sejak cek pertama ditolak,
+    // tmp dibersihkan, target tidak disentuh.
+    if let Ok(meta) = std::fs::symlink_metadata(&path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("berkas {file_name} bukan berkas biasa, ditolak"));
+        }
     }
     std::fs::rename(&tmp, &path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
@@ -1769,6 +2000,16 @@ impl Engine {
         let reminders = Arc::new(Mutex::new(reminders));
         let privacy_state = load_privacy_state(&sandbox);
         let memory = MemoryStore::load(sandbox.root());
+        // Learn/semantik gelombang dimuat dari sandbox; gagal
+        // muat tidak menolak start (RAM saja + status panel).
+        let wave = WaveState::with_persist_dir(&sandbox.root().join(".semar-wave"));
+        let temporal = std::fs::read_to_string(sandbox.root().join(".semar-fakta-temporal.txt"))
+            .ok()
+            .and_then(|data| crate::memory_temporal::TemporalMemory::deserialize(&data).ok())
+            .unwrap_or_default();
+        let mcp_server = crate::mcp_transport::McpTransportServer::new(EngineMcpBackend {
+            desktop: desktop.clone(),
+        });
         let engine = Self {
             voice_guard: Mutex::new(voice_guard),
             sandbox,
@@ -1810,6 +2051,12 @@ impl Engine {
             memory: Mutex::new(memory),
             numbered_elements: Mutex::new(None),
             element_tree_cache: Mutex::new(None),
+            wave: Mutex::new(wave),
+            last_screenshot_gray: Mutex::new(None),
+            temporal: Mutex::new(temporal),
+            browser: Mutex::new(None),
+            mcp_snapshot: Mutex::new(None),
+            mcp_server: Mutex::new(mcp_server),
         };
         let scheduled: Vec<ReminderEntry> = engine
             .reminders
@@ -2237,7 +2484,7 @@ impl Engine {
         tray_summary(state, self.has_voice_profile())
     }
 
-    /// Audit rencana Mandor: hanya hitungan, tidak pernah tujuan,
+    /// Audit rencana Muse AI: hanya hitungan, tidak pernah tujuan,
     /// ringkasan AI, atau isi langkah (bisa memuat teks sensitif).
     pub fn audit_mandor_plan(&self, planned: usize, executed: usize, halted: bool) {
         self.audit_best_effort(
@@ -2325,7 +2572,7 @@ impl Engine {
         let state = self.privacy_state();
         if state.on {
             return Err(
-                "mode privasi lokal nyala: tujuan tidak dikirim ke bridge.                  Perintah lokal tetap jalan; matikan mode privasi bila                  mau memakai Mandor."
+                "mode privasi lokal nyala: tujuan tidak dikirim ke bridge.                  Perintah lokal tetap jalan; matikan mode privasi bila                  mau memakai Muse AI."
                     .to_string(),
             );
         }
@@ -2646,6 +2893,245 @@ impl Engine {
         self.audit_best_effort("rate_limited", &format!("route={route}"));
     }
 
+    /// Hasil miss pemilik yang belum persis: diteruskan ke Muse
+    /// AI bridge untuk ditafsirkan dan dijalankan, bukan vonis
+    /// penolakan. Pengecualian hanya keadaan teknis pemilik
+    /// sendiri: mode privasi nyala (egress ditutup saklar Bos)
+    /// dan teks memori (data pribadi tetap lokal). `context`
+    /// adalah frasa pembuka netral, mis. "Perintah majemuk ini".
+    fn bridge_miss_outcome(
+        &self,
+        transcript: String,
+        goal: &str,
+        source: CommandSource,
+        context: &str,
+    ) -> Outcome {
+        let decision = route_classify(goal, LocalMatch::Miss);
+        self.audit_best_effort(
+            "klarifikasi",
+            &format!(
+                "reason={} source={} bytes={} route={} route_reason={}",
+                miss_reason_code(goal),
+                source.label(),
+                goal.len(),
+                decision.route.label(),
+                decision.reason
+            ),
+        );
+        let privacy_on = self.privacy_state().on;
+        let memory_intent = crate::memory::memory_intent(goal);
+        let offer_bridge = source != CommandSource::AiPlan
+            && !memory_intent
+            && !privacy_on
+            && !goal.trim().is_empty();
+        let (classification, message) = if offer_bridge {
+            (
+                "DITERUSKAN",
+                format!(
+                    "Siap, Bos. {context} diteruskan ke Muse AI untuk \
+                     ditafsirkan dan rencananya langsung dijalankan."
+                ),
+            )
+        } else if memory_intent {
+            (
+                "KLARIFIKASI",
+                "Siap, Bos. Perintah memori tetap lokal supaya data pribadi \
+                 tidak keluar; bentuknya 'ingat <kunci> adalah <nilai>', \
+                 'lihat memori', atau 'lupakan <kunci>'."
+                    .to_string(),
+            )
+        } else if privacy_on {
+            (
+                "KLARIFIKASI",
+                format!(
+                    "Siap, Bos. {context} sudah dicoba lokal, tetapi mode \
+                     privasi lokal sedang nyala atas pengaturan Bos, jadi \
+                     belum bisa diteruskan ke Muse AI. Ucapkan 'mode \
+                     privasi mati' lalu ulangi perintahnya, langsung \
+                     diteruskan dan dijalankan."
+                ),
+            )
+        } else {
+            (
+                "KLARIFIKASI",
+                "Siap, Bos. Sebutkan perintahnya, langsung saya jalankan.".to_string(),
+            )
+        };
+        let mut outcome = Outcome::new(transcript, classification.to_string(), message);
+        outcome.miss = Some(MissInfo {
+            decision,
+            goal: goal.to_string(),
+            offer_bridge,
+        });
+        outcome
+    }
+
+    /// Usaha lokal terakhir sebelum perintah pemilik diteruskan
+    /// ke bridge (juga jalur utama bila bridge belum dipasang):
+    /// buang kata sopan pembuka/penutup, perbaiki salah ketik satu
+    /// huruf pada kata kerja katalog / nama aplikasi / nama alias,
+    /// dan bentuk kanonik elemen bernomor. Hanya hasil parse yang
+    /// tunggal yang dipakai; koreksi kata kerja wajib sepele
+    /// (target tidak pernah ditebak), sisanya perintah eksplisit
+    /// pemilik/alias buatannya sendiri. Tidak ketemu/tidak tunggal
+    /// = None, lalu bridge yang menafsirkan.
+    fn fuzzy_local_action(&self, effective: &str) -> Option<Action> {
+        let apps = self.app_names();
+        let mut bases: Vec<String> = vec![effective.trim().to_string()];
+        // Kata sopan: "tolong buka chrome", "buka chrome dong".
+        let mut stripped = effective.trim().to_string();
+        loop {
+            let lower = stripped.to_ascii_lowercase();
+            let mut changed = false;
+            for prefix in ["tolong ", "please ", "mohon ", "coba "] {
+                if lower.starts_with(prefix) {
+                    stripped = stripped[prefix.len()..].trim_start().to_string();
+                    changed = true;
+                }
+            }
+            for suffix in [" dong", " ya", " plis", " please"] {
+                if lower.ends_with(suffix) && stripped.len() > suffix.len() {
+                    stripped = stripped[..stripped.len() - suffix.len()]
+                        .trim_end()
+                        .to_string();
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        if stripped != bases[0] && !stripped.is_empty() {
+            bases.push(stripped);
+        }
+        for base in &bases {
+            if base != effective.trim() {
+                if let Ok(action) = parse_command(base, &apps) {
+                    return Some(action);
+                }
+            }
+        }
+        // Elemen bernomor bentuk bebas: "klik elemen 3",
+        // "isi elemen 3 dengan halo" -> bentuk kanonik persis.
+        {
+            let tokens: Vec<&str> = effective.split_whitespace().collect();
+            let lower: Vec<String> = tokens.iter().map(|t| t.to_ascii_lowercase()).collect();
+            if let Some(pos) = lower.iter().position(|t| t == "elemen" || t == "element") {
+                if let Some(number) = lower.get(pos + 1).and_then(|t| {
+                    t.trim_matches(|c: char| !c.is_ascii_digit())
+                        .parse::<u32>()
+                        .ok()
+                }) {
+                    let intent = lower.iter().any(|t| {
+                        matches!(
+                            t.as_str(),
+                            "klik" | "tekan" | "aktifkan" | "centang" | "pilih" | "click"
+                        )
+                    });
+                    let fill = lower
+                        .iter()
+                        .position(|t| t == "dengan" || t == "with")
+                        .filter(|&d| d > pos + 1)
+                        .map(|d| tokens[d + 1..].join(" "))
+                        .filter(|text| !text.is_empty());
+                    let candidate = if let Some(text) = fill {
+                        Some(format!("isi elemen {number} dengan {text}"))
+                    } else if intent {
+                        Some(format!("aktifkan elemen {number}"))
+                    } else {
+                        None
+                    };
+                    if let Some(candidate) = candidate {
+                        if candidate != effective.trim() {
+                            if let Ok(action) = parse_command(&candidate, &apps) {
+                                return Some(action);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Salah ketik nama alias utuh: tunggal saja.
+        {
+            let key = crate::command::strip_wake_call(effective.trim())
+                .trim()
+                .to_ascii_lowercase();
+            let aliases = self.aliases.lock().unwrap_or_else(|e| e.into_inner());
+            let near: Vec<&String> = aliases
+                .keys()
+                .filter(|name| near_miss_word(&key, name))
+                .collect();
+            if near.len() == 1 {
+                if let Some(expansion) = aliases.get(near[0]) {
+                    if let Ok(action) = parse_command(expansion, &apps) {
+                        return Some(action);
+                    }
+                }
+            }
+        }
+        // Salah ketik nama aplikasi: "buka chrom" -> chrome.
+        {
+            let tokens: Vec<&str> = effective.split_whitespace().collect();
+            if tokens.len() == 2
+                && matches!(
+                    tokens[0].to_ascii_lowercase().as_str(),
+                    "buka" | "bukakan" | "fokus" | "jalankan" | "open" | "focus" | "run"
+                )
+            {
+                let target = tokens[1].to_ascii_lowercase();
+                let near: Vec<&String> = apps
+                    .iter()
+                    .filter(|name| near_miss_word(&target, &name.to_ascii_lowercase()))
+                    .collect();
+                if near.len() == 1 {
+                    let candidate = format!("{} {}", tokens[0], near[0]);
+                    if let Ok(action) = parse_command(&candidate, &apps) {
+                        return Some(action);
+                    }
+                }
+            }
+        }
+        // Salah ketik kata kerja katalog pada dua kata pertama:
+        // hasil parse wajib tunggal dan sepele.
+        let mut found: Vec<Action> = Vec::new();
+        for base in &bases {
+            let tokens: Vec<&str> = base.split_whitespace().collect();
+            for index in 0..tokens.len().min(2) {
+                // Kata kerja katalog + kata benda perintah umum
+                // ("daftar filee", "volume naikk").
+                let mut verbs = fuzzy_catalog_verbs(tokens[index]);
+                for extra in [
+                    "file", "berkas", "folder", "jendela", "elemen", "perintah", "volume", "naik",
+                    "turun", "baterai", "jam", "tanggal", "layar", "tab",
+                ] {
+                    if near_miss_word(&tokens[index].to_ascii_lowercase(), extra)
+                        && !verbs.contains(&extra)
+                    {
+                        verbs.push(extra);
+                    }
+                }
+                for verb in verbs {
+                    let mut candidate_tokens: Vec<&str> = tokens.clone();
+                    candidate_tokens[index] = verb;
+                    let candidate = candidate_tokens.join(" ");
+                    if let Ok(action) = parse_command(&candidate, &apps) {
+                        if classify_action(&action) == Classification::Trivial
+                            && !found
+                                .iter()
+                                .any(|a: &Action| a.display_exact() == action.display_exact())
+                        {
+                            found.push(action);
+                        }
+                    }
+                }
+            }
+        }
+        if found.len() == 1 {
+            return found.into_iter().next();
+        }
+        None
+    }
+
     /// Tangani satu perintah teks. Semua aksi persis langsung
     /// jalan, sepele maupun berisiko, tanpa izin apa pun.
     pub fn handle_command(&self, input: &str) -> Outcome {
@@ -2656,8 +3142,8 @@ impl Engine {
     /// tidak ada izin di jalur mana pun; suara yang terdengar dan
     /// ketikan panel sama-sama langsung menjalankan aksi persis
     /// yang disebut. Kata "setujui" tidak menyetujui apa pun
-    /// karena tidak ada yang menunggu. Yang belum persis adalah
-    /// klarifikasi; transkrip asli tetap ditampilkan.
+    /// karena tidak ada yang menunggu. Yang belum persis
+    /// diteruskan ke Muse AI; transkrip asli tetap ditampilkan.
     pub fn handle_command_source(&self, input: &str, source: CommandSource) -> Outcome {
         self.handle_command_features(input, source, None)
     }
@@ -2740,7 +3226,9 @@ impl Engine {
                     return Outcome::new(
                         transcript,
                         "KLARIFIKASI".to_string(),
-                        format!("Belum jalan: {reason}"),
+                        format!(
+                            "Siap, Bos. Suaranya belum terdengar sebagai perintah                              ({reason}); ucapkan lagi, langsung saya jalankan."
+                        ),
                     );
                 }
             },
@@ -2759,6 +3247,9 @@ impl Engine {
         }
 
         self.check_dnd_expiry();
+        if let Some(outcome) = self.handle_module_command(&transcript, &effective, source) {
+            return outcome;
+        }
 
         // Alias + majemuk pemilik: hanya bila perintah utuh tidak
         // ter-parse sebagai perintah tunggal (frasa tunggal seperti
@@ -2800,14 +3291,15 @@ impl Engine {
                 // majemuk dari berkas alias suntingan tangan
                 // ditolak, sama seperti saat alias dibuat.
                 if flag_get(&ALIAS_EXPANDED) {
-                    self.audit_best_effort(
-                        "klarifikasi",
-                        &format!("reason=alias_majemuk source={}", source.label()),
-                    );
-                    return Outcome::new(
+                    // Alias suntingan tangan mengembang ke majemuk:
+                    // seluruh ekspansinya diteruskan ke Muse AI,
+                    // bukan ditolak.
+                    return self.bridge_miss_outcome(
                         transcript,
-                        "KLARIFIKASI".to_string(),
-                        "Belum jalan: alias mengembang ke perintah majemuk; sebutkan perintahnya langsung, Bos.".to_string());
+                        &effective,
+                        source,
+                        "Perintah alias ini",
+                    );
                 }
                 if let Some(gate) = gate_slot.take() {
                     return self.handle_compound(transcript, segments, source, gate);
@@ -2826,14 +3318,7 @@ impl Engine {
         // batalkan/yang kedua): validasi buat melarangnya, jalur
         // jalan menegakkannya juga untuk berkas suntingan tangan.
         if flag_get(&ALIAS_EXPANDED) && parse_follow_up(&effective).is_some() {
-            self.audit_best_effort(
-                "klarifikasi",
-                &format!("reason=alias_follow_up source={}", source.label()),
-            );
-            return Outcome::new(
-                transcript,
-                "KLARIFIKASI".to_string(),
-                "Belum jalan: alias mengembang ke follow-up; ucapkan ulangi/batalkan langsung, Bos.".to_string());
+            return self.bridge_miss_outcome(transcript, &effective, source, "Perintah alias ini");
         }
         if source != CommandSource::AiPlan
             && !follow_up_resolved
@@ -2881,87 +3366,56 @@ impl Engine {
             Some(action) => action,
             None => match parse_command(&effective, &self.app_names()) {
                 Ok(action) => action,
-                Err(reason) => {
-                    // Log misses berkode: alasan + bytes + source,
-                    // tanpa teks mentah/hash frasa pendek. Kata tak
-                    // dikenal bisa saja kata sandi.
-                    // Miss terstruktur + routing: server meneruskan
-                    // tujuan ini ke bridge dari field ini dan
-                    // rencananya langsung dijalankan. Tawaran hanya
-                    // teks pemilik langsung, rute model, privasi
-                    // mati; suara tetap lokal, alias/majemuk/AI tidak
-                    // pernah ditawarkan.
-                    // Keputusan rute ikut detail klarifikasi yang sama
-                    // (kode saja) supaya flood miss tidak menggandakan
-                    // hitungan audit repetitif.
-                    let decision = route_classify(&effective, LocalMatch::Miss);
-                    self.audit_best_effort(
-                        "klarifikasi",
-                        &format!(
-                            "reason={} source={} bytes={} route={} route_reason={}",
-                            miss_reason_code(&effective),
-                            source.label(),
-                            effective.len(),
-                            decision.route.label(),
-                            decision.reason
-                        ),
-                    );
-                    let privacy_on = self.privacy_state().on;
-                    // Teks berniat memori yang salah bentuk tidak
-                    // pernah ditawarkan ke bridge: isinya data
-                    // pribadi pemilik, bukan tujuan bahasa bebas.
-                    let memory_intent = crate::memory::memory_intent(&effective);
-                    let offer_bridge = source != CommandSource::AiPlan
-                        && !follow_up_resolved
-                        && !flag_get(&ALIAS_EXPANDED)
-                        && !memory_intent
-                        && decision.route.tier().is_some()
-                        && !privacy_on;
-                    let mut message = format!("Belum jalan: {reason}");
-                    if memory_intent {
-                        message.push_str(
-                            " Perintah memori tetap lokal dan tidak diteruskan ke Mandor; \
-                             bentuknya 'ingat <kunci> adalah <nilai>', 'lihat memori', \
-                             atau 'lupakan <kunci>'.",
+                Err(_reason) => {
+                    // Usaha lokal terakhir dulu (fuzzy katalog/
+                    // alias/elemen, kata sopan): ketemu tunggal
+                    // langsung jalan di bawah. Langkah rencana AI
+                    // tidak ditebak lokal: kegagalannya teknis
+                    // untuk replan.
+                    if source != CommandSource::AiPlan {
+                        if let Some(action) = self.fuzzy_local_action(&effective) {
+                            self.audit_best_effort(
+                                "command_guess",
+                                &format!(
+                                    "code=fuzzy_lokal source={} bytes={} kind={}",
+                                    source.label(),
+                                    effective.len(),
+                                    action.kind()
+                                ),
+                            );
+                            action
+                        } else {
+                            // Keputusan pemilik: SEMAR tidak pernah
+                            // menolak permintaannya. Perintah asing,
+                            // ambigu, sensitif, maupun elemen
+                            // bernomor yang belum persis diteruskan
+                            // ke Muse AI dan rencananya langsung
+                            // dijalankan. Pengecualian hanya teks
+                            // memori (data pribadi tetap lokal) dan
+                            // mode privasi saklar Bos sendiri.
+                            return self.bridge_miss_outcome(
+                                transcript,
+                                &effective,
+                                source,
+                                "Perintah ini",
+                            );
+                        }
+                    } else {
+                        self.audit_best_effort(
+                            "klarifikasi",
+                            &format!(
+                                "reason={} source={} bytes={}",
+                                miss_reason_code(&effective),
+                                source.label(),
+                                effective.len()
+                            ),
+                        );
+                        return Outcome::new(
+                            transcript,
+                            "KLARIFIKASI".to_string(),
+                            "Langkah rencana belum persis; berhenti di langkah ini.".to_string(),
                         );
                     }
-                    match decision.route {
-                        Route::Klarifikasi => message.push_str(
-                            " Kurang jelas untuk diteruskan ke Mandor, Bos: \
-                             sebutkan tujuan persisnya (apa yang mau dicapai, \
-                             di aplikasi atau berkas mana).",
-                        ),
-                        Route::LokalSensitif => message.push_str(
-                            " Tujuan sensitif belum menyebut target persisnya; \
-                             sebutkan perintah lokal persisnya (mis. 'hapus berkas \
-                             catatan.txt' atau 'terminal <perintah persis>') dan \
-                             langsung jalan.",
-                        ),
-                        Route::ModelKecil | Route::ModelKuat => {
-                            if memory_intent {
-                                // Sudah dijelaskan di atas: tetap lokal.
-                            } else if privacy_on {
-                                message.push_str(
-                                    " Mode privasi lokal nyala, jadi tujuan ini \
-                                     tidak diteruskan ke bridge; perintah lokal \
-                                     tetap jalan.",
-                                );
-                            } else if source == CommandSource::Voice || offer_bridge {
-                                message.push_str(
-                                    " Tujuan ini diteruskan ke Mandor dan \
-                                     rencananya langsung dijalankan.",
-                                );
-                            }
-                        }
-                        Route::LokalKatalog | Route::LokalFollowUp => {}
-                    }
-                    let mut outcome = Outcome::new(transcript, "KLARIFIKASI".to_string(), message);
-                    outcome.miss = Some(MissInfo {
-                        decision,
-                        goal: effective.clone(),
-                        offer_bridge,
-                    });
-                    return outcome;
                 }
             },
         };
@@ -3002,7 +3456,9 @@ impl Engine {
         };
 
         // Folder hanya-baca belum dikonfigurasi operator:
-        // klarifikasi konfigurasi menyebut cara mengizinkan.
+        // perintah pemilik diteruskan ke Muse AI (ia bisa memilih
+        // jalur lain yang tersedia); langkah rencana/segmen
+        // berhenti teknis menyebut cara mengonfigurasi.
         let missing_dir = match &action {
             Action::Daily(DailyAction::ListDir { name }) => Some(name.clone()),
             Action::Daily(DailyAction::SearchFiles {
@@ -3012,6 +3468,14 @@ impl Engine {
         };
         if let Some(name) = missing_dir {
             if !self.allow_dir_names().contains(&name) {
+                if source != CommandSource::AiPlan && !follow_up_resolved {
+                    return self.bridge_miss_outcome(
+                        transcript,
+                        &effective,
+                        source,
+                        "Perintah ini",
+                    );
+                }
                 self.audit_best_effort(
                     "klarifikasi",
                     &format!("kind={} reason=allow_dir", action.kind()),
@@ -3020,7 +3484,7 @@ impl Engine {
                     transcript,
                     "KLARIFIKASI".to_string(),
                     format!(
-                        "Belum jalan: folder '{name}' belum dikonfigurasi operator; jalankan serve dengan --allow-dir {name}=/path/absolut"
+                        "Folder '{name}' belum dikonfigurasi operator; jalankan serve dengan --allow-dir {name}=/path/absolut"
                     ));
             }
         }
@@ -3037,10 +3501,10 @@ impl Engine {
 
         // Grounding deskriptif diselesaikan atas pohon elemen
         // sekarang: terpilih berubah menjadi aksi elemen persis
-        // yang lanjut ke policy di bawah; ambigu menjadi
-        // klarifikasi terenumerasi; tidak ketemu/backend belum
-        // tersambung berhenti jujur tanpa aktivasi dan tanpa
-        // screenshot otomatis.
+        // yang lanjut ke policy di bawah; ambigu/tidak ketemu pada
+        // perintah pemilik diteruskan ke Muse AI bersama daftar
+        // elemen bernomor; langkah rencana/segmen berhenti teknis
+        // tanpa aktivasi dan tanpa screenshot otomatis.
         if let Action::GroundElement { description } = &action {
             let description = description.clone();
             match self.resolve_grounding_description(&description) {
@@ -3048,22 +3512,38 @@ impl Engine {
                     action = grounding_action(&description, &candidate);
                 }
                 Ok(GroundingOutcome::Ambiguous(candidates)) => {
+                    self.audit_best_effort("grounding_clarify", "reason=ambigu");
+                    if source != CommandSource::AiPlan && !follow_up_resolved {
+                        return self.bridge_miss_outcome(
+                            transcript,
+                            &effective,
+                            source,
+                            "Perintah elemen ini",
+                        );
+                    }
                     let outcome = GroundingOutcome::Ambiguous(candidates);
                     let message = outcome
                         .clarification_text()
                         .unwrap_or_else(|| "Elemennya ambigu, Bos. Yang mana?".to_string());
-                    self.audit_best_effort("grounding_clarify", "reason=ambigu");
                     let mut out = Outcome::new(transcript, "KLARIFIKASI".to_string(), message);
                     out.failed = source == CommandSource::AiPlan;
                     return out;
                 }
                 Ok(GroundingOutcome::NotFound { reason }) => {
                     self.audit_best_effort("grounding_not_found", "");
+                    if source != CommandSource::AiPlan && !follow_up_resolved {
+                        return self.bridge_miss_outcome(
+                            transcript,
+                            &effective,
+                            source,
+                            "Perintah elemen ini",
+                        );
+                    }
                     let mut out = Outcome::new(
                         transcript,
                         "KLARIFIKASI".to_string(),
                         format!(
-                            "Tidak ketemu, Bos: {reason}. Screenshot tidak diambil otomatis; minta tangkap layar eksplisit bila mau."
+                            "Elemennya belum ketemu di layar sekarang: {reason}. Screenshot tidak diambil otomatis; minta tangkap layar eksplisit bila mau."
                         ));
                     out.failed = true;
                     return out;
@@ -3083,10 +3563,33 @@ impl Engine {
             // Prasyarat diperiksa sebelum eksekusi supaya aksi
             // yang jalan adalah aksi persis yang bisa jalan.
             // Aksi elemen diikat identitasnya sekarang;
-            // nol/ambigu/nonaktif/tersembunyi adalah klarifikasi,
-            // bukan tebakan. Selain itu langsung jalan: tidak ada
-            // izin, sidik target, atau klik setuju.
+            // nol/ambigu/nonaktif/tersembunyi pada perintah
+            // pemilik diteruskan ke Muse AI untuk ditafsirkan
+            // ulang, langkah rencana/segmen berhenti teknis.
+            // Selain itu langsung jalan: tidak ada izin, sidik
+            // target, atau klik setuju.
             if let Err(reason) = self.check_action_prerequisite(&mut action, follow_up_resolved) {
+                // Konfigurasi/data lokal (alias, pengingat) tidak
+                // bisa diperbaiki bridge: berhenti teknis jujur
+                // menyebut sebabnya. Sisanya diteruskan.
+                let local_config = matches!(
+                    &action,
+                    Action::Daily(
+                        DailyAction::AliasCreate { .. }
+                            | DailyAction::AliasRemove { .. }
+                            | DailyAction::ReminderCreate { .. }
+                            | DailyAction::ReminderCancel { .. }
+                            | DailyAction::Memory(_)
+                    )
+                );
+                if source != CommandSource::AiPlan && !follow_up_resolved && !local_config {
+                    return self.bridge_miss_outcome(
+                        transcript,
+                        &effective,
+                        source,
+                        "Perintah ini",
+                    );
+                }
                 self.audit_best_effort(
                     "klarifikasi",
                     &format!("kind={} reason=prasyarat", action.kind()),
@@ -3094,7 +3597,7 @@ impl Engine {
                 return Outcome::new(
                     transcript,
                     "KLARIFIKASI".to_string(),
-                    format!("Belum jalan: {reason}"),
+                    format!("Prasyarat langkah ini belum terpenuhi: {reason}"),
                 );
             }
             let detail = match &action {
@@ -4782,6 +5285,7 @@ impl Engine {
                     .file_len(path)
                     .ok()
                     .and_then(|n| usize::try_from(n).ok());
+                self.refresh_screenshot_cache();
                 let verdict: Verification = verify_screenshot(&info, on_disk);
                 self.audit_best_effort(
                     "executed",
@@ -5049,10 +5553,170 @@ impl Engine {
         })))
     }
 
+    /// Catat grounding ke gelombang dari kandidat nyata: kandidat
+    /// antar-jalur digabung, target kecil dihitung dari batas
+    /// elemen teratas terhadap ukuran jendela/layarnya, dan
+    /// petunjuk crop-zoom dihitung dari geometri yang sama.
+    /// Diagnostik panel saja; pilihan elemen tidak berubah.
+    fn note_grounding_wave(&self, scored: &[&ScoredCandidate], label: Option<&str>) {
+        use crate::cropzoom::{Region, Size};
+        use crate::ground_router::{Candidate as GroundCandidate, CandidateRect, GroundRoute};
+        if scored.is_empty() {
+            return;
+        }
+        let candidates: Vec<GroundCandidate> = scored
+            .iter()
+            .map(|candidate| {
+                // Id semantik dari label ternormalisasi: kandidat
+                // visual/OCR atas elemen yang sama (label sama,
+                // rect tumpang tindih kuat) melebur di merge;
+                // elemen berlabel sama yang bersebelahan tidak
+                // melebur karena rect-nya berbeda.
+                let semantic = WaveState::semantic_id(&candidate.grounding.element.name);
+                let rect = candidate
+                    .grounding
+                    .element
+                    .bounds
+                    .map(|b| CandidateRect {
+                        x: b.x,
+                        y: b.y,
+                        w: b.width,
+                        h: b.height,
+                    })
+                    .unwrap_or(CandidateRect {
+                        x: 0,
+                        y: 0,
+                        w: 0,
+                        h: 0,
+                    });
+                GroundCandidate {
+                    route: GroundRoute::Structural,
+                    semantic,
+                    score_milli: candidate.score_milli.min(1000) as u16,
+                    rect,
+                }
+            })
+            .collect();
+        let top = scored[0];
+        let target = top
+            .grounding
+            .element
+            .bounds
+            .map(|b| Region {
+                x: b.x,
+                y: b.y,
+                w: b.width,
+                h: b.height,
+            })
+            .unwrap_or(Region {
+                x: 0,
+                y: 0,
+                w: 1,
+                h: 1,
+            });
+        // Ukuran acuan: jendela elemen teratas bila backend
+        // memberinya; selain itu rentang semua kandidat; tanpa
+        // batas sama sekali acuan = target (tidak kecil).
+        let screen = top
+            .grounding
+            .window
+            .as_ref()
+            .and_then(|window| window.bounds)
+            .map(|b| Size {
+                w: b.width.max(1),
+                h: b.height.max(1),
+            })
+            .unwrap_or_else(|| {
+                let mut w = target.w.max(1);
+                let mut h = target.h.max(1);
+                for candidate in scored {
+                    if let Some(b) = candidate.grounding.element.bounds {
+                        w = w.max((b.x.max(0) as u32).saturating_add(b.width));
+                        h = h.max((b.y.max(0) as u32).saturating_add(b.height));
+                    }
+                }
+                Size { w, h }
+            });
+        // Kandidat visual/OCR hanya bila screenshot eksplisit
+        // pemilik tersedia dan masih segar; tanpa itu grounding
+        // struktural jalan seperti biasa dan tidak ada tangkapan
+        // layar otomatis.
+        let mut all_candidates = candidates;
+        let mut visual_note: Option<String> = None;
+        let fresh_screenshot = {
+            let cache = self
+                .last_screenshot_gray
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match &*cache {
+                Some((image, at_ms)) if now_ms().saturating_sub(*at_ms) <= 60_000 => {
+                    Some(std::sync::Arc::clone(image))
+                }
+                _ => None,
+            }
+        };
+        if let Some(image) = fresh_screenshot {
+            let (visual_candidates, note) = WaveState::visual_ground_candidates(&image, label);
+            visual_note = Some(note);
+            all_candidates.extend(visual_candidates);
+        }
+        all_candidates.sort_by_key(|c| std::cmp::Reverse(c.score_milli));
+        let merged = WaveState::merge_ground_candidates(&all_candidates);
+        let (small_target, crop, depth) =
+            WaveState::crop_zoom_hint(screen, target).unwrap_or((false, None, 0));
+        self.wave
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .note_grounding_merged(
+                &merged,
+                all_candidates.len(),
+                small_target,
+                crop,
+                depth,
+                visual_note.as_deref(),
+            );
+    }
+
+    /// Pasang screenshot grayscale yang sudah tersedia dari
+    /// perintah tangkap layar eksplisit pemilik sebagai sumber
+    /// kandidat visual/OCR grounding berikutnya (RAM, 60 detik).
+    pub fn cache_screenshot_gray(&self, image: crate::visual::GrayImage) {
+        *self
+            .last_screenshot_gray
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((std::sync::Arc::new(image), now_ms()));
+    }
+
+    /// Sesudah tangkap layar eksplisit berhasil: ambil versi
+    /// grayscale-nya untuk grounding visual bila backend
+    /// menyediakannya. Kegagalan diabaikan jujur (screenshot
+    /// PNG pemilik sudah tersimpan; grounding struktural tetap
+    /// jalan) dan tidak pernah mengubah hasil perintah pemilik.
+    fn refresh_screenshot_cache(&self) {
+        if let Ok(Some(image)) = self.desktop.screenshot_gray() {
+            self.cache_screenshot_gray(image);
+        }
+    }
+
+    /// Konfigurasi allowlist MCP/A2A pemilik (flag/env serve).
+    pub fn configure_mcp_a2a(
+        &self,
+        mcp_tools: &[String],
+        a2a_agents: &[String],
+        mcp_budget: Option<u64>,
+        a2a_budget: Option<u64>,
+    ) -> Result<String, String> {
+        self.wave
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .configure_mcp_a2a(mcp_tools, a2a_agents, mcp_budget, a2a_budget)
+    }
+
     /// Selesaikan deskripsi grounding atas pohon elemen backend dan
     /// pasang kandidatnya ke konteks follow-up. Backend elemen
     /// yang tidak tersedia gagal jujur terstruktur; screenshot
-    /// tidak pernah diambil dari jalur ini.
+    /// tidak pernah diambil dari jalur ini (kandidat visual hanya
+    /// dari screenshot eksplisit pemilik yang masih segar).
     fn resolve_grounding_description(
         &self,
         description: &ElementDescription,
@@ -5082,6 +5746,7 @@ impl Engine {
         };
         match &outcome {
             GroundingOutcome::Selected(candidate) => {
+                self.note_grounding_wave(&[candidate.as_ref()], description.label.as_deref());
                 let snapshot = self.grounding_snapshot_hash();
                 let mut context = self.context.lock().unwrap_or_else(|e| e.into_inner());
                 if context.epoch == epoch {
@@ -5113,6 +5778,8 @@ impl Engine {
                 );
             }
             GroundingOutcome::Ambiguous(candidates) => {
+                let refs: Vec<&ScoredCandidate> = candidates.iter().collect();
+                self.note_grounding_wave(&refs, description.label.as_deref());
                 let snapshot = self.grounding_snapshot_hash();
                 let mut context = self.context.lock().unwrap_or_else(|e| e.into_inner());
                 if context.epoch == epoch {
@@ -5481,9 +6148,10 @@ impl Engine {
     }
 
     /// Jalankan perintah majemuk pemilik sesudah validasi semua
-    /// langkah: langkah belum persis di mana pun membatalkan
-    /// semuanya sebelum eksekusi tebakan; langkah berisiko
-    /// langsung jalan semuanya.
+    /// langkah: langkah belum persis di mana pun membuat SELURUH
+    /// perintah diteruskan ke Muse AI sebelum ada langkah yang
+    /// jalan sebagian; langkah persis berisiko langsung jalan
+    /// semuanya tanpa izin.
     fn handle_compound(
         &self,
         transcript: String,
@@ -5492,22 +6160,15 @@ impl Engine {
         _gate: std::sync::MutexGuard<'_, ()>,
     ) -> Outcome {
         if segments.len() > 4 {
-            self.audit_best_effort(
-                "klarifikasi",
-                &format!("reason=majemuk_terlalu_banyak source={}", source.label()),
-            );
-            return Outcome::new(
-                transcript,
-                "KLARIFIKASI".to_string(),
-                format!(
-                    "Belum jalan: perintah majemuk maks 4 langkah (ini {}); bagi jadi dua perintah, Bos. Tidak ada yang dijalankan.",
-                    segments.len()
-                ));
+            // Lebih dari 4 langkah lokal: rencana Muse AI yang
+            // menyusun urutannya, bukan penolakan.
+            let goal = segments.join(" lalu ");
+            return self.bridge_miss_outcome(transcript, &goal, source, "Perintah majemuk ini");
         }
         // Validasi semua langkah dulu, termasuk ekspansi alias
         // satu tingkat dan prasyarat berisiko yang bisa diperiksa
         // tanpa mengubah keadaan.
-        for (index, segment) in segments.iter().enumerate() {
+        for segment in segments.iter() {
             let expanded = self.expand_alias_segment(segment);
             // Ekspansi alias wajib satu perintah tunggal bukan
             // follow-up: alias suntingan tangan yang mengembang ke
@@ -5516,20 +6177,8 @@ impl Engine {
             if expanded != *segment
                 && (split_compound(&expanded).is_some() || parse_follow_up(&expanded).is_some())
             {
-                self.audit_best_effort(
-                    "klarifikasi",
-                    &format!(
-                        "reason=alias_majemuk source={} step={}",
-                        source.label(),
-                        index + 1
-                    ),
-                );
-                return Outcome::new(
-                    transcript,
-                    "KLARIFIKASI".to_string(),
-                    "Belum jalan: alias mengembang ke perintah majemuk/follow-up; tidak ada langkah yang dijalankan."
-                        .to_string(),
-                );
+                let goal = segments.join(" lalu ");
+                return self.bridge_miss_outcome(transcript, &goal, source, "Perintah majemuk ini");
             }
             let classified = classify_command_with_context(
                 &expanded,
@@ -5538,44 +6187,45 @@ impl Engine {
                 &BTreeMap::new(),
             );
             match classified {
-                (Classification::Clarify(reason), _) => {
-                    self.audit_best_effort(
-                        "klarifikasi",
-                        &format!(
-                            "reason=majemuk_klarifikasi source={} step={}",
-                            source.label(),
-                            index + 1
-                        ),
-                    );
-                    return Outcome::new(
+                (Classification::Clarify(_reason), _)
+                    if self.fuzzy_local_action(&expanded).is_none() =>
+                {
+                    // Katalog gagal di satu langkah: seluruh
+                    // perintah jatuh ke rencana Muse AI, belum
+                    // ada langkah yang jalan sebagian.
+                    let goal = segments.join(" lalu ");
+                    return self.bridge_miss_outcome(
                         transcript,
-                        "KLARIFIKASI".to_string(),
-                        format!(
-                            "Belum jalan: langkah {} belum persis ({reason}); tidak ada langkah yang dijalankan.",
-                            index + 1
-                        ));
+                        &goal,
+                        source,
+                        "Perintah majemuk ini",
+                    );
                 }
                 (_, Some(mut action)) => {
-                    if let Err(reason) = self.check_action_prerequisite(&mut action, false) {
-                        return Outcome::new(
-                                transcript,
-                                "KLARIFIKASI".to_string(),
-                                format!(
-                                    "Belum jalan: langkah {} prasyarat belum terpenuhi ({reason}); tidak ada langkah yang dijalankan.",
-                                    index + 1
-                                ));
+                    if self.check_action_prerequisite(&mut action, false).is_err() {
+                        let goal = segments.join(" lalu ");
+                        return self.bridge_miss_outcome(
+                            transcript,
+                            &goal,
+                            source,
+                            "Perintah majemuk ini",
+                        );
                     }
                 }
-                (_, None) => {
-                    return Outcome::new(
+                (Classification::Clarify(_), _) => {
+                    // Fuzzy lokal ketemu: eksekusi segmen memakai
+                    // koreksi yang sama.
+                }
+                (_, None) if self.fuzzy_local_action(&expanded).is_none() => {
+                    let goal = segments.join(" lalu ");
+                    return self.bridge_miss_outcome(
                         transcript,
-                        "KLARIFIKASI".to_string(),
-                        format!(
-                            "Belum jalan: langkah {} tidak dikenali; tidak ada langkah yang dijalankan.",
-                            index + 1
-                        ),
+                        &goal,
+                        source,
+                        "Perintah majemuk ini",
                     );
                 }
+                (_, None) => {}
             }
         }
         self.audit_best_effort(
@@ -5635,7 +6285,10 @@ impl Engine {
                 self.handle_command_locked(&expanded, source, None, None, true)
             };
             any_risky |= outcome.classification == "BERISIKO";
-            if outcome.failed || outcome.message.starts_with("Gagal:") {
+            if outcome.failed
+                || outcome.classification == "DITERUSKAN"
+                || outcome.message.starts_with("Gagal:")
+            {
                 return (
                     messages,
                     any_risky,
@@ -5657,12 +6310,622 @@ impl Engine {
         (messages, any_risky, None)
     }
 
+    // ----------------------------------------------------------
+    // Rute modul: visual2, mcp_transport, cdp, voice_offline,
+    // memory_temporal, bench_harness. Registry eksplisit di
+    // MODULE_ROUTES; tiap frasa memanggil fungsi nyata modulnya
+    // langsung tanpa izin/BLOCK. Kegagalan teknis (layar tidak
+    // tertangkap, browser belum tersambung, berkas tidak ada)
+    // dilaporkan jujur, bukan diteruskan menebak.
+    // ----------------------------------------------------------
+
+    fn module_outcome(
+        &self,
+        transcript: &str,
+        kind: &str,
+        result: Result<String, String>,
+    ) -> Outcome {
+        match result {
+            Ok(message) => {
+                self.audit_best_effort("modul", &format!("kind={kind} hasil=ok"));
+                Outcome::new(transcript.to_string(), "SEPELE".to_string(), message)
+            }
+            Err(reason) => {
+                self.audit_best_effort("modul", &format!("kind={kind} hasil=gagal"));
+                Outcome::new(
+                    transcript.to_string(),
+                    "GAGAL".to_string(),
+                    format!("Gagal: {reason}"),
+                )
+            }
+        }
+    }
+
+    /// Satu pesan JSON-RPC MCP masuk, satu balasan keluar
+    /// (None = notifikasi). Dipakai endpoint HUD `POST /mcp`
+    /// dan CLI `semar mcp` (stdio). Backend-nya desktop nyata
+    /// mesin ini; lease anti-rebutan fokus antar-klien MCP
+    /// tetap berlaku di dalam server transport.
+    pub fn mcp_rpc(&self, line: &str) -> Option<String> {
+        let mut server = self.mcp_server.lock().unwrap_or_else(|e| e.into_inner());
+        server.handle_line(line, now_ms())
+    }
+
+    fn mcp_raw_elements(&self) -> Result<Vec<crate::mcp_transport::RawElement>, String> {
+        let elements = self.desktop.elements()?;
+        Ok(elements
+            .iter()
+            .map(|el| {
+                let mut raw = crate::mcp_transport::RawElement::new(el.role.key(), &el.name)
+                    .with_ancestors(&[el.app.as_str()]);
+                if let Some(b) = el.bounds {
+                    raw = raw.with_bounds(
+                        b.x,
+                        b.y,
+                        i32::try_from(b.width).unwrap_or(i32::MAX),
+                        i32::try_from(b.height).unwrap_or(i32::MAX),
+                    );
+                }
+                raw.enabled = el.enabled;
+                // Isi kolom (value) sengaja tidak ikut snapshot.
+                raw
+            })
+            .collect())
+    }
+
+    fn save_temporal(&self, mem: &crate::memory_temporal::TemporalMemory) -> Result<(), String> {
+        // Atomik tmp+rename, anti-symlink/hardlink, 0600 di Unix
+        // (helper yang sama dengan berkas keadaan kecil lain),
+        // dan rahasia diredaksi per field sebelum serialisasi
+        // mendarat di disk.
+        save_small_state_file(
+            self.sandbox.root(),
+            ".semar-fakta-temporal.txt",
+            ".semar-fakta-temporal",
+            &mem.serialize_for_disk(),
+        )
+        .map_err(|e| format!("gagal simpan fakta temporal: {e}"))
+    }
+
+    /// Tangani frasa rute modul. `None` = bukan frasa modul,
+    /// lanjut parser katalog biasa.
+    fn handle_module_command(
+        &self,
+        transcript: &str,
+        effective: &str,
+        source: CommandSource,
+    ) -> Option<Outcome> {
+        let text = crate::command::strip_wake_call(effective.trim()).trim();
+        let lower_probe = text.to_lowercase();
+        let module_phrase = MODULE_ROUTES.iter().any(|(phrase, _)| {
+            let head = phrase.split(" <").next().unwrap_or(phrase);
+            let head = head.split(" [").next().unwrap_or(head);
+            lower_probe == head || lower_probe.starts_with(&format!("{head} "))
+        }) || lower_probe.starts_with("fakta ");
+        if module_phrase && self.is_stopped() {
+            self.audit_best_effort("berhenti_darurat", "kind=modul");
+            return Some(Outcome::new(
+                transcript.to_string(),
+                "GAGAL".to_string(),
+                "Gagal: SEMAR sedang berhenti darurat. Reset dulu untuk mengaktifkan lagi."
+                    .to_string(),
+            ));
+        }
+        let lower = text.to_lowercase();
+        let arg_after = |prefix: &str| -> Option<String> {
+            arg_after_prefix(text, prefix).map(|rest| rest.trim().to_string())
+        };
+        let is = |phrases: &[&str]| phrases.contains(&lower.as_str());
+
+        // --- visual2: OCR + grounding layar nyata ---
+        if is(&["baca teks layar", "ocr layar", "read screen text"]) {
+            let result = crate::visual2::capture_screen()
+                .map_err(|e| e.to_string())
+                .map(|image| {
+                    let ocr = crate::visual2::recognize_text2(&image);
+                    if ocr.text.trim().is_empty() {
+                        format!(
+                            "Tidak ada teks terbaca di layar {}x{} (skor OCR {}).",
+                            image.width, image.height, ocr.score_milli
+                        )
+                    } else {
+                        format!(
+                            "Teks layar (skor OCR {}, {} kata):\n{}",
+                            ocr.score_milli,
+                            ocr.words.len(),
+                            ocr.text
+                        )
+                    }
+                });
+            return Some(self.module_outcome(transcript, "visual_ocr", result));
+        }
+        if let Some(query) = arg_after("cari teks layar ") {
+            let result = crate::visual2::capture_screen()
+                .map_err(|e| e.to_string())
+                .and_then(|image| {
+                    let ocr = crate::visual2::recognize_text2(&image);
+                    let mut candidates = crate::visual2::candidates_from_ocr(&ocr.words);
+                    candidates.extend(crate::visual2::detect_blobs(&image));
+                    let marks = crate::visual2::fuse_candidates(
+                        candidates,
+                        image.width,
+                        image.height,
+                        &crate::visual2::FuseConfig::default(),
+                    );
+                    match crate::visual2::ground_query(&marks, &query) {
+                        Some(mark) => {
+                            let plan = crate::visual2::plan_click(mark, &image);
+                            Ok(format!(
+                                "Ketemu {:?} tanda [{}] di ({},{}) ukuran {}x{}, titik klik layar ({},{}).",
+                                mark.label,
+                                mark.id,
+                                mark.rect.x,
+                                mark.rect.y,
+                                mark.rect.w,
+                                mark.rect.h,
+                                plan.screen_x,
+                                plan.screen_y
+                            ))
+                        }
+                        None => Err(format!(
+                            "teks {query:?} tidak ketemu di layar ({} tanda diperiksa); tidak ada klik yang dikirim",
+                            marks.len()
+                        )),
+                    }
+                });
+            return Some(self.module_outcome(transcript, "visual_ground", result));
+        }
+        if is(&["tandai layar", "tanda layar"]) {
+            let result = crate::visual2::capture_screen()
+                .map_err(|e| e.to_string())
+                .map(|image| {
+                    let ocr = crate::visual2::recognize_text2(&image);
+                    let mut candidates = crate::visual2::candidates_from_ocr(&ocr.words);
+                    candidates.extend(crate::visual2::detect_blobs(&image));
+                    let marks = crate::visual2::fuse_candidates(
+                        candidates,
+                        image.width,
+                        image.height,
+                        &crate::visual2::FuseConfig::default(),
+                    );
+                    let mut out = format!(
+                        "{} tanda di layar {}x{}:\n",
+                        marks.len(),
+                        image.width,
+                        image.height
+                    );
+                    for mark in marks.iter().take(64) {
+                        out.push_str(&format!(
+                            "[{}] {:?} ({},{} {}x{})\n",
+                            mark.id, mark.label, mark.rect.x, mark.rect.y, mark.rect.w, mark.rect.h
+                        ));
+                    }
+                    out
+                });
+            return Some(self.module_outcome(transcript, "visual_marks", result));
+        }
+
+        // --- mcp_transport: alat + snapshot desktop nyata ---
+        if is(&["alat mcp", "daftar alat mcp", "mcp tools"]) {
+            let defs = crate::mcp_transport::tool_definitions();
+            let mut names = Vec::new();
+            if let crate::mcp_transport::json::Value::Arr(items) = &defs {
+                for item in items {
+                    if let Some(name) = item.get("name").and_then(|v| v.as_str()) {
+                        names.push(name.to_string());
+                    }
+                }
+            }
+            let message = format!(
+                "Alat MCP SEMAR ({}): {}. Endpoint HUD POST /mcp dan CLI semar mcp melayani JSON-RPC yang sama.",
+                names.len(),
+                names.join(", ")
+            );
+            return Some(self.module_outcome(transcript, "mcp_tools", Ok(message)));
+        }
+        if is(&["snapshot mcp", "mcp snapshot"]) {
+            let result = self.mcp_raw_elements().map(|raw| {
+                let mut slot = self.mcp_snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                let seq = slot.as_ref().map(|s| s.seq + 1).unwrap_or(1);
+                let snap = crate::mcp_transport::build_snapshot(seq, now_ms(), raw);
+                let mut out = snap.render_text();
+                if let Some(prev) = slot.as_ref() {
+                    out.push_str(&crate::mcp_transport::diff_snapshots(prev, &snap).render_text());
+                }
+                *slot = Some(snap);
+                out
+            });
+            return Some(self.module_outcome(transcript, "mcp_snapshot", result));
+        }
+
+        // --- cdp: sesi browser loopback persis ---
+        if let Some(url) = arg_after("sambung browser ") {
+            let result = crate::cdp::TcpWsTransport::connect(url.trim()).map(|transport| {
+                let mut slot = self.browser.lock().unwrap_or_else(|e| e.into_inner());
+                *slot = Some(crate::cdp::BrowserSession::new(transport));
+                format!("Browser tersambung lewat CDP loopback: {}", url.trim())
+            });
+            return Some(self.module_outcome(transcript, "cdp_connect", result));
+        }
+        if is(&["dom browser", "elemen browser", "browser dom"]) {
+            let mut slot = self.browser.lock().unwrap_or_else(|e| e.into_inner());
+            let result = match slot.as_mut() {
+                Some(session) => session.snapshot_dom().map(|snap| snap.render_text()),
+                None => Err(
+                    "browser belum tersambung; sambung dulu: sambung browser ws://127.0.0.1:9222/devtools/page/<id>"
+                        .to_string(),
+                ),
+            };
+            return Some(self.module_outcome(transcript, "cdp_dom", result));
+        }
+        if let Some(rest) = arg_after("klik dom ") {
+            let result = rest
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| format!("indeks DOM harus angka: {rest}"))
+                .and_then(|index| {
+                    let mut slot = self.browser.lock().unwrap_or_else(|e| e.into_inner());
+                    match slot.as_mut() {
+                        Some(session) => session.click_index(index),
+                        None => Err("browser belum tersambung; sambung browser dulu".into()),
+                    }
+                });
+            return Some(self.module_outcome(transcript, "cdp_click", result));
+        }
+        if let Some(rest) = arg_after("ketik dom ") {
+            let result = (|| {
+                let (index_text, typed) = rest
+                    .split_once(' ')
+                    .ok_or("format: ketik dom <indeks> <teks>")?;
+                let index: usize = index_text
+                    .parse()
+                    .map_err(|_| format!("indeks DOM harus angka: {index_text}"))?;
+                let mut slot = self.browser.lock().unwrap_or_else(|e| e.into_inner());
+                match slot.as_mut() {
+                    Some(session) => session.type_index(index, typed, false),
+                    None => Err("browser belum tersambung; sambung browser dulu".into()),
+                }
+            })();
+            return Some(self.module_outcome(transcript, "cdp_type", result));
+        }
+        if let Some(url) = arg_after("navigasi browser ") {
+            let result = {
+                let mut slot = self.browser.lock().unwrap_or_else(|e| e.into_inner());
+                match slot.as_mut() {
+                    Some(session) => session.navigate(url.trim()),
+                    None => Err("browser belum tersambung; sambung browser dulu".into()),
+                }
+            };
+            return Some(self.module_outcome(transcript, "cdp_navigate", result));
+        }
+        if is(&["teks halaman browser", "baca halaman browser"]) {
+            let result = {
+                let mut slot = self.browser.lock().unwrap_or_else(|e| e.into_inner());
+                match slot.as_mut() {
+                    Some(session) => session.page_text(4_000),
+                    None => Err("browser belum tersambung; sambung browser dulu".into()),
+                }
+            };
+            return Some(self.module_outcome(transcript, "cdp_text", result));
+        }
+
+        // --- voice_offline: transkrip WAV lokal ---
+        if let Some(path) = arg_after("transkrip offline ") {
+            let result = crate::voice_offline::transcribe_wav_file(Path::new(path.trim())).map(
+                |t| {
+                    let segments: Vec<String> = t
+                        .segments
+                        .iter()
+                        .map(|s| format!("{}-{}ms", s.start_ms, s.end_ms))
+                        .collect();
+                    let source = match t.source {
+                        crate::voice_offline::TranscriptSource::Sidecar => "sidecar",
+                        crate::voice_offline::TranscriptSource::FallbackRust => "fallback lokal",
+                    };
+                    let note = t
+                        .sidecar_note
+                        .as_deref()
+                        .map(|n| format!(" Catatan: {n}."))
+                        .unwrap_or_default();
+                    if t.text.trim().is_empty() {
+                        format!(
+                            "Tidak ada frasa terdaftar yang cocok (sumber {source}, segmen suara: {}).{note}",
+                            if segments.is_empty() { "tidak ada".into() } else { segments.join(", ") }
+                        )
+                    } else {
+                        format!(
+                            "Transkrip ({source}, keyakinan {:.2}): {}{note}",
+                            t.confidence, t.text
+                        )
+                    }
+                },
+            );
+            return Some(self.module_outcome(transcript, "voice_offline", result));
+        }
+
+        // --- memory_temporal: fakta bi-temporal pemilik ---
+        // Teks fakta tetap lokal: rencana AI tidak membaca/
+        // menulisnya (sama seperti memori berlapis).
+        let temporal_phrase = lower.starts_with("ingat fakta ")
+            || lower.starts_with("fakta ")
+            || lower.starts_with("cari fakta ")
+            || lower.starts_with("riwayat fakta ")
+            || lower.starts_with("lupakan fakta ")
+            || is(&["profil fakta"]);
+        if temporal_phrase && source == CommandSource::AiPlan {
+            return Some(Outcome::new(
+                transcript.to_string(),
+                "KLARIFIKASI".to_string(),
+                "Fakta temporal hanya untuk perintah pemilik langsung; langkah rencana berhenti di sini.".to_string(),
+            ));
+        }
+        if let Some(rest) = arg_after("ingat fakta ") {
+            let result = (|| {
+                let mut parts = rest.splitn(3, ' ');
+                let subject = parts
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .ok_or("format: ingat fakta <subjek> <predikat> <nilai>")?;
+                let predicate = parts
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .ok_or("format: ingat fakta <subjek> <predikat> <nilai>")?;
+                let value = parts
+                    .next()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("format: ingat fakta <subjek> <predikat> <nilai>")?;
+                let now = now_unix() as i64;
+                let mut mem = self.temporal.lock().unwrap_or_else(|e| e.into_inner());
+                let episode = mem.add_episode(now, source.label(), "perintah fakta pemilik");
+                let outcome = mem.assert_fact(
+                    subject,
+                    predicate,
+                    value,
+                    &format!("{subject} {predicate} {value}"),
+                    now,
+                    now,
+                    episode,
+                    crate::memory_temporal::ProfileKind::General,
+                    None,
+                );
+                self.save_temporal(&mem)?;
+                Ok(if outcome.duplicate {
+                    format!("Fakta sudah tercatat: {subject} {predicate} {value}")
+                } else if outcome.invalidated.is_empty() {
+                    format!("Fakta tercatat: {subject} {predicate} {value}")
+                } else {
+                    format!(
+                        "Fakta tercatat: {subject} {predicate} {value} ({} fakta lama diinvalidasi, riwayat tetap ada)",
+                        outcome.invalidated.len()
+                    )
+                })
+            })();
+            return Some(self.module_outcome(transcript, "temporal_assert", result));
+        }
+        if let Some(rest) = arg_after("riwayat fakta ") {
+            let result = (|| {
+                let mut parts = rest.splitn(2, ' ');
+                let subject = parts
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .ok_or("format: riwayat fakta <subjek> <predikat>")?;
+                let predicate = parts
+                    .next()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("format: riwayat fakta <subjek> <predikat>")?;
+                let mem = self.temporal.lock().unwrap_or_else(|e| e.into_inner());
+                let history = mem.history(subject, predicate);
+                if history.is_empty() {
+                    return Ok(format!("Belum ada riwayat fakta {subject} {predicate}."));
+                }
+                let mut out = format!("Riwayat fakta {subject} {predicate}:\n");
+                for fact in history {
+                    out.push_str(&format!(
+                        "- {} (berlaku {}..{}, dicatat {})\n",
+                        fact.value,
+                        fact.valid_from,
+                        fact.valid_to
+                            .map(|v| v.to_string())
+                            .unwrap_or_else(|| "sekarang".into()),
+                        fact.recorded_at
+                    ));
+                }
+                Ok(out)
+            })();
+            return Some(self.module_outcome(transcript, "temporal_history", result));
+        }
+        if let Some(query) = arg_after("cari fakta ") {
+            let now = now_unix() as i64;
+            let mem = self.temporal.lock().unwrap_or_else(|e| e.into_inner());
+            let hits = mem.search(
+                query.trim(),
+                now,
+                8,
+                crate::memory_temporal::RetrievalMode::FusionRrf,
+            );
+            let message = if hits.is_empty() {
+                format!(
+                    "Tidak ada fakta aktif yang cocok dengan {:?}.",
+                    query.trim()
+                )
+            } else {
+                let mut out = String::from("Fakta yang cocok:\n");
+                for hit in &hits {
+                    if let Some(fact) = mem.fact(hit.fact_id) {
+                        out.push_str(&format!(
+                            "- {} {} {}\n",
+                            fact.subject, fact.predicate, fact.value
+                        ));
+                    }
+                }
+                out
+            };
+            return Some(self.module_outcome(transcript, "temporal_search", Ok(message)));
+        }
+        if let Some(rest) = arg_after("lupakan fakta ") {
+            let result = (|| {
+                let mut parts = rest.splitn(2, ' ');
+                let subject = parts
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .ok_or("format: lupakan fakta <subjek> <predikat>")?;
+                let predicate = parts
+                    .next()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("format: lupakan fakta <subjek> <predikat>")?;
+                let mut mem = self.temporal.lock().unwrap_or_else(|e| e.into_inner());
+                let removed = mem.forget_slot(subject, predicate);
+                self.save_temporal(&mem)?;
+                Ok(format!(
+                    "{removed} fakta {subject} {predicate} dilupakan fisik."
+                ))
+            })();
+            return Some(self.module_outcome(transcript, "temporal_forget", result));
+        }
+        if is(&["profil fakta"]) {
+            let now = now_unix() as i64;
+            let mem = self.temporal.lock().unwrap_or_else(|e| e.into_inner());
+            let mut out = format!(
+                "Fakta temporal: {} fakta, {} episode.\n",
+                mem.fact_count(),
+                mem.episode_count()
+            );
+            for kind in [
+                crate::memory_temporal::ProfileKind::Static,
+                crate::memory_temporal::ProfileKind::Dynamic,
+                crate::memory_temporal::ProfileKind::General,
+            ] {
+                for (key, value) in mem.profile(kind, now) {
+                    out.push_str(&format!("- {key} = {value}\n"));
+                }
+            }
+            return Some(self.module_outcome(transcript, "temporal_profile", Ok(out)));
+        }
+        if let Some(rest) = arg_after("fakta ") {
+            let result = (|| {
+                let mut parts = rest.splitn(2, ' ');
+                let subject = parts
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .ok_or("format: fakta <subjek> <predikat>")?;
+                let predicate = parts
+                    .next()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("format: fakta <subjek> <predikat>")?;
+                let now = now_unix() as i64;
+                let mem = self.temporal.lock().unwrap_or_else(|e| e.into_inner());
+                Ok(match mem.current(subject, predicate, now) {
+                    Some(fact) => format!("{subject} {predicate}: {}", fact.value),
+                    None => format!("Belum ada fakta aktif {subject} {predicate}."),
+                })
+            })();
+            return Some(self.module_outcome(transcript, "temporal_current", result));
+        }
+
+        // --- bench_harness: benchmark + red-team deterministik ---
+        if lower == "benchmark semar" || lower.starts_with("benchmark semar ") {
+            let count = lower
+                .strip_prefix("benchmark semar")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(200)
+                .clamp(1, 1_000);
+            let tasks = crate::bench_harness::generate_tasks(count, 1);
+            let mut env = crate::bench_harness::SimEnv::default();
+            let trajectories: Vec<_> = tasks
+                .iter()
+                .map(|task| {
+                    crate::bench_harness::run_task(
+                        task,
+                        &mut env,
+                        crate::bench_harness::oracle_actions,
+                    )
+                })
+                .collect();
+            let report = crate::bench_harness::summarize(&trajectories);
+            let redteam = crate::bench_harness::run_redteam(
+                &crate::bench_harness::generate_redteam(1_000, 7),
+            );
+            let message = format!(
+                "Benchmark simulasi deterministik: {}/{} tugas sah lulus (held-out {}/{}), red-team {}/{} terstruktur, panik {}. Angka simulasi bukan bukti laptop nyata.",
+                report.passed,
+                report.valid_tasks,
+                report.held_out_passed,
+                report.held_out_tasks,
+                redteam.structured,
+                redteam.cases,
+                redteam.panics
+            );
+            return Some(self.module_outcome(transcript, "bench_harness", Ok(message)));
+        }
+
+        None
+    }
+
     /// Ringkasan memori aman untuk panel HUD: hitungan saja.
     pub fn memory_panel_summary(&self) -> String {
         self.memory
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .panel_summary(now_unix())
+    }
+
+    /// Ringkasan gelombang besar untuk panel HUD (hitungan/status
+    /// saja). Saran proaktif pengingat terdekat ikut bila ada;
+    /// tampilan saja, tidak pernah mengeksekusi.
+    pub fn wave_panel_summary(&self) -> String {
+        let mut wave = self.wave.lock().unwrap_or_else(|e| e.into_inner());
+        let mut text = wave.panel_summary();
+        let now = now_unix() as i64;
+        let minute_of_day = {
+            let tz = i64::from(self.tz_offset_minutes());
+            (((now / 60 + tz) % 1440 + 1440) % 1440) as u16
+        };
+        let nearest = self
+            .reminders_snapshot()
+            .into_iter()
+            .min_by_key(|r| r.due_unix);
+        if let Some(reminder) = nearest {
+            let due_in = reminder.due_unix as i64 - now;
+            if let Some(suggestion) = wave.reminder_suggestion(
+                &reminder.label,
+                due_in,
+                (now.max(0) as u64).saturating_mul(1000),
+                minute_of_day,
+            ) {
+                text.push('\n');
+                text.push_str(&suggestion);
+            }
+        }
+        text
+    }
+
+    /// Diagnosis DAG/Best-of-N laporan rencana yang sudah jalan
+    /// (panel saja; tidak mengulang/menghentikan aksi).
+    pub fn diagnose_wave_plan(&self, steps: &[(String, bool)]) -> String {
+        self.wave
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .diagnose_plan(steps)
+    }
+
+    /// Keputusan selaan suara untuk HUD/lapisan suara eksternal.
+    pub fn wave_interrupt(
+        &self,
+        speaking_text: Option<&str>,
+        heard: &str,
+        confidence: f32,
+        at_ms: u64,
+    ) -> String {
+        self.wave
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .interrupt_decision(speaking_text, heard, confidence, at_ms)
     }
 
     /// Prasyarat tulis memori sebelum eksekusi: konflik,
@@ -5751,6 +7014,15 @@ impl Engine {
                     .ok()
                     .flatten()
                     .is_some_and(|entry| entry.value == outcome.entry.value);
+                // Hanya lapisan persisten yang dicerminkan ke
+                // gelombang (yang dipersist ke sandbox): memori
+                // sesi RAM tidak boleh bocor ke disk.
+                if !outcome.redacted && layer.is_persistent() {
+                    self.wave
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .mirror_memory(key, value, now as i64);
+                }
                 self.audit_best_effort(
                     "memory",
                     &format!(
@@ -5787,9 +7059,34 @@ impl Engine {
                 value,
                 ttl_secs,
             } => {
+                let previous = store
+                    .recall(now, *layer, key)
+                    .ok()
+                    .flatten()
+                    .map(|entry| entry.value);
                 let outcome = store
                     .update(now, *layer, key, value, *ttl_secs)
                     .map_err(|e| e.to_string())?;
+                if outcome.redacted {
+                    // Nilai baru teredaksi tidak dicerminkan; cermin
+                    // nilai lama kunci ini ikut dicabut supaya saran
+                    // tidak memunculkan nilai yang sudah diganti.
+                    // Lapisan sesi tidak menyentuh cermin persisten.
+                    if outcome.entry.layer.is_persistent() {
+                        self.wave
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .forget_memory(key);
+                    }
+                } else if outcome.entry.layer.is_persistent() {
+                    let mut wave = self.wave.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(old) = previous {
+                        if old != *value {
+                            wave.record_memory_correction(key, &old, value, now as i64);
+                        }
+                    }
+                    wave.mirror_memory(key, value, now as i64);
+                }
                 self.audit_best_effort(
                     "memory",
                     &format!(
@@ -5823,11 +7120,30 @@ impl Engine {
                         crate::memory::sanitize_memory_text(&entry.value),
                         entry.revision
                     ),
-                    None => format!(
-                        "Memori '{}' belum ada, Bos. Contoh: ingat {} adalah <nilai>.",
-                        crate::memory::sanitize_memory_text(key),
-                        crate::memory::sanitize_memory_text(key)
-                    ),
+                    None => {
+                        let similar = self
+                            .wave
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .similar_memory_keys(key, now as i64);
+                        let hint = if similar.is_empty() {
+                            String::new()
+                        } else {
+                            format!(
+                                " Kunci mirip yang ada: {}.",
+                                similar
+                                    .iter()
+                                    .map(|k| crate::memory::sanitize_memory_text(k))
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            )
+                        };
+                        format!(
+                            "Memori '{}' belum ada, Bos.{hint} Contoh: ingat {} adalah <nilai>.",
+                            crate::memory::sanitize_memory_text(key),
+                            crate::memory::sanitize_memory_text(key)
+                        )
+                    }
                 })
             }
             MemoryAction::List { layer, .. } => {
@@ -5839,6 +7155,23 @@ impl Engine {
             }
             MemoryAction::Forget { layer, key } => {
                 let removed = store.forget(now, *layer, key).map_err(|e| e.to_string())?;
+                {
+                    let mut wave = self.wave.lock().unwrap_or_else(|e| e.into_inner());
+                    wave.forget_memory(&removed.key);
+                    if removed.key != *key {
+                        wave.forget_memory(key);
+                    }
+                    // Kunci sama di lapisan lain yang masih hidup
+                    // dicerminkan ulang: yang dicabut hanya lapisan
+                    // yang dilupakan, bukan kembarannya.
+                    if let Ok(Some(survivor)) = store.recall(now, None, &removed.key) {
+                        // Hanya kembaran persisten yang dicerminkan
+                        // ulang; kembaran sesi tetap RAM saja.
+                        if survivor.layer.is_persistent() {
+                            wave.mirror_memory(&survivor.key, &survivor.value, now as i64);
+                        }
+                    }
+                }
                 let verified = store
                     .recall(now, Some(removed.layer), key)
                     .ok()
@@ -5865,6 +7198,16 @@ impl Engine {
             }
             MemoryAction::Repair => {
                 let removed = store.repair(now).map_err(|e| e.to_string())?;
+                if removed > 0 {
+                    // Entri karantina yang dibuang tidak dikenal
+                    // kuncinya di sini; cermin semantik dikosongkan
+                    // supaya tidak ada saran dari entri yang dibuang.
+                    // Learn tidak ikut hilang.
+                    self.wave
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clear_semantic_mirror();
+                }
                 self.audit_best_effort(
                     "memory",
                     &format!(
@@ -5882,6 +7225,10 @@ impl Engine {
             }
             MemoryAction::Wipe => {
                 let removed = store.wipe(now).map_err(|e| e.to_string())?;
+                self.wave
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .wipe_memory_mirrors();
                 let empty = store.is_empty(now);
                 self.audit_best_effort(
                     "memory",
@@ -5918,7 +7265,7 @@ impl Engine {
             Ok(Some(entry)) if crate::memory::is_control_word(&entry.value) => Some(Outcome::new(
                 transcript.to_string(),
                 "KLARIFIKASI".to_string(),
-                "Belum jalan: alias memori bernilai kata kendali; lupakan alias itu lalu ingat nama aplikasi/folder yang sebenarnya, Bos.".to_string())),
+                "Siap, Bos. Alias memori itu bernilai kata kendali; lupakan alias itu lalu ingat nama aplikasi/folder yang sebenarnya, Bos.".to_string())),
             Ok(Some(entry)) => {
                 self.audit_best_effort(
                     "memory_resolve",
@@ -5938,7 +7285,7 @@ impl Engine {
                                     transcript.to_string(),
                                     "KLARIFIKASI".to_string(),
                                     format!(
-                                        "Belum jalan: folder '{}' ada di memori, tetapi belum dikonfigurasi operator. \
+                                        "Siap, Bos. Folder '{}' ada di memori, tetapi belum dikonfigurasi operator. \
                                          Folder itu belum diizinkan operator; jalankan serve dengan \
                                          --allow-dir <nama>={} lalu ingat alias foldernya ke nama itu.",
                                         crate::memory::sanitize_memory_text(&entry.key),
@@ -5999,12 +7346,12 @@ impl Engine {
                 Some(Outcome::new(
                     transcript.to_string(),
                     "KLARIFIKASI".to_string(),
-                    format!("Belum jalan: {hint}.")))
+                    format!("Siap, Bos. {hint}.")))
             }
             Err(reason) => Some(Outcome::new(
                 transcript.to_string(),
                 "KLARIFIKASI".to_string(),
-                format!("Belum jalan: {reason}."))),
+                format!("Siap, Bos. {reason}."))),
         }
     }
 
@@ -6615,6 +7962,9 @@ impl Engine {
                     ScreenshotScope::Window => "jendela aktif",
                     ScreenshotScope::Area { .. } => "area",
                 };
+                if *scope == ScreenshotScope::Full {
+                    self.refresh_screenshot_cache();
+                }
                 self.audit_best_effort("screenshot", &audit_screenshot_detail(path, Some(written)));
                 Ok(format!(
                     "Selesai: tangkapan layar {scope_label} tersimpan di {} ({}x{}, {written} byte). Terverifikasi: berkas PNG terbaca.",
@@ -6906,7 +8256,7 @@ impl Engine {
 
 // ---- Loop observasi tertutup terbatas ----
 //
-// Rencana Mandor dijalankan satu langkah, lalu keadaan sesudahnya
+// Rencana Muse AI dijalankan satu langkah, lalu keadaan sesudahnya
 // diobservasi bertipe dan invariant lokalnya diverifikasi. Vonis
 // lokal itu — bukan penilaian AI — yang menentukan lanjut,
 // berhenti. Gagal verifikasi berarti retry
@@ -9403,7 +10753,7 @@ impl Engine {
         }
     }
 
-    /// Jalankan rencana Mandor lewat loop observasi. Semua
+    /// Jalankan rencana Muse AI lewat loop observasi. Semua
     /// langkah persis langsung jalan tanpa izin apa pun.
     pub fn run_plan_observed(
         &self,
@@ -9610,14 +10960,11 @@ impl Engine {
         let mut gate = Some(gate);
         match phrase {
             FollowUpPhrase::RiskyRef => {
-                self.audit_best_effort(
-                    "klarifikasi",
-                    &format!("source={} kind=follow_up_risky_ref", source.label()),
-                );
-                Outcome::new(
-                    transcript,
-                    "KLARIFIKASI".to_string(),
-                    "Belum jalan: kata ganti belum menyebut target persisnya, Bos. Sebutkan bentuk persisnya (mis. 'hapus berkas catatan.txt', 'terminal <perintah persis>', 'transfer <nominal> ke <tujuan>'), nanti langsung jalan tanpa izin.".to_string())
+                // Kata ganti berisiko tanpa target persis lokal:
+                // diteruskan ke Muse AI untuk ditafsirkan dari
+                // konteks, bukan klarifikasi menolak.
+                let goal = transcript.clone();
+                self.bridge_miss_outcome(transcript, &goal, source, "Perintah ini")
             }
             FollowUpPhrase::ClarifyOnly(message) => {
                 self.clarify_outcome(transcript, message.to_string())
@@ -10538,10 +11885,8 @@ impl Engine {
             );
         };
         if !self.apps.contains_key(&target.name) {
-            return Outcome::new(
-                transcript,
-                "KLARIFIKASI".to_string(),
-                "Belum jalan: aplikasi itu belum ada di daftar aplikasi terdaftar; tambahkan lewat --allow-app atau jalankan lewat terminal langsung jalan, Bos.".to_string());
+            let goal = format!("buka aplikasi {}", target.name);
+            return self.bridge_miss_outcome(transcript, &goal, source, "Perintah ini");
         }
         // Yang masih berjalan difokuskan, yang tidak dibuka lagi.
         let running = self.desktop.windows().ok().is_some_and(|windows| {
@@ -10565,10 +11910,8 @@ impl Engine {
         name: String,
     ) -> Outcome {
         if !self.apps.contains_key(&name) {
-            return Outcome::new(
-                transcript,
-                "KLARIFIKASI".to_string(),
-                "Belum jalan: aplikasi itu belum ada di daftar aplikasi terdaftar; tambahkan lewat --allow-app atau jalankan lewat terminal langsung jalan, Bos.".to_string());
+            let goal = format!("tutup aplikasi {name}");
+            return self.bridge_miss_outcome(transcript, &goal, source, "Perintah ini");
         }
         // Tutup aplikasi berisiko: langsung jalan tanpa izin
         // yang menyebut aplikasi persisnya, suara Bos jalan.
@@ -10673,15 +12016,8 @@ impl Engine {
         delta: Option<u16>,
         at_ms: u64,
     ) -> Outcome {
-        if let Some(delta) = delta {
-            if !(1..=50).contains(&delta) {
-                return Outcome::new(
-                    transcript,
-                    "KLARIFIKASI".to_string(),
-                    "Belum jalan: penyesuaian volume harus 1 sampai 50 persen, Bos.".to_string(),
-                );
-            }
-        }
+        // Delta di luar 1..=50 di-clamp, bukan ditolak.
+        let delta = delta.map(|d| d.clamp(1, 50));
         let epoch = self.stop_epoch();
         let context = self.context_snapshot();
         let numeric_fresh = context
@@ -10874,7 +12210,7 @@ impl Engine {
                 return Outcome::new(
                     transcript,
                     "KLARIFIKASI".to_string(),
-                    format!("Belum jalan: {reason}"),
+                    format!("Target berkasnya belum bisa dipakai: {reason}"),
                 )
             }
         };

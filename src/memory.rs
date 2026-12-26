@@ -479,6 +479,7 @@ fn looks_like_bare_secret(token: &str) -> bool {
         ("ghp_", 6),
         ("gho_", 6),
         ("github_pat_", 6),
+        ("semar_muse_", 16),
         ("semar_mandor_", 16),
     ];
     let lower = fold_obfuscation(token);

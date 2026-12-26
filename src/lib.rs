@@ -9,16 +9,18 @@
 //! operasional Windows, reset, mode privasi mati, dan memori.
 //! Tidak ada persetujuan menunggu, klik setuju, hash persetujuan,
 //! atau kedaluwarsa persetujuan. Klasifikasi sepele/berisiko
-//! hanya label audit. Yang tidak dikenal/ambigu tetap
-//! klarifikasi jujur, bukan tebakan; yang tidak bisa dieksekusi
-//! teknis (mis. uang tanpa kanal pembayaran terhubung) gagal
-//! jujur. Semua aksi tercatat di audit log dan tombol Berhenti
+//! hanya label audit. SEMAR tidak pernah menolak permintaan
+//! pemilik: yang asing/tidak dikenal/ambigu/sensitif belum persis
+//! diteruskan ke Muse AI dan rencananya langsung dijalankan;
+//! bridge belum dipasang dijawab cara memasangnya. Yang tidak
+//! bisa dieksekusi teknis (mis. uang tanpa kanal pembayaran
+//! terhubung) gagal jujur. Semua aksi tercatat di audit log dan tombol Berhenti
 //! Darurat tetap menghentikan aksi baru sampai reset.
 //!
 //! Siapa pun yang memegang token HUD, atau suara siapa pun yang
 //! terdengar, bisa memerintah apa pun. Jangan bagikan token HUD.
 //!
-//! Mandor: tujuan bahasa bebas diteruskan ke bridge Mandor lokal
+//! Muse AI: tujuan bahasa bebas diteruskan ke bridge Muse AI lokal
 //! di loopback, yang mengembalikan rencana langkah perintah
 //! SEMAR. Rencana divalidasi bentuknya secara lokal lalu
 //! langkahnya langsung dijalankan dan diverifikasi dari keadaan
@@ -41,26 +43,44 @@
 
 pub mod alias;
 pub mod atspi;
+pub mod bench_harness;
+pub mod bestn;
 pub mod catalog;
+pub mod cdp;
 pub mod command;
 pub mod context;
+pub mod cropzoom;
+pub mod dag;
 pub mod desktop;
 pub mod desktop_state;
 pub mod elements;
 pub mod engine;
+pub mod ground_router;
 pub mod grounding;
+pub mod interrupt;
+pub mod learn;
 pub mod mandor;
+pub mod mcp;
+pub mod mcp_transport;
 pub mod memory;
+pub mod memory_temporal;
 pub mod observe;
+pub mod persist;
+pub mod proactive;
 pub mod push_to_talk;
 pub mod receipt;
 pub mod routing;
 pub mod sandbox;
+pub mod semantic;
 pub mod server;
 pub mod sha256;
 pub mod tray;
 pub mod uia;
 pub mod verify;
+pub mod visual;
+pub mod visual2;
 pub mod voice;
+pub mod voice_offline;
 pub mod voiceprint;
 pub mod wake;
+pub mod wave;

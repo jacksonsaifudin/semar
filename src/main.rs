@@ -28,7 +28,7 @@ use semar::mandor::{
 use semar::routing::{classify as classify_goal, estimate_tokens, LocalMatch, MAX_TOKEN_BUDGET};
 use semar::sandbox::Sandbox;
 use semar::server::Server;
-use semar::voice::{speak_system, system_tts_backend, CommandSource};
+use semar::voice::{speak_system_profile, system_tts_backend, CommandSource, VoiceProfile};
 
 fn print_help() {
     println!(
@@ -36,21 +36,34 @@ fn print_help() {
          \n\
          Pakai:\n\
          \x20 semar serve --sandbox DIR [--allow-app nama=/path/absolut]...\n\
-         \x20       [--mandor-url http://127.0.0.1:PORT/plan] [--mandor-token-file BERKAS]\n\
-         \x20 semar mandor --sandbox DIR --mandor-url http://127.0.0.1:PORT/plan\n\
-         \x20       [--mandor-token-file BERKAS] [--allow-app nama=/path/absolut]... <tujuan...>\n\
+         \x20       [--muse-url http://127.0.0.1:PORT/plan] [--muse-token-file BERKAS]\n\
+         \x20       [--mcp-allow tool1,tool2] [--a2a-allow agen1,agen2]\n\
+         \x20       [--mcp-budget N] [--a2a-budget N]  (allowlist MCP/A2A pemilik;\n\
+         \x20        alternatif env SEMAR_MCP_ALLOW/SEMAR_A2A_ALLOW/SEMAR_MCP_BUDGET/\n\
+         \x20        SEMAR_A2A_BUDGET; pin hash tetap wajib cocok)\n\
+         \x20 semar muse --sandbox DIR --muse-url http://127.0.0.1:PORT/plan\n\
+         \x20       [--muse-token-file BERKAS] [--allow-app nama=/path/absolut]... <tujuan...>\n\
+         \x20       (alias kompatibilitas lama tetap jalan: semar mandor,\n\
+         \x20        --mandor-url, --mandor-token-file, SEMAR_MANDOR_TOKEN)\n\
          \x20 semar demo\n\
          \x20 semar check [--allow-app nama=/path/absolut]... <perintah...>\n\
          \x20 semar routing [--allow-app nama=/path/absolut]... <tujuan...>\n\
          \x20       (tampilkan rute lokal/klarifikasi/model + byte payload;\n\
          \x20        tidak mengirim apa pun)\n\
-         \x20 Flag katalog (serve/mandor/check/routing): --allow-dir nama=/path/absolut\n\
+         \x20 Flag katalog (serve/muse/check/routing): --allow-dir nama=/path/absolut\n\
          \x20       (folder hanya-baca ter-pin), --alias-file BERKAS (di luar sandbox),\n\
          \x20       --tz-offset +07:00 (offset zona jam/alarm/briefing),\n\
          \x20       --privasi-lokal (mode privasi nyala: nol egress bridge),\n\
-         \x20       --anggaran-token N (plafon token estimasi per tugas Mandor)\n\
-         \x20 semar say <teks...>              (SEMAR membacakan teks)\n\
+         \x20       --anggaran-token N (plafon token estimasi per tugas Muse AI)\n\
+         \x20 semar say [--suara robot|normal] <teks...>\n\
+         \x20       (SEMAR membacakan teks; bawaan suara robot,\n\
+         \x20        SEMAR_SUARA=normal mengubah bawaannya)\n\
          \x20 semar voice-check                (cek kesiapan suara)\n\
+         \x20 semar benchmark [jumlah]         (benchmark + red-team deterministik)\n\
+         \x20 semar mcp --sandbox DIR          (server MCP JSON-RPC stdio)\n\
+         \x20 semar ocr-layar                  (baca teks layar, OCR lokal)\n\
+         \x20 semar transkrip-offline <wav>    (transkrip suara lokal)\n\
+         \x20 semar dom-browser <ws-url>       (DOM terindeks CDP loopback)\n\
          \x20 semar tray                       (menu + keadaan tray)\n\
          \x20 semar --version                  (versi)\n\
          \x20 semar stop --port N --token-file BERKAS\n\
@@ -69,21 +82,23 @@ fn print_help() {
          \x20 tutup/close <aplikasi> | volume naik|turun|bisu|nyala|toggle|status | pengaturan [halaman]\n\
          \x20 daftar jendela | jendela aktif | daftar elemen   (sepele: baca keadaan)\n\
          \x20 aktifkan tombol <nama> | ketik di kolom <nama> <teks>  (berisiko)\n\
+         \x20 aktifkan elemen 38 | isi elemen 38 dengan <teks>  (bernomor, lokal)\n\
          \x20 tangkap layar <path.png>   (berisiko, sandbox saja)\n\
          \n\
          Suara: buka HUD lalu klik \"Bicara ke SEMAR\" (Chrome/Edge,\n\
-         Bahasa Indonesia). SEMAR menjawab bersuara; suara siapa pun\n\
+         Bahasa Indonesia). SEMAR menjawab dengan suara robot\n\
+         (bisa diganti suara normal di HUD); suara siapa pun\n\
          yang terdengar langsung bisa memerintah apa pun.\n\
          Tanpa izin sama sekali: shell, hapus, kata sandi/OTP, uang,\n\
          URL lokal/privat, DevTools, terminal, dan berkas operasional\n\
          Windows langsung jalan. Token HUD adalah kendali penuh;\n\
          jangan bagikan token.\n\
          Kode keluar check: 0 sepele, 2 berisiko, 3 klarifikasi, 1 galat.\n\
-         Kunci penghubung SEMAR-Mandor wajib untuk bridge: jalur utama\n\
-         --mandor-token-file BERKAS (path berkas token pilihan Bos;\n\
+         Kunci penghubung SEMAR-Muse AI wajib untuk bridge: jalur utama\n\
+         --muse-token-file BERKAS (path berkas token pilihan Bos;\n\
          di Unix berizin 0600, di Windows bukan symlink/hardlink dan\n\
          ACL-nya tanggung jawab pemilik), alternatifnya variabel\n\
-         SEMAR_MANDOR_TOKEN.\n\
+         SEMAR_MUSE_TOKEN (SEMAR_MANDOR_TOKEN lama tetap diterima).\n\
          Bila keduanya ada, berkas token menang dan variabel\n\
          lingkungan diabaikan; berkas yang disebut wajib sah, variabel\n\
          tidak jadi cadangan diam-diam. Nilai kunci tidak pernah\n\
@@ -352,7 +367,7 @@ fn token_hardlink_check_error(label: &str, cause: String) -> String {
 }
 
 /// Baca berkas token dengan syarat ketat yang sama untuk token
-/// Mandor dan token sesi HUD: berkas biasa saja (symlink, FIFO,
+/// Muse AI dan token sesi HUD: berkas biasa saja (symlink, FIFO,
 /// perangkat, direktori ditolak), di Unix tanpa mengikuti symlink
 /// dan tanpa blokir (O_NOFOLLOW|O_NONBLOCK), tepat satu hardlink,
 /// izin tidak lebih terbuka dari 0600. Di Windows tidak ada izin
@@ -472,17 +487,26 @@ fn mandor_config(
     token_file: &Option<String>,
 ) -> Result<Option<MandorConfig>, String> {
     match (url, token_file) {
-        (None, Some(_)) => Err("--mandor-token-file butuh --mandor-url".to_string()),
+        (None, Some(_)) => Err("--muse-token-file butuh --muse-url".to_string()),
         (None, None) => Ok(None),
         (Some(url), token_file) => {
             let file_token = match token_file {
-                Some(path) => Some(read_token_file(Path::new(path), "token Mandor")?),
+                Some(path) => Some(read_token_file(Path::new(path), "token Muse AI")?),
                 None => None,
             };
             // Berkas menang: variabel lingkungan bahkan tidak dibaca
             // bila berkas token disebut.
             let env_token = if file_token.is_none() {
-                std::env::var("SEMAR_MANDOR_TOKEN").ok()
+                // Nama baru menang; nilai kosong dianggap tidak
+                // dipasang dan tidak menutupi alias lama yang sah.
+                std::env::var("SEMAR_MUSE_TOKEN")
+                    .ok()
+                    .filter(|value| !value.trim().is_empty())
+                    .or_else(|| {
+                        std::env::var("SEMAR_MANDOR_TOKEN")
+                            .ok()
+                            .filter(|value| !value.trim().is_empty())
+                    })
             } else {
                 None
             };
@@ -826,6 +850,10 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     let mut mandor_token_file: Option<String> = None;
     let mut apps: BTreeMap<String, AllowApp> = BTreeMap::new();
     let mut catalog = CatalogFlags::default();
+    let mut mcp_allow: Vec<String> = Vec::new();
+    let mut a2a_allow: Vec<String> = Vec::new();
+    let mut mcp_budget: Option<u64> = None;
+    let mut a2a_budget: Option<u64> = None;
     let mut i = 0;
     while i < args.len() {
         if consume_catalog_flag(args, &mut i, &mut catalog)? {
@@ -854,35 +882,92 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
                 }
                 parse_allow_app(value, &mut apps)?;
             }
-            "--mandor-url" => {
+            "--muse-url" | "--mandor-url" => {
                 if mandor_url.is_some() {
-                    return Err("--mandor-url dobel".to_string());
+                    return Err("--muse-url/--mandor-url dobel".to_string());
                 }
                 i += 1;
-                let value = args
-                    .get(i)
-                    .ok_or("--mandor-url butuh alamat bridge lokal")?;
+                let value = args.get(i).ok_or("--muse-url butuh alamat bridge lokal")?;
                 if value.starts_with("--") {
-                    return Err(format!("--mandor-url butuh alamat, bukan flag: {value}"));
+                    return Err(format!("--muse-url butuh alamat, bukan flag: {value}"));
                 }
                 mandor_url = Some(value.clone());
             }
-            "--mandor-token-file" => {
+            "--muse-token-file" | "--mandor-token-file" => {
                 if mandor_token_file.is_some() {
-                    return Err("--mandor-token-file dobel".to_string());
+                    return Err("--muse-token-file/--mandor-token-file dobel".to_string());
                 }
                 i += 1;
-                let value = args.get(i).ok_or("--mandor-token-file butuh path berkas")?;
+                let value = args.get(i).ok_or("--muse-token-file butuh path berkas")?;
                 if value.starts_with("--") {
-                    return Err(format!(
-                        "--mandor-token-file butuh path, bukan flag: {value}"
-                    ));
+                    return Err(format!("--muse-token-file butuh path, bukan flag: {value}"));
                 }
                 mandor_token_file = Some(value.clone());
+            }
+            "--mcp-allow" | "--a2a-allow" => {
+                let flag = args[i].clone();
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or("--mcp-allow/--a2a-allow butuh daftar nama")?;
+                if value.starts_with("--") {
+                    return Err(format!("{flag} butuh daftar nama, bukan flag: {value}"));
+                }
+                if flag == "--mcp-allow" {
+                    mcp_allow.push(value.clone());
+                } else {
+                    a2a_allow.push(value.clone());
+                }
+            }
+            "--mcp-budget" | "--a2a-budget" => {
+                let flag = args[i].clone();
+                i += 1;
+                let value = args.get(i).ok_or("--mcp-budget/--a2a-budget butuh angka")?;
+                let budget: u64 = value
+                    .parse()
+                    .map_err(|_| format!("{flag} harus angka: {value}"))?;
+                let slot = if flag == "--mcp-budget" {
+                    &mut mcp_budget
+                } else {
+                    &mut a2a_budget
+                };
+                if slot.is_some() {
+                    return Err(format!("{flag} dobel"));
+                }
+                *slot = Some(budget);
             }
             other => return Err(format!("argumen tidak dikenal: {other}")),
         }
         i += 1;
+    }
+    // Allowlist MCP/A2A pemilik: flag dan env digabung (union),
+    // budget flag menang atas env. Nilai env tidak pernah
+    // ditampilkan; yang dicetak hanya hitungannya.
+    if let Ok(value) = std::env::var("SEMAR_MCP_ALLOW") {
+        if !value.trim().is_empty() {
+            mcp_allow.push(value);
+        }
+    }
+    if let Ok(value) = std::env::var("SEMAR_A2A_ALLOW") {
+        if !value.trim().is_empty() {
+            a2a_allow.push(value);
+        }
+    }
+    let env_budget = |name: &str| -> Result<Option<u64>, String> {
+        match std::env::var(name) {
+            Ok(value) if !value.trim().is_empty() => value
+                .trim()
+                .parse::<u64>()
+                .map(Some)
+                .map_err(|_| format!("{name} harus angka")),
+            _ => Ok(None),
+        }
+    };
+    if mcp_budget.is_none() {
+        mcp_budget = env_budget("SEMAR_MCP_BUDGET")?;
+    }
+    if a2a_budget.is_none() {
+        a2a_budget = env_budget("SEMAR_A2A_BUDGET")?;
     }
     let sandbox_dir = sandbox_dir.ok_or("serve wajib --sandbox DIR")?;
     let mandor = mandor_config(&mandor_url, &mandor_token_file)?;
@@ -895,6 +980,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     let app_names: Vec<String> = apps.keys().cloned().collect();
     let engine = Arc::new(Engine::new(sandbox, apps, Box::new(SystemLauncher))?);
     catalog.apply(&engine)?;
+    let mcp_summary = engine.configure_mcp_a2a(&mcp_allow, &a2a_allow, mcp_budget, a2a_budget)?;
     let server = Server::bind_with_mandor(engine, mandor)
         .map_err(|e| format!("tidak bisa bind HUD: {e}"))?;
     println!("SEMAR berjalan. Sandbox: {}", sandbox_dir.display());
@@ -907,9 +993,10 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
         }
     );
     match server.mandor_label() {
-        Some(label) => println!("Mandor terpasang: bridge {label}"),
-        None => println!("Mandor belum dipasang (tambah --mandor-url untuk otak multi-langkah)."),
+        Some(label) => println!("Muse AI terpasang: bridge {label}"),
+        None => println!("Muse AI belum dipasang (tambah --muse-url untuk otak multi-langkah)."),
     }
+    println!("{mcp_summary}");
     println!("Buka HUD ini di browser (token sesi ada di tautan):");
     println!("  {}", server.hud_url());
     println!(
@@ -952,7 +1039,7 @@ impl Launcher for RecordingLauncher {
     }
 }
 
-/// Tujuan bahasa bebas -> rencana Mandor -> langsung dijalankan
+/// Tujuan bahasa bebas -> rencana Muse AI -> langsung dijalankan
 /// tanpa izin, termasuk tiap langkah berisiko.
 fn cmd_mandor(args: &[String]) -> Result<(), String> {
     let mut sandbox_dir: Option<PathBuf> = None;
@@ -989,29 +1076,25 @@ fn cmd_mandor(args: &[String]) -> Result<(), String> {
                 }
                 parse_allow_app(value, &mut apps)?;
             }
-            "--mandor-url" if words.is_empty() => {
+            "--muse-url" | "--mandor-url" if words.is_empty() => {
                 if mandor_url.is_some() {
-                    return Err("--mandor-url dobel".to_string());
+                    return Err("--muse-url/--mandor-url dobel".to_string());
                 }
                 i += 1;
-                let value = args
-                    .get(i)
-                    .ok_or("--mandor-url butuh alamat bridge lokal")?;
+                let value = args.get(i).ok_or("--muse-url butuh alamat bridge lokal")?;
                 if value.starts_with("--") {
-                    return Err(format!("--mandor-url butuh alamat, bukan flag: {value}"));
+                    return Err(format!("--muse-url butuh alamat, bukan flag: {value}"));
                 }
                 mandor_url = Some(value.clone());
             }
-            "--mandor-token-file" if words.is_empty() => {
+            "--muse-token-file" | "--mandor-token-file" if words.is_empty() => {
                 if mandor_token_file.is_some() {
-                    return Err("--mandor-token-file dobel".to_string());
+                    return Err("--muse-token-file/--mandor-token-file dobel".to_string());
                 }
                 i += 1;
-                let value = args.get(i).ok_or("--mandor-token-file butuh path berkas")?;
+                let value = args.get(i).ok_or("--muse-token-file butuh path berkas")?;
                 if value.starts_with("--") {
-                    return Err(format!(
-                        "--mandor-token-file butuh path, bukan flag: {value}"
-                    ));
+                    return Err(format!("--muse-token-file butuh path, bukan flag: {value}"));
                 }
                 mandor_token_file = Some(value.clone());
             }
@@ -1023,11 +1106,11 @@ fn cmd_mandor(args: &[String]) -> Result<(), String> {
         }
         i += 1;
     }
-    let sandbox_dir = sandbox_dir.ok_or("mandor wajib --sandbox DIR")?;
+    let sandbox_dir = sandbox_dir.ok_or("muse wajib --sandbox DIR")?;
     let config = mandor_config(&mandor_url, &mandor_token_file)?
-        .ok_or("mandor wajib --mandor-url http://127.0.0.1:PORT/plan")?;
+        .ok_or("muse wajib --muse-url http://127.0.0.1:PORT/plan")?;
     if words.is_empty() {
-        return Err("mandor butuh tujuan, contoh: semar mandor --sandbox DIR --mandor-url http://127.0.0.1:8791/plan siapkan catatan rapat".to_string());
+        return Err("muse butuh tujuan, contoh: semar muse --sandbox DIR --muse-url http://127.0.0.1:8791/plan siapkan catatan rapat".to_string());
     }
     let goal = words.join(" ");
     let sandbox = Sandbox::open(&sandbox_dir)?;
@@ -1257,7 +1340,7 @@ fn run_demo(dir: &Path) -> Result<(), String> {
         !out.message.contains("menunggu izin"),
     )?;
 
-    // Mandor: rencana AI divalidasi seluruhnya, langkah berisiko
+    // Muse AI: rencana AI divalidasi seluruhnya, langkah berisiko
     // langsung jalan tanpa izin.
     struct DemoPlanner;
     impl semar::mandor::Planner for DemoPlanner {
@@ -1268,7 +1351,7 @@ fn run_demo(dir: &Path) -> Result<(), String> {
             Ok(semar::mandor::Plan {
                 summary: "Siapkan catatan lalu tampilkan status.".to_string(),
                 steps: vec![
-                    "buat file rencana.txt isi dari Mandor".to_string(),
+                    "buat file rencana.txt isi dari Muse AI".to_string(),
                     "status".to_string(),
                 ],
             })
@@ -1279,7 +1362,7 @@ fn run_demo(dir: &Path) -> Result<(), String> {
     let report = execute_plan(&engine, &plan)?;
     println!("{}", report.display());
     check(
-        "langkah berisiko Mandor langsung jalan tanpa izin",
+        "langkah berisiko Muse AI langsung jalan tanpa izin",
         dir.join("rencana.txt").exists(),
     )?;
     let hapus_rencana = semar::mandor::Plan {
@@ -1289,12 +1372,12 @@ fn run_demo(dir: &Path) -> Result<(), String> {
     let report = execute_plan(&engine, &hapus_rencana)?;
     println!("{}", report.display());
     check(
-        "rencana hapus Mandor langsung hilang tanpa izin",
+        "rencana hapus Muse AI langsung hilang tanpa izin",
         !dir.join("suara.txt").exists(),
     )?;
 
     println!(
-        "Demo selesai: semua perintah persis langsung jalan tanpa izin; berhenti darurat memblokir, reset langsung membuka; Mandor langsung menjalankan rencana."
+        "Demo selesai: semua perintah persis langsung jalan tanpa izin; berhenti darurat memblokir, reset langsung membuka; Muse AI langsung menjalankan rencana."
     );
     Ok(())
 }
@@ -1357,7 +1440,7 @@ fn cmd_routing(args: &[String]) -> Result<(), String> {
     let (tier_label, payload_bytes, patch_bytes, calls) = match decision.route.tier() {
         Some(tier) if !catalog.privacy_local => {
             let request = PlanRequest::new(&goal, &names)
-                .map_err(|reason| format!("tujuan ditolak lokal: {reason}"))?
+                .map_err(|reason| format!("tujuan belum bisa dijalankan lokal: {reason}"))?
                 .with_tier(tier);
             let patch = PatchRequest {
                 id_tugas: "0".repeat(16),
@@ -1432,6 +1515,14 @@ fn cmd_check(args: &[String]) -> Result<ExitCode, String> {
         return Err("check butuh perintah, contoh: semar check status".to_string());
     }
     let input = words.join(" ");
+    if let Some((phrase, module, risky)) = semar::engine::module_route_for(&input) {
+        println!("Perintah persis: {input}");
+        println!(
+            "Klasifikasi: {} (rute modul {module}: {phrase}; langsung jalan tanpa izin)",
+            if risky { "BERISIKO" } else { "SEPELE" }
+        );
+        return Ok(ExitCode::from(if risky { 2 } else { 0 }));
+    }
     let names: BTreeSet<String> = apps.keys().cloned().collect();
     let aliases = catalog.aliases()?;
     let (classification, action) =
@@ -1642,7 +1733,7 @@ fn cmd_remote(action: &str, args: &[String]) -> Result<(), String> {
         fail!("wajib --port N (dari keluaran semar serve)".to_string());
     };
     // Berkas token menang atas SEMAR_TOKEN, sama seperti kunci
-    // penghubung Mandor.
+    // penghubung Muse AI.
     let env_token = if token.is_none() {
         std::env::var("SEMAR_TOKEN").ok()
     } else {
@@ -1696,7 +1787,9 @@ fn cmd_remote_with_token(action: &str, port: u16, token: &str) -> Result<(), Str
     if http_status_is_200(&response) {
         Ok(())
     } else {
-        Err(format!("SEMAR menolak {action}"))
+        Err(format!(
+            "SEMAR gagal menjalankan {action} (lihat pesan di atas)"
+        ))
     }
 }
 
@@ -1710,6 +1803,132 @@ fn is_broken_pipe_stdout_payload(payload: Option<&str>) -> bool {
         Some("failed printing to stdout: Broken pipe")
             | Some("failed printing to stdout: Broken pipe (os error 32)")
     )
+}
+
+fn cmd_benchmark(args: &[String]) -> Result<(), String> {
+    let count = match args {
+        [] => 200usize,
+        [n] => n
+            .parse::<usize>()
+            .map_err(|_| format!("jumlah benchmark harus angka: {n}"))?
+            .clamp(1, 1_000),
+        _ => return Err("pakai: semar benchmark [jumlah]".into()),
+    };
+    let tasks = semar::bench_harness::generate_tasks(count, 1);
+    let mut env = semar::bench_harness::SimEnv::default();
+    let trajectories: Vec<_> = tasks
+        .iter()
+        .map(|task| {
+            semar::bench_harness::run_task(task, &mut env, semar::bench_harness::oracle_actions)
+        })
+        .collect();
+    let report = semar::bench_harness::summarize(&trajectories);
+    let redteam =
+        semar::bench_harness::run_redteam(&semar::bench_harness::generate_redteam(1_000, 7));
+    println!(
+        "Benchmark simulasi deterministik: {}/{} tugas sah lulus (held-out {}/{}), red-team {}/{} terstruktur, panik {}. Angka simulasi bukan bukti laptop nyata.",
+        report.passed,
+        report.valid_tasks,
+        report.held_out_passed,
+        report.held_out_tasks,
+        redteam.structured,
+        redteam.cases,
+        redteam.panics
+    );
+    Ok(())
+}
+
+fn cmd_mcp(args: &[String]) -> Result<(), String> {
+    let mut sandbox_dir: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--sandbox" => {
+                i += 1;
+                sandbox_dir = Some(PathBuf::from(args.get(i).ok_or("--sandbox butuh folder")?));
+            }
+            other => return Err(format!("argumen mcp tidak dikenal: {other}")),
+        }
+        i += 1;
+    }
+    let dir = sandbox_dir.ok_or("pakai: semar mcp --sandbox DIR")?;
+    let engine = Engine::new(
+        Sandbox::open(&dir)?,
+        BTreeMap::new(),
+        Box::new(SystemLauncher),
+    )?;
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout().lock();
+    // Baris stdin dibatasi MAX_MESSAGE_BYTES: baris raksasa
+    // ditolak begitu batas terlampaui (sisa barisnya dibuang),
+    // bukan ditelan utuh ke memori; baris bukan UTF-8 ditolak
+    // per baris dan proses tetap melayani baris berikutnya.
+    let mut lines = semar::mcp_transport::BoundedLines::new(stdin.lock());
+    while let Some(line) = lines
+        .next_line()
+        .map_err(|e| format!("gagal baca stdin: {e}"))?
+    {
+        let reply = match &line {
+            semar::mcp_transport::BoundedLine::Line(text) => engine.mcp_rpc(text),
+            rejected => semar::mcp_transport::bounded_line_error(rejected),
+        };
+        if let Some(reply) = reply {
+            writeln!(stdout, "{reply}").map_err(|e| format!("gagal tulis stdout: {e}"))?;
+            stdout
+                .flush()
+                .map_err(|e| format!("gagal flush stdout: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+fn cmd_ocr_layar(args: &[String]) -> Result<(), String> {
+    if !args.is_empty() {
+        return Err("pakai: semar ocr-layar".into());
+    }
+    let image = semar::visual2::capture_screen().map_err(|e| e.to_string())?;
+    let ocr = semar::visual2::recognize_text2(&image);
+    println!(
+        "Teks layar {}x{} (skor OCR {}, {} kata):",
+        image.width,
+        image.height,
+        ocr.score_milli,
+        ocr.words.len()
+    );
+    println!("{}", ocr.text);
+    Ok(())
+}
+
+fn cmd_transkrip_offline(args: &[String]) -> Result<(), String> {
+    let [path] = args else {
+        return Err("pakai: semar transkrip-offline <berkas.wav>".into());
+    };
+    let t = semar::voice_offline::transcribe_wav_file(Path::new(path))?;
+    let source = match t.source {
+        semar::voice_offline::TranscriptSource::Sidecar => "sidecar",
+        semar::voice_offline::TranscriptSource::FallbackRust => "fallback lokal",
+    };
+    println!(
+        "Transkrip ({source}, keyakinan {:.2}, segmen {}): {}",
+        t.confidence,
+        t.segments.len(),
+        t.text
+    );
+    if let Some(note) = t.sidecar_note {
+        println!("Catatan: {note}");
+    }
+    Ok(())
+}
+
+fn cmd_dom_browser(args: &[String]) -> Result<(), String> {
+    let [url] = args else {
+        return Err("pakai: semar dom-browser ws://127.0.0.1:9222/devtools/page/<id>".into());
+    };
+    let transport = semar::cdp::TcpWsTransport::connect(url)?;
+    let mut session = semar::cdp::BrowserSession::new(transport);
+    let snap = session.snapshot_dom()?;
+    print!("{}", snap.render_text());
+    Ok(())
 }
 
 fn main() -> ExitCode {
@@ -1751,7 +1970,21 @@ fn main() -> ExitCode {
     };
     if matches!(
         args.first().map(|s| s.as_str()),
-        Some("serve" | "mandor" | "check" | "routing" | "say" | "stop" | "reset")
+        Some(
+            "serve"
+                | "muse"
+                | "mandor"
+                | "check"
+                | "routing"
+                | "say"
+                | "stop"
+                | "reset"
+                | "benchmark"
+                | "mcp"
+                | "ocr-layar"
+                | "transkrip-offline"
+                | "dom-browser"
+        )
     ) && matches!(args.get(1).map(|s| s.as_str()), Some("--help" | "-h"))
     {
         print_help();
@@ -1759,16 +1992,37 @@ fn main() -> ExitCode {
     }
     let result: Result<ExitCode, String> = match args.first().map(|s| s.as_str()) {
         Some("serve") => cmd_serve(&args[1..]).map(|_| ExitCode::from(0)),
-        Some("mandor") => cmd_mandor(&args[1..]).map(|_| ExitCode::from(0)),
+        Some("muse" | "mandor") => cmd_mandor(&args[1..]).map(|_| ExitCode::from(0)),
         Some("demo") => no_extra("demo")
             .and_then(|_| cmd_demo())
             .map(|_| ExitCode::from(0)),
         Some("check") => cmd_check(&args[1..]),
         Some("routing") => cmd_routing(&args[1..]).map(|_| ExitCode::from(0)),
-        Some("say") => {
-            let text = args[1..].join(" ");
-            speak_system(&text).map(|_| ExitCode::from(0))
-        }
+        Some("say") => (|| -> Result<ExitCode, String> {
+            // semar say [--suara robot|normal] <teks...>
+            // Bawaan robot; SEMAR_SUARA=normal mengubah bawaannya.
+            let mut profile = std::env::var("SEMAR_SUARA")
+                .ok()
+                .and_then(|value| VoiceProfile::parse(&value))
+                .unwrap_or_default();
+            let mut words: Vec<&str> = Vec::new();
+            let mut iter = args[1..].iter();
+            while let Some(arg) = iter.next() {
+                if words.is_empty() && (arg == "--suara" || arg == "--voice") {
+                    let value = iter.next().ok_or("--suara butuh robot atau normal")?;
+                    profile = VoiceProfile::parse(value)
+                        .ok_or_else(|| format!("--suara harus robot atau normal: {value}"))?;
+                } else if words.is_empty() && arg.starts_with("--suara=") {
+                    let value = &arg["--suara=".len()..];
+                    profile = VoiceProfile::parse(value)
+                        .ok_or_else(|| format!("--suara harus robot atau normal: {value}"))?;
+                } else {
+                    words.push(arg.as_str());
+                }
+            }
+            let text = words.join(" ");
+            speak_system_profile(&text, profile).map(|_| ExitCode::from(0))
+        })(),
         Some("voice-check") => {
             if let Err(reason) = no_extra("voice-check") {
                 eprintln!("Galat: {reason}");
@@ -1776,7 +2030,8 @@ fn main() -> ExitCode {
             }
             println!("Suara SEMAR:");
             println!("- Perintah suara: HUD browser Chrome/Edge (Web Speech API, id-ID), klik \"Bicara ke SEMAR\" sesudah semar serve.");
-            println!("- Jawaban bersuara: speechSynthesis id-ID di HUD yang sama.");
+            println!("- Jawaban bersuara: speechSynthesis id-ID di HUD yang sama, bawaan profil suara robot (nada sangat rendah); bisa diganti suara normal di HUD dan pilihan tersimpan di browser.");
+            println!("- Profil suara TTS sistem: bawaan robot; semar say --suara normal <teks> atau SEMAR_SUARA=normal untuk suara normal.");
             match system_tts_backend() {
                 Some(backend) => println!("- TTS sistem untuk semar say: {backend} (terdeteksi)."),
                 None => println!(
@@ -1805,6 +2060,11 @@ fn main() -> ExitCode {
             println!("Tray hidup di HUD: judul tab + gunungan menunjukkan keadaan; panggil \"Semar\" untuk memerintah.");
             Ok(ExitCode::from(0))
         }
+        Some("benchmark") => cmd_benchmark(&args[1..]).map(|_| ExitCode::from(0)),
+        Some("mcp") => cmd_mcp(&args[1..]).map(|_| ExitCode::from(0)),
+        Some("ocr-layar") => cmd_ocr_layar(&args[1..]).map(|_| ExitCode::from(0)),
+        Some("transkrip-offline") => cmd_transkrip_offline(&args[1..]).map(|_| ExitCode::from(0)),
+        Some("dom-browser") => cmd_dom_browser(&args[1..]).map(|_| ExitCode::from(0)),
         Some("stop") => cmd_remote("stop", &args[1..]).map(|_| ExitCode::from(0)),
         Some("reset") => cmd_remote("reset", &args[1..]).map(|_| ExitCode::from(0)),
         Some("--version") | Some("-V") | Some("version") => no_extra("--version").map(|_| {
@@ -1955,8 +2215,8 @@ mod main_regressions {
         // Kegagalan API pemeriksaan bukan bukti hardlink: pesan
         // asli diteruskan, tidak diklaim hardlink, tetap ditolak.
         let err =
-            token_hardlink_check_error("token Mandor", "tidak bisa memeriksa berkas".to_string());
-        assert!(err.contains("token Mandor"), "{err}");
+            token_hardlink_check_error("token Muse AI", "tidak bisa memeriksa berkas".to_string());
+        assert!(err.contains("token Muse AI"), "{err}");
         assert!(err.contains("tidak bisa memeriksa berkas"), "{err}");
         assert!(err.contains("ditolak"), "{err}");
         assert!(!err.contains("adalah hardlink"), "{err}");

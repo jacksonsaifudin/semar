@@ -23,7 +23,7 @@ pub enum Origin {
     Desktop,
     /// Hasil baca berkas di dalam sandbox.
     File,
-    /// Balasan bridge Mandor.
+    /// Balasan bridge Muse AI.
     Bridge,
 }
 
