@@ -163,7 +163,11 @@ pub struct PredicateOutcome {
     pub reason: String,
 }
 
-/// Satu node rencana: aksi, prasyarat, biaya, predikat bukti.
+/// Satu node rencana: aksi, prasyarat, biaya, predikat bukti,
+/// dan label risiko. `risky` hanya label penilaian Best-of-N
+/// (rencana berisiko kalah dari rencana aman), bukan izin/blok:
+/// node berisiko tetap valid dan tetap bisa menang bila tidak
+/// ada alternatif aman.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Node {
     pub id: String,
@@ -171,17 +175,91 @@ pub struct Node {
     pub prereqs: Vec<String>,
     pub cost: u64,
     pub predicates: Vec<Predicate>,
+    pub risky: bool,
+}
+
+/// Apakah teks langkah tampak berisiko (shell/hapus/format/rm
+/// dan sejenisnya)? Pencocokan per token utuh (huruf kecil),
+/// bukan substring: "informasi" tidak kena kata "format", dan
+/// "shellfish" tidak kena "shell". Dipakai penandaan otomatis
+/// saat node dibangun dan saat kandidat diskor, supaya label
+/// tidak bisa hilang hanya karena builder lupa menandainya.
+pub fn action_looks_risky(action: &str) -> bool {
+    const RISKY_TOKENS: &[&str] = &[
+        "shell",
+        "powershell",
+        "cmd",
+        "bash",
+        "zsh",
+        "terminal",
+        "rm",
+        "rmdir",
+        "del",
+        "erase",
+        "unlink",
+        "shred",
+        "wipe",
+        "hapus",
+        "menghapus",
+        "dihapus",
+        "delete",
+        "remove",
+        "format",
+        "mkfs",
+        "diskpart",
+        "fdisk",
+        "truncate",
+        "drop",
+        "kill",
+        "taskkill",
+        "shutdown",
+        "restart",
+        "registry",
+        "regedit",
+        "kosongkan",
+        "bersihkan",
+    ];
+    let lower = action.to_ascii_lowercase();
+    // Frasa dua kata yang token tunggalnya terlalu umum.
+    if lower.contains("command prompt") || lower.contains("jalankan perintah") {
+        return true;
+    }
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|token| RISKY_TOKENS.contains(&token))
 }
 
 impl Node {
     pub fn new(id: impl Into<String>, action: impl Into<String>, cost: u64) -> Self {
+        let action = action.into();
+        // Penandaan otomatis dari teks langkah: langkah
+        // shell/hapus/format/rm lahir berlabel berisiko tanpa
+        // menunggu builder mengingatnya. Builder `risky(...)`
+        // sesudahnya tetap bisa menimpa label ini secara
+        // eksplisit, tetapi skor kandidat memeriksa teksnya
+        // lagi (lihat bestn::score_candidate).
+        let risky = action_looks_risky(&action);
         Node {
             id: id.into(),
-            action: action.into(),
+            action,
             prereqs: Vec::new(),
             cost,
             predicates: Vec::new(),
+            risky,
         }
+    }
+
+    /// Tetapkan label risiko secara eksplisit (builder).
+    pub fn risky(mut self, risky: bool) -> Self {
+        self.risky = risky;
+        self
+    }
+
+    /// Label risiko efektif: label eksplisit ATAU teks langkah
+    /// yang tampak berisiko. Teks diperiksa ulang supaya node
+    /// yang aksinya diubah sesudah dibangun tidak lolos label.
+    pub fn is_risky(&self) -> bool {
+        self.risky || action_looks_risky(&self.action)
     }
 
     pub fn prereq(mut self, prereq: impl Into<String>) -> Self {
@@ -274,10 +352,11 @@ impl PlanDag {
             let mut preds: Vec<String> = n.predicates.iter().map(|p| p.canonical()).collect();
             preds.sort();
             out.push_str(&format!(
-                "{}|{}|{}|{}|{}\n",
+                "{}|{}|{}|{}|{}|{}\n",
                 enc(&n.id),
                 enc(&n.action),
                 n.cost,
+                if n.is_risky() { "berisiko" } else { "aman" },
                 prereqs.iter().map(|p| enc(p)).collect::<Vec<_>>().join(","),
                 preds.iter().map(|p| enc(p)).collect::<Vec<_>>().join(",")
             ));

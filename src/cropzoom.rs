@@ -612,6 +612,13 @@ impl ZoomSession {
     /// langkah sudah tercatat di jejak.
     pub fn advance(&mut self, approx: Region, score_milli: u16, margin_milli: u16) -> ZoomDecision {
         let image = self.current_image();
+        // Perkiraan yang seluruhnya di luar gambar saat ini tidak
+        // memberi manfaat crop apa pun, seberapa pun skornya:
+        // jangan dinyatakan yakin/cukup hanya karena kotaknya
+        // besar atau skornya tinggi di tempat yang tidak terlihat.
+        if approx.intersection(Region::full(image)).is_none() {
+            return ZoomDecision::Stop(StopReason::NoBenefit);
+        }
         if score_milli >= EARLY_EXIT_SCORE_MILLI && margin_milli >= EARLY_EXIT_MARGIN_MILLI {
             return ZoomDecision::Stop(StopReason::Confident);
         }

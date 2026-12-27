@@ -2385,21 +2385,33 @@ pub fn parse_wm_class(text: &str) -> Option<String> {
 /// atau heksadesimal `0x...` bukan nol, tanpa tanda/spasi/sisipan.
 /// Apa pun selain itu tidak boleh diteruskan sebagai argumen.
 pub fn is_valid_x11_window_id(id: &str) -> bool {
+    parse_x11_window_id(id).is_some()
+}
+
+/// Nilai numerik id jendela X11 desimal atau heksa `0x...`/`0X...`.
+/// Satu-satunya pengurai: pemeriksa kesahihan dan pemakai yang
+/// butuh angka (mis. argumen `wmctrl -i -c 0x...`) tidak boleh
+/// berbeda tafsir — id heksa yang sah tidak boleh gagal diurai
+/// sebagai desimal di jalur tutup jendela/aplikasi.
+pub fn parse_x11_window_id(id: &str) -> Option<u64> {
     if id.is_empty() || id.len() > 18 {
-        return false;
+        return None;
     }
     let value = if let Some(hex) = id.strip_prefix("0x").or_else(|| id.strip_prefix("0X")) {
         if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return false;
+            return None;
         }
         u64::from_str_radix(hex, 16)
     } else {
         if !id.bytes().all(|b| b.is_ascii_digit()) {
-            return false;
+            return None;
         }
         id.parse::<u64>()
     };
-    matches!(value, Ok(number) if number != 0 && number <= u64::from(u32::MAX))
+    match value {
+        Ok(number) if number != 0 && number <= u64::from(u32::MAX) => Some(number),
+        _ => None,
+    }
 }
 
 /// Sesi Wayland: `WAYLAND_DISPLAY` terisi ATAU `XDG_SESSION_TYPE`
@@ -2442,7 +2454,7 @@ pub fn escape_regex_literal(text: &str) -> String {
 
 /// Program sistem Windows dari `SystemRoot` yang tervalidasi, bukan
 /// dari PATH dan bukan path tetap yang bisa salah drive: akar wajib
-/// berbentuk `<drive>:\\Windows` persis. Hanya explorer, powershell, curl, reg, dan icacls sistem
+/// berbentuk `<drive>:\\Windows` persis. Hanya explorer, powershell, curl, reg, icacls, cmd, taskkill, dan shutdown sistem
 /// yang dikenal; selain itu `None`.
 pub fn windows_system_program(system_root: Option<&str>, program: &str) -> Option<String> {
     let root = system_root?.trim().replace('/', "\\");
@@ -2462,6 +2474,9 @@ pub fn windows_system_program(system_root: Option<&str>, program: &str) -> Optio
         "curl" | "curl.exe" => "System32\\curl.exe",
         "reg" | "reg.exe" => "System32\\reg.exe",
         "icacls" | "icacls.exe" => "System32\\icacls.exe",
+        "cmd" | "cmd.exe" => "System32\\cmd.exe",
+        "taskkill" | "taskkill.exe" => "System32\\taskkill.exe",
+        "shutdown" | "shutdown.exe" => "System32\\shutdown.exe",
         _ => return None,
     };
     Some(format!("{root}\\{relative}"))

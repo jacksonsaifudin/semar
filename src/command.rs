@@ -2427,7 +2427,30 @@ pub(crate) fn normalize_command_text(raw: &str) -> Result<String, String> {
     // Titik hanya satu titik kalimat sesudah alfanumerik/%:
     // path seperti "..png/.." tidak pernah terpotong menjadi
     // path lain.
-    let mut stripped = collapsed.trim_end_matches(['!', '?', ',', ':', ';']);
+    // Pola drive "<huruf>:" di akhir ("tolong format D:") bukan
+    // tanda baca kalimat: titik duanya jangan dipotong.
+    let mut stripped = collapsed.trim_end_matches(['!', '?', ',', ';']);
+    // "format D:." titik kalimat sesudah drive dibuang, colon tetap.
+    if stripped.ends_with('.') {
+        let b = stripped.as_bytes();
+        if b.len() >= 3
+            && b[b.len() - 2] == b':'
+            && b[b.len() - 3].is_ascii_alphabetic()
+            && (b.len() == 3 || b[b.len() - 4] == b' ')
+        {
+            stripped = &stripped[..stripped.len() - 1];
+        }
+    }
+    let drive_akhir = {
+        let b = stripped.as_bytes();
+        b.len() >= 2
+            && b[b.len() - 1] == b':'
+            && b[b.len() - 2].is_ascii_alphabetic()
+            && (b.len() == 2 || b[b.len() - 3] == b' ')
+    };
+    if !drive_akhir {
+        stripped = stripped.trim_end_matches(':');
+    }
     if stripped.ends_with('.')
         && stripped[..stripped.len() - 1]
             .chars()
@@ -2651,6 +2674,122 @@ fn strip_polite_particles(text: &str) -> String {
     words.join(" ")
 }
 
+/// Apakah bentuk "<verb shell> <rest>" adalah bahasa bebas
+/// Indonesia, bukan perintah terminal eksplisit. "format
+/// disknya sekarang", "sudo sekarang", "chmod berkasnya",
+/// "terminal sekarang" adalah maksud bahasa bebas Bos: kata
+/// pertamanya tidak boleh dieksekusi sebagai shell. Bentuk yang
+/// memang berbentuk perintah ("format D:", "sudo id", "chmod
+/// +x script.sh", "kill 1234", "terminal echo halo") tetap
+/// jalan seperti sebelumnya. Ini koreksi tafsir, bukan
+/// penolakan: bahasa bebasnya ditangani otak lokal/guru.
+fn bahasa_bebas_shell(verb: &str, rest: &str) -> bool {
+    let tokens: Vec<String> = rest
+        .split_whitespace()
+        .map(|t| {
+            t.trim_matches(|c: char| matches!(c, ',' | '.' | '!' | '?'))
+                .to_ascii_lowercase()
+        })
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return true;
+    }
+    const PENGISI: &[&str] = &[
+        "sekarang", "dong", "ya", "deh", "nih", "sih", "please", "tolong", "aja", "saja", "dulu",
+        "bentar", "entar", "nanti", "plis", "mohon", "coba",
+    ];
+    let semua_pengisi = tokens.iter().all(|t| PENGISI.contains(&t.as_str()));
+    if semua_pengisi {
+        return true;
+    }
+    let ada_pengisi = tokens.iter().any(|t| PENGISI.contains(&t.as_str()));
+    let ada_posesif = tokens
+        .iter()
+        .any(|t| t.len() > 4 && t.ends_with("nya") && t.chars().all(|c| c.is_ascii_alphabetic()));
+    let ada_kata_alam = tokens.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "laptop"
+                | "komputer"
+                | "disk"
+                | "flashdisk"
+                | "harddisk"
+                | "diska"
+                | "proses"
+                | "berkas"
+                | "folder"
+                | "aplikasi"
+                | "ini"
+                | "itu"
+                | "yang"
+                | "buat"
+                | "untuk"
+                | "semua"
+                | "ulang"
+                | "lagi"
+        )
+    });
+    let penanda_eksplisit = tokens.iter().any(|t| {
+        t.starts_with('-')
+            || t.starts_with('/')
+            || t.contains(':')
+            || t.contains('=')
+            || t.contains('\\')
+            || t.chars().any(|c| c.is_ascii_digit())
+    });
+    match verb {
+        "format" => {
+            // Eksplisit: huruf drive, /dev/..., "disk c", flag.
+            let drive = tokens.first().is_some_and(|t| {
+                t.len() >= 2 && t.as_bytes()[0].is_ascii_alphabetic() && t.as_bytes()[1] == b':'
+            });
+            let dev = tokens.first().is_some_and(|t| t.starts_with("/dev/"));
+            let disk_huruf = tokens.first().map(String::as_str) == Some("disk")
+                && tokens.get(1).is_some_and(|t| t.len() == 1);
+            // Flag persis saja: token "-" / "/" tunggal dalam
+            // bahasa bebas ("format teks - rapi") bukan flag.
+            let flag = tokens.iter().any(|t| {
+                t.len() >= 2
+                    && (t.starts_with('/') || t.starts_with('-'))
+                    && t[1..]
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == ':')
+            });
+            !(drive || dev || disk_huruf || flag)
+        }
+        "chmod" | "chown" => {
+            // Argumen pertama wajib mode/owner/flag persis.
+            let pertama = tokens[0].as_str();
+            let mode = pertama.starts_with('-')
+                || pertama.starts_with('+')
+                || pertama.chars().all(|c| c.is_ascii_digit())
+                || pertama.contains(':')
+                || (pertama.len() >= 3
+                    && pertama.chars().all(|c| {
+                        matches!(c, 'u' | 'g' | 'o' | 'a' | 'r' | 'w' | 'x' | '+' | '-' | '=')
+                    }));
+            !mode
+        }
+        "kill" | "matikan-proses" => {
+            // PID/flag/nama proses tunggal eksplisit; kalimat
+            // berposesif/berpengisi adalah bahasa bebas.
+            ada_pengisi || ada_posesif || (ada_kata_alam && !penanda_eksplisit)
+        }
+        "sudo" => {
+            PENGISI.contains(&tokens[0].as_str())
+                || ada_posesif
+                || (ada_kata_alam && ada_pengisi && !penanda_eksplisit)
+        }
+        // Awalan shell eksplisit: sisanya perintah persis,
+        // kecuali sisanya cuma pengisi/posesif bahasa bebas.
+        "terminal" | "shell" | "bash" | "sh" | "zsh" | "powershell" | "pwsh" | "cmd" | "exec" => {
+            ada_posesif && ada_pengisi && !penanda_eksplisit
+        }
+        _ => false,
+    }
+}
+
 pub fn parse_command(input: &str, allow_apps: &BTreeSet<String>) -> Result<Action, String> {
     if input.len() > MAX_COMMAND_BYTES {
         return Err(format!(
@@ -2742,13 +2881,15 @@ pub fn parse_command(input: &str, allow_apps: &BTreeSet<String>) -> Result<Actio
         // Eskalasi/utilitas sistem: shell bertipe langsung jalan perintah
         // persis yang direkonstruksi apa adanya.
         "sudo" | "chmod" | "chown" | "kill" | "format" | "matikan-proses" => {
-            if rest.is_empty() {
-                return Err(format!("bentuknya '{verb} <argumen persis>'"));
+            if rest.is_empty() || bahasa_bebas_shell(&verb, rest) {
+                return Err(format!(
+                    "'{verb}' di kalimat itu bahasa bebas, bukan perintah terminal persis; maksudnya ditafsirkan lokal"
+                ));
             }
             return parse_shell_command(ShellKind::Terminal, &format!("{verb} {rest}"));
         }
         "exec" => {
-            if rest.is_empty() {
+            if rest.is_empty() || bahasa_bebas_shell(&verb, rest) {
                 return Err("bentuknya 'exec <perintah persis>'".to_string());
             }
             return parse_shell_command(ShellKind::Terminal, rest);
@@ -2779,6 +2920,13 @@ pub fn parse_command(input: &str, allow_apps: &BTreeSet<String>) -> Result<Actio
     // persis. BERISIKO (label audit) langsung jalan perintah persis, termasuk
     // corpus destruktif/eskalasi/encoded (label risiko tampil).
     match verb.as_str() {
+        "powershell" | "pwsh" | "cmd" | "terminal" | "shell" | "bash" | "sh" | "zsh"
+            if bahasa_bebas_shell(&verb, rest) =>
+        {
+            return Err(format!(
+                "'{verb}' di kalimat itu bahasa bebas, bukan perintah terminal persis; maksudnya ditafsirkan lokal"
+            ));
+        }
         "powershell" | "pwsh" => return parse_shell_command(ShellKind::PowerShell, rest),
         "cmd" => return parse_shell_command(ShellKind::Cmd, rest),
         "terminal" | "shell" | "bash" | "sh" | "zsh" => {
@@ -2900,14 +3048,27 @@ pub fn parse_command(input: &str, allow_apps: &BTreeSet<String>) -> Result<Actio
             Ok(Action::Read { path })
         }
         "buat" | "create" | "tulis" | "write" => {
-            // Bentuk: buat file <path> <isi...>  (kata "file" boleh ada)
+            // Bentuk: buat file <path> <isi...>. Tanpa kata
+            // file/berkas, path wajib tampak path (ekstensi,
+            // pemisah folder, atau berkutip): kalimat bebas
+            // "tulis surat izin sakit" / "buat suasana jadi
+            // tenang" bukan CreateFile, itu wilayah otak lokal.
             let (maybe_file, after) = split_first_word(rest);
-            let body = if matches!(maybe_file.to_ascii_lowercase().as_str(), "file" | "berkas") {
-                after
-            } else {
-                rest
-            };
+            let eksplisit_berkas =
+                matches!(maybe_file.to_ascii_lowercase().as_str(), "file" | "berkas");
+            let body = if eksplisit_berkas { after } else { rest };
             let (path_raw, content) = split_path_and_content(body);
+            let tampak_path = path_raw.contains('.')
+                || path_raw.contains('/')
+                || path_raw.contains('\\')
+                || path_raw.contains(':')
+                || body.trim_start().starts_with('"');
+            if !eksplisit_berkas && !tampak_path {
+                return Err(
+                    "sebutkan 'buat file <nama.ekstensi> <isi>' atau sertakan ekstensi berkas"
+                        .to_string(),
+                );
+            }
             if path_raw.is_empty() {
                 return Err("buat file butuh path dan isi".to_string());
             }
@@ -3535,6 +3696,17 @@ fn parse_daily_phrase(
             }))
         }
         "kunci layar" | "lock screen" | "lock the screen" => return daily(DailyAction::LockScreen),
+        "matikan laptop" | "matikan komputer" | "matikan pc" | "shutdown" | "shutdown laptop"
+        | "shutdown komputer" | "poweroff" => return daily(DailyAction::Shutdown),
+        "restart laptop"
+        | "restart komputer"
+        | "restart pc"
+        | "restart"
+        | "reboot"
+        | "nyalakan ulang laptop"
+        | "nyalakan ulang komputer"
+        | "mulai ulang laptop"
+        | "mulai ulang komputer" => return daily(DailyAction::Restart),
         "aktifkan mode gelap"
         | "mode gelap"
         | "dark mode"
@@ -4548,6 +4720,11 @@ pub fn normalize_follow_up(input: &str) -> Option<String> {
     {
         words = &words[..words.len() - 1];
     }
+    // "saja/aja" hanya partikel bila frasanya lebih panjang;
+    // "itu saja" dan "<nama> saja" adalah bentuk follow-up utuh.
+    while words.len() > 2 && matches!(words.last(), Some(&"aja") | Some(&"saja")) {
+        words = &words[..words.len() - 1];
+    }
     if words.is_empty() {
         return None;
     }
@@ -4750,7 +4927,9 @@ pub fn parse_follow_up(input: &str) -> Option<FollowUpPhrase> {
             return Some(FollowUpPhrase::Repeat)
         }
         "batalkan" | "batalkan yang tadi" | "batalkan itu" | "batalkan yang barusan"
-        | "batalkan yang terakhir" | "undo" | "undo that" | "undo it" | "undo the last one" => {
+        | "batalkan yang terakhir" | "yang tadi dibatalkan" | "yang barusan dibatalkan"
+        | "yang terakhir dibatalkan" | "dibatalkan yang tadi" | "dibatalkan saja"
+        | "batalkan saja yang tadi" | "undo" | "undo that" | "undo it" | "undo the last one" => {
             return Some(FollowUpPhrase::Undo)
         }
         "yang itu" | "yang ini" | "yang tadi" | "yang barusan" | "yang terakhir" | "itu saja"

@@ -1,5 +1,37 @@
 # Catatan perubahan
 
+## 0.9.0 — 27 Desember 2026
+
+- Otak lokal: SEMAR kini menafsirkan Bahasa Indonesia bebas
+  sendiri tanpa API/kunci/jaringan. Parafrase dan bahasa
+  sehari-hari perintah katalog ("bukain chrome dong", "suaranya
+  kekencangan", "layarnya kegelapan"), slot aplikasi/angka/
+  teks/kueri, perintah berurutan ("buka chrome lalu kecilkan
+  suara"), dan tujuan multi-langkah bertemplat (siapkan buat
+  kerja, mode fokus, mode santai/nonton, sebelum tidur, mulai
+  hari) dijalankan lokal sesudah validasi rencana yang sama.
+- Hitungan lokal: aritmetika, persen, akar, angka kata Bahasa
+  Indonesia ("lima belas persen dari dua juta"), dan konversi
+  satuan umum. Tanya-jawab dasar dari basis pengetahuan lokal
+  terkurasi; di luar basis, SEMAR mengaku belum tahu, tidak
+  mengarang. Tulisan pendek lokal: surat izin, daftar belanja,
+  draf pesan, pantun sederhana.
+- Belajar: "kalau kubilang X maksudnya Y" dan koreksi "bukan
+  itu, maksudku Y" langsung jadi aturan yang dipakai. Rencana
+  guru kepintaran yang berhasil dijalankan didistilasi jadi
+  contoh lokal (slot aplikasi/angka digeneralisasi, rahasia
+  tidak pernah disimpan), jadi kalimat serupa berikutnya
+  dikerjakan otak lokal tanpa guru.
+- API key kini murni upgrade kepintaran opsional: panel
+  melabelinya begitu, jawaban menyebut sumbernya (lokal/guru),
+  dan tanpa kunci SEMAR menjawab jujur dari otak lokal beserta
+  bentuk terdekat yang ia bisa — bukan lagi menyuruh memasang
+  kunci sebagai jawaban pertama.
+- Benchmark offline otak lokal 358 tugas (1-langkah,
+  multi-langkah, konteks/koreksi, hitung, tanya-jawab,
+  menulis, belajar dari guru, ambiguitas aman) berjalan tanpa
+  jaringan di `tests/otak_lokal_benchmark.rs`.
+
 ## 0.8.2 — 27 Desember 2026
 
 - Suara tidak lagi gagal diam-diam: watchdog 2 detik bila mesin

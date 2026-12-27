@@ -15,7 +15,7 @@ Yang sudah diketahui dan dinyatakan terbuka di README (bagian
 "Residu dan batas jujur") bukan temuan baru, tetapi laporan yang
 memperluas atau membuktikan dampaknya tetap diterima.
 
-Versi yang didukung: rilis terbaru saja (saat ini 0.8.2).
+Versi yang didukung: rilis terbaru saja (saat ini 0.9.0).
 
 ## Model ancaman singkat
 
@@ -105,8 +105,12 @@ Routing tujuan (lokal/lokal-sensitif/klarifikasi/model kecil/
 model kuat) adalah optimasi biaya, bukan otoritas: langkah
 dari jalur mana pun langsung jalan tanpa izin, label
 BERISIKO/taint hanya audit. Tujuan sensitif (hapus/sandi/uang
-dan sejenisnya) tidak diteruskan diam-diam ke bridge: ia
-dijalankan lokal sebagai perintah persis atau diklarifikasi.
+dan sejenisnya) yang belum persis diteruskan ke guru
+kepintaran (model kuat) atas keputusan pemilik dan
+rencananya langsung dijalankan; yang tetap berhenti lokal
+hanya pola rahasia sungguhan (nilai kunci/sandi/OTP,
+kredensial URL, leetspeak label rahasia), supaya rahasia
+Bos tidak keluar.
 Classifier dan redaksi konteks adalah heuristik deterministik:
 tujuan tampak rahasia ditolak utuh sebelum kirim, field konteks
 turunan (mis. nama aplikasi) direduksi polanya, tetapi rahasia
@@ -320,9 +324,11 @@ ulang jendela foreground tepat sebelum SendInput.
   follow-up-nya kedaluwarsa saat pohon elemen/jendela berubah.
 - Screenshot tidak pernah diambil otomatis sesudah grounding
   gagal/ambigu; ia tetap perintah eksplisit tersendiri.
-- Backend aksesibilitas nyata belum tersambung: jalur nyata
-  gagal jujur "backend elemen belum tersambung". Resolver
-  teruji pohon sintetis/backend pencatat saja.
+- Backend aksesibilitas nyata tersambung (UIA di Windows,
+  AT-SPI di Linux; inventaris unsafe di bawah): elemen
+  dicari ulang dan sidik jarinya diverifikasi tepat sebelum
+  aktivasi. Bila backend tidak tersedia di mesin itu, jalur
+  gagal jujur, tidak menebak koordinat.
 - Unduh/jalankan/hapus/sandi/uang/URL lokal (keputusan
   pemilik): elemen Unduh/Download/Install/Pasang/Run/Jalankan/
   Hapus/Bayar/Login dan perintah `unduh <url>`, `hapus berkas

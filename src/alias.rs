@@ -409,7 +409,7 @@ pub fn save_aliases(path: &Path, map: &BTreeMap<String, String>) -> Result<(), S
     }
     let write_result = options.open(&tmp).and_then(|mut file| {
         file.write_all(render_alias_text(map).as_bytes())?;
-        file.flush()
+        file.sync_all()
     });
     if let Err(e) = write_result {
         let _ = std::fs::remove_file(&tmp);
@@ -418,7 +418,13 @@ pub fn save_aliases(path: &Path, map: &BTreeMap<String, String>) -> Result<(), S
     std::fs::rename(&tmp, path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         format!("berkas alias tidak bisa disimpan: {e}")
-    })
+    })?;
+    // Rename harus awet sesudah crash: sinkron direktori induk.
+    #[cfg(unix)]
+    if let Ok(dir) = std::fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
 }
 
 #[cfg(test)]

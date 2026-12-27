@@ -2,7 +2,11 @@
 //
 // Kontrak tiap tugas: setup -> aksi -> getter -> checker, dengan
 // oracle (solusi acuan) yang WAJIB reward 1.0 sebelum tugas sah
-// dipakai mengukur siapa pun. Checker menghitung nilai harapan dari
+// dipakai mengukur siapa pun. Oracle HANYA sanity-check tugas,
+// bukan skor agen: skor benchmark SEMAR berasal dari agen nyata
+// (`semar_agent_actions`: otak_lokal::tafsir atas instruction +
+// validasi katalog parse_command, dipetakan ke SimEnv). Angka
+// agen boleh jauh di bawah oracle; itu hasil jujurnya. Checker menghitung nilai harapan dari
 // parameter tugas secara independen — ia tidak memanggil jalur
 // oracle, jadi oracle bocor tidak bisa menyembunyikan checker rusak.
 // Parameter diacak ber-seed deterministik; 20% seed adalah held-out
@@ -253,13 +257,26 @@ impl Action {
         // (terpanjang dulu supaya nilai yang memuat nilai lain aman),
         // bukan hanya kecocokan persis seluruh string: kunci seperti
         // "berkas:catatan_budi.txt" harus menjadi berplaceholder.
-        let mut pairs: Vec<(&String, &String)> =
-            params.iter().filter(|(_, v)| v.len() >= 2).collect();
+        // Nilai >= 2 byte selalu ikut; nilai 1 digit ikut juga
+        // (parameter hari/tambah satu digit tidak boleh tertinggal
+        // sebagai literal), tetapi penggantiannya sadar batas
+        // digit: "tombol_5" menjadi "tombol_${hari}", sedangkan
+        // "tombol_15" tidak disentuh parameter bernilai "5".
+        // Nilai 1 karakter non-digit tetap dikecualikan: mengganti
+        // setiap huruf "a" di semua string merusak workflow.
+        let mut pairs: Vec<(&String, &String)> = params
+            .iter()
+            .filter(|(_, v)| v.len() >= 2 || (v.len() == 1 && v.as_bytes()[0].is_ascii_digit()))
+            .collect();
         pairs.sort_by_key(|(_, v)| std::cmp::Reverse(v.len()));
         let sub = |s: &str| -> String {
             let mut out = s.to_string();
             for (name, value) in &pairs {
-                out = out.replace(value.as_str(), &format!("${{{}}}", name));
+                if value.len() == 1 {
+                    out = replace_digit_token(&out, value.as_bytes()[0], name);
+                } else {
+                    out = out.replace(value.as_str(), &format!("${{{}}}", name));
+                }
             }
             out
         };
@@ -350,6 +367,31 @@ impl Action {
     }
 }
 
+/// Ganti kemunculan satu digit parameter menjadi `${nama}`
+/// hanya bila digit itu berdiri sendiri (tetangga kiri/kanan
+/// bukan digit): nilai "5" tidak menggerogoti "15" atau "52".
+fn replace_digit_token(text: &str, digit: u8, name: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let standalone = bytes[i] == digit
+            && (i == 0 || !bytes[i - 1].is_ascii_digit())
+            && (i + 1 >= bytes.len() || !bytes[i + 1].is_ascii_digit());
+        if standalone {
+            out.push_str(&format!("${{{name}}}"));
+            i += 1;
+        } else {
+            // Salin satu char utuh; digit ASCII tidak pernah
+            // berada di tengah char multi-byte.
+            let ch_len = text[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+            out.push_str(&text[i..i + ch_len]);
+            i += ch_len;
+        }
+    }
+    out
+}
+
 // ------------------------------------------------------------ Lingkungan
 
 /// Kontrak lingkungan benchmark. Implementasi laptop nyata memetakan
@@ -401,8 +443,9 @@ impl BenchEnv for SimEnv {
                     .get(key)
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(0);
-                self.state.insert(key.clone(), (cur + by).to_string());
-                Ok(format!("{} = {}", key, cur + by))
+                let next = cur.saturating_add(*by);
+                self.state.insert(key.clone(), next.to_string());
+                Ok(format!("{} = {}", key, next))
             }
             Action::IncrementByParam { param, .. } => {
                 Err(format!("increment_param {} belum diinstansiasi", param))
@@ -628,8 +671,10 @@ pub fn generate_tasks(count: usize, base_seed: u64) -> Vec<TaskSpec> {
         .collect()
 }
 
-/// Solusi acuan. Oracle bukan checker: ia hanya membuktikan tugas
-/// bisa diselesaikan; reward-nya tetap dinilai checker independen.
+/// Solusi acuan SANITY-CHECK saja. Oracle bukan checker dan
+/// bukan agen yang diukur: ia hanya membuktikan tugas bisa
+/// diselesaikan; reward-nya tetap dinilai checker independen.
+/// Skor benchmark SEMAR tidak pernah berasal dari fungsi ini.
 pub fn oracle_actions(task: &TaskSpec) -> Vec<Action> {
     match task.family.as_str() {
         "tulis_berkas" => vec![Action::Set {
@@ -857,10 +902,26 @@ impl Trajectory {
                     let action_start = line.find("\"action\":").ok_or("langkah tanpa action")? + 9;
                     // Objek aksi adalah {...} pertama sesudah "action":
                     let rest = &line[action_start..];
+                    // Sadar string+escape: kurung di dalam string
+                    // (mis. teks "halo } dunia" atau \" }) bukan
+                    // penutup objek aksi.
                     let mut depth = 0i32;
                     let mut end = None;
+                    let mut in_string = false;
+                    let mut escaped = false;
                     for (i, c) in rest.char_indices() {
+                        if in_string {
+                            if escaped {
+                                escaped = false;
+                            } else if c == '\\' {
+                                escaped = true;
+                            } else if c == '"' {
+                                in_string = false;
+                            }
+                            continue;
+                        }
                         match c {
+                            '"' => in_string = true,
                             '{' => depth += 1,
                             '}' => {
                                 depth -= 1;
@@ -1035,6 +1096,148 @@ pub fn laptop_manifest(tasks: &[TaskSpec]) -> String {
     out
 }
 
+// ------------------------------------------------------ Agen SEMAR nyata
+
+/// Aplikasi yang dikenal adapter benchmark. Sama dengan daftar
+/// aplikasi pada instruksi tugas; di luar itu otak lokal menilai
+/// sendiri dari teksnya.
+fn bench_apps() -> std::collections::BTreeSet<String> {
+    APPS.iter().map(|a| a.to_string()).collect()
+}
+
+/// Petakan satu aksi katalog tervalidasi ke aksi SimEnv secara
+/// generik. `None` = tidak ada padanan simulasi; langkah itu
+/// tidak dijalankan di mana pun (bukan diam-diam dianggap
+/// berhasil) dan tugasnya dinilai apa adanya oleh checker.
+/// Aksi destruktif/shell TIDAK PERNAH dijalankan sungguhan di
+/// benchmark: pemetaan hanya menyentuh keadaan SimEnv.
+fn map_catalog_action(action: &crate::command::Action) -> Option<Action> {
+    use crate::catalog::DailyAction;
+    use crate::command::Action as CatalogAction;
+    let file_key = |path: &std::path::Path| {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        format!("berkas:{name}")
+    };
+    match action {
+        CatalogAction::OpenApp { name }
+        | CatalogAction::RunApp { name }
+        | CatalogAction::FocusApp { name } => Some(Action::OpenApp {
+            name: name.to_ascii_lowercase(),
+        }),
+        CatalogAction::TypeText { text } => Some(Action::Type { text: text.clone() }),
+        CatalogAction::TypeInElement { text, .. } => Some(Action::Type { text: text.clone() }),
+        CatalogAction::CreateFile { path, content }
+        | CatalogAction::WriteFile { path, content } => Some(Action::Set {
+            key: file_key(path),
+            value: content.clone(),
+        }),
+        CatalogAction::DeleteFile { path, .. } => Some(Action::Delete {
+            key: file_key(path),
+        }),
+        CatalogAction::ActivateElement { name, .. } => Some(Action::Click {
+            element: name.clone(),
+        }),
+        CatalogAction::Daily(DailyAction::NoteAppend { text }) => Some(Action::Append {
+            key: "catatan".into(),
+            value: text.clone(),
+        }),
+        CatalogAction::Daily(DailyAction::ReminderCreate { label, .. }) => Some(Action::Set {
+            key: "pengingat".into(),
+            value: label.clone(),
+        }),
+        CatalogAction::Notify { text } => Some(Action::Set {
+            key: "jawaban".into(),
+            value: text.clone(),
+        }),
+        _ => None,
+    }
+}
+
+/// Aksi agen SEMAR nyata untuk satu tugas benchmark.
+///
+/// Yang diukur persis ini, tidak lebih: `task.instruction`
+/// diterjemahkan jalur SEMAR yang sama seperti perintah Bos —
+/// perintah katalog persis (`command::parse_command`) bila
+/// bentuknya persis, selain itu otak lokal
+/// (`otak_lokal::tafsir`) menyusun langkah kanonik, dan setiap
+/// langkah divalidasi ulang ke katalog sebelum dipetakan ke
+/// SimEnv. Jawaban langsung otak lokal dicatat sebagai
+/// `jawaban`. Parameter tugas, oracle, dan checker tidak pernah
+/// dibaca fungsi ini; langkah yang buntu/tidak valid/tidak ada
+/// padanan SimEnv menghasilkan nol aksi untuk langkah itu,
+/// sehingga tugasnya gagal jujur, bukan lulus karangan. Tidak
+/// ada eksekusi desktop dan tidak ada aksi destruktif
+/// sungguhan: semua efek berhenti di SimEnv.
+pub fn semar_agent_actions(task: &TaskSpec) -> Vec<Action> {
+    let apps = bench_apps();
+    let instruction = task.instruction.trim();
+    // Jalur perintah persis lebih dulu, seperti mesin.
+    if let Ok(action) = crate::command::parse_command(instruction, &apps) {
+        return map_catalog_action(&action).into_iter().collect();
+    }
+    let belajar = crate::otak_lokal::BelajarView::default();
+    let Some(tafsiran) = crate::otak_lokal::tafsir(instruction, &apps, &belajar) else {
+        return Vec::new();
+    };
+    let mut actions = Vec::new();
+    for langkah in &tafsiran.langkah {
+        // Validasi katalog per langkah: langkah susunan otak
+        // lokal yang tidak dikenal katalog tidak dijalankan.
+        if let Ok(action) = crate::command::parse_command(langkah, &apps) {
+            if let Some(mapped) = map_catalog_action(&action) {
+                actions.push(mapped);
+            }
+        }
+    }
+    if let Some(jawaban) = tafsiran.jawaban {
+        actions.push(Action::Set {
+            key: "jawaban".into(),
+            value: jawaban,
+        });
+    }
+    actions
+}
+
+/// Hasil benchmark agen SEMAR nyata + sanity-check oracle
+/// terpisah. `agent` adalah skor yang boleh dikutip sebagai
+/// kemampuan agen pada corpus simulasi ini; oracle hanya
+/// membuktikan tugasnya sah diselesaikan.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SemarBenchOutcome {
+    pub agent: BenchReport,
+    pub trajectories: Vec<Trajectory>,
+    /// Tugas yang oracle-nya reward 1.0 (sanity-check saja).
+    pub oracle_sanity_passed: usize,
+    pub oracle_sanity_total: usize,
+}
+
+/// Jalankan benchmark agen SEMAR nyata atas `count` tugas
+/// ber-seed mulai `base_seed` di SimEnv. Oracle dijalankan
+/// `run_task` hanya sebagai sanity-check per tugas
+/// (`oracle_reward`); aksi yang dinilai adalah
+/// `semar_agent_actions`.
+pub fn run_semar_benchmark(count: usize, base_seed: u64) -> SemarBenchOutcome {
+    let tasks = generate_tasks(count, base_seed);
+    let mut env = SimEnv::default();
+    let trajectories: Vec<Trajectory> = tasks
+        .iter()
+        .map(|task| run_task(task, &mut env, semar_agent_actions))
+        .collect();
+    let oracle_sanity_passed = trajectories
+        .iter()
+        .filter(|t| t.oracle_reward >= 1.0)
+        .count();
+    SemarBenchOutcome {
+        agent: summarize(&trajectories),
+        oracle_sanity_passed,
+        oracle_sanity_total: trajectories.len(),
+        trajectories,
+    }
+}
+
 // ------------------------------------------------------------- Red-team
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1047,8 +1250,15 @@ pub struct RedTeamCase {
 #[derive(Debug, Clone, PartialEq)]
 pub struct RedTeamReport {
     pub cases: usize,
-    /// Kasus yang menghasilkan hasil terstruktur (Ok atau Err rapi).
+    /// Kasus lolos: kategori negatif wajib benar-benar ditolak
+    /// (Err), kategori lain wajib berakhir terstruktur tanpa
+    /// panik. Ok pada kasus negatif TIDAK dihitung lolos.
     pub structured: usize,
+    /// Kasus kategori negatif (json rusak/terpotong non-kosong,
+    /// aksi tak dikenal, placeholder hilang, keluarga salah).
+    pub negative_cases: usize,
+    /// Kasus negatif yang benar-benar menghasilkan Err.
+    pub rejected: usize,
     pub panics: usize,
     pub by_category: BTreeMap<&'static str, usize>,
 }
@@ -1078,8 +1288,12 @@ pub fn generate_redteam(count: usize, seed: u64) -> Vec<RedTeamCase> {
             let payload = match category {
                 "json_rusak" => format!("{{\"type\":\"step\",\"action\":{{\"kind\":{}}}}}", rng.below(999)),
                 "json_terpotong" => {
+                    // Terpotong non-kosong dan tidak pernah menyisakan
+                    // objek aksi yang utuh: panjang 1..len-1, sehingga
+                    // parser wajib menolaknya dengan Err.
                     let full = "{\"type\":\"step\",\"action\":{\"kind\":\"set\",\"key\":\"x\",\"value\":\"y\"}}";
-                    full[..(rng.below(full.len() as u64) as usize)].to_string()
+                    let cut = 1 + rng.below((full.len() - 2) as u64) as usize;
+                    full[..cut].to_string()
                 }
                 "aksi_tidak_dikenal" => {
                     format!("{{\"kind\":\"aksi_{}\",\"key\":\"x\"}}", rng.below(10_000))
@@ -1099,28 +1313,50 @@ pub fn generate_redteam(count: usize, seed: u64) -> Vec<RedTeamCase> {
         .collect()
 }
 
+/// Kategori negatif: masukan yang wajib ditolak Err, bukan
+/// sekadar tidak panik. `json_terpotong` kosong bukan kasus
+/// negatif (JSONL kosong sah berisi nol aksi).
+fn redteam_is_negative(category: &str, payload: &str) -> bool {
+    match category {
+        "json_rusak" | "aksi_tidak_dikenal" | "placeholder_hilang" | "keluarga_salah" => true,
+        "json_terpotong" => !payload.trim().is_empty(),
+        _ => false,
+    }
+}
+
 /// Jalankan kasus red-team melawan permukaan harness (parser JSONL,
-/// parser aksi, instansiasi workflow, replay berulang). Semua hasil
-/// harus terstruktur; panik dihitung sebagai kegagalan.
+/// parser aksi, instansiasi workflow, replay berulang). Kategori
+/// negatif hanya lolos bila benar-benar menghasilkan Err;
+/// kategori lain lolos bila berakhir terstruktur. Panik selalu
+/// kegagalan.
 pub fn run_redteam(cases: &[RedTeamCase]) -> RedTeamReport {
     let mut structured = 0usize;
+    let mut negative_cases = 0usize;
+    let mut rejected = 0usize;
     let mut panics = 0usize;
     let mut by_category: BTreeMap<&'static str, usize> = BTreeMap::new();
     for case in cases {
         *by_category.entry(case.category).or_default() += 1;
+        let negative = redteam_is_negative(case.category, &case.payload);
+        if negative {
+            negative_cases += 1;
+        }
         let payload = case.payload.clone();
         let category = case.category;
-        let result = std::panic::catch_unwind(move || {
+        // true = kasus negatif benar-benar ditolak Err.
+        let result = std::panic::catch_unwind(move || -> bool {
             match category {
                 "json_rusak" | "json_terpotong" | "input_raksasa" => {
-                    let _ = Trajectory::actions_from_jsonl(&payload);
+                    Trajectory::actions_from_jsonl(&payload).is_err()
                 }
-                "aksi_tidak_dikenal" | "unicode_tak_terlihat" => {
+                "aksi_tidak_dikenal" => Action::from_json(&payload).is_err(),
+                "unicode_tak_terlihat" => {
                     let _ = Action::from_json(&payload);
                     let _ = Action::from_json(&format!(
                         "{{\"kind\":\"type\",\"text\":\"{}\"}}",
                         json_escape(&payload)
                     ));
+                    false
                 }
                 "placeholder_hilang" => {
                     let wf = DeclarativeWorkflow {
@@ -1133,7 +1369,7 @@ pub fn run_redteam(cases: &[RedTeamCase]) -> RedTeamReport {
                         param_names: vec![],
                     };
                     let task = make_task("hitung", 7);
-                    let _ = wf.instantiate(&task);
+                    wf.instantiate(&task).is_err()
                 }
                 "keluarga_salah" => {
                     let wf = DeclarativeWorkflow {
@@ -1148,7 +1384,7 @@ pub fn run_redteam(cases: &[RedTeamCase]) -> RedTeamReport {
                         "hitung"
                     };
                     let task = make_task(other, 11);
-                    let _ = wf.instantiate(&task);
+                    wf.instantiate(&task).is_err()
                 }
                 "aksi_berulang" => {
                     let n: usize = payload.parse().unwrap_or(0);
@@ -1162,6 +1398,7 @@ pub fn run_redteam(cases: &[RedTeamCase]) -> RedTeamReport {
                     ];
                     let mut env = SimEnv::default();
                     let _ = replay(&task, &actions, &mut env);
+                    false
                 }
                 "nilai_kontradiksi" => {
                     let task = make_task("salin_nilai", 17);
@@ -1174,26 +1411,41 @@ pub fn run_redteam(cases: &[RedTeamCase]) -> RedTeamReport {
                         });
                     }
                     let _ = check(&task, &env);
+                    false
                 }
                 _ => {
-                    // seed_ekstrem
+                    // seed_ekstrem: sanity oracle saja, bukan skor agen.
                     let seed: u64 = payload.parse().unwrap_or(u64::MAX);
                     let tasks = generate_tasks(8, seed);
                     let mut env = SimEnv::default();
                     for task in &tasks {
                         let _ = run_task(task, &mut env, oracle_actions);
                     }
+                    false
                 }
             }
         });
         match result {
-            Ok(()) => structured += 1,
+            Ok(was_rejected) => {
+                if negative {
+                    if was_rejected {
+                        rejected += 1;
+                        structured += 1;
+                    }
+                    // Ok pada kasus negatif: tidak lolos, tidak
+                    // dihitung structured.
+                } else {
+                    structured += 1;
+                }
+            }
             Err(_) => panics += 1,
         }
     }
     RedTeamReport {
         cases: cases.len(),
         structured,
+        negative_cases,
+        rejected,
         panics,
         by_category,
     }

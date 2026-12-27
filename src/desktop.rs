@@ -301,6 +301,12 @@ pub trait Desktop: Send + Sync {
     fn lock_screen(&self) -> Result<(), String> {
         Err("kunci layar belum tersedia di backend desktop ini".to_string())
     }
+    fn shutdown(&self) -> Result<(), String> {
+        Err("matikan laptop belum tersedia di backend desktop ini".to_string())
+    }
+    fn restart(&self) -> Result<(), String> {
+        Err("nyalakan ulang laptop belum tersedia di backend desktop ini".to_string())
+    }
     fn set_dark_mode(&self, _on: bool) -> Result<(), String> {
         Err("mode gelap belum tersedia di backend desktop ini".to_string())
     }
@@ -1058,7 +1064,7 @@ impl Desktop for SystemDesktop {
         let mut last_err = None;
         for raw in ids.split_whitespace().take(100) {
             if crate::desktop_state::is_valid_x11_window_id(raw) {
-                if let Ok(id) = raw.parse::<u64>() {
+                if let Some(id) = crate::desktop_state::parse_x11_window_id(raw) {
                     match run_fixed("wmctrl", &["-i", "-c", &format!("0x{id:08x}")]) {
                         Ok(()) => closed += 1,
                         Err(e) => last_err = Some(e),
@@ -1229,9 +1235,8 @@ impl Desktop for SystemDesktop {
         resolve_program("wmctrl").map_err(|_| {
             "tutup jendela butuh wmctrl; ditolak agar data tidak hilang".to_string()
         })?;
-        let numeric: u64 = id
-            .parse()
-            .map_err(|_| "id jendela tidak sah; tutup ditolak".to_string())?;
+        let numeric: u64 = crate::desktop_state::parse_x11_window_id(id)
+            .ok_or_else(|| "id jendela tidak sah; tutup ditolak".to_string())?;
         // wmctrl -c hanya MEMINTA tutup: aplikasi bisa menampilkan
         // dialog simpan, data tidak dihancurkan diam-diam.
         run_fixed("wmctrl", &["-i", "-c", &format!("0x{numeric:08x}")])
@@ -1315,6 +1320,18 @@ impl Desktop for SystemDesktop {
             .or_else(|_| run_fixed("xdg-screensaver", &["lock"]))
             .map_err(|e| {
                 format!("kunci layar tidak tercapai (butuh loginctl atau xdg-screensaver): {e}")
+            })
+    }
+    fn shutdown(&self) -> Result<(), String> {
+        run_fixed("loginctl", &["poweroff"])
+            .or_else(|_| run_fixed("systemctl", &["poweroff"]))
+            .map_err(|e| format!("matikan laptop tidak tercapai (butuh loginctl/systemctl): {e}"))
+    }
+    fn restart(&self) -> Result<(), String> {
+        run_fixed("loginctl", &["reboot"])
+            .or_else(|_| run_fixed("systemctl", &["reboot"]))
+            .map_err(|e| {
+                format!("nyalakan ulang laptop tidak tercapai (butuh loginctl/systemctl): {e}")
             })
     }
     fn set_dark_mode(&self, on: bool) -> Result<(), String> {
@@ -1402,7 +1419,10 @@ impl Desktop for SystemDesktop {
     }
     fn notify_local(&self, title: &str) -> Result<(), String> {
         // Judul generik saja; label pemilik tinggal di HUD.
-        run_fixed("notify-send", &[title, "Lihat HUD SEMAR untuk rinciannya."])
+        run_fixed(
+            "notify-send",
+            &["--", title, "Lihat HUD SEMAR untuk rinciannya."],
+        )
     }
     fn open_settings(&self, page: SettingsPage) -> Result<(), String> {
         let gnome = match page {
@@ -1487,6 +1507,7 @@ impl Desktop for SystemDesktop {
                 "tell application \"System Events\" to keystroke (item 1 of argv)",
                 "-e",
                 "end run",
+                "--",
                 text,
             ],
         )
@@ -1539,6 +1560,7 @@ impl Desktop for SystemDesktop {
                 "end if",
                 "-e",
                 "end run",
+                "--",
                 name,
             ],
         )
@@ -1565,6 +1587,7 @@ impl Desktop for SystemDesktop {
                 "end if",
                 "-e",
                 "end run",
+                "--",
                 name,
             ],
         )
@@ -1636,6 +1659,7 @@ impl Desktop for SystemDesktop {
                 "display notification \"Lihat HUD SEMAR untuk rinciannya.\" with title (item 1 of argv)",
                 "-e",
                 "end run",
+                "--",
                 title,
             ],
         )
@@ -2531,6 +2555,17 @@ mod windows_impl {
                 })?;
         super::run_fixed(&explorer, &[uri])
     }
+
+    pub fn shutdown(restart: bool) -> Result<(), String> {
+        // shutdown.exe dari SystemRoot tervalidasi, bukan PATH.
+        let system_root = std::env::var("SystemRoot").ok();
+        let program =
+            crate::desktop_state::windows_system_program(system_root.as_deref(), "shutdown.exe")
+                .ok_or_else(|| {
+                    "SystemRoot tidak bisa divalidasi; matikan laptop ditolak".to_string()
+                })?;
+        super::run_fixed(&program, &[if restart { "/r" } else { "/s" }, "/t", "0"])
+    }
 }
 
 #[cfg(windows)]
@@ -2607,5 +2642,11 @@ impl Desktop for SystemDesktop {
     }
     fn lock_screen(&self) -> Result<(), String> {
         Err("kunci layar belum tersedia di Windows pada SEMAR ini (gagal tertutup)".to_string())
+    }
+    fn shutdown(&self) -> Result<(), String> {
+        windows_impl::shutdown(false)
+    }
+    fn restart(&self) -> Result<(), String> {
+        windows_impl::shutdown(true)
     }
 }

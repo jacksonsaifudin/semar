@@ -200,7 +200,14 @@ pub fn normalize_app_name(raw: &str) -> String {
 
 /// Nama kanonis aplikasi umum untuk alias apa pun, bila dikenal.
 /// Salah ketik ringan ("chrom", "kalkulatr", "notpad") tetap
-/// dikenali bila hanya satu aplikasi yang dekat.
+/// dikenali bila hanya satu aplikasi yang dekat, dengan pagar
+/// ketat agar kata biasa tidak berubah jadi aplikasi lain:
+/// fuzzy hanya untuk kata >= 5 huruf di kedua sisi (jarak 1
+/// untuk 5-7 huruf, jarak 2 untuk >= 8 huruf, dihitung dari
+/// kata yang lebih pendek), huruf pertama wajib sama, dan
+/// substitusi satu huruf di dua posisi pertama ditolak. Jadi
+/// "print" bukan paint, "amd" bukan cmd, "call" bukan
+/// calculator, "apt"/"put" bukan powerpoint, "world" bukan word.
 pub fn canonical_common_app(raw: &str) -> Option<&'static str> {
     let name = normalize_app_name(raw);
     if let Some(found) = COMMON_APPS
@@ -209,39 +216,59 @@ pub fn canonical_common_app(raw: &str) -> Option<&'static str> {
     {
         return Some(found.canonical);
     }
-    if name.len() < 3 {
+    let name_chars: Vec<char> = name.chars().collect();
+    if name_chars.len() < 5 || name.contains(' ') {
         return None;
     }
-    let max_distance = if name.len() <= 5 { 1 } else { 2 };
-    let mut best: Option<(&'static str, usize)> = None;
-    let mut ambiguous = false;
+    // Jarak terbaik per aplikasi: alias lain dari aplikasi yang
+    // sama yang lebih dekat wajib memperbarui jarak aplikasi itu,
+    // bukan dibiarkan kalah oleh alias pertamanya.
+    let mut best_per_app: Vec<(&'static str, usize)> = Vec::new();
     for candidate in COMMON_APPS {
+        let mut app_best: Option<usize> = None;
         for alias in candidate.aliases {
             if alias.contains(' ') {
                 continue;
             }
+            let alias_chars: Vec<char> = alias.chars().collect();
+            if alias_chars.len() < 5 || alias_chars.first() != name_chars.first() {
+                continue;
+            }
+            let shorter = name_chars.len().min(alias_chars.len());
+            let max_distance = if shorter >= 8 { 2 } else { 1 };
             let distance = edit_distance(&name, alias);
             if distance == 0 || distance > max_distance {
                 continue;
             }
-            match best {
-                Some((canonical, best_distance)) if canonical != candidate.canonical => {
-                    if distance < best_distance {
-                        best = Some((candidate.canonical, distance));
-                        ambiguous = false;
-                    } else if distance == best_distance {
-                        ambiguous = true;
-                    }
+            // Substitusi tunggal di awal kata ("print"/"paint")
+            // adalah kata lain, bukan salah ketik ringan.
+            if distance == 1 && name_chars.len() == alias_chars.len() {
+                let differing: Vec<usize> = name_chars
+                    .iter()
+                    .zip(alias_chars.iter())
+                    .enumerate()
+                    .filter(|(_, (a, b))| a != b)
+                    .map(|(index, _)| index)
+                    .collect();
+                if differing.len() == 1 && differing[0] < 2 {
+                    continue;
                 }
-                Some(_) => {}
-                None => best = Some((candidate.canonical, distance)),
             }
+            app_best = Some(app_best.map_or(distance, |best| best.min(distance)));
+        }
+        if let Some(distance) = app_best {
+            best_per_app.push((candidate.canonical, distance));
         }
     }
-    if ambiguous {
+    let best_distance = best_per_app.iter().map(|(_, distance)| *distance).min()?;
+    let mut winners = best_per_app
+        .iter()
+        .filter(|(_, distance)| *distance == best_distance);
+    let winner = winners.next()?;
+    if winners.next().is_some() {
         None
     } else {
-        best.map(|(canonical, _)| canonical)
+        Some(winner.0)
     }
 }
 
@@ -269,18 +296,65 @@ pub fn is_common_app(canonical: &str) -> bool {
         .any(|candidate| candidate.canonical == canonical)
 }
 
+/// Akar path Windows yang sah dari variabel lingkungan: absolut
+/// berhuruf drive (`C:\...`), tanpa komponen `..`, kutip, atau
+/// karakter kontrol. Nilai relatif/UNC/beracun ditolak agar env
+/// yang dimanipulasi tidak mengarahkan peluncuran ke folder
+/// sembarangan.
+fn valid_windows_root(value: &str) -> bool {
+    let value = value.trim();
+    let bytes = value.as_bytes();
+    if bytes.len() < 3
+        || !bytes[0].is_ascii_alphabetic()
+        || bytes[1] != b':'
+        || bytes[2] != b'\\'
+        || value.contains('"')
+        || value.contains('/')
+        || value.chars().any(|c| c.is_control())
+    {
+        return false;
+    }
+    !value.split('\\').any(|part| part == "..")
+}
+
+fn validated_env_root(env: &dyn Fn(&str) -> Option<String>, name: &str, fallback: &str) -> String {
+    match env(name) {
+        Some(value) if valid_windows_root(&value) => {
+            value.trim().trim_end_matches('\\').to_string()
+        }
+        _ => fallback.to_string(),
+    }
+}
+
 /// Kandidat path Windows satu aplikasi dari variabel lingkungan
-/// yang diberikan (murni, bisa diuji tanpa Windows).
+/// yang diberikan (murni, bisa diuji tanpa Windows). Akar env
+/// divalidasi: Program Files yang tidak sah jatuh ke baku,
+/// LocalAppData yang tidak sah membuang kandidat `{LOCAL}`, dan
+/// folder Windows wajib lolos validasi program sistem
+/// (`X:\Windows` persis) sebelum `{WIN}`/`{SYS}` dipakai.
 pub fn windows_candidates(
     common: &CommonApp,
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Vec<PathBuf> {
-    let program_files = env("ProgramFiles").unwrap_or_else(|| "C:\\Program Files".to_string());
-    let program_files_x86 =
-        env("ProgramFiles(x86)").unwrap_or_else(|| "C:\\Program Files (x86)".to_string());
-    let local = env("LOCALAPPDATA").unwrap_or_default();
+    let program_files = validated_env_root(env, "ProgramFiles", "C:\\Program Files");
+    let program_files_x86 = validated_env_root(env, "ProgramFiles(x86)", "C:\\Program Files (x86)");
+    let local = match env("LOCALAPPDATA") {
+        Some(value) if valid_windows_root(&value) => {
+            value.trim().trim_end_matches('\\').to_string()
+        }
+        _ => String::new(),
+    };
     let windows = env("SystemRoot")
         .or_else(|| env("WINDIR"))
+        .filter(|root| {
+            crate::desktop_state::windows_system_program(Some(root), "explorer.exe").is_some()
+        })
+        .map(|root| {
+            root.trim()
+                .replace('/', "\\")
+                .trim_end_matches('\\')
+                .to_string()
+        })
         .unwrap_or_else(|| "C:\\Windows".to_string());
     let system32 = format!("{windows}\\System32");
     common
@@ -393,6 +467,12 @@ pub fn is_launchable(path: &std::path::Path) -> bool {
     }
 }
 
+/// Urutan hive App Paths: HKLM (mesin, ditulis admin/installer)
+/// sebelum HKCU (pengguna, bisa ditulis proses apa pun sebagai
+/// pengguna itu) agar entri pengguna tidak membajak lokasi
+/// aplikasi sistem.
+pub const APP_PATHS_HIVES: [&str; 2] = ["HKLM", "HKCU"];
+
 /// Baca App Paths registry lewat reg.exe System32 (bukan PATH).
 #[cfg(windows)]
 fn app_paths_registry(exe_name: &str) -> Option<PathBuf> {
@@ -400,7 +480,7 @@ fn app_paths_registry(exe_name: &str) -> Option<PathBuf> {
         std::env::var("SystemRoot").ok().as_deref(),
         "reg.exe",
     )?;
-    for hive in ["HKCU", "HKLM"] {
+    for hive in APP_PATHS_HIVES {
         let key =
             format!("{hive}\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\{exe_name}");
         let mut command = std::process::Command::new(&reg);
@@ -420,7 +500,11 @@ fn app_paths_registry(exe_name: &str) -> Option<PathBuf> {
         }
         let text = String::from_utf8_lossy(&output.stdout);
         if let Some(path) = parse_reg_default_value(&text) {
-            return Some(PathBuf::from(path));
+            // Path registry wajib absolut berhuruf drive; UNC atau
+            // relatif dari entri yang dimanipulasi ditolak.
+            if valid_windows_root(&path) {
+                return Some(PathBuf::from(path));
+            }
         }
     }
     None
@@ -498,8 +582,11 @@ fn start_menu_shortcut(common: &CommonApp) -> Option<PathBuf> {
     None
 }
 
-#[cfg(windows)]
-fn scan_shortcuts(dir: &std::path::Path, common: &CommonApp, depth: usize) -> Option<PathBuf> {
+/// Pindai folder shortcut mencari `.lnk` yang nama berkasnya
+/// persis salah satu alias aplikasi (bukan fuzzy: shortcut
+/// "Print.lnk" tidak boleh membuka Paint). Direktori symlink
+/// dilewati agar pindai tidak keluar dari pohon Start Menu.
+pub fn scan_shortcuts(dir: &std::path::Path, common: &CommonApp, depth: usize) -> Option<PathBuf> {
     if depth > 3 {
         return None;
     }
@@ -507,8 +594,11 @@ fn scan_shortcuts(dir: &std::path::Path, common: &CommonApp, depth: usize) -> Op
     let mut subdirs = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
+        let is_symlink = entry.file_type().map(|t| t.is_symlink()).unwrap_or(false);
         if path.is_dir() {
-            subdirs.push(path);
+            if !is_symlink {
+                subdirs.push(path);
+            }
             continue;
         }
         let Some(stem) = path.file_stem().map(|s| s.to_string_lossy().into_owned()) else {
@@ -518,7 +608,7 @@ fn scan_shortcuts(dir: &std::path::Path, common: &CommonApp, depth: usize) -> Op
             .extension()
             .map(|e| e.to_string_lossy().eq_ignore_ascii_case("lnk"))
             .unwrap_or(false);
-        if is_lnk && canonical_common_app(&stem) == Some(common.canonical) {
+        if is_lnk && common.aliases.contains(&normalize_app_name(&stem).as_str()) {
             return Some(path);
         }
     }
@@ -547,11 +637,31 @@ fn is_executable_file(path: &std::path::Path) -> bool {
     }
 }
 
-fn search_path(file_name: &str) -> Option<PathBuf> {
+/// Cari berkas program di PATH dengan pagar: entri direktori
+/// relatif ditolak (bergantung folder kerja saat itu), dan di
+/// Unix direktori world-writable dilewati (siapa pun bisa
+/// menyisipkan binary palsu di sana).
+pub fn search_path(file_name: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        if dir.as_os_str().is_empty() {
+    search_path_in(&path_var, file_name)
+}
+
+/// Inti [`search_path`] dengan nilai PATH eksplisit (bisa diuji
+/// tanpa mengubah lingkungan proses).
+pub fn search_path_in(path_var: &std::ffi::OsStr, file_name: &str) -> Option<PathBuf> {
+    for dir in std::env::split_paths(path_var) {
+        if dir.as_os_str().is_empty() || !dir.is_absolute() {
             continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let world_writable = std::fs::metadata(&dir)
+                .map(|meta| meta.permissions().mode() & 0o002 != 0)
+                .unwrap_or(true);
+            if world_writable {
+                continue;
+            }
         }
         let candidate = dir.join(file_name);
         if is_executable_file(&candidate) {

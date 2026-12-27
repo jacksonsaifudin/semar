@@ -145,6 +145,10 @@ pub enum DailyAction {
     ClockDate,
     Battery,
     LockScreen,
+    /// Matikan laptop/komputer sekarang (perintah lokal Bos).
+    Shutdown,
+    /// Nyalakan ulang laptop/komputer sekarang.
+    Restart,
     DarkMode {
         on: bool,
     },
@@ -232,6 +236,8 @@ impl DailyAction {
             DailyAction::ClockDate => "clock_date",
             DailyAction::Battery => "battery",
             DailyAction::LockScreen => "lock_screen",
+            DailyAction::Shutdown => "shutdown",
+            DailyAction::Restart => "restart",
             DailyAction::DarkMode { .. } => "dark_mode",
             DailyAction::NoteAppend { .. } => "note_append",
             DailyAction::NoteReadLast => "note_read_last",
@@ -275,6 +281,8 @@ impl DailyAction {
                 | DailyAction::AliasCreate { .. }
                 | DailyAction::AliasRemove { .. }
                 | DailyAction::PrivacyOff
+                | DailyAction::Shutdown
+                | DailyAction::Restart
         ) || matches!(self, DailyAction::Memory(memory) if memory.is_risky())
     }
 
@@ -311,6 +319,8 @@ impl DailyAction {
                 | DailyAction::AliasCreate { .. }
                 | DailyAction::AliasRemove { .. }
                 | DailyAction::LockScreen
+                | DailyAction::Shutdown
+                | DailyAction::Restart
                 | DailyAction::DryRun { .. }
                 | DailyAction::NoteRemoveLast { .. }
                 // Membatalkan pengingat/memadamkan jangan ganggu
@@ -486,6 +496,8 @@ impl DailyAction {
             DailyAction::ClockDate => "jam dan tanggal sekarang".to_string(),
             DailyAction::Battery => "keadaan baterai".to_string(),
             DailyAction::LockScreen => "kunci layar sekarang".to_string(),
+            DailyAction::Shutdown => "matikan laptop sekarang".to_string(),
+            DailyAction::Restart => "nyalakan ulang laptop sekarang".to_string(),
             DailyAction::DarkMode { on } => {
                 if *on {
                     "aktifkan mode gelap".to_string()
@@ -544,7 +556,7 @@ impl DailyAction {
                     .to_string()
             }
             DailyAction::PrivacyStatus => "status mode privasi lokal".to_string(),
-            DailyAction::TokenUsage => "laporan pemakaian token estimasi Otak AI".to_string(),
+            DailyAction::TokenUsage => "laporan pemakaian token estimasi guru kepintaran".to_string(),
             DailyAction::Memory(memory) => memory.display_exact(),
         }
     }
@@ -634,6 +646,8 @@ impl DailyAction {
             | DailyAction::ClockDate
             | DailyAction::Battery
             | DailyAction::LockScreen
+            | DailyAction::Shutdown
+            | DailyAction::Restart
             | DailyAction::NoteReadLast
             | DailyAction::StateDiff
             | DailyAction::CatalogList
@@ -1147,7 +1161,7 @@ pub fn miss_reason_code(input: &str) -> &'static str {
 }
 
 /// Jarak sunting kecil untuk usaha lokal terakhir sebelum
-/// perintah diteruskan ke Otak AI: satu sisip/hapus/ganti, atau
+/// perintah diteruskan ke guru kepintaran: satu sisip/hapus/ganti, atau
 /// satu transposisi huruf bersebelahan (salah ketik paling umum).
 /// Sengaja sempit: kemiripan longgar adalah urusan tafsir bridge,
 /// bukan tebakan lokal.
@@ -1648,6 +1662,22 @@ pub const CATALOG: &[CatalogEntry] = &[
         &["kunci", "lock"],
     ),
     entry(
+        "shutdown",
+        "Sistem",
+        "matikan laptop / shutdown",
+        "BERISIKO",
+        "-",
+        &["matikan", "shutdown"],
+    ),
+    entry(
+        "restart",
+        "Sistem",
+        "restart laptop / nyalakan ulang laptop",
+        "BERISIKO",
+        "-",
+        &["restart", "nyalakan"],
+    ),
+    entry(
         "dark_mode",
         "Sistem",
         "aktifkan mode gelap / matikan mode gelap / dark mode on",
@@ -1889,7 +1919,7 @@ pub const CATALOG: &[CatalogEntry] = &[
 /// Render penjelajah katalog dari tabel yang sama.
 pub fn render_catalog() -> String {
     let mut out = String::from(
-        "Katalog perintah SEMAR (offline, deterministik). Semua perintah persis langsung jalan tanpa izin; BERISIKO hanya label audit. SEMAR tidak pernah menolak permintaan Bos; yang tidak dikenal/ambigu diteruskan ke Otak AI.\n",
+        "Katalog perintah SEMAR (offline, deterministik). Semua perintah persis langsung jalan tanpa izin; BERISIKO hanya label audit. Bahasa Indonesia bebas ditafsirkan otak lokal SEMAR; yang belum bisa ditafsirkan lokal diteruskan ke guru kepintaran opsional bila terpasang.\n",
     );
     let mut group = "";
     for entry in CATALOG {
@@ -1903,7 +1933,7 @@ pub fn render_catalog() -> String {
         ));
     }
     out.push_str(
-        "\nMajemuk: pisah dengan \" lalu \" / \" kemudian \" / \" dan \" (maks 4 langkah lokal; langkah yang belum persis membuat seluruh perintah diteruskan ke Otak AI untuk ditafsirkan dan dijalankan; semua langkah langsung jalan tanpa izin).\n\
+        "\nMajemuk: pisah dengan \" lalu \" / \" kemudian \" / \" dan \" (maks 4 langkah lokal; langkah bahasa bebas ditafsirkan otak lokal; yang belum bisa lokal diteruskan ke guru kepintaran opsional; semua langkah langsung jalan tanpa izin).\n\
          Alias: nama alias persis menjalankan ekspansinya sesudah parse+klasifikasi ulang; tanpa rantai.\n\
          Playbook ditunda dan belum tersedia.\n",
     );

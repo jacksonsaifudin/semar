@@ -13,8 +13,12 @@
 //! validator deterministik: kandidat invalid atau di luar
 //! anggaran dibuang lebih dulu (skor tidak pernah membuat
 //! rencana invalid jadi kompetitif), lalu dibandingkan menurut
-//! cakupan predikat, jumlah node, total biaya, dan terakhir
-//! kunci kanonik leksikografis. Masukan sama dalam urutan apa
+//! cakupan predikat, jumlah node berisiko (lebih sedikit
+//! menang: rencana shell/hapus 1 node tidak mengalahkan rencana
+//! aman 2 node), jumlah node, total biaya, dan terakhir kunci
+//! kanonik leksikografis. Label risiko hanya urutan pilihan,
+//! bukan blok/izin: rencana berisiko tetap bisa menang bila
+//! tidak ada alternatif aman yang setara cakupannya. Masukan sama dalam urutan apa
 //! pun selalu memilih pemenang yang sama — tidak ada goyangan
 //! antar rencana setara.
 //!
@@ -358,6 +362,10 @@ pub enum ReplanDecision {
 pub struct ReplanSession {
     replans_used: u32,
     detector: LoopDetector,
+    /// Versi observasi minimum yang dianggap segar. 0 = pemanggil
+    /// belum menyatakan syarat kesegaran, jadi tidak ada bacaan
+    /// yang divonis basi dari jalur lama ini.
+    min_version: u64,
 }
 
 impl Default for ReplanSession {
@@ -371,6 +379,7 @@ impl ReplanSession {
         ReplanSession {
             replans_used: 0,
             detector: LoopDetector::default(),
+            min_version: 0,
         }
     }
 
@@ -378,7 +387,23 @@ impl ReplanSession {
         ReplanSession {
             replans_used: 0,
             detector,
+            min_version: 0,
         }
+    }
+
+    /// Sesi dengan syarat kesegaran observasi: bacaan di bawah
+    /// `min_version` divonis basi pada `after_subgoal`.
+    pub fn with_min_version(mut self, min_version: u64) -> Self {
+        self.min_version = min_version;
+        self
+    }
+
+    pub fn set_min_version(&mut self, min_version: u64) {
+        self.min_version = min_version;
+    }
+
+    pub fn min_version(&self) -> u64 {
+        self.min_version
     }
 
     pub fn replans_used(&self) -> u32 {
@@ -406,6 +431,10 @@ impl ReplanSession {
     /// Pemeriksaan proaktif sesudah setiap subgoal, termasuk
     /// yang sukses: bukti lama gugur atau sisa anggaran tidak
     /// cukup berarti replan diminta SEBELUM kegagalan berikutnya.
+    /// Kesegaran dinilai terhadap `min_version` sesi (lihat
+    /// `with_min_version`/`set_min_version`); pemanggil yang
+    /// punya versi minimum per panggilan memakai
+    /// `after_subgoal_fresh`.
     pub fn after_subgoal(
         &mut self,
         plan: &ValidatedPlan,
@@ -413,13 +442,38 @@ impl ReplanSession {
         observation: &Observation,
         spent: u64,
     ) -> ReplanDecision {
+        let min_version = self.min_version;
+        self.after_subgoal_fresh(plan, completed, observation, spent, min_version)
+    }
+
+    /// Seperti `after_subgoal`, dengan versi observasi minimum
+    /// eksplisit per panggilan. Observasi basi
+    /// (`observation.version < min_version`) tidak membuktikan
+    /// bukti node selesai masih berlaku: vonisnya
+    /// `Diagnosis::StaleObservation` per node selesai yang
+    /// belum terbukti (dari `invalidated_fresh`), bukan
+    /// `Done`/`Continue` dan bukan pula bukti-gugur karangan.
+    pub fn after_subgoal_fresh(
+        &mut self,
+        plan: &ValidatedPlan,
+        completed: &BTreeSet<String>,
+        observation: &Observation,
+        spent: u64,
+        min_version: u64,
+    ) -> ReplanDecision {
         let mut diagnoses: Vec<Diagnosis> = Vec::new();
 
-        let invalidated = plan.invalidated(completed, observation);
-        if !invalidated.is_empty() {
-            diagnoses.push(Diagnosis::Invalidated {
-                nodes: invalidated.into_iter().collect(),
-            });
+        if observation.version < min_version {
+            for node in plan.invalidated_fresh(completed, observation, min_version) {
+                diagnoses.push(Diagnosis::StaleObservation { node });
+            }
+        } else {
+            let invalidated = plan.invalidated_fresh(completed, observation, min_version);
+            if !invalidated.is_empty() {
+                diagnoses.push(Diagnosis::Invalidated {
+                    nodes: invalidated.into_iter().collect(),
+                });
+            }
         }
 
         if diagnoses.is_empty() && plan.is_complete(completed) {
@@ -530,6 +584,10 @@ pub struct CandidateScore {
     pub errors: Vec<ValidationError>,
     pub coverage_covered: usize,
     pub coverage_total: usize,
+    /// Node berlabel berisiko (label eksplisit atau teks langkah
+    /// shell/hapus/format/rm dsb). Lebih sedikit lebih baik,
+    /// dinilai sebelum jumlah node dan biaya.
+    pub risky_nodes: usize,
     pub node_count: usize,
     pub total_cost: Option<u64>,
     pub canonical_key: String,
@@ -547,6 +605,7 @@ pub fn score_candidate(candidate: &Candidate) -> CandidateScore {
         errors,
         coverage_covered: covered,
         coverage_total: total,
+        risky_nodes: candidate.plan.nodes.iter().filter(|n| n.is_risky()).count(),
         node_count: candidate.plan.nodes.len(),
         total_cost: candidate.plan.total_cost(),
         canonical_key: candidate.plan.canonical_key(),
@@ -554,8 +613,11 @@ pub fn score_candidate(candidate: &Candidate) -> CandidateScore {
 }
 
 /// Urutan pemenang di antara kandidat valid:
-/// cakupan predikat lebih besar, node lebih sedikit, biaya
-/// lebih kecil, kunci kanonik lebih kecil, nama lebih kecil.
+/// cakupan predikat lebih besar, node berisiko lebih sedikit,
+/// node lebih sedikit, biaya lebih kecil, kunci kanonik lebih
+/// kecil, nama lebih kecil. Risiko dinilai SEBELUM jumlah node
+/// dan biaya: rencana shell/hapus 1 node yang murah tidak
+/// mengalahkan rencana aman 2 node.
 /// Mengembalikan `Ordering::Less` bila `a` lebih baik dari `b`.
 fn compare_scores(a: &CandidateScore, b: &CandidateScore) -> Ordering {
     // Bandingkan pecahan cakupan tanpa float: a.cov/a.tot vs
@@ -564,6 +626,7 @@ fn compare_scores(a: &CandidateScore, b: &CandidateScore) -> Ordering {
     let right = (b.coverage_covered as u128) * (a.coverage_total.max(1) as u128);
     right
         .cmp(&left) // cakupan lebih besar menang
+        .then_with(|| a.risky_nodes.cmp(&b.risky_nodes))
         .then_with(|| a.node_count.cmp(&b.node_count))
         .then_with(|| {
             a.total_cost

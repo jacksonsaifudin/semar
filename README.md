@@ -6,7 +6,7 @@ tuannya dari keputusan gegabah. Inti amannya ada di sini, beserta pembacaan kead
 
 Prinsipnya satu, keputusan pemilik: **tidak perlu izin apa pun.**
 Semua perintah persis langsung jalan — dari suara yang terdengar,
-ketikan panel, CLI, maupun rencana Otak AI. Tidak ada
+ketikan panel, CLI, maupun rencana guru kepintaran. Tidak ada
 pending persetujuan, klik setuju, hash persetujuan, atau TTL
 persetujuan. Klasifikasi **SEPELE**/**BERISIKO** hanya label audit
 dan tidak menahan eksekusi: hapus, kata sandi/OTP, uang/transfer,
@@ -14,11 +14,19 @@ URL lokal/privat, berkas operasional Windows, elemen berbahaya,
 shell destruktif/eskalasi/encoded, DevTools, reset, mode privasi
 mati, memori, grounding, dan patch replan semuanya langsung jalan
 bila perintahnya persis. **SEMAR tidak pernah menolak permintaan
-Bos:** perintah asing, tidak dikenal, ambigu, atau sensitif yang
-belum persis diteruskan ke **Otak AI** — penyedia AI pilihan Bos
-(NVIDIA/Gemini/OpenAI/Claude) yang API key-nya ditempel sekali
-di panel — dan rencananya langsung dijalankan; bila Otak AI
-belum dipasang, SEMAR memberi tahu cara memasangnya di panel. **KLARIFIKASI** hanya untuk bentuk lokal
+Bos:** perintah Bahasa Indonesia bebas ditafsirkan **otak lokal**
+SEMAR sendiri — tanpa API, tanpa kunci, tanpa jaringan —
+termasuk parafrase, bahasa sehari-hari, perintah berurutan,
+tujuan multi-langkah, hitungan, tanya-jawab dasar, dan tulisan
+pendek. SEMAR juga bisa diajari: "kalau kubilang X maksudnya Y"
+langsung jadi aturan yang dipakai sesudahnya. Yang belum bisa
+ditafsirkan lokal diteruskan ke **guru kepintaran opsional** —
+penyedia AI pilihan Bos (NVIDIA/Gemini/OpenAI/Claude) yang API
+key-nya ditempel sekali di panel — dan hasil guru yang berhasil
+dipelajari otak lokal, jadi kalimat serupa berikutnya bisa
+dikerjakan sendiri tanpa guru. Tanpa kunci pun SEMAR tetap
+bekerja penuh dengan otak lokalnya; bila benar-benar buntu, ia
+menjawab jujur dan menunjukkan bentuk terdekat yang ia bisa. **KLARIFIKASI** hanya untuk bentuk lokal
 persis yang kurang satu keterangan (mis. nomor elemen) dan
 konfigurasi yang belum terpasang; **GAGAL** hanya kegagalan
 teknis nyata.
@@ -41,15 +49,18 @@ penanda: indikator **Mikrofon ON/OFF** dan **subtitle** ucapan
 SEMAR; tidak ada teks lain di panggung.
 
 Tampilan bawaan panggung: saturasi 150%, bayangan 130%, dan
-kontras 150%. Ketiganya bisa diubah lewat slider di bawah
-panggung dan tersimpan di browser; mode avatar (penuh, kecil,
-sembunyi) juga tersimpan. Aset gambar dan font aksara Jawa
+kontras 150%. Panel saat ini ringkas: kotak perintah,
+mikrofon, Berhenti Darurat/reset, dan Upgrade kepintaran
+(opsional). Slider tampilan avatar, tombol tahan-untuk-bicara,
+pemilih profil suara, dan tombol daftarkan sidik suara belum
+tampil di panel versi ini (mesinnya ada, kontrol panelnya
+belum) — residu jujur, bukan fitur panel saat ini. Aset gambar dan font aksara Jawa
 tertanam di dalam binary, jadi panel tidak mengambil sumber daya
 dari jaringan dan tidak butuh berkas pendamping.
 
 ## Unduh
 
-Rilis saat ini **0.8.2**, tersedia di
+Rilis saat ini **0.9.0**, tersedia di
 [halaman rilis GitHub](https://github.com/jacksonsaifudin/semar/releases):
 binary Linux x86_64 (`.tar.gz`) dan pratinjau Windows x86_64
 (`.zip`, hasil cross-compile; uji terbatas di laptop Windows
@@ -76,10 +87,13 @@ manual. Perintah lama (`semar serve --sandbox DIR
 --allow-app ...`) tetap jalan.
 
 Windows: ekstrak `.zip`, lalu **klik dua kali `semar.exe`** —
-panel terbuka sendiri di browser bawaan. Di panel bagian
-**Otak AI**, pilih penyedia (NVIDIA/Gemini/OpenAI/Claude),
-tempel API key sekali, tekan **Tes sambungan** lalu **Simpan**.
-Sesudah itu perintah bahasa bebas langsung dikerjakan. Kunci
+panel terbuka sendiri di browser bawaan. Otak lokal SEMAR
+langsung bekerja tanpa kunci apa pun. Bila mau, di panel
+bagian **Upgrade kepintaran (opsional)**, pilih penyedia
+(NVIDIA/Gemini/OpenAI/Claude), tempel API key sekali, tekan
+**Tes sambungan** lalu **Simpan**: guru itu mengajari otak
+lokal hal yang belum bisa, lalu kalimat serupa dikerjakan
+lokal sendiri. Kunci
 tersimpan aman hanya di komputer itu (`%LOCALAPPDATA%\SEMAR\otak.json`),
 tidak pernah ditampilkan lagi, dan bisa diganti/dihapus dari
 panel.
@@ -122,14 +136,18 @@ modulnya masing-masing (juga tampil di `daftar perintah`):
   `semar benchmark [jumlah]` (simulasi deterministik +
   red-team; bukan bukti laptop nyata).
 
-## Otak AI (penyedia AI pilihan Bos)
+## Otak lokal + upgrade kepintaran (opsional)
 
-Bos memberi tujuan bahasa bebas, Otak AI menyusun rencana
-langkah, SEMAR menjalankannya langsung:
+SEMAR adalah AI-nya sendiri: otak lokalnya menafsirkan Bahasa
+Indonesia bebas, hitungan, tanya-jawab dasar, dan perintah
+berurutan tanpa API/kunci/jaringan. API key penyedia pilihan
+Bos murni upgrade opsional: guru menyusun rencana untuk hal
+yang belum bisa lokal, SEMAR menjalankannya langsung, lalu
+keberhasilannya didistilasi jadi pelajaran lokal:
 
 1. Jalankan SEMAR (klik dua kali `semar.exe`, atau `./semar`).
    Panel terbuka sendiri.
-2. Di panel bagian **Otak AI**, pilih penyedia: **NVIDIA**
+2. Di panel bagian **Upgrade kepintaran (opsional)**, pilih penyedia: **NVIDIA**
    (model bawaan `qwen/qwen4-35b-a3b`), **Gemini**
    (`gemini-3.5-flash-lite`), **OpenAI** (`gpt-6-luna`), atau
    **Claude** (`claude-sonnet-5-6`). Model bisa diganti di
@@ -144,12 +162,13 @@ langkah, SEMAR menjalankannya langsung:
    `~/.config/semar/otak.json` izin 0600), tidak pernah
    ditampilkan lagi, dan bisa diganti/dihapus dari panel.
    Tidak ada Python, terminal kedua, atau token bersama manual:
-   otak AI tertanam di binary dan memanggil penyedia lewat
+   jalur upgrade tertanam di binary dan memanggil penyedia lewat
    curl bawaan OS, kunci dikirim lewat stdin bukan argumen
    proses.
-4. Tulis/ucapkan tujuan bahasa bebas, atau perintah yang belum
-   persis — SEMAR meneruskannya ke Otak AI dan rencananya
-   langsung dijalankan tanpa pratinjau/izin per langkah.
+4. Tulis/ucapkan tujuan bahasa bebas: otak lokal mengerjakan
+   dulu. Yang belum bisa lokal diteruskan ke guru dan
+   rencananya langsung dijalankan tanpa pratinjau/izin per
+   langkah, lalu pelajarannya disimpan lokal.
    Kegagalan jaringan/kuota dicoba ulang otomatis; galat
    ditampilkan sederhana dalam Bahasa Indonesia beserta
    langkah perbaikannya.
@@ -159,7 +178,7 @@ langkah, SEMAR menjalankannya langsung:
 Jalur bridge lokal lama tetap jalan bila Bos memberikannya
 eksplisit (`--bridge-url http://127.0.0.1:PORT/plan` dengan
 `--bridge-token-file`); contohnya `examples/mandor-bridge.py`.
-Tanpa flag itu, Otak AI panel di atas yang dipakai.
+Tanpa flag itu, upgrade kepintaran panel di atas yang dipakai bila kuncinya terpasang; tanpa kunci pun otak lokal tetap bekerja.
 
 Aturan kerasnya, ditegakkan SEMAR bukan prompt AI:
 
@@ -183,7 +202,7 @@ Aturan kerasnya, ditegakkan SEMAR bukan prompt AI:
   `BRIDGE_TOKEN_NEXT_FILE`) selama jendela pergantian, lalu jadikan
   kunci utama dan buang yang lama; pencabutan adalah mengganti
   konfigurasi bridge. Bila autentikasi ditolak, SEMAR gagal
-  tertutup: jalur Otak AI berhenti sampai proses dimulai ulang
+  tertutup: jalur guru kepintaran berhenti sampai proses dimulai ulang
   dengan kunci yang benar, perintah lokal tetap jalan. Bridge
   contoh wajib versi yang sama dengan SEMAR.
 
@@ -220,7 +239,7 @@ Bila nama baru dan lama sama-sama ada, nama baru yang menang
   follow-up, atau majemuk lokal dijalankan lokal tanpa panggilan
   AI; tujuan ambigu ("bantu saya", "kerjakan itu") dan tujuan
   sensitif yang belum persis (hapus/sandi/uang) diteruskan ke
-  Otak AI — SEMAR tidak pernah menolak permintaan Bos; nilai
+  guru kepintaran — SEMAR tidak pernah menolak permintaan Bos; nilai
   rahasia sungguhan (kunci/sandi/OTP) tetap tidak dikirim keluar.
   Tujuan bahasa bebas sederhana
   dirutekan ke tingkat model kecil, yang struktural kompleks
@@ -230,7 +249,7 @@ Bila nama baru dan lama sama-sama ada, nama baru yang menang
   `BRIDGE_MODEL_KUAT` (bawaan keduanya `BRIDGE_MODEL` yang sama).
   Routing hanya optimasi biaya, bukan otoritas: semua jalur
   langsung jalan tanpa izin. Perintah teks/suara yang meleset
-  dari katalog dan layak Otak AI diteruskan HUD ke Otak AI
+  dari katalog dan layak guru kepintaran diteruskan HUD ke guru kepintaran
   otomatis dan rencananya langsung dijalankan. `semar routing
   <tujuan...>` menampilkan rute dan byte payload tanpa mengirim
   apa pun.
@@ -253,7 +272,7 @@ Bila nama baru dan lama sama-sama ada, nama baru yang menang
   tidak direset retry/replan/eskalasi, dan kegagalan/timeout
   tidak gratis. Plafon bawaan 6.000 token estimasi per tugas,
   diatur `--anggaran-token N`; anggaran habis menghentikan jalur
-  Otak AI dengan jujur sementara perintah lokal aman tetap jalan.
+  guru kepintaran dengan jujur sementara perintah lokal aman tetap jalan.
   Perintah `pemakaian token` dan panel HUD menampilkan byte
   payload, jumlah panggilan, tingkat, dan estimasi berlabel
   estimasi — bukan token penyedia. Audit pemakaian hanya
@@ -282,7 +301,7 @@ Bila nama baru dan lama sama-sama ada, nama baru yang menang
   seperti perintah suara/ketik/CLI. Guard yang tersisa hanya
   validasi bentuk/provenance dan anggaran rencana AI.
 - Audit rencana hanya hitungan langkah, tidak pernah tujuan atau
-  isi langkah. Ringkasan AI ditandai "Usulan Otak AI" dan tidak
+  isi langkah. Ringkasan AI ditandai "Usulan guru kepintaran" dan tidak
   dibacakan keras-keras; yang mengikat adalah langkah persisnya.
 - Hasil langkah baca/daftar tidak dikembalikan ke AI dalam satu
   rencana; rencana yang bergantung pada isi yang belum diketahui
@@ -304,7 +323,7 @@ browser yang sama, Bahasa Indonesia, tanpa API key:
    perintah, contoh "Semar, status" atau "daftar file". Transkrip
    tampil di layar dan masuk parser yang sama persis dengan teks:
    yang persis langsung jalan, sepele maupun berisiko, yang
-   belum dikenal diteruskan ke Otak AI dan langsung dijalankan.
+   belum dikenal diteruskan ke guru kepintaran dan langsung dijalankan.
 3. SEMAR membacakan ringkasan jawabannya (suara `id-ID` browser).
    Ringkasan lisan tidak pernah membacakan isi berkas, daftar berkas,
    teks notifikasi, URL, hash, atau token.
@@ -363,8 +382,9 @@ Panggilan dan sidik suara:
   lalu panggil lagi. "berhenti" selalu lolos tanpa panggilan.
   Selama SEMAR bicara, ucapan diabaikan supaya ia tidak memerintah
   dirinya sendiri.
-- **Sidik suara Bos** (opsional): klik "Daftarkan suara Bos", ucapkan
-  "Semar, ini Bos" tiga kali. HUD mengambil ciri spektral kasar
+- **Sidik suara Bos** (opsional, mesinnya ada; tombol
+  pendaftarannya belum tampil di panel versi ini): HUD
+  mengambil ciri spektral kasar
   (16 pita frekuensi) selama mikrofon aktif — yang dikirim vektor
   angka, bukan audio — dan profilnya disimpan privat di sandbox
   dengan checksum. Profil tersimpan itu tidak menahan perintah
@@ -413,7 +433,7 @@ Sepele — label audit, langsung jalan:
   Indonesia/Inggris ("aktifkan elemen tiga puluh delapan",
   "activate element thirty-eight", "isi elemen tiga dengan
   halo"). Perintah ini lokal persis: tidak pernah diteruskan
-  ke Otak AI, dan bentuk cacatnya (nomor di luar 1–60, tanpa
+  ke guru kepintaran, dan bentuk cacatnya (nomor di luar 1–60, tanpa
   nomor, isi tanpa teks) klarifikasi lokal. Nomor terikat sidik jari
   dan kedaluwarsa 120 detik. Langkah bernomor dari rencana
   bridge wajib menyertakan `snapshot <token>` dari daftar
@@ -727,7 +747,7 @@ cargo build --release
     --allow-app firefox=/usr/bin/firefox \
     --allow-app chrome=/usr/bin/google-chrome
 
-# Otak AI terpasang (bridge lokal berjalan lebih dulu):
+# guru kepintaran terpasang (bridge lokal berjalan lebih dulu):
 SEMAR_BRIDGE_TOKEN=<token-bersama> ./target/release/semar serve \
     --sandbox ~/semar-sandbox --bridge-url http://127.0.0.1:8791/plan
 SEMAR_BRIDGE_TOKEN=<token-bersama> ./target/release/semar mandor \
@@ -811,7 +831,7 @@ terverifikasi, bukan sukses.
 
 ## Loop observasi, receipt, dan follow-up
 
-Rencana Otak AI dijalankan sebagai loop tertutup, satu langkah
+Rencana guru kepintaran dijalankan sebagai loop tertutup, satu langkah
 sekali jalan: keadaan dibaca, langkah dijalankan (berisiko tetap
 langsung jalan atas aksi persisnya), keadaan dibaca ulang, lalu
 hasilnya diverifikasi terhadap invariant langkah itu. Vonisnya
@@ -920,7 +940,7 @@ Berkas audit sendiri tidak bisa dibaca/ditulis lewat perintah.
   catatan dan rem sesudahnya, bukan gerbang sebelumnya.
   Uang tanpa kanal pembayaran gagal jujur, bukan penolakan
   izin.
-- **Otak AI bergantung bridge + penyedia AI.** Tanpa bridge, SEMAR
+- **guru kepintaran bergantung bridge + penyedia AI.** Tanpa bridge, SEMAR
   deterministik tetap jalan penuh. Kualitas rencana adalah kualitas
   model di bridge; SEMAR hanya menjamin bentuk, klasifikasi, dan
   gerbangnya, bukan kebijaksanaan rencananya. Tujuan Bos meninggalkan
@@ -988,7 +1008,9 @@ Berkas audit sendiri tidak bisa dibaca/ditulis lewat perintah.
 
 - **Loop observasi belum autopilot.** Rencana yang langkahnya
   gagal/tidak terverifikasi berhenti di situ; SEMAR belum menyusun
-  rencana perbaikan sendiri dan belum punya memori preferensi.
+  rencana perbaikan sendiri. Memori preferensi dan pembelajaran
+  lokal sudah ada (lihat "Memori berlapis lokal" dan otak lokal
+  v0.9.0), tetapi bukan autopilot penuh.
   Grounding deskriptif adalah resolver deterministik atas
   pohon elemen backend nyata (UIA Windows, AT-SPI Linux);
   Windows asli dan provider AT-SPI nyata belum teruji di VM
@@ -1008,7 +1030,7 @@ Berkas audit sendiri tidak bisa dibaca/ditulis lewat perintah.
 - **Kunci penghubung.** Token lama acak kuat masih diterima demi
   kompatibilitas; bentuk baru `semar_muse_` + 64 heksadesimal
   yang dianjurkan. Sesudah autentikasi bridge ditolak, jalur
-  Otak AI gagal tertutup sampai SEMAR dimulai ulang — belum ada
+  guru kepintaran gagal tertutup sampai SEMAR dimulai ulang — belum ada
   tombol buka ulang di HUD. Laporan kegagalan ke bridge tersedia
   di protokol tetapi belum dikirim otomatis dari jalur rencana.
 - **Windows/macOS belum mesin asli.** Binary Windows hasil
@@ -1089,7 +1111,7 @@ Bos bisa menyela kapan pun, dan gema suara SEMAR sendiri
 diabaikan lewat keputusan selaan endpoint `/interrupt`.
 Semua ini diagnostik/saran: tidak ada gerbang, blok, atau izin
 baru, dan perintah Bos tetap langsung jalan seperti biasa.
-Panggilan suara "Semar" dan "Otak AI" sama-sama dikenali.
+Panggilan suara "Semar" dan "guru kepintaran" sama-sama dikenali.
 
 ## Tes
 

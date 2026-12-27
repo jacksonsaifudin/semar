@@ -15,11 +15,19 @@
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Batas satu pesan WebSocket/CDP utuh (hasil evaluate DOM
 /// besar masih jauh di bawah ini).
 pub const MAX_WS_MESSAGE_BYTES: usize = 8 * 1_048_576;
+/// Deadline TOTAL satu panggilan CDP (kirim + tunggu respons
+/// ber-id sama). Event asinkron dan ping yang menyela TIDAK
+/// menggeser deadline: server yang membanjiri event/ping tanpa
+/// pernah menjawab tetap gagal pada batas ini, bukan selamanya.
+pub const CDP_CALL_DEADLINE: Duration = Duration::from_secs(30);
+/// Maksimum event asinkron yang ditahan klien; yang tertua
+/// dibuang. Tanpa batas, banjir event menghabiskan memori.
+pub const MAX_CDP_EVENTS: usize = 256;
 /// GUID tetap RFC 6455 untuk Sec-WebSocket-Accept.
 pub const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
@@ -551,6 +559,24 @@ pub mod json {
             self.expect(b'"')?;
             let mut out = String::new();
             loop {
+                // Lintasan linear: rentang ASCII polos disalin
+                // sekaligus sebagai satu irisan; karakter non-ASCII
+                // didekode dari paling banyak 4 byte di posisinya.
+                // Sisa buffer TIDAK pernah divalidasi ulang per
+                // karakter (itu kuadratik untuk string besar).
+                let start = self.pos;
+                while let Some(b) = self.peek() {
+                    if b == b'"' || b == b'\\' || !(0x20..0x80).contains(&b) {
+                        break;
+                    }
+                    self.pos += 1;
+                }
+                if self.pos > start {
+                    let run = std::str::from_utf8(&self.bytes[start..self.pos])
+                        .map_err(|_| "JSON: UTF-8 tidak valid".to_string())?;
+                    out.push_str(run);
+                    continue;
+                }
                 let b = self.peek().ok_or("JSON: string tidak tertutup")?;
                 self.pos += 1;
                 match b {
@@ -597,18 +623,32 @@ pub mod json {
                             _ => return Err("JSON: escape tidak dikenal".into()),
                         }
                     }
+                    b if b < 0x20 => {
+                        return Err("JSON: karakter kontrol mentah di string".into());
+                    }
                     _ => {
-                        // Salin satu karakter UTF-8 utuh dari posisi b.
+                        // Satu karakter UTF-8 non-ASCII: dekode hanya
+                        // irisan <=4 byte mulai di posisi karakter ini.
                         let start = self.pos - 1;
-                        let rest = &self.bytes[start..];
-                        let s = std::str::from_utf8(rest)
+                        let width = match b {
+                            0xC2..=0xDF => 2,
+                            0xE0..=0xEF => 3,
+                            0xF0..=0xF4 => 4,
+                            _ => return Err("JSON: UTF-8 tidak valid".into()),
+                        };
+                        let end = start + width;
+                        if end > self.bytes.len() {
+                            return Err("JSON: string terpotong".into());
+                        }
+                        let s = std::str::from_utf8(&self.bytes[start..end])
                             .map_err(|_| "JSON: UTF-8 tidak valid".to_string())?;
-                        let c = s.chars().next().ok_or("JSON: string terpotong")?;
-                        if (c as u32) < 0x20 {
-                            return Err("JSON: karakter kontrol mentah di string".into());
+                        let mut chars = s.chars();
+                        let c = chars.next().ok_or("JSON: string terpotong")?;
+                        if chars.next().is_some() || c.len_utf8() != width {
+                            return Err("JSON: UTF-8 tidak valid".into());
                         }
                         out.push(c);
-                        self.pos = start + c.len_utf8();
+                        self.pos = end;
                     }
                 }
             }
@@ -647,9 +687,16 @@ pub mod json {
             if !valid {
                 return Err(format!("JSON: angka tidak valid '{s}'"));
             }
-            s.parse::<f64>()
-                .map(Value::Num)
-                .map_err(|_| format!("JSON: angka tidak valid '{s}'"))
+            let n: f64 = s
+                .parse()
+                .map_err(|_| format!("JSON: angka tidak valid '{s}'"))?;
+            // 1e500 meluap jadi tak-hingga di f64: JSON tidak
+            // punya tak-hingga, dan Num tak-hingga akan terserial
+            // jadi teks bukan-JSON. Tolak di pintu parser.
+            if !n.is_finite() {
+                return Err(format!("JSON: angka di luar rentang berhingga '{s}'"));
+            }
+            Ok(Value::Num(n))
         }
         fn value(&mut self, depth: usize) -> Result<Value, String> {
             if depth > MAX_DEPTH {
@@ -665,9 +712,18 @@ pub mod json {
                         self.pos += 1;
                         return Ok(Value::Obj(pairs));
                     }
+                    let mut seen_keys: std::collections::HashSet<String> =
+                        std::collections::HashSet::new();
                     loop {
                         self.ws();
                         let key = self.string()?;
+                        // Kunci dobel (termasuk lewat escape \u yang
+                        // terdekode sama) ditolak: pembaca yang
+                        // mengambil kemunculan pertama vs terakhir
+                        // akan melihat dokumen yang berbeda.
+                        if !seen_keys.insert(key.clone()) {
+                            return Err(format!("JSON: kunci objek dobel '{key}'"));
+                        }
                         self.expect(b':')?;
                         let val = self.value(depth + 1)?;
                         pairs.push((key, val));
@@ -743,6 +799,12 @@ use json::Value;
 pub trait WsTransport {
     fn send_text(&mut self, text: &str) -> Result<(), String>;
     fn recv_text(&mut self) -> Result<String, String>;
+    /// Pasang deadline total penerimaan berikutnya (None =
+    /// lepas). Transport soket nyata menegakkannya pada setiap
+    /// baca, termasuk di tengah fragmentasi dan sesudah ping;
+    /// transport simulasi boleh mengabaikannya karena
+    /// `CdpClient` juga memeriksa deadline di antara pesan.
+    fn set_recv_deadline(&mut self, _deadline: Option<Instant>) {}
 }
 
 /// Tolak karakter yang bisa membelah baris permintaan/header:
@@ -872,12 +934,16 @@ pub fn build_handshake_request(
 /// persis dengan kunci yang dikirim. Mengembalikan sisa byte
 /// sesudah kepala (frame bisa sudah menempel di paket sama).
 pub fn validate_handshake_response(bytes: &[u8], client_key_b64: &str) -> Result<usize, String> {
-    let text = std::str::from_utf8(bytes)
-        .map_err(|_| "websocket: balasan handshake bukan UTF-8".to_string())?;
-    let end = text
-        .find("\r\n\r\n")
+    // Kepala dicari di byte mentah dan hanya kepala yang
+    // didekode: frame pertama bisa sudah menempel sesudah
+    // kepala di paket yang sama dan byte-nya bukan UTF-8.
+    let end = bytes
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
         .map(|i| i + 4)
         .ok_or("websocket: balasan handshake belum lengkap")?;
+    let text = std::str::from_utf8(&bytes[..end])
+        .map_err(|_| "websocket: balasan handshake bukan UTF-8".to_string())?;
     let mut lines = text[..end].split("\r\n");
     let status = lines.next().unwrap_or("");
     if !status.starts_with("HTTP/1.1 101") && !status.starts_with("HTTP/1.0 101") {
@@ -966,6 +1032,7 @@ pub struct TcpWsTransport {
     decoder: WsFrameDecoder,
     assembler: WsMessageAssembler,
     mask_counter: u32,
+    recv_deadline: Option<Instant>,
 }
 
 impl TcpWsTransport {
@@ -999,6 +1066,9 @@ impl TcpWsTransport {
             .map_err(|e| format!("CDP: gagal kirim handshake: {e}"))?;
         let mut buf: Vec<u8> = Vec::new();
         let mut chunk = [0u8; 4096];
+        // Deadline total handshake: tetes byte lambat tidak
+        // mereset batas 30 detik per baca.
+        let handshake_deadline = Instant::now() + CDP_CALL_DEADLINE;
         let head_len = loop {
             match validate_handshake_response(&buf, client_key_b64) {
                 Ok(n) => break n,
@@ -1006,6 +1076,11 @@ impl TcpWsTransport {
                     if buf.len() > 16_384 {
                         return Err("websocket: balasan handshake melewati batas".into());
                     }
+                    let remaining = handshake_deadline
+                        .checked_duration_since(Instant::now())
+                        .filter(|d| !d.is_zero())
+                        .ok_or("CDP: deadline total handshake terlampaui")?;
+                    let _ = stream.set_read_timeout(Some(remaining));
                     let n = stream
                         .read(&mut chunk)
                         .map_err(|e| format!("CDP: gagal baca handshake: {e}"))?;
@@ -1026,6 +1101,7 @@ impl TcpWsTransport {
             decoder,
             assembler: WsMessageAssembler::new(),
             mask_counter: 0,
+            recv_deadline: None,
         })
     }
 
@@ -1058,7 +1134,27 @@ impl WsTransport for TcpWsTransport {
         self.send_frame(WsOpcode::Text, text.as_bytes())
     }
 
+    fn set_recv_deadline(&mut self, deadline: Option<Instant>) {
+        self.recv_deadline = deadline;
+        // Kirim permintaan juga di dalam deadline total yang
+        // sama, bukan timeout tulis 30 detik terpisah.
+        if let Some(deadline) = deadline {
+            if let Some(remaining) = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+            {
+                let _ = self.stream.set_write_timeout(Some(remaining));
+            }
+        }
+    }
+
     fn recv_text(&mut self) -> Result<String, String> {
+        // Tanpa deadline terpasang pun penerimaan dibatasi
+        // total CDP_CALL_DEADLINE sejak panggilan ini mulai;
+        // ping/pong/fragmentasi tidak menggesernya.
+        let deadline = self
+            .recv_deadline
+            .unwrap_or_else(|| Instant::now() + CDP_CALL_DEADLINE);
         let mut chunk = [0u8; 16_384];
         loop {
             if let Some(frame) = self.decoder.next_frame()? {
@@ -1083,10 +1179,25 @@ impl WsTransport for TcpWsTransport {
                 }
                 continue;
             }
-            let n = self
-                .stream
-                .read(&mut chunk)
-                .map_err(|e| format!("CDP: gagal baca frame: {e}"))?;
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+                .ok_or("CDP: deadline total penerimaan terlampaui")?;
+            let _ = self.stream.set_read_timeout(Some(remaining));
+            let n = self.stream.read(&mut chunk).map_err(|e| {
+                // Timeout soket dipasang persis sisa deadline,
+                // jadi WouldBlock/TimedOut berarti deadline.
+                if Instant::now() >= deadline
+                    || matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    )
+                {
+                    "CDP: deadline total penerimaan terlampaui".to_string()
+                } else {
+                    format!("CDP: gagal baca frame: {e}")
+                }
+            })?;
             if n == 0 {
                 return Err("CDP: koneksi tertutup".into());
             }
@@ -1119,11 +1230,47 @@ impl<T: WsTransport> CdpClient<T> {
         }
     }
 
-    /// Panggil satu method CDP dan tunggu respons ber-id sama.
-    /// Galat protokol CDP (`error`) dan pengecualian JS
-    /// (`exceptionDetails` pada Runtime.evaluate) menjadi
-    /// `Err` terbaca, bukan hasil kosong yang menipu.
+    /// Simpan event asinkron dengan batas keras: sesudah
+    /// `MAX_CDP_EVENTS`, yang tertua dibuang lebih dulu.
+    fn push_event(&mut self, msg: Value) {
+        if self.events.len() >= MAX_CDP_EVENTS {
+            let excess = self.events.len() + 1 - MAX_CDP_EVENTS;
+            self.events.drain(..excess);
+        }
+        self.events.push(msg);
+    }
+
+    /// Panggil satu method CDP dan tunggu respons ber-id sama,
+    /// dengan deadline total `CDP_CALL_DEADLINE`.
     pub fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        self.call_with_deadline(method, params, CDP_CALL_DEADLINE)
+    }
+
+    /// Seperti `call`, dengan anggaran waktu total eksplisit.
+    /// Deadline mencakup kirim + seluruh penantian respons:
+    /// event asinkron, respons id lain, dan ping yang menyela
+    /// tidak menggesernya. Galat protokol CDP (`error`) dan
+    /// pengecualian JS (`exceptionDetails` pada
+    /// Runtime.evaluate) menjadi `Err` terbaca, bukan hasil
+    /// kosong yang menipu.
+    pub fn call_with_deadline(
+        &mut self,
+        method: &str,
+        params: Value,
+        budget: Duration,
+    ) -> Result<Value, String> {
+        let deadline = Instant::now() + budget;
+        let result = self.call_until(method, params, deadline);
+        self.transport.set_recv_deadline(None);
+        result
+    }
+
+    fn call_until(
+        &mut self,
+        method: &str,
+        params: Value,
+        deadline: Instant,
+    ) -> Result<Value, String> {
         self.next_id += 1;
         let id = self.next_id;
         let mut pairs = vec![
@@ -1135,8 +1282,14 @@ impl<T: WsTransport> CdpClient<T> {
             pairs.push(("sessionId", Value::Str(session.clone())));
         }
         let request = Value::obj(pairs).to_string_compact();
+        self.transport.set_recv_deadline(Some(deadline));
         self.transport.send_text(&request)?;
         loop {
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "CDP {method}: deadline total terlampaui sebelum respons tiba"
+                ));
+            }
             let text = self.transport.recv_text()?;
             let msg = json::parse(&text)?;
             match msg.get("id").and_then(Value::as_u64) {
@@ -1164,9 +1317,9 @@ impl<T: WsTransport> CdpClient<T> {
                     // Respons id lain (tidak diharapkan pada
                     // klien sekuensial): simpan sebagai event
                     // supaya tidak hilang diam-diam.
-                    self.events.push(msg);
+                    self.push_event(msg);
                 }
-                None => self.events.push(msg),
+                None => self.push_event(msg),
             }
         }
     }
@@ -1373,6 +1526,78 @@ pub fn parse_dom_snapshot(value: &Value) -> Result<DomSnapshot, String> {
     })
 }
 
+/// Normalisasi label elemen untuk perbandingan identitas:
+/// spasi beruntun dilipat, ujung dipotong (sama seperti skrip
+/// indeks DOM menghasilkan name/text).
+fn normalize_dom_label(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Verifikasi elemen hidup di halaman masih elemen yang sama
+/// dengan snapshot terakhir: tag wajib sama persis, dan label
+/// name/text (name bila ada, selain itu text) wajib sama bila
+/// dilaporkan. href/input_type/placeholder ikut dibandingkan
+/// bila dilaporkan. Field name/text yang absen hanya terjadi
+/// pada transport simulasi lama; skrip verifikasi produksi di
+/// modul ini selalu melaporkannya, jadi jalur nyata selalu
+/// terverifikasi penuh. Indeks saja BUKAN identitas: elemen
+/// lain yang menempati indeks sama sesudah DOM berubah
+/// ditolak, bukan diklik/diketik.
+pub fn verify_dom_identity(expected: &DomElement, info: &Value) -> Result<(), String> {
+    if info.get("found").and_then(Value::as_bool) != Some(true) {
+        return Err("elemen tidak ditemukan di halaman".into());
+    }
+    let tag = info
+        .get("tag")
+        .and_then(Value::as_str)
+        .ok_or("tag elemen hidup tidak dilaporkan")?;
+    if !tag.eq_ignore_ascii_case(&expected.tag) {
+        return Err(format!(
+            "tag berubah dari <{}> menjadi <{}>",
+            expected.tag, tag
+        ));
+    }
+    if info.get("name").is_some() || info.get("text").is_some() {
+        let actual_name = info.get("name").and_then(Value::as_str).unwrap_or("");
+        let actual_text = info.get("text").and_then(Value::as_str).unwrap_or("");
+        let actual_label = if actual_name.trim().is_empty() {
+            actual_text
+        } else {
+            actual_name
+        };
+        let expected_label = if expected.name.trim().is_empty() {
+            expected.text.as_str()
+        } else {
+            expected.name.as_str()
+        };
+        if normalize_dom_label(actual_label) != normalize_dom_label(expected_label) {
+            return Err(format!(
+                "label berubah dari {:?} menjadi {:?}",
+                normalize_dom_label(expected_label),
+                normalize_dom_label(actual_label)
+            ));
+        }
+    }
+    for (key, expected_value) in [
+        ("href", expected.href.as_str()),
+        ("input_type", expected.input_type.as_str()),
+        ("placeholder", expected.placeholder.as_str()),
+    ] {
+        if let Some(actual) = info.get(key).and_then(Value::as_str) {
+            if actual != expected_value {
+                return Err(format!(
+                    "{key} berubah dari {expected_value:?} menjadi {actual:?}"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Potongan JS identitas elemen, persis cara `DOM_INDEX_JS`
+/// menghitung name/text supaya perbandingannya setara.
+const DOM_IDENTITY_JS: &str = "const name=(el.getAttribute('aria-label')||el.getAttribute('title')||'').trim().slice(0,120); const text=(el.innerText||el.value||'').trim().replace(/\\s+/g,' ').slice(0,120);";
+
 /// Sesi browser di atas klien CDP: snapshot DOM terindeks +
 /// aksi per indeks dengan verifikasi elemen masih ada.
 pub struct BrowserSession<T: WsTransport> {
@@ -1406,24 +1631,63 @@ impl<T: WsTransport> BrowserSession<T> {
         Ok(msg)
     }
 
-    /// Klik indeks DOM: verifikasi di halaman elemen berindeks
-    /// itu masih ada (dan gulir ke tampilan), lalu kirim klik
-    /// mouse CDP sungguhan di pusat kotaknya bila koordinat
-    /// diketahui; elemen tanpa kotak diklik lewat JS. Indeks
-    /// hilang = galat jujur, nol klik terkirim.
+    /// Elemen snapshot terakhir untuk indeks ini, atau galat
+    /// basi: tanpa snapshot / indeks di luar snapshot tidak
+    /// ada identitas yang bisa diverifikasi, jadi tidak ada
+    /// aksi yang dikirim.
+    fn expected_for_action(&mut self, index: usize, action: &str) -> Result<DomElement, String> {
+        let expected = self
+            .last
+            .as_ref()
+            .and_then(|snap| snap.by_index(index).cloned());
+        match expected {
+            Some(el) => Ok(el),
+            None => {
+                self.stale_rejected += 1;
+                Err(format!(
+                    "indeks DOM [{index}] tidak ada di snapshot terakhir; ambil snapshot DOM ulang, tidak ada {action} yang dikirim"
+                ))
+            }
+        }
+    }
+
+    /// JS pemeriksaan identitas di dalam halaman sebelum aksi
+    /// JS (fokus/klik fallback): tag + label harus masih sama
+    /// dengan snapshot, diperiksa pada elemen yang sama yang
+    /// akan diaksi, tanpa celah tukar elemen antar-evaluate.
+    fn identity_guard_js(expected: &DomElement) -> String {
+        let label = if expected.name.trim().is_empty() {
+            expected.text.as_str()
+        } else {
+            expected.name.as_str()
+        };
+        format!(
+            "const expectedTag={}; const expectedLabel={}; {DOM_IDENTITY_JS} const label=(name||text).replace(/\\s+/g,' ').trim(); if (el.tagName.toLowerCase()!==expectedTag || label!==expectedLabel) return false;",
+            Value::Str(expected.tag.to_lowercase()).to_string_compact(),
+            Value::Str(normalize_dom_label(label)).to_string_compact(),
+        )
+    }
+
+    /// Klik indeks DOM: elemen hidup diverifikasi tag +
+    /// name/text-nya terhadap snapshot terakhir sebelum klik
+    /// apa pun dikirim (indeks yang kini ditempati elemen lain
+    /// ditolak basi), lalu klik mouse CDP sungguhan di pusat
+    /// kotaknya; elemen tanpa kotak diklik lewat JS dengan
+    /// pemeriksaan identitas ulang di dalam halaman.
     pub fn click_index(&mut self, index: usize) -> Result<String, String> {
+        let expected = self.expected_for_action(index, "klik")?;
         let expr = format!(
-            r#"(() => {{ const el = document.querySelector('[data-semar-index="{index}"]'); if (!el) return JSON.stringify({{found:false}}); el.scrollIntoView({{block:'center'}}); const r = el.getBoundingClientRect(); return JSON.stringify({{found:true, tag: el.tagName.toLowerCase(), x: r.x + r.width/2, y: r.y + r.height/2, w: r.width, h: r.height}}); }})()"#
+            r#"(() => {{ const el = document.querySelector('[data-semar-index="{index}"]'); if (!el) return JSON.stringify({{found:false}}); el.scrollIntoView({{block:'center'}}); const r = el.getBoundingClientRect(); {DOM_IDENTITY_JS} return JSON.stringify({{found:true, tag: el.tagName.toLowerCase(), name: name, text: text, href: el.href || '', input_type: el.getAttribute('type') || '', placeholder: el.getAttribute('placeholder') || '', x: r.x + r.width/2, y: r.y + r.height/2, w: r.width, h: r.height}}); }})()"#
         );
         let value = self.client.evaluate(&expr)?;
         let info = match &value {
             Value::Str(s) => json::parse(s)?,
             other => other.clone(),
         };
-        if info.get("found").and_then(Value::as_bool) != Some(true) {
+        if let Err(reason) = verify_dom_identity(&expected, &info) {
             self.stale_rejected += 1;
             return Err(format!(
-                "indeks DOM [{index}] sudah tidak ada di halaman; ambil snapshot DOM ulang, tidak ada klik yang dikirim"
+                "indeks DOM [{index}] sudah tidak ada atau berubah sejak snapshot ({reason}); ambil snapshot DOM ulang, tidak ada klik yang dikirim"
             ));
         }
         let num = |key: &str| match info.get(key) {
@@ -1445,25 +1709,49 @@ impl<T: WsTransport> BrowserSession<T> {
                 )?;
             }
         } else {
-            self.client.evaluate(&format!(
-                "document.querySelector('[data-semar-index=\"{index}\"]').click(); true"
+            let guard = Self::identity_guard_js(&expected);
+            let clicked = self.client.evaluate(&format!(
+                r#"(() => {{ const el = document.querySelector('[data-semar-index="{index}"]'); if (!el) return false; {guard} el.click(); return true; }})()"#
             ))?;
+            if clicked.as_bool() != Some(true) {
+                self.stale_rejected += 1;
+                return Err(format!(
+                    "indeks DOM [{index}] berubah sebelum klik JS; ambil snapshot DOM ulang, tidak ada klik yang dikirim"
+                ));
+            }
         }
         self.actions_executed += 1;
         Ok(format!("klik [{index}] di ({cx:.0},{cy:.0})"))
     }
 
-    /// Ketik ke indeks DOM: fokus elemen terverifikasi, lalu
-    /// `Input.insertText` persis. `submit` menekan Enter.
+    /// Ketik ke indeks DOM: identitas elemen hidup (tag +
+    /// name/text vs snapshot terakhir) diverifikasi sebelum
+    /// fokus/teks apa pun; fokus sendiri memeriksa ulang
+    /// identitas di dalam halaman. `submit` menekan Enter.
     pub fn type_index(&mut self, index: usize, text: &str, submit: bool) -> Result<String, String> {
+        let expected = self.expected_for_action(index, "teks")?;
         let expr = format!(
-            r#"(() => {{ const el = document.querySelector('[data-semar-index="{index}"]'); if (!el) return false; el.scrollIntoView({{block:'center'}}); el.focus(); return document.activeElement === el; }})()"#
+            r#"(() => {{ const el = document.querySelector('[data-semar-index="{index}"]'); if (!el) return JSON.stringify({{found:false}}); el.scrollIntoView({{block:'center'}}); const r = el.getBoundingClientRect(); {DOM_IDENTITY_JS} return JSON.stringify({{found:true, tag: el.tagName.toLowerCase(), name: name, text: text, href: el.href || '', input_type: el.getAttribute('type') || '', placeholder: el.getAttribute('placeholder') || '', x: r.x + r.width/2, y: r.y + r.height/2, w: r.width, h: r.height}}); }})()"#
         );
-        let focused = self.client.evaluate(&expr)?;
+        let value = self.client.evaluate(&expr)?;
+        let info = match &value {
+            Value::Str(s) => json::parse(s)?,
+            other => other.clone(),
+        };
+        if let Err(reason) = verify_dom_identity(&expected, &info) {
+            self.stale_rejected += 1;
+            return Err(format!(
+                "indeks DOM [{index}] sudah tidak ada atau berubah sejak snapshot ({reason}); ambil snapshot DOM ulang, tidak ada teks yang dikirim"
+            ));
+        }
+        let guard = Self::identity_guard_js(&expected);
+        let focused = self.client.evaluate(&format!(
+            r#"(() => {{ const el = document.querySelector('[data-semar-index="{index}"]'); if (!el) return false; {guard} el.scrollIntoView({{block:'center'}}); el.focus(); return document.activeElement === el; }})()"#
+        ))?;
         if focused.as_bool() != Some(true) {
             self.stale_rejected += 1;
             return Err(format!(
-                "indeks DOM [{index}] sudah tidak ada atau tidak bisa difokus; ambil snapshot DOM ulang, tidak ada teks yang dikirim"
+                "indeks DOM [{index}] sudah tidak ada, berubah, atau tidak bisa difokus; ambil snapshot DOM ulang, tidak ada teks yang dikirim"
             ));
         }
         self.client.call(
