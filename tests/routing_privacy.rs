@@ -275,7 +275,7 @@ fn kata_sensitif_diteruskan_model_kuat() {
     ] {
         let decision = classify(goal, LocalMatch::Miss);
         assert_eq!(decision.route, Route::LokalSensitif, "{goal}");
-        // Sensitif belum persis diteruskan ke Otak AI model kuat.
+        // Sensitif belum persis diteruskan ke guru kepintaran model kuat.
         assert_eq!(decision.route.tier(), Some(ModelTier::Kuat), "{goal}");
     }
 }
@@ -312,14 +312,14 @@ fn miss_suara_ditawarkan_ke_mandor() {
 #[test]
 fn miss_sensitif_diteruskan_ke_muse_ai() {
     // Keputusan pemilik: SEMAR tidak pernah menolak; perintah
-    // sensitif yang belum persis diteruskan ke Otak AI.
+    // sensitif yang belum persis diteruskan ke guru kepintaran.
     let (engine, _dir) = temp_engine("offer-sensitif");
     let out = engine.handle_command("hapus berkas lama sekali");
     let miss = out.miss.expect("miss");
     assert_eq!(miss.decision.route, Route::LokalSensitif);
     assert!(miss.offer_bridge, "{}", out.message);
     assert!(
-        out.message.contains("diteruskan ke Otak AI"),
+        out.message.contains("diteruskan ke guru kepintaran"),
         "{}",
         out.message
     );
@@ -333,7 +333,7 @@ fn miss_ambigu_diteruskan_ke_muse_ai() {
     assert_eq!(miss.decision.route, Route::Klarifikasi);
     assert!(miss.offer_bridge, "{}", out.message);
     assert!(
-        out.message.contains("diteruskan ke Otak AI"),
+        out.message.contains("diteruskan ke guru kepintaran"),
         "{}",
         out.message
     );

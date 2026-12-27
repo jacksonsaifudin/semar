@@ -104,7 +104,7 @@ fn panel_pengakuan_seketika_dan_watchdog() {
         "Siap, Bos. Perintah diterima, saya kerjakan…",
         "Siap, Bos, saya kerjakan.",
         "SEMAR bekerja… ",
-        "Otak AI lambat, masih menunggu… ",
+        "guru kepintaran lambat, masih menunggu… ",
         "AbortController",
         "100000",
         "belum menjawab dalam 100 detik",
@@ -424,7 +424,7 @@ fn status_tanpa_kunci_dan_internet_tetap_berhasil_cepat() {
         assert!(!out.failed, "{command}: {}", out.message);
         assert!(
             out.miss.is_none(),
-            "{command} tidak boleh diteruskan ke Otak AI"
+            "{command} tidak boleh diteruskan ke guru kepintaran"
         );
         assert!(!out.speak.is_empty(), "{command} wajib bersuara");
         assert!(

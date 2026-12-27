@@ -1,6 +1,6 @@
 //! Keputusan pemilik: SEMAR tidak pernah menolak permintaannya.
 //! Perintah asing, ambigu, sensitif, majemuk yang katalognya
-//! gagal, dan elemen yang belum persis diteruskan ke Otak AI
+//! gagal, dan elemen yang belum persis diteruskan ke guru kepintaran
 //! bridge untuk ditafsirkan dan dijalankan — bukan dijawab
 //! penolakan. Usaha lokal terakhir (fuzzy katalog/alias/elemen,
 //! kata sopan) jalan dulu; bridge belum dipasang dijawab pesan
@@ -71,7 +71,6 @@ fn perintah_asing_apa_pun_diteruskan_bukan_ditolak() {
         "bantu saya",
         "urus itu",
         "lakukan sesuatu",
-        "halo",
         "sesuatu",
         "hapus berkas lama sekali",
         "transfer uang ke dia",
@@ -89,12 +88,17 @@ fn perintah_asing_apa_pun_diteruskan_bukan_ditolak() {
         let miss = out.miss.expect("miss terstruktur");
         assert!(miss.offer_bridge, "{input}: {}", out.message);
         assert!(
-            out.message.contains("diteruskan ke Otak AI"),
+            out.message.contains("diteruskan ke guru kepintaran"),
             "{input}: {}",
             out.message
         );
         assert_bukan_penolakan(&out.message, input);
     }
+    // Sapaan dijawab otak lokal langsung, bukan diteruskan.
+    let out = engine.handle_command("halo");
+    assert_eq!(out.classification, "SEPELE", "{}", out.message);
+    assert_eq!(out.sumber.as_deref(), Some("lokal"), "{}", out.message);
+    assert_bukan_penolakan(&out.message, "halo");
     // Suara sama: diteruskan, bukan klarifikasi menolak.
     let out = engine.handle_command_source("urus itu dong", CommandSource::Voice);
     assert_eq!(out.classification, "DITERUSKAN", "{}", out.message);
@@ -109,7 +113,6 @@ fn majemuk_katalog_gagal_jatuh_ke_rencana_ai() {
         "status lalu blorfkan zqxwv",
         "blorfkan zqxwv lalu status",
         "status lalu hapus itu",
-        "status lalu status lalu status lalu status lalu status",
     ] {
         let out = engine.handle_command(input);
         assert_eq!(out.classification, "DITERUSKAN", "{input}: {}", out.message);
@@ -117,6 +120,10 @@ fn majemuk_katalog_gagal_jatuh_ke_rencana_ai() {
         assert!(miss.offer_bridge, "{input}: {}", out.message);
         assert_bukan_penolakan(&out.message, input);
     }
+    // Majemuk >4 segmen persis kini disusun otak lokal sendiri.
+    let out = engine.handle_command("status lalu status lalu status lalu status lalu status");
+    assert_eq!(out.classification, "SEPELE", "{}", out.message);
+    assert_eq!(out.sumber.as_deref(), Some("lokal"));
 }
 
 #[test]
@@ -221,11 +228,18 @@ fn privasi_dan_memori_tetap_lokal_tanpa_penolakan() {
 #[test]
 fn bridge_belum_dipasang_pesan_teknis_cara_memasang() {
     let server = include_str!("../src/server.rs");
-    assert!(server.contains("BRIDGE_BELUM_DIPASANG"), "konstanta pesan");
+    // Tanpa guru: jawaban jujur otak lokal + bentuk terdekat,
+    // bukan pesan pasang kunci sebagai jawaban pertama.
+    assert!(server.contains("pesan_buntu_lokal"), "pesan buntu lokal");
     assert!(server.contains("--bridge-url"), "cara memasang bridge");
+    let otak_lokal = include_str!("../src/otak_lokal.rs");
     assert!(
-        server.contains("sudah dicoba lokal"),
-        "usaha lokal terakhir disebut"
+        otak_lokal.contains("sudah saya coba pahami dengan otak lokal"),
+        "kejujuran lokal disebut"
+    );
+    assert!(
+        otak_lokal.contains("upgrade kepintaran opsional"),
+        "upgrade opsional satu kalimat di akhir"
     );
     assert!(
         !server.contains("diminta\n    klarifikasi, tidak ditebak"),
@@ -233,8 +247,12 @@ fn bridge_belum_dipasang_pesan_teknis_cara_memasang() {
     );
     let catalog = semar::catalog::render_catalog();
     assert!(
-        catalog.contains("diteruskan ke Otak AI"),
-        "katalog menyebut penerusan"
+        catalog.contains("diteruskan ke guru kepintaran opsional"),
+        "katalog menyebut penerusan opsional"
+    );
+    assert!(
+        catalog.contains("otak lokal"),
+        "katalog menyebut otak lokal"
     );
     assert!(
         !catalog.contains("berhenti meminta kejelasan"),
