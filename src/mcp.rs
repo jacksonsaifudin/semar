@@ -15,8 +15,9 @@
 //!   ditolak.
 //! - Pola **observe → find → act → verify**: baca keadaan, temukan
 //!   sasaran, bertindak sekali, lalu buktikan hasilnya dari bacaan
-//!   ulang. `act` hanya jalan bila tool ada di allowlist, pin hash
-//!   cocok, dan budget cukup; kunci idempotency membuat pengulangan
+//!   ulang. Flow hanya jalan bila semua tool-nya (observe/find/
+//!   act/verify) ada di allowlist, pin hash tiap tool cocok dengan
+//!   deskripsi segar tools/list, dan budget cukup; kunci idempotency membuat pengulangan
 //!   permintaan yang sama tidak bertindak dua kali dan tidak
 //!   menagih budget dua kali. Verifikasi gagal tidak memicu `act`
 //!   ulang otomatis.
@@ -1310,8 +1311,43 @@ impl FlowRunner {
         }
     }
 
+    /// Pin wajib cocok untuk SEMUA tool flow — observe, find,
+    /// act, dan verify — bukan act saja: deskripsi tool baca yang
+    /// berubah diam-diam sama berbahayanya (observe/verify bisa
+    /// berbohong soal keadaan yang membenarkan act). Tool flow
+    /// yang tidak ada di daftar deskripsi terkini ditolak, bukan
+    /// dilewati.
+    pub fn require_flow_pins(
+        &self,
+        flow: &ToolFlow,
+        descriptors: &[ToolDescriptor],
+    ) -> Result<(), McpError> {
+        let mut names: Vec<&str> = vec![flow.observe.tool.as_str()];
+        if let Some(find) = &flow.find {
+            names.push(find.tool.as_str());
+        }
+        names.push(flow.act.tool.as_str());
+        names.push(flow.verify.tool.as_str());
+        let mut checked: BTreeSet<&str> = BTreeSet::new();
+        for name in names {
+            if !checked.insert(name) {
+                continue;
+            }
+            let descriptor = descriptors.iter().find(|d| d.name == name).ok_or_else(|| {
+                McpError::BadResponse(format!(
+                    "deskripsi tool flow {name} tidak ada di tools/list terkini"
+                ))
+            })?;
+            self.pins.require_match(descriptor)?;
+        }
+        Ok(())
+    }
+
     /// Jalankan flow. `act_descriptor` adalah deskripsi terkini tool
-    /// act dari tools/list terakhir; pin-nya wajib cocok.
+    /// act dari tools/list terakhir; pin-nya wajib cocok. Selain
+    /// itu deskripsi terkini SEMUA tool flow (observe/find/act/
+    /// verify) dibaca ulang dari tools/list dan pin tiap tool
+    /// wajib cocok sebelum langkah pertama dijalankan.
     pub fn run<T: Transport>(
         &mut self,
         client: &mut McpClient<T>,
@@ -1373,6 +1409,10 @@ impl FlowRunner {
                 remaining: self.budget.remaining(),
             });
         }
+        // Pin semua tool flow atas deskripsi segar server, bukan
+        // hanya act atas deskripsi kiriman pemanggil.
+        let descriptors = client.list_tools()?;
+        self.require_flow_pins(flow, &descriptors)?;
 
         let observe = client.call_tool(&flow.observe.tool, flow.observe.arguments.clone())?;
         if observe.is_error {

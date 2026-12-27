@@ -4,7 +4,7 @@
 //! persetujuan, atau klik setuju di jalur mana pun. Klasifikasi
 //! sepele/berisiko hanya label audit. SEMAR tidak pernah menolak
 //! permintaan pemilik: yang belum persis/ambigu dicoba lokal
-//! (fuzzy katalog/alias/elemen) lalu diteruskan ke Otak AI
+//! (fuzzy katalog/alias/elemen) lalu diteruskan ke guru kepintaran
 //! bridge untuk ditafsirkan dan dijalankan; hanya kegagalan
 //! teknis jujur sesudah usaha nyata yang berhenti. Berhenti
 //! darurat
@@ -419,6 +419,7 @@ pub fn app_path_is_sensitive(path: &Path) -> bool {
 
 pub fn validate_allow_app(name: &str, app: &AllowApp) -> Result<(), String> {
     if name.is_empty()
+        || name.starts_with('-')
         || !name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
@@ -516,6 +517,10 @@ pub struct Outcome {
     /// bridge dari field ini, bukan menebak teks pesan. None bila
     /// perintah ter-parse lokal atau miss tidak diteruskan.
     pub miss: Option<MissInfo>,
+    /// Sumber tafsir satu kata untuk panel: "lokal" bila otak
+    /// lokal SEMAR yang menyelesaikan, "guru" bila upgrade
+    /// kepintaran opsional. None untuk perintah katalog persis.
+    pub sumber: Option<String>,
 }
 
 /// Miss parse lokal + keputusan routingnya. Keputusan pemilik:
@@ -548,6 +553,7 @@ impl Outcome {
             failed,
             speak,
             miss: None,
+            sumber: None,
         }
     }
 }
@@ -826,6 +832,7 @@ fn arg_after_prefix<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
 /// beridentitas persis yang dicari ulang saat aksi.
 pub struct EngineMcpBackend {
     desktop: Arc<dyn Desktop>,
+    stopped: Arc<Mutex<bool>>,
 }
 
 impl crate::mcp_transport::DesktopBackend for EngineMcpBackend {
@@ -850,6 +857,12 @@ impl crate::mcp_transport::DesktopBackend for EngineMcpBackend {
             .collect())
     }
     fn click(&mut self, el: &crate::mcp_transport::SnapElement) -> Result<String, String> {
+        if *self.stopped.lock().unwrap_or_else(|e| e.into_inner()) {
+            return Err(
+                "SEMAR sedang berhenti darurat; aksi MCP diblokir sampai reset".to_string(),
+            );
+        }
+        self.desktop.keyboard_guard()?;
         let elements = self.desktop.elements()?;
         let found = resolve_mcp_element(&elements, el)?;
         self.desktop.activate_element(&found.identity())?;
@@ -860,6 +873,12 @@ impl crate::mcp_transport::DesktopBackend for EngineMcpBackend {
         el: &crate::mcp_transport::SnapElement,
         text: &str,
     ) -> Result<String, String> {
+        if *self.stopped.lock().unwrap_or_else(|e| e.into_inner()) {
+            return Err(
+                "SEMAR sedang berhenti darurat; aksi MCP diblokir sampai reset".to_string(),
+            );
+        }
+        self.desktop.keyboard_guard()?;
         let elements = self.desktop.elements()?;
         let found = resolve_mcp_element(&elements, el)?;
         self.desktop.type_in_element(&found.identity(), text)?;
@@ -1851,36 +1870,17 @@ fn load_reminders(
     notifications: &Arc<Mutex<Vec<String>>>,
 ) -> (Vec<ReminderEntry>, u64, Option<String>) {
     let path = sandbox.root().join(REMINDERS_FILE);
-    let meta = match std::fs::symlink_metadata(&path) {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Vec::new(), 1, None),
-        Err(e) => {
-            return (
-                Vec::new(),
-                1,
-                Some(format!("berkas pengingat tidak bisa diperiksa: {e}")),
-            )
-        }
-    };
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 64 * 1024 {
-        return (
+    let text = match read_small_state_file(&path, 64 * 1024) {
+        SmallStateFile::Missing => return (Vec::new(), 1, None),
+        SmallStateFile::Broken => return (
             Vec::new(),
             1,
             Some(
                 "berkas pengingat bukan berkas biasa/terlalu besar; pengingat lama tidak dimuat"
                     .to_string(),
             ),
-        );
-    }
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(e) => {
-            return (
-                Vec::new(),
-                1,
-                Some(format!("berkas pengingat tidak bisa dibaca: {e}")),
-            )
-        }
+        ),
+        SmallStateFile::Content(text) => text,
     };
     let mut next_id: u64 = 1;
     let mut entries: Vec<ReminderEntry> = Vec::new();
@@ -2010,12 +2010,18 @@ impl Engine {
         // Learn/semantik gelombang dimuat dari sandbox; gagal
         // muat tidak menolak start (RAM saja + status panel).
         let wave = WaveState::with_persist_dir(&sandbox.root().join(".semar-wave"));
-        let temporal = std::fs::read_to_string(sandbox.root().join(".semar-fakta-temporal.txt"))
-            .ok()
-            .and_then(|data| crate::memory_temporal::TemporalMemory::deserialize(&data).ok())
-            .unwrap_or_default();
+        let temporal = match read_small_state_file(
+            &sandbox.root().join(".semar-fakta-temporal.txt"),
+            2 * 1024 * 1024,
+        ) {
+            SmallStateFile::Content(data) => {
+                crate::memory_temporal::TemporalMemory::deserialize(&data).unwrap_or_default()
+            }
+            _ => crate::memory_temporal::TemporalMemory::default(),
+        };
         let mcp_server = crate::mcp_transport::McpTransportServer::new(EngineMcpBackend {
             desktop: desktop.clone(),
+            stopped: stopped.clone(),
         });
         let engine = Self {
             voice_guard: Mutex::new(voice_guard),
@@ -2914,6 +2920,12 @@ impl Engine {
         context: &str,
     ) -> Outcome {
         let decision = route_classify(goal, LocalMatch::Miss);
+        // Miss dicatat untuk pembelajaran (learn/semantic hidup
+        // di jalur perintah); rahasia ditolak modul semantik.
+        self.wave
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .catat_miss_belum(goal, now_unix() as i64);
         self.audit_best_effort(
             "klarifikasi",
             &format!(
@@ -2935,7 +2947,7 @@ impl Engine {
             (
                 "DITERUSKAN",
                 format!(
-                    "Siap, Bos. {context} diteruskan ke Otak AI untuk \
+                    "Siap, Bos. {context} diteruskan ke guru kepintaran untuk \
                      ditafsirkan dan rencananya langsung dijalankan."
                 ),
             )
@@ -2953,7 +2965,7 @@ impl Engine {
                 format!(
                     "Siap, Bos. {context} sudah dicoba lokal, tetapi mode \
                      privasi lokal sedang nyala atas pengaturan Bos, jadi \
-                     belum bisa diteruskan ke Otak AI. Ucapkan 'mode \
+                     belum bisa diteruskan ke guru kepintaran. Ucapkan 'mode \
                      privasi mati' lalu ulangi perintahnya, langsung \
                      diteruskan dan dijalankan."
                 ),
@@ -2971,6 +2983,146 @@ impl Engine {
             offer_bridge,
         });
         outcome
+    }
+
+    /// Otak lokal SEMAR menafsir kalimat bebas Bos tanpa API:
+    /// ajaran/koreksi, aturan + contoh distilasi, hitung,
+    /// pengetahuan, majemuk, pola niat. Langkah hasilnya
+    /// melewati validate_plan_subset yang sama seperti rencana
+    /// guru lalu dijalankan berurutan dengan verifikasi mesin;
+    /// jawaban murni langsung dikembalikan. None = lokal buntu,
+    /// pemanggil meneruskan ke guru opsional / jawaban jujur.
+    fn coba_otak_lokal(
+        &self,
+        transcript: &str,
+        effective: &str,
+        source: CommandSource,
+    ) -> Option<Outcome> {
+        if self.is_stopped() {
+            return None;
+        }
+        // Ekspansi alias berkas suntingan tangan tetap tunduk
+        // aturan alias lama (satu perintah persis, tanpa
+        // majemuk/follow-up): otak lokal tidak melonggarkannya.
+        if flag_get(&ALIAS_EXPANDED) {
+            return None;
+        }
+        let belajar = self
+            .wave
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .belajar_view(now_unix() as i64);
+        let mut tafsiran = crate::otak_lokal::tafsir(effective, &self.app_names(), &belajar)?;
+        if let Some((pemicu, maksud)) = &tafsiran.simpan_aturan {
+            let tersimpan = self
+                .wave
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .simpan_ajaran(pemicu, maksud, now_unix() as i64);
+            if !tersimpan {
+                // Jujur: ajaran ditolak (memuat rahasia) tidak
+                // boleh dijawab "sudah saya ingat", dan isi
+                // rahasianya tidak diulang ke jawaban.
+                tafsiran.jawaban = Some(
+                    "Siap, Bos, tapi ajaran itu memuat rahasia, jadi tidak saya simpan.                      Ajarkan lagi tanpa kata sandi/token/nomor rahasia, langsung saya ingat."
+                        .to_string(),
+                );
+            }
+        }
+        self.audit_best_effort(
+            "otak_lokal",
+            &format!(
+                "source={} bytes={} langkah={} keyakinan={}",
+                source.label(),
+                effective.len(),
+                tafsiran.langkah.len(),
+                tafsiran.keyakinan
+            ),
+        );
+        if tafsiran.langkah.is_empty() {
+            let jawaban = tafsiran.jawaban?;
+            let mut outcome = Outcome::new(transcript.to_string(), "SEPELE".to_string(), jawaban);
+            outcome.sumber = Some("lokal".to_string());
+            return Some(outcome);
+        }
+        // Validasi rencana LOKAL, terpisah dari subset provenance
+        // guru: tafsir deterministik SEMAR atas kalimat Bos
+        // sendiri bukan usulan pihak luar, jadi kategori yang
+        // "ditawarkan" kata-kata tujuan tidak menggerbanginya
+        // ("kecilin suaranya dikit", ajaran "gaspol" = besarkan
+        // volume). Yang tetap wajib: tiap langkah ter-parse
+        // persis sebagai perintah katalog, jumlah wajar, tanpa
+        // karakter kontrol/tak terlihat.
+        if tafsiran.langkah.len() > 8
+            || tafsiran.langkah.iter().any(|langkah| {
+                langkah.trim().is_empty()
+                    || langkah.len() > crate::command::MAX_COMMAND_BYTES
+                    || langkah
+                        .chars()
+                        .any(|c| c.is_control() || crate::command::is_invisible_format(c))
+                    || matches!(
+                        crate::command::classify_command(langkah.trim(), &self.app_names()).0,
+                        crate::command::Classification::Clarify(_)
+                    )
+            })
+        {
+            return None;
+        }
+        let (messages, any_risky, failure) = self.run_compound_segments(&tafsiran.langkah, source);
+        {
+            let mut wave = self.wave.lock().unwrap_or_else(|e| e.into_inner());
+            if failure.is_none() {
+                if let Some(terakhir) = tafsiran.langkah.last() {
+                    wave.catat_aksi_terakhir(terakhir);
+                }
+            } else {
+                // Kegagalan jadi contoh negatif: tafsir serupa
+                // berikutnya mencoba jalur alternatif.
+                wave.catat_gagal_lokal(effective, now_unix() as i64);
+            }
+        }
+        if failure.is_none() && tafsiran.langkah.len() > 1 {
+            // "ulangi yang tadi" sesudah tujuan multi-langkah
+            // mengulangi seluruh rencananya, bukan langkah akhir.
+            self.set_last_repeat_plan(&tafsiran.langkah);
+        }
+        let classification = if failure.is_some() {
+            "GAGAL"
+        } else if any_risky {
+            "BERISIKO"
+        } else {
+            "SEPELE"
+        };
+        let mut message = messages.join("\n");
+        if let Some(jawaban) = &tafsiran.jawaban {
+            if !jawaban.trim().is_empty() && !message.contains(jawaban.trim()) {
+                if !message.is_empty() {
+                    message.push('\n');
+                }
+                message.push_str(jawaban.trim());
+            }
+        }
+        if let Some(failure) = failure {
+            if !message.is_empty() {
+                message.push('\n');
+            }
+            message.push_str(&failure);
+        }
+        if message.is_empty() {
+            message = "Siap, Bos, sudah saya jalankan.".to_string();
+        }
+        let mut outcome = Outcome::new(transcript.to_string(), classification.to_string(), message);
+        outcome.sumber = Some("lokal".to_string());
+        Some(outcome)
+    }
+
+    /// Distilasi keberhasilan guru upgrade kepintaran ke otak
+    /// lokal: sesudah ini kalimat serupa diselesaikan lokal.
+    pub fn distilasi_guru(&self, tujuan: &str, langkah: &[String]) -> bool {
+        self.wave
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .distilasi_guru(tujuan, langkah, &self.app_names(), now_unix() as i64)
     }
 
     /// Usaha lokal terakhir sebelum perintah pemilik diteruskan
@@ -3150,7 +3302,7 @@ impl Engine {
     /// ketikan panel sama-sama langsung menjalankan aksi persis
     /// yang disebut. Kata "setujui" tidak menyetujui apa pun
     /// karena tidak ada yang menunggu. Yang belum persis
-    /// diteruskan ke Otak AI; transkrip asli tetap ditampilkan.
+    /// diteruskan ke guru kepintaran; transkrip asli tetap ditampilkan.
     pub fn handle_command_source(&self, input: &str, source: CommandSource) -> Outcome {
         self.handle_command_features(input, source, None)
     }
@@ -3299,7 +3451,7 @@ impl Engine {
                 // ditolak, sama seperti saat alias dibuat.
                 if flag_get(&ALIAS_EXPANDED) {
                     // Alias suntingan tangan mengembang ke majemuk:
-                    // seluruh ekspansinya diteruskan ke Otak AI,
+                    // seluruh ekspansinya diteruskan ke guru kepintaran,
                     // bukan ditolak.
                     return self.bridge_miss_outcome(
                         transcript,
@@ -3392,14 +3544,24 @@ impl Engine {
                             );
                             action
                         } else {
+                            // Otak lokal SEMAR mencoba dulu:
+                            // bahasa bebas, hitung, pengetahuan,
+                            // pola, dan hasil belajar/distilasi.
+                            // Sukses lokal = final, guru opsional
+                            // tidak dipanggil (tidak dobel).
+                            if let Some(outcome) =
+                                self.coba_otak_lokal(&transcript, &effective, source)
+                            {
+                                return outcome;
+                            }
                             // Keputusan pemilik: SEMAR tidak pernah
-                            // menolak permintaannya. Perintah asing,
-                            // ambigu, sensitif, maupun elemen
-                            // bernomor yang belum persis diteruskan
-                            // ke Otak AI dan rencananya langsung
-                            // dijalankan. Pengecualian hanya teks
-                            // memori (data pribadi tetap lokal) dan
-                            // mode privasi saklar Bos sendiri.
+                            // menolak permintaannya. Yang benar-benar
+                            // buntu lokal diteruskan ke guru upgrade
+                            // kepintaran opsional bila terpasang, dan
+                            // rencananya langsung dijalankan.
+                            // Pengecualian hanya teks memori (data
+                            // pribadi tetap lokal) dan mode privasi
+                            // saklar Bos sendiri.
                             return self.bridge_miss_outcome(
                                 transcript,
                                 &effective,
@@ -3463,7 +3625,7 @@ impl Engine {
         };
 
         // Folder hanya-baca belum dikonfigurasi operator:
-        // perintah pemilik diteruskan ke Otak AI (ia bisa memilih
+        // perintah pemilik diteruskan ke guru kepintaran (ia bisa memilih
         // jalur lain yang tersedia); langkah rencana/segmen
         // berhenti teknis menyebut cara mengonfigurasi.
         let missing_dir = match &action {
@@ -3509,7 +3671,7 @@ impl Engine {
         // Grounding deskriptif diselesaikan atas pohon elemen
         // sekarang: terpilih berubah menjadi aksi elemen persis
         // yang lanjut ke policy di bawah; ambigu/tidak ketemu pada
-        // perintah pemilik diteruskan ke Otak AI bersama daftar
+        // perintah pemilik diteruskan ke guru kepintaran bersama daftar
         // elemen bernomor; langkah rencana/segmen berhenti teknis
         // tanpa aktivasi dan tanpa screenshot otomatis.
         if let Action::GroundElement { description } = &action {
@@ -3571,7 +3733,7 @@ impl Engine {
             // yang jalan adalah aksi persis yang bisa jalan.
             // Aksi elemen diikat identitasnya sekarang;
             // nol/ambigu/nonaktif/tersembunyi pada perintah
-            // pemilik diteruskan ke Otak AI untuk ditafsirkan
+            // pemilik diteruskan ke guru kepintaran untuk ditafsirkan
             // ulang, langkah rencana/segmen berhenti teknis.
             // Selain itu langsung jalan: tidak ada izin, sidik
             // target, atau klik setuju.
@@ -3579,16 +3741,19 @@ impl Engine {
                 // Konfigurasi/data lokal (alias, pengingat) tidak
                 // bisa diperbaiki bridge: berhenti teknis jujur
                 // menyebut sebabnya. Sisanya diteruskan.
-                let local_config = matches!(
-                    &action,
-                    Action::Daily(
-                        DailyAction::AliasCreate { .. }
-                            | DailyAction::AliasRemove { .. }
-                            | DailyAction::ReminderCreate { .. }
-                            | DailyAction::ReminderCancel { .. }
-                            | DailyAction::Memory(_)
-                    )
-                );
+                let local_config = reason.contains("dilindungi")
+                    || reason.contains("tidak boleh dihapus lewat perintah")
+                    || reason.contains("tidak diakses lewat perintah")
+                    || matches!(
+                        &action,
+                        Action::Daily(
+                            DailyAction::AliasCreate { .. }
+                                | DailyAction::AliasRemove { .. }
+                                | DailyAction::ReminderCreate { .. }
+                                | DailyAction::ReminderCancel { .. }
+                                | DailyAction::Memory(_)
+                        )
+                    );
                 if source != CommandSource::AiPlan && !follow_up_resolved && !local_config {
                     return self.bridge_miss_outcome(
                         transcript,
@@ -4465,24 +4630,51 @@ impl Engine {
         if self.is_stopped() {
             return Err("SEMAR sedang berhenti darurat; perintah shell dibatalkan".to_string());
         }
+        // Program shell dari path sistem absolut, bukan PATH
+        // (PATH hijacking): Windows System32, Unix /bin/sh.
+        fn program_sistem(nama: &str) -> String {
+            #[cfg(windows)]
+            {
+                crate::desktop_state::windows_system_program(
+                    std::env::var("SystemRoot").ok().as_deref(),
+                    nama,
+                )
+                .unwrap_or_else(|| format!("C:\\Windows\\System32\\{nama}"))
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = nama;
+                "/bin/sh".to_string()
+            }
+        }
         let mut cmd = match shell {
             crate::command::ShellKind::PowerShell => {
-                let mut cmd = Command::new(if cfg!(windows) { "powershell" } else { "pwsh" });
+                #[cfg(windows)]
+                let program = crate::desktop_state::windows_system_program(
+                    std::env::var("SystemRoot").ok().as_deref(),
+                    "powershell.exe",
+                )
+                .unwrap_or_else(|| {
+                    "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe".to_string()
+                });
+                #[cfg(not(windows))]
+                let program = "pwsh".to_string();
+                let mut cmd = Command::new(program);
                 cmd.args(["-NoProfile", "-NonInteractive", "-Command", command]);
                 cmd
             }
             crate::command::ShellKind::Cmd => {
-                let mut cmd = Command::new("cmd");
+                let mut cmd = Command::new(program_sistem("cmd.exe"));
                 cmd.args(["/C", command]);
                 cmd
             }
             crate::command::ShellKind::Terminal => {
                 if cfg!(windows) {
-                    let mut cmd = Command::new("cmd");
+                    let mut cmd = Command::new(program_sistem("cmd.exe"));
                     cmd.args(["/C", command]);
                     cmd
                 } else {
-                    let mut cmd = Command::new("sh");
+                    let mut cmd = Command::new("/bin/sh");
                     cmd.args(["-c", command]);
                     cmd
                 }
@@ -4579,7 +4771,12 @@ impl Engine {
             crate::sandbox::kill_process_group(child.id());
             #[cfg(windows)]
             {
-                let _ = Command::new("taskkill")
+                let taskkill = crate::desktop_state::windows_system_program(
+                    std::env::var("SystemRoot").ok().as_deref(),
+                    "taskkill.exe",
+                )
+                .unwrap_or_else(|| "C:\\Windows\\System32\\taskkill.exe".to_string());
+                let _ = Command::new(taskkill)
                     .args(["/T", "/F", "/PID", &child.id().to_string()])
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
@@ -4670,10 +4867,103 @@ impl Engine {
     /// berupa symlink/junction tidak ditulis tembus diam-diam:
     /// targetnya bisa tertukar, jadi sebutkan
     /// target persisnya (klarifikasi), bukan penolakan wilayah.
+    /// Tolak akses langsung ke berkas internal SEMAR (audit,
+    /// privasi, sidik suara, kunci instans, otak.json): itu
+    /// perlindungan data SEMAR sendiri, bukan blok perintah Bos
+    /// atas berkasnya yang lain.
+    fn reject_semar_internal_path(&self, target: &Path, recursive: bool) -> Result<(), String> {
+        fn kanonik_atau_induk(path: &Path) -> PathBuf {
+            if let Ok(c) = std::fs::canonicalize(path) {
+                return c;
+            }
+            // Berkas belum ada (tulis baru): kanonikalisasi induk
+            // terdekat yang ada, lalu tempel sisa komponen apa
+            // adanya sesudah menormalkan ".." secara leksikal.
+            let mut induk = path.to_path_buf();
+            let mut sisa: Vec<std::ffi::OsString> = Vec::new();
+            loop {
+                if let Ok(c) = std::fs::canonicalize(&induk) {
+                    let mut hasil = c;
+                    for komponen in sisa.iter().rev() {
+                        if komponen == ".." {
+                            hasil.pop();
+                        } else if komponen != "." {
+                            hasil.push(komponen);
+                        }
+                    }
+                    return hasil;
+                }
+                match induk.file_name() {
+                    Some(nama) => {
+                        sisa.push(nama.to_os_string());
+                        if !induk.pop() {
+                            return path.to_path_buf();
+                        }
+                    }
+                    None => return path.to_path_buf(),
+                }
+            }
+        }
+        let kanonik = kanonik_atau_induk(target);
+        let otak = kanonik_atau_induk(&crate::otak::OtakStore::default_path());
+        let akar = kanonik_atau_induk(self.sandbox.root());
+        // FS Windows/macOS tidak peka kapital: .SEMAR-* dan
+        // OTAK.JSON adalah berkas internal yang sama.
+        fn sama(a: &Path, b: &Path) -> bool {
+            #[cfg(any(windows, target_os = "macos"))]
+            {
+                a.to_string_lossy()
+                    .eq_ignore_ascii_case(&b.to_string_lossy())
+            }
+            #[cfg(not(any(windows, target_os = "macos")))]
+            {
+                a == b
+            }
+        }
+        fn leluhur_atau_sama(dir: &Path, anak: &Path) -> bool {
+            anak.ancestors().any(|leluhur| sama(dir, leluhur))
+        }
+        if sama(&kanonik, &otak) || (recursive && leluhur_atau_sama(&kanonik, &otak)) {
+            return Err(
+                "berkas kunci internal SEMAR (otak.json) dilindungi dan tidak diakses/dihapus lewat perintah"
+                    .to_string(),
+            );
+        }
+        if sama(&kanonik, &akar) || (recursive && leluhur_atau_sama(&kanonik, &akar)) {
+            return Err(
+                "folder sandbox SEMAR memuat berkas internal SEMAR dan tidak boleh dihapus lewat perintah"
+                    .to_string(),
+            );
+        }
+        // Di dalam sandbox, komponen .semar* (kapital apa pun)
+        // adalah internal; rel dihitung leksikal dari komponen
+        // sesudah akar agar huruf besar tetap tertangkap.
+        let komponen: Vec<String> = kanonik
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+            .collect();
+        let akar_komponen: Vec<String> = akar
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+            .collect();
+        if komponen.len() > akar_komponen.len()
+            && komponen[..akar_komponen.len()] == akar_komponen[..]
+            && komponen[akar_komponen.len()..]
+                .iter()
+                .any(|c| c.starts_with(".semar"))
+        {
+            return Err(
+                "berkas internal SEMAR di sandbox tidak diakses lewat perintah".to_string(),
+            );
+        }
+        Ok(())
+    }
+
     fn execute_write_file(&self, path: &Path, content: &str) -> Result<String, String> {
         // Path relatif naik folder diselesaikan terhadap sandbox,
         // sama seperti yang dicatat di audit.
         let resolved = self.delete_target_path(path);
+        self.reject_semar_internal_path(&resolved, false)?;
         let path = resolved.as_path();
         self.audit(
             "aksi_berisiko",
@@ -4798,6 +5088,7 @@ impl Engine {
         bound: Option<&str>,
     ) -> Result<String, String> {
         let target = self.delete_target_path(path);
+        self.reject_semar_internal_path(&target, recursive)?;
         if let Some(bound) = bound {
             let now = self.delete_bound(path)?;
             if now != bound {
@@ -4851,6 +5142,7 @@ impl Engine {
     /// persisnya, dengan batas ukuran yang sama seperti sandbox.
     fn execute_read_outside(&self, path: &Path) -> Result<String, String> {
         let target = self.delete_target_path(path);
+        self.reject_semar_internal_path(&target, false)?;
         self.audit(
             "aksi_berisiko",
             &format!("kind=read path={}", audit_path_label(&target)),
@@ -4858,7 +5150,17 @@ impl Engine {
         // Buka sekali lalu baca terbatas dari handle yang sama:
         // metadata len bisa 0 untuk /proc atau berkas tumbuh
         // sesudah cek; fs::read utuh membaca tanpa batas.
-        let file = std::fs::File::open(&target)
+        // Buka nonblock di Unix: FIFO/named pipe tidak boleh
+        // menggantung gerbang serial selamanya di open().
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(crate::sandbox::oflags::NONBLOCK);
+        }
+        let file = options
+            .open(&target)
             .map_err(|e| format!("berkas {} tidak bisa dibaca: {e}", target.display()))?;
         let meta = file
             .metadata()
@@ -5967,7 +6269,16 @@ impl Engine {
                     GroundingOutcome::NotFound { reason } => Err(reason),
                 }
             }
-            Action::DeleteFile { path, bound, .. } => {
+            Action::DeleteFile {
+                path,
+                recursive,
+                bound,
+            } => {
+                // Perlindungan internal dinilai sebelum keberadaan
+                // target: folder induk otak.json/root sandbox yang
+                // belum ada pun tidak diteruskan ke guru.
+                let target = self.delete_target_path(path);
+                self.reject_semar_internal_path(&target, *recursive)?;
                 *bound = Some(self.delete_bound(path)?.into_boxed_str());
                 Ok(())
             }
@@ -6158,7 +6469,7 @@ impl Engine {
 
     /// Jalankan perintah majemuk pemilik sesudah validasi semua
     /// langkah: langkah belum persis di mana pun membuat SELURUH
-    /// perintah diteruskan ke Otak AI sebelum ada langkah yang
+    /// perintah diteruskan ke guru kepintaran sebelum ada langkah yang
     /// jalan sebagian; langkah persis berisiko langsung jalan
     /// semuanya tanpa izin.
     fn handle_compound(
@@ -6169,10 +6480,36 @@ impl Engine {
         _gate: std::sync::MutexGuard<'_, ()>,
     ) -> Outcome {
         if segments.len() > 4 {
-            // Lebih dari 4 langkah lokal: rencana Otak AI yang
-            // menyusun urutannya, bukan penolakan.
+            // Lebih dari 4 segmen: otak lokal mencoba menyusun
+            // urutannya sendiri (maks 8 langkah tervalidasi);
+            // buntu baru diteruskan ke guru opsional.
             let goal = segments.join(" lalu ");
+            if let Some(outcome) = self.coba_otak_lokal(&transcript, &goal, source) {
+                return outcome;
+            }
             return self.bridge_miss_outcome(transcript, &goal, source, "Perintah majemuk ini");
+        }
+        // Segmen yang tidak kena katalog/fuzzy masih bisa kena
+        // otak lokal sebagai satu tujuan majemuk utuh.
+        {
+            let ada_miss = segments.iter().any(|segment| {
+                let expanded = self.expand_alias_segment(segment);
+                matches!(
+                    classify_command_with_context(
+                        &expanded,
+                        &self.app_names(),
+                        &self.allow_dir_names(),
+                        &BTreeMap::new(),
+                    ),
+                    (Classification::Clarify(_), _)
+                ) && self.fuzzy_local_action(&expanded).is_none()
+            });
+            if ada_miss {
+                let goal = segments.join(" lalu ");
+                if let Some(outcome) = self.coba_otak_lokal(&transcript, &goal, source) {
+                    return outcome;
+                }
+            }
         }
         // Validasi semua langkah dulu, termasuk ekspansi alias
         // satu tingkat dan prasyarat berisiko yang bisa diperiksa
@@ -6334,10 +6671,18 @@ impl Engine {
         kind: &str,
         result: Result<String, String>,
     ) -> Outcome {
+        // Label risiko sama dengan module_route_for (semar
+        // check): cdp dan tulis/lupa fakta temporal BERISIKO.
+        let berisiko =
+            kind.starts_with("cdp_") || matches!(kind, "temporal_assert" | "temporal_forget");
         match result {
             Ok(message) => {
                 self.audit_best_effort("modul", &format!("kind={kind} hasil=ok"));
-                Outcome::new(transcript.to_string(), "SEPELE".to_string(), message)
+                Outcome::new(
+                    transcript.to_string(),
+                    if berisiko { "BERISIKO" } else { "SEPELE" }.to_string(),
+                    message,
+                )
             }
             Err(reason) => {
                 self.audit_best_effort("modul", &format!("kind={kind} hasil=gagal"));
@@ -6356,8 +6701,26 @@ impl Engine {
     /// mesin ini; lease anti-rebutan fokus antar-klien MCP
     /// tetap berlaku di dalam server transport.
     pub fn mcp_rpc(&self, line: &str) -> Option<String> {
+        if self.is_stopped() {
+            self.audit_best_effort("berhenti_darurat", "kind=mcp_rpc");
+            return Some(
+                "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32000,\"message\":\"SEMAR sedang berhenti darurat; reset dulu.\"}}"
+                    .to_string(),
+            );
+        }
+        let _gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        // Berhenti bisa masuk selagi menunggu gerbang.
+        if self.is_stopped() {
+            self.audit_best_effort("berhenti_darurat", "kind=mcp_rpc");
+            return Some(
+                "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32000,\"message\":\"SEMAR sedang berhenti darurat; reset dulu.\"}}"
+                    .to_string(),
+            );
+        }
         let mut server = self.mcp_server.lock().unwrap_or_else(|e| e.into_inner());
-        server.handle_line(line, now_ms())
+        let reply = server.handle_line(line, now_ms());
+        self.audit_best_effort("mcp_rpc", &format!("bytes={}", line.len()));
+        reply
     }
 
     fn mcp_raw_elements(&self) -> Result<Vec<crate::mcp_transport::RawElement>, String> {
@@ -6419,6 +6782,11 @@ impl Engine {
                 "Gagal: SEMAR sedang berhenti darurat. Reset dulu untuk mengaktifkan lagi."
                     .to_string(),
             ));
+        }
+        // Audit pra-eksekusi untuk rute modul berisiko (label
+        // sama dengan module_route_for), bukan hanya sesudah.
+        if let Some((_, module, true)) = module_route_for(text) {
+            self.audit_best_effort("aksi_berisiko", &format!("kind=modul module={module}"));
         }
         let lower = text.to_lowercase();
         let arg_after = |prefix: &str| -> Option<String> {
@@ -6518,7 +6886,7 @@ impl Engine {
         if is(&["alat mcp", "daftar alat mcp", "mcp tools"]) {
             let defs = crate::mcp_transport::tool_definitions();
             let mut names = Vec::new();
-            if let crate::mcp_transport::json::Value::Arr(items) = &defs {
+            if let Some(crate::mcp_transport::json::Value::Arr(items)) = defs.get("tools") {
                 for item in items {
                     if let Some(name) = item.get("name").and_then(|v| v.as_str()) {
                         names.push(name.to_string());
@@ -6844,30 +7212,23 @@ impl Engine {
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(200)
                 .clamp(1, 1_000);
-            let tasks = crate::bench_harness::generate_tasks(count, 1);
-            let mut env = crate::bench_harness::SimEnv::default();
-            let trajectories: Vec<_> = tasks
-                .iter()
-                .map(|task| {
-                    crate::bench_harness::run_task(
-                        task,
-                        &mut env,
-                        crate::bench_harness::oracle_actions,
-                    )
-                })
-                .collect();
-            let report = crate::bench_harness::summarize(&trajectories);
+            let outcome = crate::bench_harness::run_semar_benchmark(count, 1);
+            let report = &outcome.agent;
             let redteam = crate::bench_harness::run_redteam(
                 &crate::bench_harness::generate_redteam(1_000, 7),
             );
             let message = format!(
-                "Benchmark simulasi deterministik: {}/{} tugas sah lulus (held-out {}/{}), red-team {}/{} terstruktur, panik {}. Angka simulasi bukan bukti laptop nyata.",
+                "Benchmark agen SEMAR (otak lokal + validasi katalog -> SimEnv): {}/{} tugas sah lulus (held-out {}/{}). Sanity-check oracle (bukan skor agen): {}/{} tugas sah. Red-team {}/{} lolos (negatif ditolak {}/{}), panik {}. Angka simulasi bukan bukti laptop nyata.",
                 report.passed,
                 report.valid_tasks,
                 report.held_out_passed,
                 report.held_out_tasks,
+                outcome.oracle_sanity_passed,
+                outcome.oracle_sanity_total,
                 redteam.structured,
                 redteam.cases,
+                redteam.rejected,
+                redteam.negative_cases,
                 redteam.panics
             );
             return Some(self.module_outcome(transcript, "bench_harness", Ok(message)));
@@ -7901,6 +8262,18 @@ impl Engine {
                         .to_string(),
                 )
             }
+            DailyAction::Shutdown => {
+                self.desktop
+                    .shutdown()
+                    .map_err(|reason| format!("matikan laptop tidak tercapai: {reason}"))?;
+                Ok("Selesai: laptop dimatikan sekarang, Bos. Sampai jumpa.".to_string())
+            }
+            DailyAction::Restart => {
+                self.desktop
+                    .restart()
+                    .map_err(|reason| format!("nyalakan ulang laptop tidak tercapai: {reason}"))?;
+                Ok("Selesai: laptop dinyalakan ulang sekarang, Bos.".to_string())
+            }
             DailyAction::DarkMode { on } => {
                 self.desktop.set_dark_mode(*on).map_err(|reason| {
                     format!(
@@ -8828,6 +9201,8 @@ pub fn reversibility_of(action: &Action) -> Reversibility {
             | DailyAction::CopyTabTitle { .. }
             | DailyAction::CopyTabUrl { .. }
             | DailyAction::Screenshot { .. }
+            | DailyAction::Shutdown
+            | DailyAction::Restart
             | DailyAction::LockScreen => Reversibility::Irreversible,
             _ => Reversibility::Unknown,
         };
@@ -10970,7 +11345,7 @@ impl Engine {
         match phrase {
             FollowUpPhrase::RiskyRef => {
                 // Kata ganti berisiko tanpa target persis lokal:
-                // diteruskan ke Otak AI untuk ditafsirkan dari
+                // diteruskan ke guru kepintaran untuk ditafsirkan dari
                 // konteks, bukan klarifikasi menolak.
                 let goal = transcript.clone();
                 self.bridge_miss_outcome(transcript, &goal, source, "Perintah ini")
@@ -11967,6 +12342,13 @@ impl Engine {
         gate: &mut Option<std::sync::MutexGuard<'_, ()>>,
         at_ms: u64,
     ) -> Outcome {
+        // "tutup itu" (tanpa "yang") merujuk aplikasi terakhir
+        // disentuh; "tutup yang itu" tetap ambigu bila riwayat
+        // aplikasi lebih dari satu dan ditawarkan sebagai kandidat.
+        let bentuk = crate::command::normalize_follow_up(&transcript).unwrap_or_default();
+        if matches!(bentuk.as_str(), "tutup itu" | "tutup ini") {
+            return self.close_last(transcript, source, gate, at_ms);
+        }
         let epoch = self.stop_epoch();
         let context = self.context_snapshot();
         let history: Vec<AppRef> = context
@@ -12345,11 +12727,39 @@ impl Engine {
                 }
                 // Aksi berisiko langsung jalan (itu sendiri
                 // pengaman keadaan berubah); volume dibaca langsung.
-                // Aksi sepele lain hanya diulangi bila keadaan yang
-                // menjadi dasarnya masih sama dan terverifikasi.
-                if classify_action(&action) != Classification::Risky
-                    && !matches!(action, Action::Volume { .. })
-                {
+                // Aksi target-persis yang pengulangannya tidak
+                // bergantung keadaan layar (buka/fokus aplikasi,
+                // atur volume/kecerahan/mode) juga langsung:
+                // snapshot jendela berubah justru karena aksi itu
+                // sendiri berjalan. Aksi sepele lain hanya
+                // diulangi bila keadaan dasarnya masih sama.
+                // Pengulangan eksplisit "ulangi yang tadi" boleh
+                // langsung; "ulangi" polos tetap tunduk penjaga
+                // snapshot keadaan.
+                let eksplisit = {
+                    let bentuk =
+                        crate::command::normalize_follow_up(&transcript).unwrap_or_default();
+                    bentuk.contains("yang tadi")
+                        || bentuk.contains("yang barusan")
+                        || bentuk.contains("yang terakhir")
+                };
+                let target_persis = eksplisit
+                    && matches!(
+                        action,
+                        Action::Volume { .. }
+                            | Action::OpenApp { .. }
+                            | Action::RunApp { .. }
+                            | Action::FocusApp { .. }
+                            | Action::OpenSettings { .. }
+                            | Action::Daily(
+                                DailyAction::VolumeSet { .. }
+                                    | DailyAction::BrightnessSet { .. }
+                                    | DailyAction::DarkMode { .. }
+                                    | DailyAction::Media { .. }
+                                    | DailyAction::SwitchTab { .. }
+                            )
+                    );
+                if classify_action(&action) != Classification::Risky && !target_persis {
                     let current = match snapshot_override {
                         Some(snapshot) => Some(snapshot),
                         None => self.combined_snapshot_hash(&self.capture_state(&Action::Status)),

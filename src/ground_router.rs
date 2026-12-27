@@ -341,7 +341,13 @@ pub fn decide(plan: &RoutePlan, evidence: &[RouteEvidence]) -> RouterDecision {
         .filter_map(|r| best_of(*r))
         .filter(|e| e.available && e.candidate_count > 0)
         .collect();
-    let any_available = !usable.is_empty();
+    // Rute yang tersedia tetapi menghasilkan 0 kandidat adalah
+    // keyakinan rendah, bukan "tidak ada rute": NoRouteAvailable
+    // hanya bila benar-benar tidak ada rute yang jalan.
+    let any_available = GroundRoute::ALL
+        .iter()
+        .filter_map(|r| best_of(*r))
+        .any(|e| e.available);
     // Skor bukti tidak tersedia/kosong bukan sinyal: tidak boleh
     // menggelembungkan best_milli pada keputusan Ask.
     let best = usable.iter().map(|e| e.best_milli()).max().unwrap_or(0);
@@ -442,7 +448,12 @@ pub fn merge_candidates(
             {
                 let cross_route = existing.route != cand.route;
                 let base = existing.score_milli.min(1000).max(cand.score_milli);
-                let bonus = if cross_route && !bonused[slot_idx] {
+                // Bonus lintas rute hanya bila kedua rute sama-sama
+                // memberi sinyal berarti (>= 500): rute lemah yang
+                // kebetulan menunjuk tempat sama tidak menaikkan
+                // keyakinan rute kuat, dan sebaliknya.
+                let both_strong = existing.score_milli.min(1000) >= 500 && cand.score_milli >= 500;
+                let bonus = if cross_route && both_strong && !bonused[slot_idx] {
                     bonused[slot_idx] = true;
                     CROSS_ROUTE_BONUS_MILLI
                 } else {

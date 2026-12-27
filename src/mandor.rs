@@ -383,10 +383,16 @@ pub fn offered_commands_for(goal: &str) -> Vec<&'static str> {
     // yang ditawarkan; validate_plan_subset tetap gerbangnya dan
     // teks terlipat tidak pernah dieksekusi sebagai perintah.
     let lower = fold_obfuscation(goal);
+    // Token kanonik Bahasa Indonesia ikut dinilai: "suaranya",
+    // "audio", "kekencangan", "brightnessnya", "batrenya",
+    // "layarnya silau" menyinggung kategori sistem sama seperti
+    // bentuk bakunya, jadi rencana guru tidak salah gerbang.
+    let kanonik = crate::bahasa::token_kanonik(goal);
     let has = |words: &[&str]| {
         lower
             .split(|c: char| !c.is_alphanumeric())
             .any(|w| words.contains(&w))
+            || kanonik.iter().any(|w| words.contains(&w.as_str()))
     };
     let shell = has(&[
         "berkas",
@@ -424,6 +430,11 @@ pub fn offered_commands_for(goal: &str) -> Vec<&'static str> {
     let system = has(&[
         "volume",
         "suara",
+        "audio",
+        "kekencangan",
+        "kekecilan",
+        "kegedean",
+        "bisu",
         "pengaturan",
         "settings",
         "wifi",
@@ -438,6 +449,7 @@ pub fn offered_commands_for(goal: &str) -> Vec<&'static str> {
         "redup",
         "kecerahan",
         "brightness",
+        "silau",
         "gelap",
         "terang",
     ]);
@@ -459,6 +471,7 @@ pub fn offered_commands_for(goal: &str) -> Vec<&'static str> {
         "brightness",
         "layar",
         "screen",
+        "silau",
         "gelap",
         "terang",
     ]);
@@ -700,7 +713,7 @@ impl PlanRequest {
             return Err("tujuan mengandung karakter kontrol/tak terlihat".into());
         }
         // Keputusan pemilik: tujuan sensitif yang belum persis
-        // (hapus/sandi/uang) tetap diteruskan ke Otak AI dan
+        // (hapus/sandi/uang) tetap diteruskan ke guru kepintaran dan
         // rencananya langsung dijalankan. Yang tetap berhenti
         // lokal di bawah hanya pola rahasia sungguhan (nilai
         // kunci/sandi/OTP), supaya rahasia Bos tidak keluar.
@@ -824,7 +837,13 @@ impl PlanRequest {
             // pin123456 menempel tanpa spasi.
             w.len() >= 7 && w.starts_with("pin") && w[3..].bytes().all(|b| b.is_ascii_digit())
         });
-        if phrase || word || shape || labelled || contains_card_number(goal) {
+        if phrase
+            || word
+            || shape
+            || labelled
+            || contains_card_number(goal)
+            || crate::routing::redact_sensitive(goal) != goal
+        {
             return Err(
                 "tujuan tampak memuat rahasia (sandi/OTP/token); ubah tujuan tanpa rahasia itu"
                     .into(),
@@ -2836,7 +2855,7 @@ pub fn fetch_plan_routed(
     let decision = engine.route_goal(goal);
     // Keputusan pemilik: SEMAR tidak pernah menolak permintaannya.
     // Tujuan asing, ambigu, maupun sensitif yang belum persis
-    // diteruskan ke Otak AI; rencananya divalidasi lokal lalu
+    // diteruskan ke guru kepintaran; rencananya divalidasi lokal lalu
     // langsung dijalankan. Mode privasi yang Bos nyalakan sendiri
     // tetap menutup egress (check_egress).
     let epoch = engine.check_egress(None)?;

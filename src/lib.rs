@@ -10,9 +10,11 @@
 //! Tidak ada persetujuan menunggu, klik setuju, hash persetujuan,
 //! atau kedaluwarsa persetujuan. Klasifikasi sepele/berisiko
 //! hanya label audit. SEMAR tidak pernah menolak permintaan
-//! pemilik: yang asing/tidak dikenal/ambigu/sensitif belum persis
-//! diteruskan ke Otak AI dan rencananya langsung dijalankan;
-//! bridge belum dipasang dijawab cara memasangnya. Yang tidak
+//! pemilik: Bahasa Indonesia bebas ditafsirkan otak lokal SEMAR
+//! sendiri tanpa API/kunci/jaringan; yang belum bisa lokal
+//! diteruskan ke guru kepintaran opsional dan rencananya langsung
+//! dijalankan, lalu hasil guru yang berhasil dipelajari otak
+//! lokal. Tanpa guru, SEMAR menjawab jujur dari otak lokal. Yang tidak
 //! bisa dieksekusi teknis (mis. uang tanpa kanal pembayaran
 //! terhubung) gagal jujur. Semua aksi tercatat di audit log dan tombol Berhenti
 //! Darurat tetap menghentikan aksi baru sampai reset.
@@ -20,9 +22,10 @@
 //! Siapa pun yang memegang token HUD, atau suara siapa pun yang
 //! terdengar, bisa memerintah apa pun. Jangan bagikan token HUD.
 //!
-//! Otak AI: tujuan bahasa bebas diteruskan ke bridge lama lokal
-//! di loopback, yang mengembalikan rencana langkah perintah
-//! SEMAR. Rencana divalidasi bentuknya secara lokal lalu
+//! Otak lokal menafsirkan tujuan bahasa bebas menjadi rencana
+//! langkah perintah SEMAR; guru kepintaran opsional (penyedia AI
+//! pilihan pemilik atau bridge lama loopback) hanya dipanggil
+//! bila otak lokal buntu. Rencana divalidasi bentuknya secara lokal lalu
 //! langkahnya langsung dijalankan dan diverifikasi dari keadaan
 //! yang dibaca ulang. Langkah non-destruktif yang gagal
 //! verifikasi sesudah retry deterministik bisa meminta patch
@@ -45,6 +48,7 @@ pub mod alias;
 pub mod apps;
 pub mod atspi;
 pub mod avatar_data;
+pub mod bahasa;
 pub mod bench_harness;
 pub mod bestn;
 pub mod catalog;
@@ -55,10 +59,12 @@ pub mod cropzoom;
 pub mod dag;
 pub mod desktop;
 pub mod desktop_state;
+pub mod distilasi;
 pub mod elements;
 pub mod engine;
 pub mod ground_router;
 pub mod grounding;
+pub mod hitung;
 pub mod interrupt;
 pub mod learn;
 pub mod mandor;
@@ -68,7 +74,10 @@ pub mod memory;
 pub mod memory_temporal;
 pub mod observe;
 pub mod otak;
+pub mod otak_lokal;
+pub mod pengetahuan;
 pub mod persist;
+pub mod pola;
 pub mod proactive;
 pub mod push_to_talk;
 pub mod receipt;

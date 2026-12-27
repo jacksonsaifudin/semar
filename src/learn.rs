@@ -77,6 +77,14 @@ impl std::error::Error for LearnError {}
 /// yang disamarkan penuh bisa lolos, jadi jangan perlakukan
 /// modul ini sebagai brankas.
 pub fn contains_secret(text: &str) -> bool {
+    // Penyaring terpadu: pola rahasia yang sudah dikeraskan di
+    // routing (userinfo URL, nomor kartu Luhn, label
+    // rahasia/passphrase/passcode/pwd/cookie/mnemonic/seed
+    // phrase) ikut melindungi toko belajar/distilasi.
+    if crate::routing::redact_sensitive(text) != text || crate::routing::contains_card_number(text)
+    {
+        return true;
+    }
     // Buang karakter tak terlihat yang bisa menyamarkan kata kunci.
     let cleaned: String = text
         .chars()

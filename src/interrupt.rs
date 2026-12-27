@@ -18,9 +18,14 @@
 //! - [`WakeGate`]: panggilan "Semar" dua tahap. Tahap 1 skor murah
 //!   dari bentuk kata; tahap 2 konfirmasi konteks (keyakinan
 //!   akustik, kemiripan pembicara, perintah dikenal sesudahnya).
-//!   Kata mirip yang bukan panggilan — semalam, semarang, smart,
+//!   Kata mirip yang bukan panggilan — semalam, semarang,
 //!   sebentar, semangat, semakin, semua — ditolak keras di tahap 1
-//!   berapa pun skor akustiknya.
+//!   berapa pun skor akustiknya. Bentuk panggilan diselaraskan
+//!   dengan `wake.rs`/`command::wake_call_rest`: persis
+//!   semar/semmar/semahr/semarrr (dan panggilan lama muse),
+//!   kontekstual smart/semart hanya bila diikuti perintah
+//!   dikenal. Perintah berhenti darurat selalu lolos sebelum
+//!   penilaian hard negative.
 //!
 //! Modul ini hanya memutuskan; pemutar TTS dan pengenal suara di
 //! lapisan lain yang mengeksekusi keputusannya.
@@ -439,6 +444,7 @@ const SPEECH_CONTROL_CORES: &[&str] = &[
     "diam",
     "cukup",
     "tunggu dulu",
+    "tunggu sebentar",
     "sebentar dulu",
     "diam sebentar",
     "stop bicara",
@@ -490,6 +496,11 @@ const SPEECH_NEGATION_CORES: &[&str] = &[
     "lanjut ngomong",
     "keep talking",
     "keep speaking",
+    "jangan batal",
+    "jangan batalkan",
+    "jangan cancel",
+    "dont cancel",
+    "do not cancel",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -671,6 +682,17 @@ impl InterruptController {
         hit as f32 / heard.len() as f32
     }
 
+    /// Apakah kata yang terdengar adalah potongan berurutan
+    /// persis dari ucapan SEMAR yang sedang berjalan (gema
+    /// pengeras suara yang ditangkap mikrofon).
+    fn is_echo_subsequence(&self, heard: &[String]) -> bool {
+        if heard.is_empty() {
+            return false;
+        }
+        let spoken = words(&self.speaking_text);
+        spoken.windows(heard.len()).any(|window| window == heard)
+    }
+
     /// Pengguna terdengar saat SEMAR bicara. `confidence` keyakinan
     /// pengenal suara 0..1, `at_ms` cap waktu monotonik pemanggil.
     pub fn on_user_speech(&mut self, text: &str, confidence: f32, at_ms: u64) -> InterruptDecision {
@@ -703,10 +725,15 @@ impl InterruptController {
             return self.real_interruption(norm);
         }
         // Kata berhenti selalu selaan sungguhan, sekecil apa pun.
+        // Batal/batalkan/cancel sama: pengguna membatalkan yang
+        // sedang berjalan, ucapan tidak boleh diteruskan.
         if STOP_WORDS.contains(&norm.as_str())
-            || ws
-                .iter()
-                .any(|w| w == "berhenti" || w == "stop" || w == "setop")
+            || ws.iter().any(|w| {
+                matches!(
+                    w.as_str(),
+                    "berhenti" | "stop" | "setop" | "batal" | "batalkan" | "cancel"
+                )
+            })
         {
             return self.real_interruption(norm);
         }
@@ -717,9 +744,23 @@ impl InterruptController {
                 resume_text: self.remaining_text(),
             };
         }
-        // Gema: hampir semua kata yang terdengar adalah kata SEMAR
-        // sendiri yang sedang diucapkan.
-        if ws.len() >= 2 && self.token_overlap(&ws) >= 0.80 {
+        // Perintah berawalan kata kerja perintah dikenal
+        // ("buka chrome", "buka halaman baru") adalah selaan
+        // sungguhan langsung, berapa pun keyakinannya dan walau
+        // kata-katanya kebetulan sama dengan yang sedang
+        // diucapkan SEMAR: perintah tidak boleh ditelan
+        // sebagai gema atau ditahan verifikasi.
+        if ws.len() >= 2
+            && COMMAND_VERBS.contains(&ws[0].as_str())
+            && (ws.len() == 2 || clamp01(confidence) >= 0.50)
+        {
+            return self.real_interruption(norm);
+        }
+        // Gema hanya untuk ucapan tiga kata atau lebih yang
+        // benar-benar potongan berurutan ucapan SEMAR sendiri,
+        // atau tumpang-tindih katanya sangat tinggi. Di bawah
+        // tiga kata kemiripan kata terlalu mudah kebetulan.
+        if ws.len() >= 3 && (self.is_echo_subsequence(&ws) || self.token_overlap(&ws) >= 0.85) {
             self.echoes_ignored = self.echoes_ignored.saturating_add(1);
             return InterruptDecision::IgnoreEcho;
         }
@@ -807,7 +848,6 @@ pub const WAKE_STAGE2_MIN: f32 = 0.80;
 pub const HARD_NEGATIVES: &[&str] = &[
     "semalam",
     "semarang",
-    "smart",
     "sebentar",
     "semangat",
     "semakin",
@@ -825,20 +865,131 @@ pub const HARD_NEGATIVES: &[&str] = &[
     "seminar",
     "semesta",
     "semut",
+    // Bentuk yang ditolak wake.rs/wake_call_rest: bukan salah
+    // dengar yang sah, jadi jangan diterima di sini juga.
+    "zamar",
+    "semarx",
+    "semah",
+    "semer",
+    "semarr",
 ];
 
-/// Bentuk salah-dengar yang masih wajar untuk "semar" + skor dasarnya.
+/// Bentuk panggilan persis yang sah menurut
+/// `command::wake_call_rest` (satu logika dengan `wake.rs`)
+/// beserta skor dasarnya. Bentuk di luar daftar ini (zamar,
+/// semarx, semah, semer, semarr) bukan panggilan di jalur mana pun.
 const WAKE_FORMS: &[(&str, f32)] = &[
     ("semar", 0.96),
     ("muse", 0.94),
     ("semmar", 0.86),
-    ("semarr", 0.86),
+    ("semahr", 0.84),
     ("semarrr", 0.82),
-    ("semah", 0.74),
-    ("semer", 0.72),
-    ("zamar", 0.70),
-    ("semarx", 0.68),
 ];
+
+/// Salah dengar kontekstual yang sah menurut wake_call_rest:
+/// hanya panggilan bila diikuti perintah dikenal ("smart buka
+/// chrome"), bukan kata Inggris biasa ("smart tv").
+const WAKE_CONTEXTUAL_FORMS: &[(&str, f32)] = &[("smart", 0.80), ("semart", 0.80)];
+
+/// Sapaan yang boleh mendahului panggilan, sama dengan
+/// wake_call_rest.
+const WAKE_GREETINGS: &[&str] = &["hei", "hai", "halo", "hey", "ok", "oke", "woi", "eh"];
+
+/// Awalan perintah dikenal untuk menilai panggilan kontekstual:
+/// kata kerja perintah modul ini plus kata perintah katalog yang
+/// lazim sesudah panggilan (status, volume, daftar, ...).
+/// Cermin ringkas `command::is_known_command_start`; modul ini
+/// dimuat mandiri oleh tes, jadi tidak mengimpor crate::command.
+fn rest_is_known_command(rest: &[String]) -> bool {
+    const EXTRA: &[&str] = &[
+        "status",
+        "volume",
+        "daftar",
+        "jam",
+        "tanggal",
+        "baterai",
+        "open",
+        "close",
+        "click",
+        "check",
+        "select",
+        "screenshot",
+        "terminal",
+        "shell",
+        "reset",
+        "batalkan",
+        "ulangi",
+        "jalankan",
+        "fokus",
+        "notifikasi",
+        "pengaturan",
+        "katalog",
+        "ingat",
+        "catat",
+        "bukakan",
+        "naikkan",
+        "turunkan",
+    ];
+    let Some(first) = rest.first() else {
+        return false;
+    };
+    if !COMMAND_VERBS.contains(&first.as_str()) && !EXTRA.contains(&first.as_str()) {
+        return false;
+    }
+    // "smart check/select" juga frasa Inggris/nama fitur: sama
+    // seperti wake_call_rest, objek elemennya wajib eksplisit.
+    if matches!(first.as_str(), "check" | "select")
+        && !rest.iter().any(|w| {
+            matches!(
+                w.as_str(),
+                "button"
+                    | "checkbox"
+                    | "box"
+                    | "link"
+                    | "menu"
+                    | "tab"
+                    | "field"
+                    | "icon"
+                    | "tombol"
+                    | "kotak"
+                    | "tautan"
+                    | "kolom"
+                    | "ikon"
+            )
+        })
+    {
+        return false;
+    }
+    true
+}
+
+/// Cermin `command::utterance_is_stop`: kata pertama yang bukan
+/// kata sopan/panggilan adalah kata berhenti persis
+/// (berhenti/stop/setop); ucapan bertanda tanya akhir adalah
+/// pertanyaan, bukan darurat. Modul ini dimuat mandiri oleh
+/// tes, jadi logikanya dicerminkan di sini dan wajib tetap
+/// selaras dengan command.rs.
+fn utterance_is_stop(raw: &str) -> bool {
+    const PREFIX: &[&str] = &[
+        "halo", "ok", "oke", "ayo", "cepat", "sudah", "udah", "please", "tolong", "hei", "hai",
+        "hey", "eh", "woi", "semar", "semmar", "semahr", "semarrr", "smart", "semart", "muse",
+    ];
+    let tail_has_question = raw
+        .chars()
+        .rev()
+        .take_while(|c| c.is_whitespace() || matches!(c, '.' | '!' | '?' | ',' | ':' | ';'))
+        .any(|c| c == '?');
+    if tail_has_question {
+        return false;
+    }
+    for word in words(raw) {
+        if PREFIX.contains(&word.as_str()) {
+            continue;
+        }
+        return matches!(word.as_str(), "berhenti" | "stop" | "setop");
+    }
+    false
+}
 
 const COMMAND_VERBS: &[&str] = &[
     "buka",
@@ -917,6 +1068,9 @@ pub struct WakeCandidate {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WakeReject {
+    /// Perintah berhenti darurat: bukan penolakan biasa,
+    /// pemanggil wajib menghentikan apa pun yang berjalan.
+    StopCommand,
     HardNegative,
     NoWakeForm,
     Stage1TooLow,
@@ -926,6 +1080,9 @@ pub enum WakeReject {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum WakeVerdict {
+    /// Berhenti darurat terdengar: selalu lolos, dari keadaan
+    /// mana pun, sebelum penilaian panggilan apa pun.
+    Stop,
     Confirmed {
         /// Perintah sesudah panggilan (boleh kosong = panggilan saja).
         command: String,
@@ -983,54 +1140,73 @@ impl WakeGate {
     }
 
     /// Tahap 1: skor bentuk kata saja, murah, tanpa konteks akustik.
-    /// Panggilan hanya diakui di 3 kata pertama ("halo semar …");
-    /// "semar" di tengah cerita bukan panggilan.
+    /// Panggilan hanya diakui sebagai kata panggil pertama
+    /// (boleh didahului sapaan, sama dengan wake.rs); "semar" di
+    /// tengah cerita bukan panggilan. Berhenti darurat dinilai
+    /// sebelum hard negative: "smart berhenti" adalah darurat,
+    /// bukan kata Inggris yang ditolak.
     pub fn stage1(&self, transcript: &str) -> Result<WakeCandidate, WakeReject> {
+        if utterance_is_stop(transcript) {
+            return Err(WakeReject::StopCommand);
+        }
         let ws = words(transcript);
         if ws.is_empty() {
             return Err(WakeReject::NoWakeForm);
         }
-        // Hard negative di posisi awal menolak seluruh ucapan, walau
-        // ada "semar" sungguhan sesudahnya ("semarang semar …" adalah
-        // cerita tentang kota, bukan panggilan di awal).
-        if HARD_NEGATIVES.contains(&ws[0].as_str()) {
+        // Sapaan boleh beruntun maks tiga, sama dengan
+        // wake_call_rest; kata sesudahnya adalah kata panggil.
+        let mut pos = 0usize;
+        while pos < ws.len() && pos < 3 && WAKE_GREETINGS.contains(&ws[pos].as_str()) {
+            pos += 1;
+        }
+        if pos >= ws.len() || pos >= 3 && WAKE_GREETINGS.contains(&ws[pos].as_str()) {
+            return Err(WakeReject::NoWakeForm);
+        }
+        let word = &ws[pos];
+        // Hard negative sebagai kata panggil menolak seluruh
+        // ucapan, walau ada "semar" sungguhan sesudahnya
+        // ("semarang semar …" adalah cerita tentang kota).
+        if HARD_NEGATIVES.contains(&word.as_str()) {
             return Err(WakeReject::HardNegative);
         }
-        for (pos, word) in ws.iter().take(3).enumerate() {
-            if HARD_NEGATIVES.contains(&word.as_str()) {
-                continue;
+        let exact = WAKE_FORMS.iter().find(|(form, _)| form == word);
+        let contextual = WAKE_CONTEXTUAL_FORMS.iter().find(|(form, _)| form == word);
+        let Some((_, base)) = exact.or(contextual) else {
+            // Ada bentuk panggilan tetapi terlalu dalam di kalimat.
+            if ws
+                .iter()
+                .skip(3)
+                .any(|w| WAKE_FORMS.iter().any(|(f, _)| f == w))
+            {
+                return Err(WakeReject::WakeTooDeep);
             }
-            if let Some((_, base)) = WAKE_FORMS.iter().find(|(form, _)| form == word) {
-                let position_penalty = pos as f32 * 0.06;
-                let score = clamp01(base - position_penalty);
-                if score < WAKE_STAGE1_MIN {
-                    return Err(WakeReject::Stage1TooLow);
-                }
-                // "Otak AI ..." nama asisten dua kata: "ai" bukan
-                // bagian perintahnya.
-                let rest_start =
-                    if word == "muse" && ws.get(pos + 1).map(String::as_str) == Some("ai") {
-                        pos + 2
-                    } else {
-                        pos + 1
-                    };
-                return Ok(WakeCandidate {
-                    stage1_score: score,
-                    matched_form: word.clone(),
-                    rest: ws[rest_start.min(ws.len())..].join(" "),
-                    position: pos,
-                });
-            }
+            return Err(WakeReject::NoWakeForm);
+        };
+        // "Otak AI ..." nama asisten dua kata: "ai" bukan
+        // bagian perintahnya.
+        let rest_start = if word == "muse" && ws.get(pos + 1).map(String::as_str) == Some("ai") {
+            pos + 2
+        } else {
+            pos + 1
+        };
+        let rest_words = &ws[rest_start.min(ws.len())..];
+        // Panggilan kontekstual hanya sah diikuti perintah
+        // dikenal, persis seperti wake_call_rest: "smart tv"
+        // dan "smart" sendirian bukan panggilan.
+        if contextual.is_some() && !rest_is_known_command(rest_words) {
+            return Err(WakeReject::NoWakeForm);
         }
-        // Ada bentuk panggilan tetapi terlalu dalam di kalimat.
-        if ws
-            .iter()
-            .skip(3)
-            .any(|w| WAKE_FORMS.iter().any(|(f, _)| f == w))
-        {
-            return Err(WakeReject::WakeTooDeep);
+        let position_penalty = pos as f32 * 0.06;
+        let score = clamp01(base - position_penalty);
+        if score < WAKE_STAGE1_MIN {
+            return Err(WakeReject::Stage1TooLow);
         }
-        Err(WakeReject::NoWakeForm)
+        Ok(WakeCandidate {
+            stage1_score: score,
+            matched_form: word.clone(),
+            rest: rest_words.join(" "),
+            position: pos,
+        })
     }
 
     /// Tahap 2: konfirmasi konteks. Perintah dikenal sesudah panggilan
@@ -1039,13 +1215,19 @@ impl WakeGate {
     pub fn stage2(&mut self, candidate: &WakeCandidate, ctx: WakeContext) -> WakeVerdict {
         // Kandidat berfield pub bisa dipalsukan pemanggil: skor
         // tak hingga/bentuk asing/posisi dalam tidak pernah lolos.
+        let rest_words: Vec<String> = words(&candidate.rest);
+        let form_known = WAKE_FORMS
+            .iter()
+            .any(|(form, _)| *form == candidate.matched_form)
+            || (WAKE_CONTEXTUAL_FORMS
+                .iter()
+                .any(|(form, _)| *form == candidate.matched_form)
+                && rest_is_known_command(&rest_words));
         let valid_candidate = candidate.stage1_score.is_finite()
             && (0.0..=1.0).contains(&candidate.stage1_score)
-            && candidate.position < 3
+            && candidate.position <= 3
             && candidate.rest.len() <= 4096
-            && WAKE_FORMS
-                .iter()
-                .any(|(form, _)| *form == candidate.matched_form);
+            && form_known;
         if !valid_candidate {
             self.rejected = self.rejected.saturating_add(1);
             return WakeVerdict::Rejected {
@@ -1058,13 +1240,12 @@ impl WakeGate {
         if let Some(sp) = ctx.speaker_match {
             score = score * 0.85 + clamp01(sp) * 0.15;
         }
-        let rest_words: Vec<&str> = candidate.rest.split_whitespace().collect();
         if rest_words.is_empty() {
             // Panggilan saja: butuh bentuk persis atau akustik kuat.
             if candidate.matched_form == "semar" || candidate.matched_form == "muse" {
                 score += 0.04;
             }
-        } else if COMMAND_VERBS.contains(&rest_words[0]) {
+        } else if rest_is_known_command(&rest_words) {
             score += 0.08;
         } else if rest_words.len() >= 2 {
             // Sisa kalimat cerita, bukan perintah: curigai.
@@ -1092,6 +1273,7 @@ impl WakeGate {
     pub fn evaluate(&mut self, transcript: &str, ctx: WakeContext) -> WakeVerdict {
         match self.stage1(transcript) {
             Ok(candidate) => self.stage2(&candidate, ctx),
+            Err(WakeReject::StopCommand) => WakeVerdict::Stop,
             Err(reason) => {
                 self.rejected = self.rejected.saturating_add(1);
                 WakeVerdict::Rejected { reason, score: 0.0 }

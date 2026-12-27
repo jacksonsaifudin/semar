@@ -18,6 +18,12 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+/// Batas keras data serialisasi yang diterima deserialize.
+pub const MAX_TEMPORAL_BYTES: usize = 2 * 1024 * 1024;
+/// Batas wajar jumlah fakta/episode dalam satu data muatan.
+pub const MAX_TEMPORAL_FACTS: usize = 8192;
+pub const MAX_TEMPORAL_EPISODES: usize = 8192;
+
 pub type FactId = u64;
 pub type EpisodeId = u64;
 /// Detik Unix; pemanggil menyediakan waktu (modul tidak membaca jam,
@@ -74,6 +80,13 @@ pub struct Fact {
     pub valid_to: Option<UnixSecs>,
     pub recorded_at: UnixSecs,
     pub superseded_by: Option<FactId>,
+    /// Waktu transaksi koreksi yang menginvalidasi fakta ini
+    /// dicatat (None = belum pernah diinvalidasi). Sumbu
+    /// bi-temporal kedua: query as-of dengan `known_at` sebelum
+    /// waktu ini masih melihat fakta ini berlaku seperti yang
+    /// diketahui saat itu, walau koreksi retroaktif kemudian
+    /// menutup `valid_to`-nya.
+    pub invalidated_at: Option<UnixSecs>,
     pub episode_id: EpisodeId,
     pub profile: ProfileKind,
     /// Fakta temporer: sesudah waktu ini auto-forget fisik.
@@ -216,6 +229,7 @@ impl TemporalMemory {
             {
                 f.valid_to = Some(valid_from);
                 f.superseded_by = Some(id);
+                f.invalidated_at = Some(recorded_at);
                 invalidated.push(f.id);
             }
         }
@@ -233,6 +247,7 @@ impl TemporalMemory {
             valid_to: None,
             recorded_at,
             superseded_by: None,
+            invalidated_at: None,
             episode_id,
             profile,
             expires_at,
@@ -256,13 +271,25 @@ impl TemporalMemory {
         known_at: Option<UnixSecs>,
     ) -> Option<&Fact> {
         let (subj, pred) = (norm_key(subject), norm_key(predicate));
+        let known = known_at.unwrap_or(UnixSecs::MAX);
         self.facts
             .iter()
             .filter(|f| {
-                norm_key(&f.subject) == subj
-                    && norm_key(&f.predicate) == pred
-                    && f.is_valid_at(valid_at)
-                    && known_at.map(|k| f.recorded_at <= k).unwrap_or(true)
+                if norm_key(&f.subject) != subj || norm_key(&f.predicate) != pred {
+                    return false;
+                }
+                if f.recorded_at > known || f.valid_from > valid_at {
+                    return false;
+                }
+                match f.valid_to {
+                    None => true,
+                    Some(to) if valid_at < to => true,
+                    // Koreksi retroaktif menutup valid_to sesudah
+                    // fakta ini diketahui: pada known_at sebelum
+                    // invalidasi dicatat, fakta ini masih yang
+                    // diketahui berlaku pada valid_at.
+                    Some(_) => f.invalidated_at.map(|inv| known < inv).unwrap_or(false),
+                }
             })
             .max_by_key(|f| (f.valid_from, f.recorded_at, f.id))
     }
@@ -478,13 +505,41 @@ impl TemporalMemory {
             ));
         }
         for f in &self.facts {
+            // Nilai dinilai BERSAMA subject+predicate: label
+            // rahasia bisa tinggal di subject/predicate dan
+            // nilainya sendiri tampak jinak per field ("bank" +
+            // "pin" + "123456", "gmail" + "password" +
+            // "rahasiaku"). Bila gabungannya terdeteksi rahasia,
+            // nilai dan teks bebas tidak mendarat mentah di disk.
+            let joint_secret = redact
+                && (crate::persist::contains_secret(&format!(
+                    "{} {} {}",
+                    f.subject, f.predicate, f.value
+                )) || crate::persist::contains_secret(&format!("{} {}", f.predicate, f.value))
+                    || crate::persist::contains_secret(&format!("{} {}", f.subject, f.value)));
+            let value_field = if joint_secret {
+                escape(crate::persist::REDACTION_MARKER)
+            } else {
+                field(&f.value)
+            };
+            let text_field = if joint_secret {
+                field(
+                    &crate::persist::redact_secrets(&format!(
+                        "{} {} {}",
+                        f.subject, f.predicate, f.value
+                    ))
+                    .0,
+                )
+            } else {
+                field(&f.text)
+            };
             out.push_str(&format!(
-                "F\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                "F\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
                 f.id,
                 field(&f.subject),
                 field(&f.predicate),
-                field(&f.value),
-                field(&f.text),
+                value_field,
+                text_field,
                 f.valid_from,
                 f.valid_to
                     .map(|v| v.to_string())
@@ -498,6 +553,9 @@ impl TemporalMemory {
                 f.expires_at
                     .map(|v| v.to_string())
                     .unwrap_or_else(|| "-".into()),
+                f.invalidated_at
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "-".into()),
             ));
         }
         let checksum = fnv1a(out.as_bytes());
@@ -506,12 +564,23 @@ impl TemporalMemory {
     }
 
     pub fn deserialize(data: &str) -> Result<TemporalMemory, String> {
+        if data.len() > MAX_TEMPORAL_BYTES {
+            return Err("data memori temporal melewati batas 2MB".into());
+        }
+        if !data.ends_with('\n') {
+            return Err("data memori temporal tidak diakhiri newline".into());
+        }
         let mut lines: Vec<&str> = data.lines().collect();
         let checksum_line = lines.pop().ok_or("data kosong")?;
         let expected = checksum_line
             .strip_prefix("C\t")
             .ok_or("baris checksum hilang")?;
-        let body_len = data.len() - checksum_line.len() - 1;
+        // checked_sub: baris checksum yang menelan seluruh data
+        // tidak boleh underflow (panic di debug, wrap di rilis).
+        let body_len = data
+            .len()
+            .checked_sub(checksum_line.len() + 1)
+            .ok_or("baris checksum tidak sah")?;
         let actual = format!("{:016x}", fnv1a(&data.as_bytes()[..body_len]));
         if actual != expected {
             return Err("checksum memori temporal tidak cocok".into());
@@ -524,8 +593,13 @@ impl TemporalMemory {
             let fields: Vec<&str> = line.split('\t').collect();
             match fields.first().copied() {
                 Some("E") if fields.len() == 5 => {
+                    if mem.episodes.len() >= MAX_TEMPORAL_EPISODES {
+                        return Err("jumlah episode memori temporal melewati batas".into());
+                    }
                     let id: EpisodeId = parse_num(fields[1])?;
-                    mem.next_episode = mem.next_episode.max(id + 1);
+                    mem.next_episode = mem
+                        .next_episode
+                        .max(id.checked_add(1).ok_or("id episode tidak sah")?);
                     mem.episodes.push(Episode {
                         id,
                         recorded_at: parse_num(fields[2])?,
@@ -533,9 +607,16 @@ impl TemporalMemory {
                         summary: unescape(fields[4]),
                     });
                 }
-                Some("F") if fields.len() == 13 => {
+                // 13 field = berkas lama tanpa invalidated_at;
+                // 14 field = format kini. Keduanya sah dimuat.
+                Some("F") if fields.len() == 13 || fields.len() == 14 => {
+                    if mem.facts.len() >= MAX_TEMPORAL_FACTS {
+                        return Err("jumlah fakta memori temporal melewati batas".into());
+                    }
                     let id: FactId = parse_num(fields[1])?;
-                    mem.next_fact = mem.next_fact.max(id + 1);
+                    mem.next_fact = mem
+                        .next_fact
+                        .max(id.checked_add(1).ok_or("id fakta tidak sah")?);
                     mem.facts.push(Fact {
                         id,
                         subject: unescape(fields[2]),
@@ -546,6 +627,11 @@ impl TemporalMemory {
                         valid_to: parse_opt(fields[7])?,
                         recorded_at: parse_num(fields[8])?,
                         superseded_by: parse_opt(fields[9])?,
+                        invalidated_at: if fields.len() == 14 {
+                            parse_opt(fields[13])?
+                        } else {
+                            None
+                        },
                         episode_id: parse_num(fields[10])?,
                         profile: ProfileKind::from_tag(fields[11])
                             .ok_or("jenis profil tidak dikenal")?,
@@ -557,6 +643,18 @@ impl TemporalMemory {
                         "baris tidak dikenal: {}",
                         &line[..line.len().min(40)]
                     ))
+                }
+            }
+        }
+        // Berkas lama: invalidated_at disimpulkan dari waktu
+        // catat fakta pengganti, supaya query bi-temporal tetap
+        // benar sesudah muat ulang format lama.
+        let recorded_by_id: std::collections::HashMap<FactId, UnixSecs> =
+            mem.facts.iter().map(|f| (f.id, f.recorded_at)).collect();
+        for fact in &mut mem.facts {
+            if fact.invalidated_at.is_none() {
+                if let Some(replacement) = fact.superseded_by {
+                    fact.invalidated_at = recorded_by_id.get(&replacement).copied();
                 }
             }
         }

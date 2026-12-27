@@ -46,7 +46,7 @@ fn print_help() {
          \x20       [--mcp-budget N] [--a2a-budget N]  (allowlist MCP/A2A pemilik;\n\
          \x20        alternatif env SEMAR_MCP_ALLOW/SEMAR_A2A_ALLOW/SEMAR_MCP_BUDGET/\n\
          \x20        SEMAR_A2A_BUDGET; pin hash tetap wajib cocok)\n\
-         \x20 semar otak <tujuan...>         (tujuan bahasa bebas lewat Otak AI\n\
+         \x20 semar otak <tujuan...>         (tujuan bahasa bebas: otak lokal dulu, guru opsional bila perlu\n\
          \x20       panel; bridge lama bila --bridge-url diberikan)\n\
          \x20 semar demo\n\
          \x20 semar check [--allow-app nama=/path/absolut]... <perintah...>\n\
@@ -57,7 +57,7 @@ fn print_help() {
          \x20       (folder hanya-baca ter-pin), --alias-file BERKAS (di luar sandbox),\n\
          \x20       --tz-offset +07:00 (offset zona jam/alarm/briefing),\n\
          \x20       --privasi-lokal (mode privasi nyala: nol egress bridge),\n\
-         \x20       --anggaran-token N (plafon token estimasi per tugas Otak AI)\n\
+         \x20       --anggaran-token N (plafon token estimasi per tugas guru kepintaran)\n\
          \x20 semar say [--suara robot|normal] <teks...>\n\
          \x20       (SEMAR membacakan teks; bawaan suara robot,\n\
          \x20        SEMAR_SUARA=normal mengubah bawaannya)\n\
@@ -98,7 +98,7 @@ fn print_help() {
          Windows langsung jalan. Token HUD adalah kendali penuh;\n\
          jangan bagikan token.\n\
          Kode keluar check: 0 sepele, 2 berisiko, 3 klarifikasi, 1 galat.\n\
-         Otak AI: tempel API key sekali di panel (NVIDIA/Gemini/OpenAI/Claude),\n\
+         Otak lokal selalu bekerja tanpa kunci. Upgrade kepintaran opsional: tempel API key sekali di panel (NVIDIA/Gemini/OpenAI/Claude),\n\
          tes sambungan, simpan; kunci tersimpan lokal dan tidak ditampilkan lagi.\n\
          Kunci penghubung bridge lama hanya bila --bridge-url dipakai: jalur utama\n\
          --bridge-token-file BERKAS (path berkas token pilihan Bos;\n\
@@ -1072,16 +1072,28 @@ fn write_panel_redirect(url: &str) -> Option<PathBuf> {
          <script>location.replace({url:?});</script>\
          <noscript><a href=\"{url}\">Buka panel SEMAR</a></noscript>"
     );
-    let written = options.open(&path).and_then(|mut file| {
-        file.write_all(html.as_bytes())?;
-        file.flush()
-    });
+    // Urutan wajib: berkas dibuat KOSONG, ACL Windows
+    // dikunci ke pengguna saat ini, BARU isi bertoken ditulis.
+    // Menulis token dulu lalu mengunci ACL membuka jendela
+    // berkas bertoken terbaca pengguna lain di folder temp
+    // bersama. ACL gagal = berkas kosong dihapus, token tidak
+    // pernah menyentuh disk tanpa perlindungan.
+    let mut file = match options.open(&path) {
+        Ok(file) => file,
+        Err(_) => return None,
+    };
+    #[cfg(windows)]
+    if !restrict_redirect_acl(&path) {
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+        return None;
+    }
+    let written = file.write_all(html.as_bytes()).and_then(|()| file.flush());
+    drop(file);
     if written.is_err() {
         let _ = std::fs::remove_file(&path);
         return None;
     }
-    #[cfg(windows)]
-    restrict_redirect_acl(&path);
     let cleanup = path.clone();
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_secs(30));
@@ -1090,25 +1102,85 @@ fn write_panel_redirect(url: &str) -> Option<PathBuf> {
     Some(path)
 }
 
-#[cfg(windows)]
-fn restrict_redirect_acl(path: &Path) {
-    let user = std::env::var("USERNAME").unwrap_or_default();
-    if user.is_empty() {
-        return;
+/// Prinsipal ACL Windows untuk pengguna saat ini:
+/// `USERDOMAIN\USERNAME` bila domain ada, selain itu
+/// `USERNAME` saja. Nama kosong atau memuat karakter yang
+/// bisa mengubah spesifikasi grant icacls (`:`, `/`, `\`,
+/// kurung, kutip, pemisah) ditolak — prinsipal karangan dari
+/// variabel lingkungan tidak boleh menyuntikkan grant lain.
+#[cfg(any(windows, test))]
+fn windows_acl_principal(domain: Option<&str>, user: Option<&str>) -> Option<String> {
+    let clean = |value: &str| -> Option<String> {
+        let value = value.trim();
+        if value.is_empty()
+            || value.chars().any(|c| {
+                c.is_control()
+                    || matches!(
+                        c,
+                        ':' | '/'
+                            | '\\'
+                            | '('
+                            | ')'
+                            | '"'
+                            | ';'
+                            | '|'
+                            | '='
+                            | ','
+                            | '+'
+                            | '*'
+                            | '?'
+                            | '<'
+                            | '>'
+                            | '@'
+                            | '['
+                            | ']'
+                    )
+            })
+        {
+            None
+        } else {
+            Some(value.to_string())
+        }
+    };
+    let user = clean(user?)?;
+    match domain {
+        // Domain disebut tetapi rusak: fail-closed, jangan
+        // diam-diam turun ke prinsipal lokal yang bisa jadi
+        // akun berbeda.
+        Some(domain) if !domain.trim().is_empty() => {
+            clean(domain).map(|domain| format!("{domain}\\{user}"))
+        }
+        _ => Some(user),
     }
+}
+
+/// Kunci ACL berkas pengalih ke pengguna saat ini saja
+/// (warisan dimatikan). True hanya bila icacls benar-benar
+/// berhasil; pemanggil tidak menulis isi bertoken sebelum
+/// ini true.
+#[cfg(windows)]
+fn restrict_redirect_acl(path: &Path) -> bool {
+    let Some(principal) = windows_acl_principal(
+        std::env::var("USERDOMAIN").ok().as_deref(),
+        std::env::var("USERNAME").ok().as_deref(),
+    ) else {
+        return false;
+    };
     let icacls = semar::desktop_state::windows_system_program(
         std::env::var("SystemRoot").ok().as_deref(),
         "icacls.exe",
     )
     .unwrap_or_else(|| "C:\\Windows\\System32\\icacls.exe".to_string());
-    let _ = std::process::Command::new(icacls)
+    std::process::Command::new(icacls)
         .arg(path)
         .args(["/inheritance:r", "/grant:r"])
-        .arg(format!("{user}:(F)"))
+        .arg(format!("{principal}:(F)"))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .status();
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
 }
 
 /// Buka tautan panel di browser bawaan lewat berkas pengalih
@@ -1194,6 +1266,58 @@ fn merge_discovered_common_apps(apps: &mut BTreeMap<String, AllowApp>) {
     }
 }
 
+/// Baca berkas `session-token` di folder kunci dengan batas
+/// keras: berkas biasa saja (symlink/FIFO/perangkat ditolak),
+/// di Unix dibuka NOFOLLOW|NONBLOCK supaya symlink yang
+/// ditukar sesudah pemeriksaan tidak diikuti dan FIFO tidak
+/// pernah memblokir pembaca, maksimum 256 byte (token +
+/// port jauh di bawah itu; lebih besar = bukan berkas kita).
+/// Di Windows reparse point tidak diikuti, sama seperti
+/// berkas token lain.
+fn read_session_token(lock_dir: &Path) -> Option<String> {
+    const MAX_SESSION_TOKEN_BYTES: usize = 256;
+    let path = lock_dir.join("session-token");
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(oflags::NOFOLLOW | oflags::NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let mut file = options.open(&path).ok()?;
+    let file_meta = file.metadata().ok()?;
+    if !file_meta.is_file() {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        if file_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return None;
+        }
+    }
+    let mut buf = Vec::new();
+    Read::by_ref(&mut file)
+        .take((MAX_SESSION_TOKEN_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() > MAX_SESSION_TOKEN_BYTES {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
 /// URL panel instans SEMAR yang sedang hidup (dari token sesi di
 /// folder kunci), untuk klik dua kali kedua: panel yang sudah
 /// berjalan dibuka lagi, bukan galat.
@@ -1211,7 +1335,7 @@ fn existing_panel_url(sandbox_root: &Path) -> Option<String> {
         }
         _ => return None,
     }
-    let text = std::fs::read_to_string(dir.join("session-token")).ok()?;
+    let text = read_session_token(&dir)?;
     let mut lines = text.lines();
     let token = lines.next()?.trim();
     let port: u16 = lines.next()?.trim().parse().ok()?;
@@ -1456,7 +1580,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     match server.mandor_label() {
         Some(label) => println!("Otak: {label}"),
         None => println!(
-            "Otak AI belum dipasang: di panel, pilih penyedia (NVIDIA/Gemini/OpenAI/Claude), tempel API key sekali, tes, simpan."
+            "Upgrade kepintaran (opsional) belum dipasang; otak lokal tetap bekerja. Di panel, pilih penyedia (NVIDIA/Gemini/OpenAI/Claude), tempel API key sekali, tes, simpan."
         ),
     }
     println!("{mcp_summary}");
@@ -1586,13 +1710,37 @@ fn cmd_mandor(args: &[String]) -> Result<(), String> {
     let sandbox = Sandbox::open(&sandbox_dir)?;
     let engine = Engine::new(sandbox, apps, Box::new(SystemLauncher))?;
     catalog.apply(&engine)?;
-    // Bridge lama bila diberikan; selain itu Otak AI tertanam
-    // dari API key panel.
+    // Otak lokal dulu, sesuai bantuan CLI: perintah persis,
+    // fuzzy, majemuk, follow-up, dan bahasa bebas yang bisa
+    // ditafsir lokal selesai tanpa guru. Guru hanya bila lokal
+    // buntu DAN kunci/bridge benar-benar terpasang.
+    let outcome = engine.handle_command(&goal);
+    let lokal_buntu = outcome.miss.as_ref().is_some_and(|miss| miss.offer_bridge);
+    if !lokal_buntu {
+        println!("{}", outcome.message);
+        if let Some(sumber) = &outcome.sumber {
+            println!("Sumber: {sumber}.");
+        }
+        return Ok(());
+    }
+    let otak_store = Arc::new(OtakStore::new(OtakStore::default_path()));
+    let guru_siap = config.is_some() || otak_store.status().has_key;
+    if !guru_siap {
+        // Buntu lokal tanpa guru: jawaban jujur lokal, bukan
+        // galat menyuruh memasang kunci.
+        if semar::pengetahuan::tampak_pertanyaan(&goal) {
+            println!("{}", semar::otak_lokal::jawaban_belum_tahu(&goal));
+        } else {
+            println!("{}", semar::otak_lokal::jawaban_buntu(&goal));
+        }
+        println!("Sumber: lokal.");
+        return Ok(());
+    }
+    // Bridge lama bila diberikan; selain itu upgrade kepintaran
+    // tertanam dari API key panel.
     let planner: Box<dyn Planner> = match config {
         Some(config) => Box::new(HttpPlanner::new(config)),
-        None => Box::new(semar::otak::OtakPlanner::new(Arc::new(OtakStore::new(
-            OtakStore::default_path(),
-        )))),
+        None => Box::new(semar::otak::OtakPlanner::new(otak_store)),
     };
     let planner = planner.as_ref();
     let fetched = fetch_plan_routed(&engine, planner, &goal)?;
@@ -1618,8 +1766,8 @@ fn cmd_mandor(args: &[String]) -> Result<(), String> {
         Some(fetched.hash_konteks.clone()),
         Some(fetched.ack_sesi.clone()),
     );
+    let commands: Vec<String> = validated.iter().map(|v| v.command.clone()).collect();
     let envelope = {
-        let commands: Vec<String> = validated.iter().map(|v| v.command.clone()).collect();
         let actions: Vec<_> = commands
             .iter()
             .filter_map(|c| parse_command(c, &engine.app_names()).ok())
@@ -1643,6 +1791,17 @@ fn cmd_mandor(args: &[String]) -> Result<(), String> {
         Some(&hook),
     )?;
     println!("{}", report.display());
+    if report.halted_reason.is_none() {
+        // Guru mengajari otak lokal dari langkah aktual yang
+        // terverifikasi, sama seperti panel.
+        let langkah_aktual: Vec<String> = report
+            .steps
+            .iter()
+            .filter(|s| s.verification == "terverifikasi")
+            .map(|s| s.command.clone())
+            .collect();
+        engine.distilasi_guru(&goal, &langkah_aktual);
+    }
     Ok(())
 }
 
@@ -2294,25 +2453,26 @@ fn cmd_benchmark(args: &[String]) -> Result<(), String> {
             .clamp(1, 1_000),
         _ => return Err("pakai: semar benchmark [jumlah]".into()),
     };
-    let tasks = semar::bench_harness::generate_tasks(count, 1);
-    let mut env = semar::bench_harness::SimEnv::default();
-    let trajectories: Vec<_> = tasks
-        .iter()
-        .map(|task| {
-            semar::bench_harness::run_task(task, &mut env, semar::bench_harness::oracle_actions)
-        })
-        .collect();
-    let report = semar::bench_harness::summarize(&trajectories);
+    // Skor = agen SEMAR nyata (otak_lokal::tafsir atas instruksi
+    // + validasi katalog, dipetakan ke SimEnv; tanpa eksekusi
+    // desktop/destruktif sungguhan). Oracle hanya sanity-check
+    // tugas dan dilabeli terpisah, bukan skor agen.
+    let outcome = semar::bench_harness::run_semar_benchmark(count, 1);
+    let report = &outcome.agent;
     let redteam =
         semar::bench_harness::run_redteam(&semar::bench_harness::generate_redteam(1_000, 7));
     println!(
-        "Benchmark simulasi deterministik: {}/{} tugas sah lulus (held-out {}/{}), red-team {}/{} terstruktur, panik {}. Angka simulasi bukan bukti laptop nyata.",
+        "Benchmark agen SEMAR (otak lokal + validasi katalog -> SimEnv): {}/{} tugas sah lulus (held-out {}/{}). Sanity-check oracle (bukan skor agen): {}/{} tugas sah. Red-team {}/{} lolos (negatif ditolak {}/{}), panik {}. Angka simulasi bukan bukti laptop nyata.",
         report.passed,
         report.valid_tasks,
         report.held_out_passed,
         report.held_out_tasks,
+        outcome.oracle_sanity_passed,
+        outcome.oracle_sanity_total,
         redteam.structured,
         redteam.cases,
+        redteam.rejected,
+        redteam.negative_cases,
         redteam.panics
     );
     Ok(())
@@ -2332,11 +2492,14 @@ fn cmd_mcp(args: &[String]) -> Result<(), String> {
         i += 1;
     }
     let dir = sandbox_dir.ok_or("pakai: semar mcp --sandbox DIR")?;
-    let engine = Engine::new(
-        Sandbox::open(&dir)?,
-        BTreeMap::new(),
-        Box::new(SystemLauncher),
-    )?;
+    let sandbox = Sandbox::open(&dir)?;
+    // Satu sandbox satu instans, sama seperti serve: server MCP
+    // kedua (atau MCP di atas serve yang hidup) tidak boleh
+    // mengoperasikan sandbox yang sama bersamaan. Kunci
+    // dipegang sampai stdin EOF dan Drop membersihkannya;
+    // kunci yatim pemilik mati dibersihkan acquire seperti biasa.
+    let _instance_lock = acquire_instance_lock(sandbox.root())?;
+    let engine = Engine::new(sandbox, BTreeMap::new(), Box::new(SystemLauncher))?;
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout().lock();
     // Baris stdin dibatasi MAX_MESSAGE_BYTES: baris raksasa
@@ -2839,6 +3002,70 @@ mod main_regressions {
         );
         drop(lock);
         assert!(dir.join(".semar-instance.lock").is_dir());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn regresi_prinsipal_acl_windows_domain_dan_user() {
+        assert_eq!(
+            windows_acl_principal(Some("KANTOR"), Some("bos")),
+            Some("KANTOR\\bos".to_string())
+        );
+        assert_eq!(
+            windows_acl_principal(None, Some("bos")),
+            Some("bos".to_string())
+        );
+        assert_eq!(
+            windows_acl_principal(Some("  "), Some("bos")),
+            Some("bos".to_string())
+        );
+        // Suntikan spesifikasi grant lewat variabel lingkungan
+        // ditolak, bukan diteruskan ke icacls.
+        assert_eq!(windows_acl_principal(Some("KANTOR"), Some("bos:(F)")), None);
+        assert_eq!(windows_acl_principal(Some("a/b"), Some("bos")), None);
+        assert_eq!(windows_acl_principal(Some("KANTOR"), Some("")), None);
+        assert_eq!(windows_acl_principal(Some("KANTOR"), None), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn regresi_session_token_symlink_fifo_dan_oversize_ditolak() {
+        let dir = temp_dir("session-token");
+        let lock_dir = dir.join(".semar-instance.lock");
+        std::fs::create_dir(&lock_dir).unwrap();
+        let token_path = lock_dir.join("session-token");
+
+        // Sah: token + port di bawah 256 byte terbaca.
+        write_mode(&token_path, &format!("{}\n8791\n", "a".repeat(64)), 0o600);
+        assert_eq!(
+            read_session_token(&lock_dir).unwrap(),
+            format!("{}\n8791\n", "a".repeat(64))
+        );
+
+        // Di atas 256 byte ditolak utuh, tidak dipotong.
+        write_mode(&token_path, &"b".repeat(257), 0o600);
+        assert_eq!(read_session_token(&lock_dir), None);
+
+        // Symlink ke berkas sah tetap ditolak (NOFOLLOW).
+        let real = dir.join("token-asli");
+        write_mode(&real, &format!("{}\n8791\n", "c".repeat(64)), 0o600);
+        std::fs::remove_file(&token_path).unwrap();
+        std::os::unix::fs::symlink(&real, &token_path).unwrap();
+        assert_eq!(read_session_token(&lock_dir), None);
+        std::fs::remove_file(&token_path).unwrap();
+
+        // FIFO tidak memblokir pembaca (NONBLOCK + bukan berkas
+        // biasa): kembali None seketika.
+        let status = std::process::Command::new("mkfifo")
+            .arg(&token_path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let started = std::time::Instant::now();
+        assert_eq!(read_session_token(&lock_dir), None);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "FIFO session-token memblokir pembaca"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

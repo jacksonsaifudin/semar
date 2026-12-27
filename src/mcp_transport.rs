@@ -23,7 +23,7 @@
 use std::collections::BTreeMap;
 use std::io::{BufRead, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Batas ukuran satu pesan JSON-RPC (stdio maupun body HTTP).
 /// Snapshot ratusan elemen jauh di bawah ini; pesan lebih besar
@@ -31,6 +31,11 @@ use std::time::Duration;
 pub const MAX_MESSAGE_BYTES: usize = 1_048_576;
 /// Batas header HTTP sebelum baris kosong.
 pub const MAX_HTTP_HEAD_BYTES: usize = 16_384;
+/// Deadline TOTAL satu koneksi HTTP MCP (kepala + body +
+/// balasan). Tetes byte lambat (slow-loris) tidak meresetnya:
+/// batas per-baca saja bisa ditahan selamanya dengan satu
+/// byte tiap beberapa detik.
+pub const HTTP_CONNECTION_DEADLINE: Duration = Duration::from_secs(10);
 /// TTL lease bawaan dan batasnya. Lease pendek memaksa klien
 /// memperbarui secara sadar; lease yang ditinggal mati sendiri.
 pub const LEASE_DEFAULT_TTL_MS: u64 = 30_000;
@@ -199,6 +204,24 @@ pub mod json {
             self.expect(b'"')?;
             let mut out = String::new();
             loop {
+                // Lintasan linear: rentang ASCII polos disalin
+                // sekaligus sebagai satu irisan; karakter non-ASCII
+                // didekode dari paling banyak 4 byte di posisinya.
+                // Sisa buffer TIDAK pernah divalidasi ulang per
+                // karakter (itu kuadratik untuk string besar).
+                let start = self.pos;
+                while let Some(b) = self.peek() {
+                    if b == b'"' || b == b'\\' || !(0x20..0x80).contains(&b) {
+                        break;
+                    }
+                    self.pos += 1;
+                }
+                if self.pos > start {
+                    let run = std::str::from_utf8(&self.bytes[start..self.pos])
+                        .map_err(|_| "JSON: UTF-8 tidak valid".to_string())?;
+                    out.push_str(run);
+                    continue;
+                }
                 let b = self.peek().ok_or("JSON: string tidak tertutup")?;
                 self.pos += 1;
                 match b {
@@ -245,18 +268,32 @@ pub mod json {
                             _ => return Err("JSON: escape tidak dikenal".into()),
                         }
                     }
+                    b if b < 0x20 => {
+                        return Err("JSON: karakter kontrol mentah di string".into());
+                    }
                     _ => {
-                        // Salin satu karakter UTF-8 utuh dari posisi b.
+                        // Satu karakter UTF-8 non-ASCII: dekode hanya
+                        // irisan <=4 byte mulai di posisi karakter ini.
                         let start = self.pos - 1;
-                        let rest = &self.bytes[start..];
-                        let s = std::str::from_utf8(rest)
+                        let width = match b {
+                            0xC2..=0xDF => 2,
+                            0xE0..=0xEF => 3,
+                            0xF0..=0xF4 => 4,
+                            _ => return Err("JSON: UTF-8 tidak valid".into()),
+                        };
+                        let end = start + width;
+                        if end > self.bytes.len() {
+                            return Err("JSON: string terpotong".into());
+                        }
+                        let s = std::str::from_utf8(&self.bytes[start..end])
                             .map_err(|_| "JSON: UTF-8 tidak valid".to_string())?;
-                        let c = s.chars().next().ok_or("JSON: string terpotong")?;
-                        if (c as u32) < 0x20 {
-                            return Err("JSON: karakter kontrol mentah di string".into());
+                        let mut chars = s.chars();
+                        let c = chars.next().ok_or("JSON: string terpotong")?;
+                        if chars.next().is_some() || c.len_utf8() != width {
+                            return Err("JSON: UTF-8 tidak valid".into());
                         }
                         out.push(c);
-                        self.pos = start + c.len_utf8();
+                        self.pos = end;
                     }
                 }
             }
@@ -295,9 +332,16 @@ pub mod json {
             if !valid {
                 return Err(format!("JSON: angka tidak valid '{s}'"));
             }
-            s.parse::<f64>()
-                .map(Value::Num)
-                .map_err(|_| format!("JSON: angka tidak valid '{s}'"))
+            let n: f64 = s
+                .parse()
+                .map_err(|_| format!("JSON: angka tidak valid '{s}'"))?;
+            // 1e500 meluap jadi tak-hingga di f64: JSON tidak
+            // punya tak-hingga, dan Num tak-hingga akan terserial
+            // jadi teks bukan-JSON. Tolak di pintu parser.
+            if !n.is_finite() {
+                return Err(format!("JSON: angka di luar rentang berhingga '{s}'"));
+            }
+            Ok(Value::Num(n))
         }
         fn value(&mut self, depth: usize) -> Result<Value, String> {
             if depth > MAX_DEPTH {
@@ -313,9 +357,18 @@ pub mod json {
                         self.pos += 1;
                         return Ok(Value::Obj(pairs));
                     }
+                    let mut seen_keys: std::collections::HashSet<String> =
+                        std::collections::HashSet::new();
                     loop {
                         self.ws();
                         let key = self.string()?;
+                        // Kunci dobel (termasuk lewat escape \u yang
+                        // terdekode sama) ditolak: pembaca yang
+                        // mengambil kemunculan pertama vs terakhir
+                        // akan melihat dokumen yang berbeda.
+                        if !seen_keys.insert(key.clone()) {
+                            return Err(format!("JSON: kunci objek dobel '{key}'"));
+                        }
                         self.expect(b':')?;
                         let val = self.value(depth + 1)?;
                         pairs.push((key, val));
@@ -701,7 +754,55 @@ pub struct DesktopLease {
     holder: Option<String>,
     token: u64,
     expires_ms: u64,
-    counter: u64,
+}
+
+/// Token lease acak tak tertebak dari entropi OS: 53 bit acak
+/// (batas bilangan bulat eksak f64, karena token melintas
+/// sebagai angka JSON) dengan bit tertinggi rentang itu
+/// dipasang, jadi token tidak pernah kecil/berurutan seperti
+/// counter 1, 2, 3 yang bisa ditebak klien lain. Tanpa
+/// entropi OS yang terbaca, galat jujur (fail-closed) —
+/// tidak ada cadangan counter/waktu yang tertebak.
+pub fn random_lease_token() -> Result<u64, String> {
+    let mut raw = [0u8; 8];
+    #[cfg(windows)]
+    {
+        #[link(name = "bcrypt")]
+        extern "system" {
+            fn BCryptGenRandom(
+                algorithm: *mut std::ffi::c_void,
+                buffer: *mut u8,
+                buffer_len: u32,
+                flags: u32,
+            ) -> i32;
+        }
+        // BCRYPT_USE_SYSTEM_PREFERRED_RNG = 0x00000002.
+        // SAFETY: handle null sah bersama flag RNG sistem;
+        // buffer 8 byte hidup selama panggilan.
+        #[allow(unsafe_code)]
+        let status = unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(),
+                raw.as_mut_ptr(),
+                raw.len() as u32,
+                0x0000_0002,
+            )
+        };
+        if status != 0 {
+            return Err(format!(
+                "sumber acak sistem operasi untuk token lease gagal: {status}"
+            ));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::File::open("/dev/urandom")
+            .and_then(|mut f| f.read_exact(&mut raw))
+            .map_err(|e| format!("sumber acak sistem operasi untuk token lease gagal: {e}"))?;
+    }
+    // 52 bit acak + bit 52 dipasang: nilai di [2^52, 2^53),
+    // eksak di f64 dan jauh dari tebakan berurutan.
+    Ok((u64::from_le_bytes(raw) & ((1u64 << 52) - 1)) | (1u64 << 52))
 }
 
 impl DesktopLease {
@@ -711,31 +812,51 @@ impl DesktopLease {
     fn active(&self, now_ms: u64) -> bool {
         self.holder.is_some() && now_ms < self.expires_ms
     }
-    /// Ambil/perbarui lease. Pemegang sama memperbarui dengan
-    /// token yang sama; pemegang lain yang masih aktif ditolak
-    /// dengan sisa waktu (klien menunggu, bukan menebak).
-    pub fn acquire(&mut self, holder: &str, now_ms: u64, ttl_ms: u64) -> Result<u64, String> {
+    /// Ambil lease baru, atau perbarui lease aktif. Perpanjangan
+    /// WAJIB menyerahkan token lama yang benar (`presented_token`)
+    /// dengan nama holder yang sama; nama holder yang sama saja
+    /// TIDAK PERNAH mengembalikan token lama — nama bukan rahasia
+    /// dan klien lain yang menebak nama tidak boleh menerima
+    /// token pemegang. Penolakan tidak membocorkan siapa holder
+    /// saat ini. Lease baru selalu bertoken acak segar yang
+    /// berbeda dari token sebelumnya.
+    pub fn acquire(
+        &mut self,
+        holder: &str,
+        now_ms: u64,
+        ttl_ms: u64,
+        presented_token: Option<u64>,
+    ) -> Result<u64, String> {
         let ttl = ttl_ms.clamp(LEASE_MIN_TTL_MS, LEASE_MAX_TTL_MS);
         if self.active(now_ms) {
-            if self.holder.as_deref() == Some(holder) {
+            let renewal = self.holder.as_deref() == Some(holder)
+                && presented_token == Some(self.token)
+                && self.token != 0;
+            if renewal {
                 self.expires_ms = now_ms.saturating_add(ttl);
                 return Ok(self.token);
             }
             return Err(format!(
-                "desktop sedang dipegang '{}' selama {} ms lagi; tunggu atau perbarui sesudah kedaluwarsa",
-                self.holder.as_deref().unwrap_or("?"),
+                "desktop sedang dipegang klien lain selama {} ms lagi; tunggu atau perbarui sesudah kedaluwarsa dengan token lease yang sah",
                 self.expires_ms - now_ms
             ));
         }
-        self.counter += 1;
-        self.token = self.counter;
+        let mut token = random_lease_token()?;
+        if token == self.token {
+            // Tabrakan dengan token lama (peluang ~2^-52): geser
+            // satu bit acak-rentang supaya token lama yang
+            // kedaluwarsa tidak hidup lagi sebagai token baru.
+            token ^= 1;
+        }
+        self.token = token;
         self.holder = Some(holder.to_string());
         self.expires_ms = now_ms.saturating_add(ttl);
         Ok(self.token)
     }
     pub fn release(&mut self, token: u64) -> bool {
-        if self.holder.is_some() && self.token == token {
+        if self.holder.is_some() && token != 0 && self.token == token {
             self.holder = None;
+            self.token = 0;
             self.expires_ms = 0;
             true
         } else {
@@ -747,9 +868,8 @@ impl DesktopLease {
     /// mendapat galat lease, bukan aksi diam-diam.
     pub fn preempt_by_owner(&mut self) {
         self.holder = None;
+        self.token = 0;
         self.expires_ms = 0;
-        self.counter += 1;
-        self.token = self.counter;
     }
     /// Gerbang aksi klien: token harus cocok dan belum
     /// kedaluwarsa. Sesudah kedaluwarsa nol aksi terkirim.
@@ -759,7 +879,12 @@ impl DesktopLease {
                 "aksi klien butuh lease_token dari desktop_lease (anti-rebutan fokus, bukan izin)"
                     .into(),
             ),
-            Some(t) if self.holder.is_some() && t == self.token && now_ms < self.expires_ms => {
+            Some(t)
+                if self.holder.is_some()
+                    && t != 0
+                    && t == self.token
+                    && now_ms < self.expires_ms =>
+            {
                 Ok(())
             }
             Some(_) => Err(
@@ -884,7 +1009,7 @@ pub fn tool_definitions() -> Value {
                         ("action", prop("string", "acquire atau release")),
                         ("holder", prop("string", "nama klien pemegang")),
                         ("ttl_ms", prop("integer", "umur lease milidetik")),
-                        ("lease_token", prop("integer", "token saat release")),
+                        ("lease_token", prop("integer", "token lama saat memperbarui lease atau saat release")),
                     ],
                     vec!["action"],
                 ),
@@ -1004,7 +1129,8 @@ impl<B: DesktopBackend> McpTransportServer<B> {
                     .get("ttl_ms")
                     .and_then(Value::as_u64)
                     .unwrap_or(LEASE_DEFAULT_TTL_MS);
-                match self.lease.acquire(holder, now_ms, ttl) {
+                let presented = args.get("lease_token").and_then(Value::as_u64);
+                match self.lease.acquire(holder, now_ms, ttl, presented) {
                     Ok(token) => tool_structured(
                         format!(
                             "lease dipegang {holder} token={token} kedaluwarsa_ms={}",
@@ -1086,6 +1212,16 @@ impl<B: DesktopBackend> McpTransportServer<B> {
         // berarti ID berubah dan elemen lama dianggap hilang.
         let fresh = self.take_snapshot(now_ms)?;
         match fresh.by_id(&target.id) {
+            Some(el) if !el.raw.enabled => {
+                // Elemen nonaktif (enabled==false) pada keadaan
+                // segar ditolak sebelum aksi: klik/ketik ke
+                // kontrol mati tidak pernah terkirim.
+                self.stale_rejected += 1;
+                Err(format!(
+                    "elemen {} {:?} sedang nonaktif; tidak ada aksi yang dikirim, ambil snapshot ulang sesudah aktif",
+                    target.id, target.raw.name
+                ))
+            }
             Some(el) => Ok(el.clone()),
             None => {
                 self.stale_rejected += 1;
@@ -1492,12 +1628,17 @@ impl HttpHead {
 /// Parse kepala HTTP/1.1 sampai baris kosong. Mengembalikan
 /// kepala + panjang byte kepala (body mulai sesudahnya).
 pub fn parse_http_head(bytes: &[u8]) -> Result<(HttpHead, usize), HttpReject> {
-    let text =
-        std::str::from_utf8(bytes).map_err(|_| HttpReject::new(400, "kepala HTTP bukan UTF-8"))?;
-    let end = text
-        .find("\r\n\r\n")
+    // Cari akhir kepala di byte mentah dan dekode HANYA kepala:
+    // byte body yang sudah menempel di buffer yang sama (termasuk
+    // UTF-8 terpotong di batas baca) tidak boleh meracuni parse
+    // kepala; body dinilai terpisah sesudahnya.
+    let end = bytes
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
         .map(|i| i + 4)
         .ok_or_else(|| HttpReject::new(400, "kepala HTTP belum lengkap"))?;
+    let text = std::str::from_utf8(&bytes[..end])
+        .map_err(|_| HttpReject::new(400, "kepala HTTP bukan UTF-8"))?;
     if end > MAX_HTTP_HEAD_BYTES {
         return Err(HttpReject::new(431, "kepala HTTP melewati batas"));
     }
@@ -1756,6 +1897,7 @@ fn http_response(status: u16, body: &str) -> Vec<u8> {
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        408 => "Request Timeout",
         413 => "Payload Too Large",
         415 => "Unsupported Media Type",
         431 => "Request Header Fields Too Large",
@@ -1768,16 +1910,24 @@ fn http_response(status: u16, body: &str) -> Vec<u8> {
     .into_bytes()
 }
 
+/// Sisa waktu sampai deadline total; None bila sudah lewat.
+fn remaining_until(deadline: Instant) -> Option<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+}
+
 /// Tutup koneksi dengan sopan: shutdown tulis lalu kuras sisa
 /// byte klien sebentar. Menutup soket dengan body belum terbaca
 /// memicu RST yang bisa menghapus respons penolakan di klien.
-fn finish_connection(stream: &mut TcpStream) {
+/// Kuras tidak pernah melewati deadline total koneksi.
+fn finish_connection(stream: &mut TcpStream, deadline: Instant) {
     use std::net::Shutdown;
     let _ = stream.shutdown(Shutdown::Write);
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
     let mut sink = [0u8; 4096];
     let mut drained = 0usize;
-    loop {
+    while let Some(remaining) = remaining_until(deadline) {
+        let _ = stream.set_read_timeout(Some(remaining.min(Duration::from_millis(200))));
         match stream.read(&mut sink) {
             Ok(0) => break,
             Ok(n) => {
@@ -1791,55 +1941,127 @@ fn finish_connection(stream: &mut TcpStream) {
     }
 }
 
-/// Layani satu koneksi HTTP MCP: baca kepala terbatas, validasi
-/// penuh, baca body persis Content-Length, proses JSON-RPC,
-/// balas, tutup. Notifikasi dibalas 202 tanpa body.
+/// Tulis respons dalam sisa deadline lalu tutup sopan.
+fn respond_and_finish(
+    stream: &mut TcpStream,
+    status: u16,
+    body: &str,
+    deadline: Instant,
+) -> std::io::Result<u16> {
+    // Sesudah deadline pun respons penolakan tetap dicoba
+    // dengan grace tulis terbatas 100 ms, bukan tutup diam;
+    // total koneksi tetap terikat deadline + grace ini.
+    let write_budget = remaining_until(deadline).unwrap_or(Duration::from_millis(100));
+    let _ = stream.set_write_timeout(Some(write_budget));
+    let _ = stream.write_all(&http_response(status, body));
+    finish_connection(stream, deadline);
+    Ok(status)
+}
+
+/// Layani satu koneksi HTTP MCP dengan deadline total bawaan
+/// `HTTP_CONNECTION_DEADLINE`.
 pub fn serve_http_connection<B: DesktopBackend>(
-    mut stream: TcpStream,
+    stream: TcpStream,
     server: &mut McpTransportServer<B>,
     expected_bearer: &str,
     now_ms: u64,
 ) -> std::io::Result<u16> {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    serve_http_connection_with_deadline(
+        stream,
+        server,
+        expected_bearer,
+        now_ms,
+        HTTP_CONNECTION_DEADLINE,
+    )
+}
+
+/// Layani satu koneksi HTTP MCP: baca kepala terbatas, validasi
+/// penuh, baca body persis Content-Length, proses JSON-RPC,
+/// balas, tutup. Notifikasi dibalas 202 tanpa body. Seluruhnya
+/// di bawah satu deadline total `budget`: tetes byte kepala/
+/// body tidak mereset batas, dan body bukan UTF-8 ditolak 400
+/// utuh (tidak pernah diteruskan lossy ke pemroses JSON-RPC).
+pub fn serve_http_connection_with_deadline<B: DesktopBackend>(
+    mut stream: TcpStream,
+    server: &mut McpTransportServer<B>,
+    expected_bearer: &str,
+    now_ms: u64,
+    budget: Duration,
+) -> std::io::Result<u16> {
+    let deadline = Instant::now() + budget;
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 4096];
     let (head, head_len) = loop {
         if buf.len() > MAX_HTTP_HEAD_BYTES {
             let reject = HttpReject::new(431, "kepala HTTP melewati batas");
-            let body = http_error_body(&reject.reason);
-            stream.write_all(&http_response(reject.status, &body))?;
-            finish_connection(&mut stream);
-            return Ok(reject.status);
+            return respond_and_finish(
+                &mut stream,
+                reject.status,
+                &http_error_body(&reject.reason),
+                deadline,
+            );
         }
         match parse_http_head(&buf) {
             Ok(parsed) => break parsed,
             Err(e) if e.reason.contains("belum lengkap") => {
-                let n = stream.read(&mut chunk)?;
-                if n == 0 {
-                    return Ok(400);
+                let Some(remaining) = remaining_until(deadline) else {
+                    return respond_and_finish(
+                        &mut stream,
+                        408,
+                        &http_error_body("deadline total koneksi terlampaui"),
+                        deadline,
+                    );
+                };
+                let _ = stream.set_read_timeout(Some(remaining));
+                match stream.read(&mut chunk) {
+                    Ok(0) => return Ok(400),
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    Err(_) if remaining_until(deadline).is_none() => {
+                        return respond_and_finish(
+                            &mut stream,
+                            408,
+                            &http_error_body("deadline total koneksi terlampaui"),
+                            deadline,
+                        );
+                    }
+                    Err(e) => return Err(e),
                 }
-                buf.extend_from_slice(&chunk[..n]);
             }
             Err(e) => {
-                let body = http_error_body(&e.reason);
-                stream.write_all(&http_response(e.status, &body))?;
-                finish_connection(&mut stream);
-                return Ok(e.status);
+                return respond_and_finish(
+                    &mut stream,
+                    e.status,
+                    &http_error_body(&e.reason),
+                    deadline,
+                );
             }
         }
     };
     if let Err(e) = validate_http_request(&head, expected_bearer) {
-        let body = http_error_body(&e.reason);
-        stream.write_all(&http_response(e.status, &body))?;
-        finish_connection(&mut stream);
-        return Ok(e.status);
+        return respond_and_finish(&mut stream, e.status, &http_error_body(&e.reason), deadline);
     }
     let mut body = buf[head_len..].to_vec();
     while body.len() < head.content_length {
+        let Some(remaining) = remaining_until(deadline) else {
+            return respond_and_finish(
+                &mut stream,
+                408,
+                &http_error_body("deadline total koneksi terlampaui"),
+                deadline,
+            );
+        };
+        let _ = stream.set_read_timeout(Some(remaining));
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => body.extend_from_slice(&chunk[..n]),
+            Err(_) if remaining_until(deadline).is_none() => {
+                return respond_and_finish(
+                    &mut stream,
+                    408,
+                    &http_error_body("deadline total koneksi terlampaui"),
+                    deadline,
+                );
+            }
             Err(_) => break,
         }
     }
@@ -1849,25 +2071,31 @@ pub fn serve_http_connection<B: DesktopBackend>(
         // pemroses JSON-RPC, walau potongannya kebetulan JSON
         // sah. Meneruskannya mengundang smuggling antar-parser.
         let reject = HttpReject::new(400, "body terpotong dari Content-Length");
-        let _ = stream.write_all(&http_response(
+        return respond_and_finish(
+            &mut stream,
             reject.status,
             &http_error_body(&reject.reason),
-        ));
-        finish_connection(&mut stream);
-        return Ok(reject.status);
+            deadline,
+        );
     }
     body.truncate(head.content_length);
-    let text = String::from_utf8_lossy(&body).into_owned();
+    // Body wajib UTF-8 persis: from_utf8_lossy akan mengubah
+    // byte rusak jadi karakter pengganti dan bisa meloloskan
+    // dokumen yang bukan yang dikirim klien.
+    let text = match String::from_utf8(body) {
+        Ok(text) => text,
+        Err(_) => {
+            let reject = HttpReject::new(400, "body bukan UTF-8 sah");
+            return respond_and_finish(
+                &mut stream,
+                reject.status,
+                &http_error_body(&reject.reason),
+                deadline,
+            );
+        }
+    };
     match server.handle_line(&text, now_ms) {
-        Some(reply) => {
-            stream.write_all(&http_response(200, &reply))?;
-            finish_connection(&mut stream);
-            Ok(200)
-        }
-        None => {
-            stream.write_all(&http_response(202, ""))?;
-            finish_connection(&mut stream);
-            Ok(202)
-        }
+        Some(reply) => respond_and_finish(&mut stream, 200, &reply, deadline),
+        None => respond_and_finish(&mut stream, 202, "", deadline),
     }
 }

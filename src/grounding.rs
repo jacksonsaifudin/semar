@@ -699,9 +699,8 @@ fn label_score(wanted: &str, actual: &str) -> (u32, Option<&'static str>) {
     if !actual_tokens.is_empty() && actual_tokens.iter().all(|t| wanted_tokens.contains(t)) {
         return (240, Some("label bagian dari deskripsi"));
     }
-    if actual_norm.contains(&wanted_norm) || wanted_norm.contains(&actual_norm) {
-        return (200, Some("label mirip sebagian"));
-    }
+    // Substring tengah kata TIDAK pernah cocok: "ya" bukan
+    // "Bayar", "ok" bukan "Blokir", "simpan" bukan "Simpang".
     let shared = wanted_tokens
         .iter()
         .filter(|t| actual_tokens.contains(t))
@@ -720,11 +719,19 @@ fn label_score(wanted: &str, actual: &str) -> (u32, Option<&'static str>) {
         if KNOWN_LABEL_WORDS.contains(&w.as_str()) && KNOWN_LABEL_WORDS.contains(&a.as_str()) {
             return (0, None);
         }
-        if w.chars().count() >= 5 && edit_distance(w, a) <= 2 {
-            return (180, Some("label fuzzy dekat"));
-        }
-        if w.chars().count() >= 4 && (a.starts_with(w.as_str()) || w.starts_with(a.as_str())) {
-            return (180, Some("label awalan sama"));
+        if w.chars().count() >= 5 && a.chars().count() >= 5 && edit_distance(w, a) <= 2 {
+            // Potongan kata utuh dari kata lain bukan typo:
+            // "simpan" vs "simpang" ditolak.
+            let duplicated_tail = |short: &str, long: &str| {
+                long.len() == short.len() + short.chars().last().map_or(0, char::len_utf8)
+                    && long.starts_with(short)
+                    && long.chars().nth_back(0) == short.chars().last()
+            };
+            let is_fragment = (a.contains(w.as_str()) && !duplicated_tail(w, a))
+                || (w.contains(a.as_str()) && !duplicated_tail(a, w));
+            if !is_fragment {
+                return (180, Some("label fuzzy dekat"));
+            }
         }
     }
     (0, None)
@@ -888,6 +895,20 @@ fn evaluate(
         return (Pool::Rejected, None);
     };
     if description.intent == GroundingIntent::Type && element.role != ElementRole::TextField {
+        return (Pool::Rejected, None);
+    }
+    // Elemen tanpa label terbaca (nama kosong/whitespace/ikon saja)
+    // tidak pernah diaktifkan hanya lewat peran+posisi (atau
+    // ordinal): fungsinya tidak diketahui dan petunjuk generik itu
+    // pas mencapai ambang (200+150=350). Warna atau konteks panel/
+    // jendela yang disebut pemilik adalah petunjuk pembeda
+    // tambahan; label yang disebut sudah gugur di label_score.
+    if dangerous_element_name(&element.name).as_deref() == Some("tanpa-label")
+        && description.label.is_none()
+        && description.color.is_none()
+        && description.panel_context.is_none()
+        && description.window_context.is_none()
+    {
         return (Pool::Rejected, None);
     }
     // Konteks jendela/panel yang disebut adalah hard filter.
@@ -1554,15 +1575,27 @@ pub fn parse_grounding_command(input: &str) -> Option<Result<ElementDescription,
     if trimmed.is_empty() {
         return None;
     }
-    let tokens: Vec<String> = trimmed
-        .split_whitespace()
-        .map(|token| {
-            token
-                .trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '"' | '\''))
-                .to_ascii_lowercase()
-        })
-        .filter(|token| !token.is_empty())
-        .collect();
+    // Token + akhir byte aslinya, sejajar indeks: teks ketik
+    // sesudah penanda diambil dari masukan asli persis, aman
+    // tab/spasi ganda (pencarian " penanda " gagal di sana).
+    let mut tokens: Vec<String> = Vec::new();
+    let mut token_ends: Vec<usize> = Vec::new();
+    let mut cursor = 0usize;
+    for word in trimmed.split_whitespace() {
+        let Some(found) = trimmed[cursor..].find(word) else {
+            break;
+        };
+        let begin = cursor + found;
+        cursor = begin + word.len();
+        let cleaned = word
+            .trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '"' | '\''))
+            .to_ascii_lowercase();
+        if cleaned.is_empty() {
+            continue;
+        }
+        tokens.push(cleaned);
+        token_ends.push(begin + word.len());
+    }
     if tokens.len() < 2 {
         return None;
     }
@@ -1599,9 +1632,13 @@ pub fn parse_grounding_command(input: &str) -> Option<Result<ElementDescription,
             // "ketik di kolom Komentar teks dengan tanda baca"
             // adalah ketik persis katalog (label+teks), bukan
             // deskripsi elemen.
+            // Penanda PERTAMA sesudah label: kata sesudahnya adalah
+            // teks ketik persis, termasuk "dengan/yang/warna" di
+            // dalam teks itu sendiri; ia tidak boleh membajak
+            // penilaian deskriptif.
             let marker_at = tokens
                 .iter()
-                .rposition(|t| matches!(t.as_str(), "dengan" | "with" | "berisi"))
+                .position(|t| matches!(t.as_str(), "dengan" | "with" | "berisi"))
                 .unwrap_or(tokens.len());
             let descriptive = head.iter().any(|t| {
                 matches!(
@@ -1684,17 +1721,20 @@ pub fn parse_grounding_command(input: &str) -> Option<Result<ElementDescription,
     let mut text: Option<String> = None;
     let mut body_end = tokens.len();
     if intent == GroundingIntent::Type {
-        if let Some(pos) = tokens
-            .iter()
-            .rposition(|t| matches!(t.as_str(), "dengan" | "with" | "berisi"))
-        {
+        // Potong pada pemisah PERTAMA sesudah label (minimal satu
+        // token deskripsi sesudah kata kerja): teks sesudahnya utuh
+        // persis, termasuk pemisah berikutnya di dalam teks
+        // ("isi kolom catatan dengan kopi dengan susu" mengetik
+        // "kopi dengan susu", bukan "susu").
+        if let Some(pos) = tokens.iter().enumerate().position(|(index, t)| {
+            index > start && matches!(t.as_str(), "dengan" | "with" | "berisi")
+        }) {
             if pos + 1 < tokens.len() {
-                // Teks persis dari masukan asli sesudah kata penanda
-                // terakhir, bukan token huruf kecil.
-                let lower = trimmed.to_ascii_lowercase();
-                let marker = &tokens[pos];
-                if let Some(at) = lower.rfind(&format!(" {marker} ")) {
-                    let raw = trimmed[at + marker.len() + 2..].trim();
+                // Teks persis dari masukan asli sesudah penanda,
+                // lewat rentang byte token: aman tab/spasi ganda
+                // dan kapitalisasi utuh.
+                if let Some(&marker_end) = token_ends.get(pos) {
+                    let raw = trimmed[marker_end..].trim();
                     if !raw.is_empty() {
                         text = Some(raw.to_string());
                         body_end = pos;
@@ -2058,8 +2098,14 @@ pub fn parse_grounding_command(input: &str) -> Option<Result<ElementDescription,
         for pair in body.windows(2) {
             if pair[0] == "dari" || pair[0] == "from" {
                 match pair[1].as_str() {
-                    "kiri" | "atas" | "left" | "top" => {
-                        description.position = PositionHint::default();
+                    // Hanya sumbu arah ordinalnya yang dibersihkan:
+                    // "kedua dari kiri di atas" tetap di atas, dan
+                    // "kedua dari atas di kiri" tetap di kiri.
+                    "kiri" | "left" => {
+                        description.position.horizontal = None;
+                    }
+                    "atas" | "top" => {
+                        description.position.vertical = None;
                     }
                     "kanan" | "right" => {
                         description.ordinal_reverse_horizontal = true;
