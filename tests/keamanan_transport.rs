@@ -401,7 +401,7 @@ fn rute_modul_terhubung_runtime() {
     ] {
         let out = engine.handle_command(cmd);
         assert!(
-            out.miss.is_none() && !out.message.contains("diteruskan ke Otak AI"),
+            out.miss.is_none() && !out.message.contains("diteruskan ke guru kepintaran"),
             "rute modul belum terhubung: {cmd} -> {}",
             out.message
         );

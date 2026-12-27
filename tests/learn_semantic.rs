@@ -10,12 +10,19 @@
 //! konsolidasi. Setiap kasus diasersi sendiri-sendiri dan
 //! dihitung; jalankan dengan `-- --nocapture` untuk angka.
 
+// learn/semantic kini memakai penyaring rahasia routing.
 #[allow(dead_code)]
 #[path = "../src/learn.rs"]
 mod learn;
 #[allow(dead_code)]
+#[path = "../src/routing.rs"]
+mod routing;
+#[allow(dead_code)]
 #[path = "../src/semantic.rs"]
 mod semantic;
+#[allow(dead_code)]
+#[path = "../src/sha256.rs"]
+mod sha256;
 
 use learn::{LearnError, LearnStore};
 use semantic::{MemoryOp, SemanticError, SemanticStore, Tier};

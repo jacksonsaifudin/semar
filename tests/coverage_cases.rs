@@ -487,7 +487,9 @@ fn acak_hex_panjang_dan_karakter() {
 
 #[test]
 fn fitur_suara_normalisasi_panjang() {
-    let raw: Vec<f64> = (0..16).map(|i| i as f64 / 4.0).collect();
+    let raw: Vec<f64> = (0..16)
+        .map(|i| i as f64 / 4.0 + if i == 5 { 0.8 } else { 0.0 })
+        .collect();
     let features = normalize_features(&raw).unwrap();
     assert_eq!(features.len(), 16);
     let norm: f64 = features.iter().map(|v| v * v).sum::<f64>().sqrt();
@@ -513,7 +515,9 @@ fn fitur_suara_nol_dan_nan_ditolak() {
 
 #[test]
 fn kemiripan_suara_identik_satu() {
-    let ramp: Vec<f64> = (0..16).map(|i| i as f64 / 4.0).collect();
+    let ramp: Vec<f64> = (0..16)
+        .map(|i| i as f64 / 4.0 + if i == 5 { 0.8 } else { 0.0 })
+        .collect();
     let a = normalize_features(&ramp).unwrap();
     assert!((similarity(&a, &a) - 1.0).abs() < 1e-9);
 }

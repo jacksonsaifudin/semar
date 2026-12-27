@@ -348,7 +348,20 @@ fn g406_program_sistem_dari_systemroot_tervalidasi() {
             "{root:?}"
         );
     }
-    assert_eq!(windows_system_program(Some(r"C:\Windows"), "cmd.exe"), None);
+    // cmd/taskkill kini dikenal dari System32 (anti PATH
+    // hijacking shell); program lain tetap tidak dikenal.
+    assert_eq!(
+        windows_system_program(Some(r"C:\Windows"), "cmd.exe").as_deref(),
+        Some(r"C:\Windows\System32\cmd.exe")
+    );
+    assert_eq!(
+        windows_system_program(Some(r"C:\Windows"), "taskkill.exe").as_deref(),
+        Some(r"C:\Windows\System32\taskkill.exe")
+    );
+    assert_eq!(
+        windows_system_program(Some(r"C:\Windows"), "notepad.exe"),
+        None
+    );
 }
 
 #[cfg(any(target_os = "linux", windows))]

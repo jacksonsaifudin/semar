@@ -172,7 +172,7 @@ fn benchmark_wake_precision_recall() {
         ("semar, buka berkas laporan", 0.93),
         ("halo semar cek baterai", 0.9),
         ("semmar buka chrome", 0.92),
-        ("semarr matikan lampu", 0.9),
+        ("semarrr matikan lampu", 0.9),
         ("semar tolong buka pengaturan", 0.88),
         ("semar berhenti", 0.9),
         ("semar cari dokumen pajak", 0.91),
@@ -333,7 +333,7 @@ fn benchmark_trigger_precision() {
             (false, false) => tn += 1,
         }
         if let Some(s) = &second.suggestion {
-            assert!(!s.auto_execute, "saran tidak boleh mengeksekusi sendiri");
+            assert!(!s.auto_execute(), "saran tidak boleh mengeksekusi sendiri");
         }
     }
     let precision = tp as f64 / (tp + fp).max(1) as f64;
@@ -629,7 +629,9 @@ fn flow_observe_find_act_verify_dan_idempotency() {
         .find(|t| t.name == "write_file")
         .unwrap()
         .clone();
-    runner.pins.observe(&write_desc);
+    for t in &tools {
+        runner.pins.observe(t);
+    }
 
     let flow = ToolFlow {
         observe: ToolCall::read("read_file", Json::obj(vec![])),
@@ -685,6 +687,7 @@ fn flow_ditolak_allowlist_pin_budget_tanpa_efek() {
     let mut runner = FlowRunner::new(["read_file"].iter().map(|s| s.to_string()), 10);
     let desc = descriptor("write_file", "Tulis berkas");
     runner.pins.observe(&desc);
+    runner.pins.observe(&descriptor("read_file", "Baca berkas"));
     assert!(matches!(
         runner.run(&mut client, &flow, &desc),
         Err(McpError::ToolNotAllowed(_))
@@ -708,6 +711,9 @@ fn flow_ditolak_allowlist_pin_budget_tanpa_efek() {
     // Budget kurang.
     let mut runner3 = FlowRunner::new(["read_file", "write_file"].iter().map(|s| s.to_string()), 2);
     runner3.pins.observe(&desc);
+    runner3
+        .pins
+        .observe(&descriptor("read_file", "Baca berkas"));
     assert!(matches!(
         runner3.run(&mut client, &flow, &desc),
         Err(McpError::BudgetExceeded { .. })
@@ -993,7 +999,7 @@ fn proactive_level_case(
         d.score
     );
     if let Some(s) = &d.suggestion {
-        assert!(!s.auto_execute);
+        assert!(!s.auto_execute());
     }
 }
 
@@ -1167,6 +1173,7 @@ fn flow_case(
     }
     let mut runner = FlowRunner::new(allow, budget);
     let desc = descriptor("write_file", "Tulis berkas");
+    runner.pins.observe(&descriptor("read_file", "Baca berkas"));
     if pin_matches {
         runner.pins.observe(&desc);
     } else {
@@ -1858,104 +1865,104 @@ fn corpus_wake_positif_0128() {
 }
 #[test]
 fn corpus_wake_positif_0129() {
-    assert_wake_command("semarr buka chrome", 0.88, "buka chrome");
+    assert_wake_command("semarrr buka chrome", 0.88, "buka chrome");
 }
 #[test]
 fn corpus_wake_positif_0130() {
-    assert_wake_command("semarr buka chrome", 0.96, "buka chrome");
+    assert_wake_command("semarrr buka chrome", 0.96, "buka chrome");
 }
 #[test]
 fn corpus_wake_positif_0131() {
-    assert_wake_command("semarr tutup jendela", 0.88, "tutup jendela");
+    assert_wake_command("semarrr tutup jendela", 0.88, "tutup jendela");
 }
 #[test]
 fn corpus_wake_positif_0132() {
-    assert_wake_command("semarr tutup jendela", 0.96, "tutup jendela");
+    assert_wake_command("semarrr tutup jendela", 0.96, "tutup jendela");
 }
 #[test]
 fn corpus_wake_positif_0133() {
-    assert_wake_command("semarr putar musik jazz", 0.88, "putar musik jazz");
+    assert_wake_command("semarrr putar musik jazz", 0.88, "putar musik jazz");
 }
 #[test]
 fn corpus_wake_positif_0134() {
-    assert_wake_command("semarr putar musik jazz", 0.96, "putar musik jazz");
+    assert_wake_command("semarrr putar musik jazz", 0.96, "putar musik jazz");
 }
 #[test]
 fn corpus_wake_positif_0135() {
-    assert_wake_command("semarr matikan lampu kamar", 0.88, "matikan lampu kamar");
+    assert_wake_command("semarrr matikan lampu kamar", 0.88, "matikan lampu kamar");
 }
 #[test]
 fn corpus_wake_positif_0136() {
-    assert_wake_command("semarr matikan lampu kamar", 0.96, "matikan lampu kamar");
+    assert_wake_command("semarrr matikan lampu kamar", 0.96, "matikan lampu kamar");
 }
 #[test]
 fn corpus_wake_positif_0137() {
-    assert_wake_command("semarr hidupkan kipas angin", 0.88, "hidupkan kipas angin");
+    assert_wake_command("semarrr hidupkan kipas angin", 0.88, "hidupkan kipas angin");
 }
 #[test]
 fn corpus_wake_positif_0138() {
-    assert_wake_command("semarr hidupkan kipas angin", 0.96, "hidupkan kipas angin");
+    assert_wake_command("semarrr hidupkan kipas angin", 0.96, "hidupkan kipas angin");
 }
 #[test]
 fn corpus_wake_positif_0139() {
-    assert_wake_command("semarr nyalakan lampu teras", 0.88, "nyalakan lampu teras");
+    assert_wake_command("semarrr nyalakan lampu teras", 0.88, "nyalakan lampu teras");
 }
 #[test]
 fn corpus_wake_positif_0140() {
-    assert_wake_command("semarr nyalakan lampu teras", 0.96, "nyalakan lampu teras");
+    assert_wake_command("semarrr nyalakan lampu teras", 0.96, "nyalakan lampu teras");
 }
 #[test]
 fn corpus_wake_positif_0141() {
-    assert_wake_command("semarr cari dokumen pajak", 0.88, "cari dokumen pajak");
+    assert_wake_command("semarrr cari dokumen pajak", 0.88, "cari dokumen pajak");
 }
 #[test]
 fn corpus_wake_positif_0142() {
-    assert_wake_command("semarr cari dokumen pajak", 0.96, "cari dokumen pajak");
+    assert_wake_command("semarrr cari dokumen pajak", 0.96, "cari dokumen pajak");
 }
 #[test]
 fn corpus_wake_positif_0143() {
-    assert_wake_command("semarr ketik halo dunia", 0.88, "ketik halo dunia");
+    assert_wake_command("semarrr ketik halo dunia", 0.88, "ketik halo dunia");
 }
 #[test]
 fn corpus_wake_positif_0144() {
-    assert_wake_command("semarr ketik halo dunia", 0.96, "ketik halo dunia");
+    assert_wake_command("semarrr ketik halo dunia", 0.96, "ketik halo dunia");
 }
 #[test]
 fn corpus_wake_positif_0145() {
-    assert_wake_command("semarr klik tombol simpan", 0.88, "klik tombol simpan");
+    assert_wake_command("semarrr klik tombol simpan", 0.88, "klik tombol simpan");
 }
 #[test]
 fn corpus_wake_positif_0146() {
-    assert_wake_command("semarr klik tombol simpan", 0.96, "klik tombol simpan");
+    assert_wake_command("semarrr klik tombol simpan", 0.96, "klik tombol simpan");
 }
 #[test]
 fn corpus_wake_positif_0147() {
-    assert_wake_command("semarr scroll ke bawah", 0.88, "scroll ke bawah");
+    assert_wake_command("semarrr scroll ke bawah", 0.88, "scroll ke bawah");
 }
 #[test]
 fn corpus_wake_positif_0148() {
-    assert_wake_command("semarr scroll ke bawah", 0.96, "scroll ke bawah");
+    assert_wake_command("semarrr scroll ke bawah", 0.96, "scroll ke bawah");
 }
 #[test]
 fn corpus_wake_positif_0149() {
-    assert_wake_command("semarr gulir halaman ini", 0.88, "gulir halaman ini");
+    assert_wake_command("semarrr gulir halaman ini", 0.88, "gulir halaman ini");
 }
 #[test]
 fn corpus_wake_positif_0150() {
-    assert_wake_command("semarr gulir halaman ini", 0.96, "gulir halaman ini");
+    assert_wake_command("semarrr gulir halaman ini", 0.96, "gulir halaman ini");
 }
 #[test]
 fn corpus_wake_positif_0151() {
-    assert_wake_command("semarr ingatkan rapat besok", 0.88, "ingatkan rapat besok");
+    assert_wake_command("semarrr ingatkan rapat besok", 0.88, "ingatkan rapat besok");
 }
 #[test]
 fn corpus_wake_positif_0152() {
-    assert_wake_command("semarr ingatkan rapat besok", 0.96, "ingatkan rapat besok");
+    assert_wake_command("semarrr ingatkan rapat besok", 0.96, "ingatkan rapat besok");
 }
 #[test]
 fn corpus_wake_positif_0153() {
     assert_wake_command(
-        "semarr jadwalkan rapat senin",
+        "semarrr jadwalkan rapat senin",
         0.88,
         "jadwalkan rapat senin",
     );
@@ -1963,47 +1970,47 @@ fn corpus_wake_positif_0153() {
 #[test]
 fn corpus_wake_positif_0154() {
     assert_wake_command(
-        "semarr jadwalkan rapat senin",
+        "semarrr jadwalkan rapat senin",
         0.96,
         "jadwalkan rapat senin",
     );
 }
 #[test]
 fn corpus_wake_positif_0155() {
-    assert_wake_command("semarr kirim pesan ke ibu", 0.88, "kirim pesan ke ibu");
+    assert_wake_command("semarrr kirim pesan ke ibu", 0.88, "kirim pesan ke ibu");
 }
 #[test]
 fn corpus_wake_positif_0156() {
-    assert_wake_command("semarr kirim pesan ke ibu", 0.96, "kirim pesan ke ibu");
+    assert_wake_command("semarrr kirim pesan ke ibu", 0.96, "kirim pesan ke ibu");
 }
 #[test]
 fn corpus_wake_positif_0157() {
-    assert_wake_command("semarr tulis catatan rapat", 0.88, "tulis catatan rapat");
+    assert_wake_command("semarrr tulis catatan rapat", 0.88, "tulis catatan rapat");
 }
 #[test]
 fn corpus_wake_positif_0158() {
-    assert_wake_command("semarr tulis catatan rapat", 0.96, "tulis catatan rapat");
+    assert_wake_command("semarrr tulis catatan rapat", 0.96, "tulis catatan rapat");
 }
 #[test]
 fn corpus_wake_positif_0159() {
-    assert_wake_command("semarr baca email terakhir", 0.88, "baca email terakhir");
+    assert_wake_command("semarrr baca email terakhir", 0.88, "baca email terakhir");
 }
 #[test]
 fn corpus_wake_positif_0160() {
-    assert_wake_command("semarr baca email terakhir", 0.96, "baca email terakhir");
+    assert_wake_command("semarrr baca email terakhir", 0.96, "baca email terakhir");
 }
 #[test]
 fn corpus_wake_positif_0161() {
-    assert_wake_command("semarr cek baterai laptop", 0.88, "cek baterai laptop");
+    assert_wake_command("semarrr cek baterai laptop", 0.88, "cek baterai laptop");
 }
 #[test]
 fn corpus_wake_positif_0162() {
-    assert_wake_command("semarr cek baterai laptop", 0.96, "cek baterai laptop");
+    assert_wake_command("semarrr cek baterai laptop", 0.96, "cek baterai laptop");
 }
 #[test]
 fn corpus_wake_positif_0163() {
     assert_wake_command(
-        "semarr lihat jadwal hari ini",
+        "semarrr lihat jadwal hari ini",
         0.88,
         "lihat jadwal hari ini",
     );
@@ -2011,23 +2018,23 @@ fn corpus_wake_positif_0163() {
 #[test]
 fn corpus_wake_positif_0164() {
     assert_wake_command(
-        "semarr lihat jadwal hari ini",
+        "semarrr lihat jadwal hari ini",
         0.96,
         "lihat jadwal hari ini",
     );
 }
 #[test]
 fn corpus_wake_positif_0165() {
-    assert_wake_command("semarr naikkan volume suara", 0.88, "naikkan volume suara");
+    assert_wake_command("semarrr naikkan volume suara", 0.88, "naikkan volume suara");
 }
 #[test]
 fn corpus_wake_positif_0166() {
-    assert_wake_command("semarr naikkan volume suara", 0.96, "naikkan volume suara");
+    assert_wake_command("semarrr naikkan volume suara", 0.96, "naikkan volume suara");
 }
 #[test]
 fn corpus_wake_positif_0167() {
     assert_wake_command(
-        "semarr turunkan kecerahan layar",
+        "semarrr turunkan kecerahan layar",
         0.88,
         "turunkan kecerahan layar",
     );
@@ -2035,7 +2042,7 @@ fn corpus_wake_positif_0167() {
 #[test]
 fn corpus_wake_positif_0168() {
     assert_wake_command(
-        "semarr turunkan kecerahan layar",
+        "semarrr turunkan kecerahan layar",
         0.96,
         "turunkan kecerahan layar",
     );
@@ -2043,7 +2050,7 @@ fn corpus_wake_positif_0168() {
 #[test]
 fn corpus_wake_positif_0169() {
     assert_wake_command(
-        "semarr pindah ke tab berikutnya",
+        "semarrr pindah ke tab berikutnya",
         0.88,
         "pindah ke tab berikutnya",
     );
@@ -2051,7 +2058,7 @@ fn corpus_wake_positif_0169() {
 #[test]
 fn corpus_wake_positif_0170() {
     assert_wake_command(
-        "semarr pindah ke tab berikutnya",
+        "semarrr pindah ke tab berikutnya",
         0.96,
         "pindah ke tab berikutnya",
     );
@@ -2059,7 +2066,7 @@ fn corpus_wake_positif_0170() {
 #[test]
 fn corpus_wake_positif_0171() {
     assert_wake_command(
-        "semarr ganti wallpaper desktop",
+        "semarrr ganti wallpaper desktop",
         0.88,
         "ganti wallpaper desktop",
     );
@@ -2067,23 +2074,23 @@ fn corpus_wake_positif_0171() {
 #[test]
 fn corpus_wake_positif_0172() {
     assert_wake_command(
-        "semarr ganti wallpaper desktop",
+        "semarrr ganti wallpaper desktop",
         0.96,
         "ganti wallpaper desktop",
     );
 }
 #[test]
 fn corpus_wake_positif_0173() {
-    assert_wake_command("semarr buat folder baru", 0.88, "buat folder baru");
+    assert_wake_command("semarrr buat folder baru", 0.88, "buat folder baru");
 }
 #[test]
 fn corpus_wake_positif_0174() {
-    assert_wake_command("semarr buat folder baru", 0.96, "buat folder baru");
+    assert_wake_command("semarrr buat folder baru", 0.96, "buat folder baru");
 }
 #[test]
 fn corpus_wake_positif_0175() {
     assert_wake_command(
-        "semarr hapus berkas sementara",
+        "semarrr hapus berkas sementara",
         0.88,
         "hapus berkas sementara",
     );
@@ -2091,23 +2098,23 @@ fn corpus_wake_positif_0175() {
 #[test]
 fn corpus_wake_positif_0176() {
     assert_wake_command(
-        "semarr hapus berkas sementara",
+        "semarrr hapus berkas sementara",
         0.96,
         "hapus berkas sementara",
     );
 }
 #[test]
 fn corpus_wake_positif_0177() {
-    assert_wake_command("semarr simpan dokumen ini", 0.88, "simpan dokumen ini");
+    assert_wake_command("semarrr simpan dokumen ini", 0.88, "simpan dokumen ini");
 }
 #[test]
 fn corpus_wake_positif_0178() {
-    assert_wake_command("semarr simpan dokumen ini", 0.96, "simpan dokumen ini");
+    assert_wake_command("semarrr simpan dokumen ini", 0.96, "simpan dokumen ini");
 }
 #[test]
 fn corpus_wake_positif_0179() {
     assert_wake_command(
-        "semarr tampilkan kalender bulan ini",
+        "semarrr tampilkan kalender bulan ini",
         0.88,
         "tampilkan kalender bulan ini",
     );
@@ -2115,7 +2122,7 @@ fn corpus_wake_positif_0179() {
 #[test]
 fn corpus_wake_positif_0180() {
     assert_wake_command(
-        "semarr tampilkan kalender bulan ini",
+        "semarrr tampilkan kalender bulan ini",
         0.96,
         "tampilkan kalender bulan ini",
     );
@@ -2123,7 +2130,7 @@ fn corpus_wake_positif_0180() {
 #[test]
 fn corpus_wake_positif_0181() {
     assert_wake_command(
-        "semarr mainkan video terakhir",
+        "semarrr mainkan video terakhir",
         0.88,
         "mainkan video terakhir",
     );
@@ -2131,31 +2138,31 @@ fn corpus_wake_positif_0181() {
 #[test]
 fn corpus_wake_positif_0182() {
     assert_wake_command(
-        "semarr mainkan video terakhir",
+        "semarrr mainkan video terakhir",
         0.96,
         "mainkan video terakhir",
     );
 }
 #[test]
 fn corpus_wake_positif_0183() {
-    assert_wake_command("semarr jeda musik ini", 0.88, "jeda musik ini");
+    assert_wake_command("semarrr jeda musik ini", 0.88, "jeda musik ini");
 }
 #[test]
 fn corpus_wake_positif_0184() {
-    assert_wake_command("semarr jeda musik ini", 0.96, "jeda musik ini");
+    assert_wake_command("semarrr jeda musik ini", 0.96, "jeda musik ini");
 }
 #[test]
 fn corpus_wake_positif_0185() {
-    assert_wake_command("semarr lanjutkan video tadi", 0.88, "lanjutkan video tadi");
+    assert_wake_command("semarrr lanjutkan video tadi", 0.88, "lanjutkan video tadi");
 }
 #[test]
 fn corpus_wake_positif_0186() {
-    assert_wake_command("semarr lanjutkan video tadi", 0.96, "lanjutkan video tadi");
+    assert_wake_command("semarrr lanjutkan video tadi", 0.96, "lanjutkan video tadi");
 }
 #[test]
 fn corpus_wake_positif_0187() {
     assert_wake_command(
-        "semarr tolong buka pengaturan",
+        "semarrr tolong buka pengaturan",
         0.88,
         "tolong buka pengaturan",
     );
@@ -2163,26 +2170,26 @@ fn corpus_wake_positif_0187() {
 #[test]
 fn corpus_wake_positif_0188() {
     assert_wake_command(
-        "semarr tolong buka pengaturan",
+        "semarrr tolong buka pengaturan",
         0.96,
         "tolong buka pengaturan",
     );
 }
 #[test]
 fn corpus_wake_positif_0189() {
-    assert_wake_command("semarr jelaskan hasil ini", 0.88, "jelaskan hasil ini");
+    assert_wake_command("semarrr jelaskan hasil ini", 0.88, "jelaskan hasil ini");
 }
 #[test]
 fn corpus_wake_positif_0190() {
-    assert_wake_command("semarr jelaskan hasil ini", 0.96, "jelaskan hasil ini");
+    assert_wake_command("semarrr jelaskan hasil ini", 0.96, "jelaskan hasil ini");
 }
 #[test]
 fn corpus_wake_positif_0191() {
-    assert_wake_command("semarr hitung total belanja", 0.88, "hitung total belanja");
+    assert_wake_command("semarrr hitung total belanja", 0.88, "hitung total belanja");
 }
 #[test]
 fn corpus_wake_positif_0192() {
-    assert_wake_command("semarr hitung total belanja", 0.96, "hitung total belanja");
+    assert_wake_command("semarrr hitung total belanja", 0.96, "hitung total belanja");
 }
 #[test]
 fn corpus_wake_halo_0001() {
@@ -6264,7 +6271,7 @@ fn corpus_backchannel_0174() {
 fn corpus_gema_0001() {
     echo_case(
         "hasil rapat hari ini sangat bagus sekali untuk tim",
-        "hasil rapat",
+        "hasil rapat hari",
     );
 }
 #[test]
@@ -6313,7 +6320,7 @@ fn corpus_gema_0007() {
 fn corpus_gema_0008() {
     echo_case(
         "cuaca besok diperkirakan cerah sepanjang hari nanti",
-        "cuaca besok",
+        "cuaca besok diperkirakan",
     );
 }
 #[test]
@@ -6362,7 +6369,7 @@ fn corpus_gema_0014() {
 fn corpus_gema_0015() {
     echo_case(
         "baterai laptop tersisa dua puluh persen sekarang ini",
-        "baterai laptop",
+        "baterai laptop tersisa",
     );
 }
 #[test]
@@ -6411,7 +6418,7 @@ fn corpus_gema_0021() {
 fn corpus_gema_0022() {
     echo_case(
         "jadwal rapat dipindah ke hari senin pagi nanti",
-        "jadwal rapat",
+        "jadwal rapat dipindah",
     );
 }
 #[test]
@@ -6460,7 +6467,7 @@ fn corpus_gema_0028() {
 fn corpus_gema_0029() {
     echo_case(
         "unduhan berkas besar sudah selesai beberapa menit lalu",
-        "unduhan berkas",
+        "unduhan berkas besar",
     );
 }
 #[test]
@@ -6509,7 +6516,7 @@ fn corpus_gema_0035() {
 fn corpus_gema_0036() {
     echo_case(
         "harga tiket kereta naik mulai minggu depan nanti",
-        "harga tiket",
+        "harga tiket kereta",
     );
 }
 #[test]

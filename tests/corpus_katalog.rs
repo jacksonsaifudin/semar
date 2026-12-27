@@ -891,20 +891,24 @@ fn berisiko_9() {
 
 #[test]
 fn klarifikasi_10() {
+    // Koreksi v0.9.0: "matikan komputer" perintah lokal persis
+    // (shutdown), berlabel BERISIKO dan langsung jalan.
     let (label, _kind) = kelas("matikan komputer");
-    assert_eq!(label, "KLARIFIKASI", "matikan komputer");
+    assert_eq!(label, "BERISIKO", "matikan komputer");
     assert!(
-        parse_command("matikan komputer", &apps()).is_err(),
+        parse_command("matikan komputer", &apps()).is_ok(),
         "matikan komputer"
     );
 }
 
 #[test]
 fn klarifikasi_11() {
+    // "restart komputer" kini perintah persis berisiko (label
+    // audit, langsung jalan), sejajar "matikan komputer".
     let (label, _kind) = kelas("restart komputer");
-    assert_eq!(label, "KLARIFIKASI", "restart komputer");
+    assert_eq!(label, "BERISIKO", "restart komputer");
     assert!(
-        parse_command("restart komputer", &apps()).is_err(),
+        parse_command("restart komputer", &apps()).is_ok(),
         "restart komputer"
     );
 }

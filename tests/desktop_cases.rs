@@ -4975,7 +4975,7 @@ macro_rules! verify_activate_case {
 verify_activate_case!(
     verif_aktifkan_hilang,
     |_b: &ElementSnapshot| Some(Vec::new()),
-    true
+    false
 );
 verify_activate_case!(
     verif_aktifkan_fokus_berubah,
@@ -5046,9 +5046,9 @@ fn verif_aktifkan_hilang_konsisten_bukan_klaim_pasti() {
         "activate",
     );
     let verdict = verify_activate(&before, Some(&[]));
-    assert!(verdict.is_verified());
+    assert!(!verdict.is_verified());
     assert!(
-        verdict.describe().contains("konsisten dengan aktivasi"),
+        verdict.describe().contains("kosong"),
         "{}",
         verdict.describe()
     );

@@ -523,7 +523,7 @@ fn salin_judul_tab_eksplisit_tanpa_audit_isi() {
 fn salin_url_hanya_bila_terbaca_di_judul() {
     let fake = FakeDesktop::new();
     let (engine, dir) = engine_with(&fake);
-    // Tab Satu: URL tidak terbaca -> diteruskan ke Otak AI,
+    // Tab Satu: URL tidak terbaca -> diteruskan ke guru kepintaran,
     // tanpa panen bilah alamat dan clipboard tetap kosong.
     let out = engine.handle_command("salin url tab");
     assert_eq!(out.classification, "DITERUSKAN", "{}", out.message);
@@ -989,7 +989,7 @@ fn screenshot_jendela_dan_area_berisiko() {
     let message = run_risky(&engine, "screenshot area 0 0 100 50 area.png");
     assert!(message.contains("area.png"), "{message}");
     assert!(dir.join("area.png").exists());
-    // Nama sama tidak menimpa lokal; diteruskan ke Otak AI.
+    // Nama sama tidak menimpa lokal; diteruskan ke guru kepintaran.
     let out = engine.handle_command("screenshot jendela jendela.png");
     assert_eq!(out.classification, "DITERUSKAN", "{}", out.message);
 }
@@ -1111,13 +1111,16 @@ fn majemuk_gagal_diteruskan_tidak_ada_yang_jalan_lokal() {
 }
 
 #[test]
-fn majemuk_lebih_empat_langkah_diteruskan() {
+fn majemuk_lebih_empat_langkah_lokal() {
+    // Otak lokal v0.9.0 menyusun majemuk >4 segmen sendiri
+    // (maks 8 langkah tervalidasi); guru hanya bila lokal buntu.
     let fake = FakeDesktop::new();
     let (engine, _dir) = engine_with(&fake);
     let out = engine
         .handle_command("status lalu status lalu status lalu status lalu atur volume ke 40 persen");
-    assert_eq!(out.classification, "DITERUSKAN", "{}", out.message);
-    assert_eq!(fake.with(|s| s.volume.percent), 30);
+    assert_eq!(out.classification, "SEPELE", "{}", out.message);
+    assert_eq!(out.sumber.as_deref(), Some("lokal"));
+    assert_eq!(fake.with(|s| s.volume.percent), 40);
 }
 
 #[test]
@@ -1200,7 +1203,7 @@ fn alias_berantai_dan_nama_reserved_tidak_tercipta() {
     // teknis jujur, aliasnya tidak tercipta.
     let out = engine.handle_command("buat alias gelap = malam");
     assert_eq!(out.classification, "KLARIFIKASI", "{}", out.message);
-    // Nama reserved belum persis: diteruskan ke Otak AI,
+    // Nama reserved belum persis: diteruskan ke guru kepintaran,
     // aliasnya tetap tidak tercipta lokal.
     let out = engine.handle_command("buat alias status = aktifkan mode gelap");
     assert_eq!(out.classification, "DITERUSKAN", "{}", out.message);
@@ -1726,7 +1729,7 @@ fn adversarial_majemuk_argumen_teks_segmen_akhir_tidak_dibelah() {
 #[test]
 fn adversarial_majemuk_prasyarat_gagal_diteruskan_nol_eksekusi() {
     // Buat file yang sudah ada gagal prasyarat; seluruh majemuk
-    // diteruskan ke Otak AI dan langkah sepele sebelumnya tidak
+    // diteruskan ke guru kepintaran dan langkah sepele sebelumnya tidak
     // boleh jalan lebih dulu secara lokal.
     let fake = FakeDesktop::new();
     let (engine, dir) = engine_with(&fake);

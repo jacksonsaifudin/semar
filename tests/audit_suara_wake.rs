@@ -438,7 +438,7 @@ fn konfirmasi_kosong_batas_dan_jalankan() {
     assert!(!is_voice_confirm_word("jalankan"));
     assert!(!is_voice_confirm_word("oke ya oke gas ya"));
     // Jalur suara: "Semar jalankan" bukan konfirmasi kosong,
-    // melainkan perintah belum persis yang diteruskan ke Otak AI.
+    // melainkan perintah belum persis yang diteruskan ke guru kepintaran.
     let dir = temp_dir("jalankan");
     let rec = Rec::default();
     let engine = engine_in(&dir, &rec);

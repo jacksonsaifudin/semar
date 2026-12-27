@@ -57,11 +57,23 @@ pub struct WaveState {
     mcp: FlowRunner,
     a2a: A2aRegistry,
     last_plan_diagnosis: String,
+    aksi_terakhir: Option<String>,
     last_grounding: String,
     plans_diagnosed: u64,
     learn_store: Option<PersistStore>,
     semantic_store: Option<PersistStore>,
     persist_dir: Option<PathBuf>,
+    /// Identitas direktori persist saat dipasang (dev, ino) di
+    /// Unix: direktori yang di-rename lalu diganti folder lain
+    /// di path yang sama terdeteksi, bukan diam-diam ditulis.
+    #[cfg(unix)]
+    persist_dir_id: Option<(u64, u64)>,
+    /// Konstanta pelajaran per skill (app_asal, angka_asal)
+    /// hasil distilasi guru. Skill di toko learn tidak membawa
+    /// field ini, jadi wave menyimpannya dan mempersistnya
+    /// sebagai rekaman skill-const supaya contoh konstanta
+    /// app/angka tetap bekerja sesudah restart.
+    skill_const: BTreeMap<String, (Option<String>, Option<String>)>,
     persist_status: String,
 }
 
@@ -84,11 +96,15 @@ impl WaveState {
             mcp: FlowRunner::new(Vec::<String>::new(), 0),
             a2a: A2aRegistry::new(Vec::<String>::new(), 0),
             last_plan_diagnosis: String::new(),
+            aksi_terakhir: None,
             last_grounding: String::new(),
             plans_diagnosed: 0,
             learn_store: None,
             semantic_store: None,
             persist_dir: None,
+            #[cfg(unix)]
+            persist_dir_id: None,
+            skill_const: BTreeMap::new(),
             persist_status: "RAM saja (tanpa sandbox persist)".to_string(),
         }
     }
@@ -108,6 +124,10 @@ impl WaveState {
                 wave.learn_store = None;
                 wave.semantic_store = None;
                 wave.persist_dir = None;
+                #[cfg(unix)]
+                {
+                    wave.persist_dir_id = None;
+                }
                 wave.persist_status = format!("RAM saja; persist tidak terpasang: {reason}");
             }
         }
@@ -146,7 +166,8 @@ impl WaveState {
             PersistStore::open(&canonical, StoreKind::Semantic).map_err(|e| e.to_string())?;
         // Parse + restore utuh dulu; gagal berarti disk dibiarkan
         // apa adanya (toko tidak dipasang, tidak ada yang menimpa).
-        let (episodes, rules, skills, misses) = parse_learn_records(learn_store.iter())?;
+        let (episodes, rules, skills, misses, skill_const) =
+            parse_learn_records(learn_store.iter())?;
         let items = parse_semantic_records(semantic_store.iter())?;
         let mut learn = LearnStore::new();
         learn
@@ -165,8 +186,16 @@ impl WaveState {
         if semantic_report.quarantined.is_some() {
             notes.push("snapshot semantik rusak dikarantina, mulai kosong");
         }
+        self.skill_const = skill_const;
         self.learn_store = Some(learn_store);
         self.semantic_store = Some(semantic_store);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            self.persist_dir_id = std::fs::metadata(&canonical)
+                .ok()
+                .map(|meta| (meta.dev(), meta.ino()));
+        }
         self.persist_dir = Some(canonical);
         Ok(if notes.is_empty() {
             "persist sandbox aktif".to_string()
@@ -190,12 +219,30 @@ impl WaveState {
         let Some(dir) = &self.persist_dir else {
             return false;
         };
-        match std::fs::symlink_metadata(dir) {
-            Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {
-                std::fs::canonicalize(dir).is_ok_and(|canonical| canonical == *dir)
+        let meta = match std::fs::symlink_metadata(dir) {
+            Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => meta,
+            _ => return false,
+        };
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return false;
             }
-            _ => false,
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            // Path sama bukan cukup: folder pengganti di path
+            // yang sama punya dev+ino berbeda.
+            if self.persist_dir_id != Some((meta.dev(), meta.ino())) {
+                return false;
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = &meta;
+        std::fs::canonicalize(dir).is_ok_and(|canonical| canonical == *dir)
     }
 
     /// Simpan snapshot learn+semantik sekarang. Kegagalan simpan
@@ -212,9 +259,13 @@ impl WaveState {
             self.learn_store = None;
             self.semantic_store = None;
             self.persist_dir = None;
+            #[cfg(unix)]
+            {
+                self.persist_dir_id = None;
+            }
             return;
         }
-        let learn_records = learn_records(&self.learn);
+        let learn_records = learn_records(&self.learn, &self.skill_const);
         let semantic_records = semantic_records(&self.semantic);
         let result = (|| -> Result<(), String> {
             let learn_store = self.learn_store.as_mut().expect("persist aktif");
@@ -364,6 +415,168 @@ impl WaveState {
         self.persist_now();
     }
 
+    /// Pandangan belajar untuk otak lokal: aturan ajaran Bos
+    /// yang aktif, contoh skill hasil distilasi guru, dan usulan
+    /// alias dari miss berulang. Inilah yang membuat learn/
+    /// semantic ikut memutuskan perintah, bukan cuma cermin.
+    pub fn belajar_view(&self, now_unix: i64) -> crate::otak_lokal::BelajarView {
+        let mut aturan: Vec<(String, String)> = Vec::new();
+        for episode in self.learn.episodes() {
+            if episode.source != "ajaran" {
+                continue;
+            }
+            if let Some(rule) = self.learn.active_rule(&episode.key, now_unix, now_unix) {
+                let pasangan = (rule.key.clone(), rule.directive.clone());
+                if !aturan.contains(&pasangan) {
+                    aturan.push(pasangan);
+                }
+            }
+        }
+        let contoh = self
+            .learn
+            .skills()
+            .values()
+            // Skill yang kegagalan terverifikasinya melewati
+            // keberhasilannya tidak diajarkan lagi ke otak
+            // lokal sampai terbukti lagi.
+            .filter(|skill| skill.verified_failures <= skill.verified_successes)
+            .map(|skill| {
+                let konstanta = self.skill_const.get(&skill.name);
+                crate::distilasi::ContohDistilasi {
+                    kunci: skill.name.clone(),
+                    langkah: skill.steps.clone(),
+                    nama_skill: skill.name.clone(),
+                    app_asal: konstanta.and_then(|(app, _)| app.clone()),
+                    angka_asal: konstanta.and_then(|(_, angka)| angka.clone()).or_else(|| {
+                        skill.steps.iter().find_map(|l| {
+                            l.split(|c: char| !c.is_ascii_digit())
+                                .find(|w| !w.is_empty())
+                                .map(str::to_string)
+                        })
+                    }),
+                }
+            })
+            .collect();
+        let alias_usulan = self
+            .learn
+            .alias_proposals()
+            .into_iter()
+            .map(|p| (p.phrase, p.intended))
+            .collect();
+        let contoh_negatif = self
+            .learn
+            .episodes()
+            .iter()
+            .filter(|e| e.source == "negatif")
+            .map(|e| e.key.clone())
+            .collect();
+        crate::otak_lokal::BelajarView {
+            aturan,
+            contoh,
+            alias_usulan,
+            aksi_terakhir: self.aksi_terakhir.clone(),
+            contoh_negatif,
+        }
+    }
+
+    /// Catat aksi terakhir yang berhasil untuk perintah
+    /// referensial ("tutup itu", "ulangi").
+    pub fn catat_aksi_terakhir(&mut self, langkah: &str) {
+        self.aksi_terakhir = Some(langkah.to_string());
+    }
+
+    /// Catat kegagalan tafsir lokal sebagai contoh negatif:
+    /// tafsir serupa berikutnya diturunkan skornya.
+    pub fn catat_gagal_lokal(&mut self, teks: &str, at_unix: i64) {
+        let _ = self.learn.record_correction(
+            teks,
+            "tafsir lokal gagal dijalankan",
+            "coba jalur alternatif",
+            at_unix,
+            at_unix,
+            "negatif",
+        );
+        self.persist_now();
+    }
+
+    /// Simpan ajaran Bos ("kalau kubilang X maksudnya Y")
+    /// sebagai aturan bi-temporal + cermin semantik.
+    /// Mengembalikan true hanya bila ajaran benar-benar
+    /// tersimpan; ajaran yang memuat rahasia ditolak toko
+    /// belajar dan pemanggil wajib jujur soal itu (tidak boleh
+    /// bilang sudah ingat).
+    pub fn simpan_ajaran(&mut self, pemicu: &str, maksud: &str, at_unix: i64) -> bool {
+        let tersimpan = self
+            .learn
+            .record_correction(
+                pemicu,
+                "belum diajarkan",
+                maksud,
+                at_unix,
+                at_unix,
+                "ajaran",
+            )
+            .is_ok();
+        if !tersimpan {
+            return false;
+        }
+        let _ = self
+            .semantic
+            .upsert(&format!("{pemicu}: {maksud}"), Tier::Recall, at_unix);
+        self.persist_now();
+        true
+    }
+
+    /// Distilasi keberhasilan guru: rencana terverifikasi
+    /// digeneralisasi jadi skill/contoh lokal + miss tercatat
+    /// terpecahkan. Mengembalikan true bila tersimpan.
+    pub fn distilasi_guru(
+        &mut self,
+        tujuan: &str,
+        langkah: &[String],
+        apps: &std::collections::BTreeSet<String>,
+        at_unix: i64,
+    ) -> bool {
+        let Some(contoh) = crate::distilasi::generalisasi(tujuan, langkah, apps) else {
+            return false;
+        };
+        let langkah_ref: Vec<&str> = contoh.langkah.iter().map(String::as_str).collect();
+        let tersimpan = self
+            .learn
+            .record_skill_attempt(&contoh.nama_skill, &langkah_ref, true, true, at_unix)
+            .is_ok();
+        if tersimpan {
+            // Konstanta asal pelajaran disimpan apa adanya:
+            // langkah tersimpan sudah termasker slot, jadi
+            // app/angka asal tidak bisa diturunkan lagi nanti.
+            self.skill_const.insert(
+                contoh.nama_skill.clone(),
+                (contoh.app_asal.clone(), contoh.angka_asal.clone()),
+            );
+            if let Some(pertama) = langkah.first() {
+                let _ = self.learn.record_miss(tujuan, pertama);
+            }
+            let _ = self.semantic.upsert(
+                &format!("contoh {}: {}", contoh.kunci, contoh.langkah.join(" lalu ")),
+                Tier::Recall,
+                at_unix,
+            );
+            self.persist_now();
+        }
+        tersimpan
+    }
+
+    /// Catat miss yang belum terpecahkan lokal (cermin semantik
+    /// arsip; rahasia ditolak modul semantik).
+    pub fn catat_miss_belum(&mut self, teks: &str, at_unix: i64) {
+        let catatan = format!("miss belum terpecahkan: {teks}");
+        if self.semantic.items().iter().any(|i| i.text == catatan) {
+            return;
+        }
+        let _ = self.semantic.upsert(&catatan, Tier::Archival, at_unix);
+        self.persist_now();
+    }
+
     /// Kunci memori yang mirip secara semantik untuk saran saat
     /// recall persis tidak ketemu. Hanya kunci, bukan nilai.
     pub fn similar_memory_keys(&mut self, query: &str, at_unix: i64) -> Vec<String> {
@@ -389,6 +602,7 @@ impl WaveState {
                 || item.text.to_lowercase().starts_with(&prefix)
         });
         let learn = self.learn.forget_key(key);
+        self.skill_const.remove(&wanted);
         // Disk ikut dilupakan: snapshot baru tanpa kunci itu
         // disimpan, lalu karantina lama digosok (mungkin memuat
         // kunci yang sama).
@@ -422,6 +636,7 @@ impl WaveState {
     pub fn wipe_memory_mirrors(&mut self) {
         self.semantic.clear();
         self.learn.clear_all();
+        self.skill_const.clear();
         // Disk ikut dihapus menyeluruh: berkas utama, sisa
         // sementara, dan karantina kedua jenis toko. Kegagalan
         // disebut apa adanya di status, tidak diklaim terhapus.
@@ -433,6 +648,10 @@ impl WaveState {
                 self.learn_store = None;
                 self.semantic_store = None;
                 self.persist_dir = None;
+                #[cfg(unix)]
+                {
+                    self.persist_dir_id = None;
+                }
                 return;
             }
             let result = (|| -> Result<(), String> {
@@ -546,9 +765,16 @@ impl WaveState {
                 }
                 let observation = Observation::new(values, 1);
                 let report = validated.verify_claims(&claims, &observation, 1);
-                let decision =
-                    self.replan
-                        .after_subgoal(&validated, &completed, &observation, budget);
+                // Sesi replan baru per rencana: batas replan
+                // rencana lama tidak menghukum rencana berikutnya.
+                self.replan = ReplanSession::new();
+                let decision = self.replan.after_subgoal_fresh(
+                    &validated,
+                    &completed,
+                    &observation,
+                    budget,
+                    1,
+                );
                 format!(
                     "{} langkah, {} terverifikasi, {} false-success, \
                      bentuk terbaik {best_name}, replan: {}",
@@ -840,7 +1066,7 @@ impl WaveState {
         };
         let decision = self.proactive.evaluate(&trigger, now_ms, minute_of_day);
         let suggestion = decision.suggestion?;
-        if suggestion.auto_execute {
+        if suggestion.auto_execute() {
             return None;
         }
         let level = match suggestion.level {
@@ -1008,7 +1234,10 @@ fn name_hash(name: &str) -> String {
     crate::sha256::sha256_hex(name.as_bytes())
 }
 
-fn learn_records(learn: &LearnStore) -> BTreeMap<String, Record> {
+fn learn_records(
+    learn: &LearnStore,
+    skill_const: &BTreeMap<String, (Option<String>, Option<String>)>,
+) -> BTreeMap<String, Record> {
     let mut records = BTreeMap::new();
     for episode in learn.episodes() {
         let key = format!("episode:{:020}", episode.id);
@@ -1086,6 +1315,25 @@ fn learn_records(learn: &LearnStore) -> BTreeMap<String, Record> {
             );
         }
     }
+    for skill in learn.skills().values() {
+        if let Some((app_asal, angka_asal)) = skill_const.get(&skill.name) {
+            if app_asal.is_some() || angka_asal.is_some() {
+                let key = format!("skill-const:{}", name_hash(&skill.name));
+                records.insert(
+                    key.clone(),
+                    Record {
+                        key,
+                        value: join_fields(&[
+                            skill.name.clone(),
+                            app_asal.clone().unwrap_or_else(|| "-".to_string()),
+                            angka_asal.clone().unwrap_or_else(|| "-".to_string()),
+                        ]),
+                        updated_at: skill.promoted_at.unwrap_or(0),
+                    },
+                );
+            }
+        }
+    }
     for ((phrase, intended), count) in learn.misses() {
         let key = format!("miss:{}", name_hash(&format!("{phrase}\t{intended}")));
         records.insert(
@@ -1109,6 +1357,7 @@ fn parse_learn_records<'a>(
         Vec<Rule>,
         BTreeMap<String, Skill>,
         BTreeMap<(String, String), u32>,
+        BTreeMap<String, (Option<String>, Option<String>)>,
     ),
     String,
 > {
@@ -1118,6 +1367,7 @@ fn parse_learn_records<'a>(
     let mut skill_steps: BTreeMap<String, BTreeMap<usize, String>> = BTreeMap::new();
     let mut skill_step_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut misses = BTreeMap::new();
+    let mut skill_const: BTreeMap<String, (Option<String>, Option<String>)> = BTreeMap::new();
     for record in records {
         if let Some(id) = record.key.strip_prefix("episode:") {
             let fields = split_fields(&record.value)?;
@@ -1173,6 +1423,27 @@ fn parse_learn_records<'a>(
                 .entry(hash.to_string())
                 .or_default()
                 .insert(index, record.value.clone());
+        } else if record.key.starts_with("skill-const:") {
+            let fields = split_fields(&record.value)?;
+            if fields.len() != 3 {
+                return Err("rekaman konstanta skill snapshot tidak lengkap".to_string());
+            }
+            let app_asal = if fields[1] == "-" {
+                None
+            } else {
+                if crate::learn::contains_secret(&fields[1]) {
+                    return Err("konstanta app skill snapshot memuat rahasia".to_string());
+                }
+                Some(fields[1].clone())
+            };
+            let angka_asal = if fields[2] == "-" {
+                None
+            } else if !fields[2].is_empty() && fields[2].bytes().all(|b| b.is_ascii_digit()) {
+                Some(fields[2].clone())
+            } else {
+                return Err("konstanta angka skill snapshot tidak sah".to_string());
+            };
+            skill_const.insert(fields[0].clone(), (app_asal, angka_asal));
         } else if let Some(hash) = record.key.strip_prefix("skill:") {
             let fields = split_fields(&record.value)?;
             if fields.len() != 7 {
@@ -1226,7 +1497,9 @@ fn parse_learn_records<'a>(
     }
     episodes.sort_by_key(|e| e.id);
     rules.sort_by_key(|r| r.id);
-    Ok((episodes, rules, skills, misses))
+    // Konstanta hanya untuk skill yang benar-benar ada.
+    skill_const.retain(|name, _| skills.contains_key(name));
+    Ok((episodes, rules, skills, misses, skill_const))
 }
 
 fn semantic_records(semantic: &SemanticStore) -> BTreeMap<String, Record> {

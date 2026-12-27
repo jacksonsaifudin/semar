@@ -218,7 +218,7 @@ fn d_sidecar_subprocess_json_lines() {
     .unwrap();
     let cfg = SidecarConfig {
         kind: SidecarKind::WhisperCpp,
-        program: "python3".into(),
+        program: "/usr/bin/python3".into(),
         args: vec![script.to_string_lossy().into_owned()],
         timeout_ms: 5_000,
     };

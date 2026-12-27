@@ -321,7 +321,7 @@ fn niat_memori_salah_bentuk_tidak_ditawarkan_bridge() {
             );
         }
         assert!(
-            !out.message.contains("bisa diteruskan ke Otak AI"),
+            !out.message.contains("bisa diteruskan ke guru kepintaran"),
             "{command}: {}",
             out.message
         );
@@ -745,7 +745,7 @@ fn sinonim_niat_memori_tidak_ditawarkan_bridge() {
             );
         }
         assert!(
-            !out.message.contains("bisa diteruskan ke Otak AI"),
+            !out.message.contains("bisa diteruskan ke guru kepintaran"),
             "{command}: {}",
             out.message
         );

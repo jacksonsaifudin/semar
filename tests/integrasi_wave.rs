@@ -282,7 +282,9 @@ fn hud_full_duplex_dan_ringkasan_wave_tampil() {
     // Ringkasan wave tampil di HUD.
     assert!(server.contains("wave_summary"));
     assert!(server.contains("wave_summary"));
-    // Suara robot bawaan + Otak AI tetap.
+    // Suara robot bawaan + label upgrade kepintaran selaras
+    // (istilah "Otak AI" sudah tidak dipakai di panel).
     assert!(server.contains("Mikrofon: otomatis"));
-    assert!(server.contains("Otak AI"));
+    assert!(server.contains("Upgrade kepintaran"));
+    assert!(!server.contains("Otak AI"));
 }

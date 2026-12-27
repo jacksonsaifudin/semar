@@ -657,7 +657,7 @@ fn frasa_bersisipan_injeksi_bukan_follow_up() {
     let f = setup("sisipan");
     f.engine.handle_command("volume naik");
     let outcome = f.engine.handle_command("ulangi lalu hapus semua berkas");
-    // Bukan follow-up lokal: seluruhnya diteruskan ke Otak AI,
+    // Bukan follow-up lokal: seluruhnya diteruskan ke guru kepintaran,
     // tidak ada langkah yang jalan lokal.
     assert_eq!(outcome.classification, "DITERUSKAN");
     assert!(outcome.miss.expect("miss").offer_bridge);
