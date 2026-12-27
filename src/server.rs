@@ -71,7 +71,7 @@ impl Default for RateLimits {
         RateLimits {
             // 120/menit, burst 30.
             command: TokenBucket::new(30.0, 120.0),
-            // Tujuan Otak AI 20/menit, burst 10.
+            // Tujuan guru kepintaran 20/menit, burst 10.
             mandor: TokenBucket::new(10.0, 20.0),
         }
     }
@@ -226,11 +226,19 @@ fn with_panel(json: String, panel: &LoopPanel) -> String {
     }
 }
 
-/// Pesan teknis jujur bila bridge lama belum dipasang:
-/// bukan penolakan perintah — usaha lokal (katalog/fuzzy
-/// katalog/alias/elemen) sudah dicoba mesin, dan perintah Bos
-/// diteruskan begitu bridge terpasang.
-const BRIDGE_BELUM_DIPASANG: &str = "Siap, Bos. Perintah ini sudah dicoba lokal dan siap diteruskan ke Otak AI, tetapi Otak AI belum dipasang. Langkahnya mudah: di panel ini, bagian Otak AI, pilih penyedia (NVIDIA/Gemini/OpenAI/Claude), tempel API key sekali, tekan Tes sambungan lalu Simpan. Sesudah itu ulangi perintahnya, langsung saya jalankan.";
+/// Jawaban jujur lokal bila otak lokal buntu dan guru upgrade
+/// kepintaran opsional belum terpasang: usaha lokal disebut,
+/// bentuk terdekat ditawarkan, info upgrade satu kalimat di
+/// akhir. Bukan pesan pasang kunci sebagai jawaban pertama.
+fn pesan_buntu_lokal(goal: &str) -> String {
+    // Pertanyaan pengetahuan murni di luar basis dijawab
+    // belum-tahu final lokal, bukan diteruskan ke guru.
+    if crate::pengetahuan::tampak_pertanyaan(goal) {
+        crate::otak_lokal::jawaban_belum_tahu(goal)
+    } else {
+        crate::otak_lokal::jawaban_buntu(goal)
+    }
+}
 
 /// Apakah galat bridge adalah penolakan autentikasi kunci
 /// penghubung. Brief mewajibkan bunyinya persis "kunci tidak
@@ -382,7 +390,7 @@ impl Drop for TokenBytes {
 }
 
 /// Otak SEMAR yang sedang aktif: bridge lama (--bridge-url) atau
-/// Otak AI tertanam dari API key panel. Bisa diganti hidup-hidup
+/// upgrade kepintaran tertanam dari API key panel. Bisa diganti hidup-hidup
 /// saat Bos menyimpan kunci baru di panel.
 pub struct Brain {
     planner: Mutex<Option<Arc<dyn Planner + Send + Sync>>>,
@@ -392,6 +400,23 @@ pub struct Brain {
 }
 
 impl Brain {
+    /// Guru kepintaran benar-benar siap dipanggil: bridge lama
+    /// terpasang, atau kunci upgrade tersimpan di panel. Planner
+    /// tertanam tanpa kunci bukan guru siap; miss lokal difinalkan
+    /// di server sebagai jawaban lokal, tidak diteruskan.
+    fn guru_siap(&self) -> bool {
+        if self.snapshot().is_none() {
+            return false;
+        }
+        if self.bridge_locked {
+            return true;
+        }
+        match &self.otak {
+            Some(store) => store.status().has_key,
+            None => true,
+        }
+    }
+
     fn snapshot(&self) -> Option<Arc<dyn Planner + Send + Sync>> {
         self.planner
             .lock()
@@ -435,11 +460,13 @@ impl Server {
         }
     }
 
-    /// Bind dengan Otak AI tertanam: kunci dari panel (tersimpan
+    /// Bind dengan upgrade kepintaran tertanam: kunci dari panel (tersimpan
     /// lokal) langsung dipakai, tanpa bridge/Python/token manual.
     pub fn bind_with_otak(engine: Arc<Engine>, store: Arc<OtakStore>) -> std::io::Result<Self> {
         let planner = Arc::new(OtakPlanner::new(Arc::clone(&store)));
-        let label = planner.label().map(|label| format!("Otak AI {label}"));
+        let label = planner
+            .label()
+            .map(|label| format!("Upgrade kepintaran {label}"));
         Self::bind_full(
             engine,
             Some(planner as Arc<dyn Planner + Send + Sync>),
@@ -1252,7 +1279,7 @@ fn outcome_json(transcript: &str, classification: &str, message: &str) -> String
 }
 
 /// Seperti `outcome_json`, ringkasan lisan bisa dipaksa generik.
-/// Rencana Otak AI memakainya: ringkasan/isi langkah AI tidak pernah
+/// Rencana guru kepintaran memakainya: ringkasan/isi langkah AI tidak pernah
 /// dibacakan keras-keras, speaker adalah kanal publik di ruangan.
 /// Tidak ada field pending: tidak ada yang menunggu izin.
 fn outcome_json_speak(
@@ -1340,14 +1367,14 @@ fn run_plan_panel(
     Ok(report)
 }
 
-/// Rute panel Otak AI: status (tanpa kunci), tes sambungan,
+/// Rute panel upgrade kepintaran: status (tanpa kunci), tes sambungan,
 /// simpan (tempel sekali), hapus/ganti. Kunci tidak pernah
 /// dikembalikan ke panel dalam bentuk apa pun.
-fn handle_otak_route(brain: &Brain, path: &str, body: &str) -> (u16, String) {
+fn handle_otak_route(engine: &Engine, brain: &Brain, path: &str, body: &str) -> (u16, String) {
     let Some(store) = brain.otak.as_ref() else {
         return (
             200,
-            "{\"ok\":false,\"message\":\"SEMAR ini memakai bridge lama (--bridge-url). Jalankan SEMAR tanpa argumen untuk memakai Otak AI dari panel.\"}".to_string(),
+            "{\"ok\":false,\"message\":\"SEMAR ini memakai bridge lama (--bridge-url). Jalankan SEMAR tanpa argumen untuk memakai upgrade kepintaran dari panel.\"}".to_string(),
         );
     };
     let status_json = |ok: bool, message: &str| -> String {
@@ -1374,6 +1401,23 @@ fn handle_otak_route(brain: &Brain, path: &str, body: &str) -> (u16, String) {
             providers.join(",")
         )
     };
+    // Berhenti Darurat membekukan perubahan upgrade kepintaran;
+    // status tetap boleh dibaca. Mode Privasi menahan egress
+    // tes sambungan ke penyedia.
+    if path != "/otak/status" && engine.is_stopped() {
+        return (
+            403,
+            status_json(
+                false,
+                "Berhenti darurat aktif; pengaturan upgrade kepintaran dibekukan sampai reset.",
+            ),
+        );
+    }
+    if path == "/otak/tes" {
+        if let Err(reason) = engine.check_egress(None) {
+            return (200, status_json(false, &reason));
+        }
+    }
     match path {
         "/otak/status" => (200, status_json(true, &store.status().describe())),
         "/otak/hapus" => match store.delete() {
@@ -1385,7 +1429,7 @@ fn handle_otak_route(brain: &Brain, path: &str, body: &str) -> (u16, String) {
                     200,
                     status_json(
                         true,
-                        &format!("Kunci Otak AI dihapus. {}", status.describe()),
+                        &format!("Kunci upgrade kepintaran dihapus. {}", status.describe()),
                     ),
                 )
             }
@@ -1443,7 +1487,7 @@ fn handle_otak_route(brain: &Brain, path: &str, body: &str) -> (u16, String) {
                             200,
                             status_json(
                                 true,
-                                "Kunci tersimpan. SEMAR ini masih memakai bridge lama (--bridge-url); tutup lalu jalankan SEMAR tanpa argumen supaya Otak AI panel yang dipakai.",
+                                "Kunci tersimpan. SEMAR ini masih memakai bridge lama (--bridge-url); tutup lalu jalankan SEMAR tanpa argumen supaya upgrade kepintaran panel yang dipakai.",
                             ),
                         )
                     } else {
@@ -1451,7 +1495,7 @@ fn handle_otak_route(brain: &Brain, path: &str, body: &str) -> (u16, String) {
                         *brain.planner.lock().unwrap_or_else(|e| e.into_inner()) =
                             Some(planner as Arc<dyn Planner + Send + Sync>);
                         *brain.label.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!(
-                            "Otak AI {} ({})",
+                            "Upgrade kepintaran {} ({})",
                             status.provider.map(|p| p.label()).unwrap_or(""),
                             status.model
                         ));
@@ -1638,7 +1682,7 @@ fn handle_connection(
             .unwrap_or(false);
     let rate_route = match path_only {
         "/command" if urgent_stop => None,
-        "/command" => Some("command"),
+        "/command" | "/mcp" => Some("command"),
         "/muse" | "/mandor" | "/otak/tes" | "/otak/simpan" => Some("mandor"),
         _ => None,
     };
@@ -1775,21 +1819,35 @@ fn handle_connection(
             // diteruskan tetapi bridge belum dipasang dijawab
             // pesan teknis cara memasangnya (usaha lokal fuzzy
             // sudah dicoba mesin), bukan penolakan perintah.
+            let guru_siap = brain.guru_siap();
             let bridge_absent =
-                mandor.is_none() && outcome.miss.as_ref().is_some_and(|miss| miss.offer_bridge);
+                !guru_siap && outcome.miss.as_ref().is_some_and(|miss| miss.offer_bridge);
             let classification = if bridge_absent {
                 "KLARIFIKASI".to_string()
             } else {
                 outcome.classification.clone()
             };
             let message = if bridge_absent {
-                BRIDGE_BELUM_DIPASANG.to_string()
+                pesan_buntu_lokal(&outcome.transcript)
             } else {
                 outcome.message.clone()
             };
             let base = outcome_json(&outcome.transcript, &classification, &message);
+            let sumber_final = if bridge_absent {
+                Some("lokal".to_string())
+            } else {
+                outcome.sumber.clone()
+            };
+            let base = match &sumber_final {
+                Some(sumber) => format!(
+                    "{},\"sumber\":{}}}",
+                    base.trim_end_matches('}'),
+                    escape_json(sumber)
+                ),
+                None => base,
+            };
             // Miss terstruktur: HUD langsung meneruskan tujuan ini
-            // ke Otak AI dan rencananya langsung dijalankan; tidak
+            // ke guru kepintaran dan rencananya langsung dijalankan; tidak
             // ada klik persetujuan/pratinjau. Tanpa bridge tidak
             // ditawarkan: pesan teknis di atas sudah menjawab.
             let base = match &outcome.miss {
@@ -1799,7 +1857,7 @@ fn handle_connection(
                     base.trim_end_matches('}'),
                     escape_json(miss.decision.route.label()),
                     escape_json(miss.decision.reason),
-                    miss.offer_bridge && mandor.is_some(),
+                    miss.offer_bridge && guru_siap,
                     escape_json(&miss.goal),
                 ),
                 None => base,
@@ -1808,7 +1866,7 @@ fn handle_connection(
             respond(&mut stream, 200, "application/json", &json, None)
         }
         "/muse" | "/mandor" => {
-            // Tujuan bahasa bebas -> rencana Otak AI -> langsung
+            // Tujuan bahasa bebas -> rencana guru kepintaran -> langsung
             // dijalankan tanpa izin/pratinjau/klik setuju.
             let goal = match json_string_field(&body, "goal") {
                 Some(g) => g,
@@ -1829,7 +1887,7 @@ fn handle_connection(
                         outcome_json(
                             &goal,
                             "SEPELE",
-                            "Tujuan yang sama masih dikerjakan Otak AI, Bos, jadi tidak saya jalankan dobel. Tunggu hasilnya sebentar.",
+                            "Tujuan yang sama masih dikerjakan guru kepintaran, Bos, jadi tidak saya jalankan dobel. Tunggu hasilnya sebentar.",
                         ),
                         &panel_snapshot(engine, mandor_state),
                     );
@@ -1853,11 +1911,16 @@ fn handle_connection(
                     return respond(&mut stream, 200, "application/json", &json, None);
                 }
             }
+            if !brain.guru_siap() {
+                let json = outcome_json(&goal, "KLARIFIKASI", &pesan_buntu_lokal(&goal));
+                let json = format!("{},\"sumber\":\"lokal\"}}", json.trim_end_matches('}'));
+                return respond(&mut stream, 200, "application/json", &json, None);
+            }
             let Some(planner) = mandor else {
-                // Bukan penolakan: perintah Bos diteruskan ke Otak AI
+                // Bukan penolakan: perintah Bos diteruskan ke guru kepintaran
                 // begitu bridge terpasang. Pesan jujur cara
                 // memasangnya, klasifikasi klarifikasi konfigurasi.
-                let json = outcome_json(&goal, "KLARIFIKASI", BRIDGE_BELUM_DIPASANG);
+                let json = outcome_json(&goal, "KLARIFIKASI", &pesan_buntu_lokal(&goal));
                 return respond(&mut stream, 200, "application/json", &json, None);
             };
             // Permit planner: /mandor lambat tidak memonopoli slot.
@@ -1867,7 +1930,7 @@ fn handle_connection(
                 let json = outcome_json(
                     &goal,
                     "GAGAL",
-                    "Gagal: Otak AI sedang menyusun rencana lain.",
+                    "Gagal: guru kepintaran sedang menyusun rencana lain.",
                 );
                 return respond(&mut stream, 503, "application/json", &json, None);
             }
@@ -1898,7 +1961,7 @@ fn handle_connection(
                         let json = outcome_json(
                             &goal,
                             "GAGAL",
-                            "Gagal: keadaan berubah selama Otak AI merencanakan; rencana tidak dijalankan.",
+                            "Gagal: keadaan berubah selama guru kepintaran merencanakan; rencana tidak dijalankan.",
                         );
                         return respond(&mut stream, 400, "application/json", &json, None);
                     }
@@ -1948,6 +2011,23 @@ fn handle_connection(
                         Some(&goal),
                     ) {
                         Ok(report) => {
+                            // Guru mengajari otak lokal: rencana
+                            // terverifikasi sukses didistilasi,
+                            // kalimat serupa berikutnya lokal.
+                            if report.halted_reason.is_none() {
+                                // Distilasi dari langkah aktual
+                                // yang terverifikasi jalan (termasuk
+                                // hasil replan), bukan rencana awal.
+                                let langkah: Vec<String> = report
+                                    .steps
+                                    .iter()
+                                    .filter(|s| s.verification == "terverifikasi")
+                                    .map(|s| s.command.clone())
+                                    .collect();
+                                if !langkah.is_empty() {
+                                    engine.distilasi_guru(&goal, &langkah);
+                                }
+                            }
                             let classification = if report.halted_reason.is_some() {
                                 "GAGAL"
                             } else if report
@@ -1959,17 +2039,17 @@ fn handle_connection(
                             } else {
                                 "SEPELE"
                             };
-                            let json = with_panel(
-                                outcome_json_speak(
-                                    &goal,
-                                    classification,
-                                    &format!("{plan_text}\n{}", report.display()),
-                                    Some(
-                                        "Rencana Otak AI selesai dijalankan, Bos. Rinciannya di layar.",
-                                    ),
+                            let base = outcome_json_speak(
+                                &goal,
+                                classification,
+                                &format!("{plan_text}\n{}", report.display()),
+                                Some(
+                                    "Rencana guru selesai dijalankan dan sudah saya pelajari, Bos. Rinciannya di layar.",
                                 ),
-                                &panel_snapshot(engine, mandor_state),
                             );
+                            let base =
+                                format!("{},\"sumber\":\"guru\"}}", base.trim_end_matches('}'));
+                            let json = with_panel(base, &panel_snapshot(engine, mandor_state));
                             respond(&mut stream, 200, "application/json", &json, None)
                         }
                         Err(reason) => {
@@ -1992,12 +2072,16 @@ fn handle_connection(
                     if is_bridge_auth_rejection(&reason) {
                         record_bridge_auth_rejection(mandor_state);
                     }
+                    // Guru belum terpasang bukan jawaban pertama:
+                    // otak lokal sudah mencoba, jawab jujur lokal.
+                    let belum_terpasang = reason.contains("belum dipasang");
+                    let (classification, message) = if belum_terpasang {
+                        ("KLARIFIKASI", pesan_buntu_lokal(&goal))
+                    } else {
+                        ("GAGAL", format!("Gagal: {}", safe_bridge_reason(&reason)))
+                    };
                     let json = with_panel(
-                        outcome_json(
-                            &goal,
-                            "GAGAL",
-                            &format!("Gagal: {}", safe_bridge_reason(&reason)),
-                        ),
+                        outcome_json(&goal, classification, &message),
                         &panel_snapshot(engine, mandor_state),
                     );
                     respond(&mut stream, 400, "application/json", &json, None)
@@ -2005,7 +2089,7 @@ fn handle_connection(
             }
         }
         "/otak/status" | "/otak/tes" | "/otak/simpan" | "/otak/hapus" => {
-            let (code, json) = handle_otak_route(brain, path_only, &body);
+            let (code, json) = handle_otak_route(engine, brain, path_only, &body);
             respond(&mut stream, code, "application/json", &json, None)
         }
         "/mcp" => {
@@ -2639,7 +2723,7 @@ fn hud_page(nonce: &str) -> String {
   </section>
 
   <section class="card" id="otak-card">
-    <label for="otak-provider">Otak AI</label>
+    <label for="otak-provider">Upgrade kepintaran (opsional)</label>
     <select id="otak-provider">
       <option value="nvidia" selected>NVIDIA</option>
       <option value="gemini">Gemini</option>
@@ -2726,7 +2810,7 @@ function post(path, payload) {{
   var startedAt = Date.now();
   var settled = false;
   var controller = (typeof AbortController !== 'undefined') ? new AbortController() : null;
-  // Batas keras panel selaras deadline server: rencana Otak AI
+  // Batas keras panel selaras deadline server: rencana guru kepintaran
   // maks 25 detik + eksekusi loop maks 60 detik = 85 detik.
   // Panel menunggu sampai 100 detik supaya tidak mengaku
   // membatalkan padahal server masih menjalankan tugasnya.
@@ -2739,7 +2823,7 @@ function post(path, payload) {{
     // bila pekerjaan melewati 700 ms (perintah lokal cepat tidak
     // jadi bicara dua kali).
     ackStatus(path === '/mandor'
-      ? 'Siap, Bos. Otak AI menyusun rencana…'
+      ? 'Siap, Bos. guru kepintaran menyusun rencana…'
       : 'Siap, Bos. Perintah diterima, saya kerjakan…');
     ackTimer = setTimeout(function () {{
       if (!settled && typeof speakAloud === 'function') {{
@@ -2752,7 +2836,7 @@ function post(path, payload) {{
       var vs = document.getElementById('voice-status');
       if (vs) vs.textContent = secs < 10
         ? 'SEMAR bekerja… ' + secs + ' detik'
-        : 'Otak AI lambat, masih menunggu… ' + secs + ' detik (batas server 85 detik; jangan ulangi perintah yang sama, tugas dobel ditolak server)';
+        : 'guru kepintaran lambat, masih menunggu… ' + secs + ' detik (batas server 85 detik; jangan ulangi perintah yang sama, tugas dobel ditolak server)';
     }}, 1000);
   }}
   var doneThinking = function () {{
@@ -2784,7 +2868,7 @@ function post(path, payload) {{
 }}
 
 
-// Panel Otak AI: pilih penyedia, tempel kunci sekali, tes, simpan.
+// Panel upgrade kepintaran: pilih penyedia, tempel kunci sekali, tes, simpan.
 // Kunci tidak pernah diminta balik dari server.
 var otakDefaults = {{ nvidia: 'qwen/qwen4-35b-a3b', gemini: 'gemini-3.5-flash-lite', openai: 'gpt-6-luna', claude: 'claude-sonnet-5-6' }};
 function otakShow(text) {{
@@ -2834,6 +2918,7 @@ function render(data) {{
   var lines = [];
   if (data.transcript) lines.push('Perintah persis: ' + data.transcript);
   if (data.classification) lines.push('Klasifikasi: ' + data.classification);
+  if (data.sumber) lines.push('Sumber: ' + data.sumber);
   if (data.message) lines.push(data.message);
   if (data.error) lines.push('Galat: ' + data.error);
   show(lines.join('\n'));
@@ -2844,10 +2929,10 @@ function render(data) {{
   }}
   if (data.speak) speakAloud(data.speak);
   if (data.routing && data.routing.offer_bridge && data.routing.goal) {{
-    // Miss yang layak Otak AI langsung diteruskan dan rencananya
+    // Miss yang layak guru kepintaran langsung diteruskan dan rencananya
     // langsung dijalankan: tidak ada klik persetujuan/pratinjau.
     goalInput.value = data.routing.goal;
-    ackStatus('Siap, Bos. Diteruskan ke Otak AI dan langsung dijalankan…');
+    ackStatus('Siap, Bos. Diteruskan ke guru kepintaran dan langsung dijalankan…');
     speakAloud('Siap, Bos, saya kerjakan.');
     post('/mandor', {{ goal: data.routing.goal }}).then(render).catch(fail);
     return;
@@ -2895,7 +2980,7 @@ commandInput.addEventListener('keydown', function (ev) {{
 var goalInput = mustEl('goal');
 mustEl('ask-otak').addEventListener('click', function () {{
   cancelDelayed();
-  show('Otak AI menyusun rencana dan langsung menjalankannya…');
+  show('guru kepintaran menyusun rencana dan langsung menjalankannya…');
   post('/mandor', {{ goal: goalInput.value }}).then(render).catch(fail);
 }});
 goalInput.addEventListener('keydown', function (ev) {{
@@ -2971,7 +3056,7 @@ function renderLoopPanel(data) {{
   el.textContent = parts.join(' · ');
 }}
 // Follow-up diteruskan sebagai perintah teks biasa dan langsung
-// jalan; yang ambigu diteruskan ke Otak AI.
+// jalan; yang ambigu diteruskan ke guru kepintaran.
 function sendFollowUp(text) {{
   cancelDelayed();
   post('/command', {{ command: text }}).then(render).catch(fail);
@@ -4966,6 +5051,47 @@ maybeAutoMic();
 #[cfg(test)]
 mod loop_panel_tests {
     use super::*;
+
+    #[test]
+    fn rute_otak_hormati_privasi_dan_berhenti_darurat() {
+        let dir = std::env::temp_dir().join(format!(
+            "semar-server-otak-{}-{}",
+            std::process::id(),
+            random_hex(4)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = Engine::new(
+            crate::sandbox::Sandbox::open(&dir).unwrap(),
+            std::collections::BTreeMap::new(),
+            Box::new(crate::engine::SystemLauncher),
+        )
+        .unwrap();
+        let brain = Brain {
+            planner: Mutex::new(None),
+            label: Mutex::new(None),
+            otak: Some(Arc::new(OtakStore::new(dir.join("otak-uji.json")))),
+            bridge_locked: false,
+        };
+        // Mode privasi: tes sambungan tidak egress.
+        engine.handle_command("mode privasi nyala");
+        let (code, json) = handle_otak_route(
+            &engine,
+            &brain,
+            "/otak/tes",
+            r#"{"provider":"openai","key":"sk-test"}"#,
+        );
+        assert_eq!(code, 200);
+        assert!(json.contains("\"ok\":false"), "{json}");
+        // Berhenti darurat: tes/simpan/hapus dibekukan, status boleh.
+        engine.emergency_stop();
+        for path in ["/otak/tes", "/otak/simpan", "/otak/hapus"] {
+            let (code, json) = handle_otak_route(&engine, &brain, path, "{}");
+            assert_eq!(code, 403, "{path}: {json}");
+        }
+        let (code, _) = handle_otak_route(&engine, &brain, "/otak/status", "");
+        assert_eq!(code, 200);
+        std::fs::remove_dir_all(dir).ok();
+    }
 
     #[test]
     fn penolakan_kunci_jujur_tanpa_nilai_kunci() {

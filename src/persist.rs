@@ -269,15 +269,208 @@ fn strip_invisible(text: &str) -> String {
         .collect()
 }
 
+/// Lindungi segmen identitas terstruktur internal dari
+/// redaksi: digest SHA-256 (`skill:<hex64>`, `miss:<hex64>`)
+/// dan id numerik zero-padded (`item:<20 digit>`,
+/// `episode:<20 digit>`). Keduanya bukan rahasia, dan
+/// meredaksinya merusak restore snapshot (kunci langkah tidak
+/// lagi cocok dengan skillnya, id item tidak terbaca). Hanya
+/// bentuk `pengenal:<segmen>` tanpa spasi yang dilindungi,
+/// pengenal yang memuat kata label rahasia (token/key/
+/// password/...) tidak pernah dilindungi, dan hash/kartu
+/// telanjang di kalimat tetap diredaksi seperti sebelumnya.
+fn protect_structured_digests(text: &str) -> (String, Vec<String>) {
+    const LABEL_WORDS: &[&str] = &[
+        "password",
+        "passwd",
+        "pass",
+        "pwd",
+        "token",
+        "secret",
+        "key",
+        "auth",
+        "session",
+        "cookie",
+        "otp",
+        "pin",
+        "cvv",
+        "nik",
+        "ktp",
+        "rahasia",
+        "kredensial",
+        "credential",
+        "mnemonic",
+        "seed",
+        "sandi",
+        "bearer",
+        "signature",
+        "passphrase",
+        "passcode",
+    ];
+    if text.contains('\u{e000}') {
+        return (text.to_string(), Vec::new());
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut segments: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        // Panjang segmen terstruktur sesudah ':' di posisi i.
+        let segment_len = if bytes[i] == b':' {
+            let rest = &bytes[i + 1..];
+            let hex64 = rest.len() >= 64
+                && rest[..64]
+                    .iter()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+                && (rest.len() == 64
+                    || !(rest[64].is_ascii_digit() || (b'a'..=b'f').contains(&rest[64])));
+            if hex64 {
+                Some(64)
+            } else {
+                // Id zero-padded: >=8 nol di depan, total 16-20
+                // digit, tidak diikuti digit lagi.
+                let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+                let leading_zeros = rest.iter().take_while(|b| **b == b'0').count();
+                if (16..=20).contains(&digits) && leading_zeros >= 8 {
+                    Some(digits)
+                } else {
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(segment_len) = segment_len {
+            // Pengenal sebelum ':' (huruf/angka/strip/garis bawah).
+            let mut start = i;
+            while start > 0
+                && (bytes[start - 1].is_ascii_alphanumeric()
+                    || bytes[start - 1] == b'-'
+                    || bytes[start - 1] == b'_')
+            {
+                start -= 1;
+            }
+            let prefix = text[start..i].to_ascii_lowercase();
+            let boundary_ok = start == 0
+                || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+            if boundary_ok
+                && !prefix.is_empty()
+                && prefix.as_bytes()[0].is_ascii_alphabetic()
+                && !LABEL_WORDS.iter().any(|w| prefix.contains(w))
+            {
+                out.push(':');
+                segments.push(text[i + 1..i + 1 + segment_len].to_string());
+                out.push_str(&format!("\u{e000}{}\u{e001}", segments.len() - 1));
+                i += 1 + segment_len;
+                continue;
+            }
+        }
+        let ch_len = utf8_len(bytes[i]).min(bytes.len() - i);
+        out.push_str(&text[i..i + ch_len]);
+        i += ch_len;
+    }
+    (out, segments)
+}
+
+fn restore_structured_digests(text: &str, segments: &[String]) -> String {
+    let mut out = text.to_string();
+    for (n, segment) in segments.iter().enumerate() {
+        out = out.replace(&format!("\u{e000}{n}\u{e001}"), segment);
+    }
+    out
+}
+
+/// Lindungi frasa jinak label-lemah + kata polos di tengah
+/// kalimat ("token bucket membatasi...", "secret santa di
+/// kantor", "sandi morse dipelajari", "password manager
+/// membantu...") dari sapuan routing. Routing dirancang untuk
+/// egress bridge dan meredaksi kata sesudah label apa pun;
+/// persist menyimpan memori pemilik, jadi frasa jinak yang
+/// sama tidak boleh rusak di disk. Label kuat (password/pwd/
+/// passphrase/otp/pin/cvv/ktp/nik/mnemonic/seed/rahasia/
+/// kredensial) dan nilai berbentuk kredensial tidak pernah
+/// dilindungi: pipeline persist di atas sudah menilai mereka,
+/// dan routing tetap menangkap sisanya.
+fn protect_benign_label_phrases(text: &str) -> (String, Vec<String>) {
+    // HANYA frasa kolokasi jinak persis yang dilindungi.
+    // Deskriptor kredensial (wifi/key/api/akun/server/bank/
+    // manager + nilai) tidak pernah dilindungi: "sandi wifi
+    // hunter2" dan "password manager kudaterbang" wajib
+    // terlihat routing::redact_sensitive dan teredaksi.
+    const BENIGN_PHRASES: &[&str] = &[
+        "token bucket",
+        "secret santa",
+        "sandi morse",
+        "sandi pramuka",
+        "cookie consent",
+        "session timeout",
+        "session belajar",
+        "cookie resep",
+        "authorization flow",
+        "password manager membantu",
+    ];
+    if text.contains('\u{e002}') {
+        return (text.to_string(), Vec::new());
+    }
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut phrases: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < text.len() {
+        let boundary_left = i == 0 || !text.as_bytes()[i - 1].is_ascii_alphanumeric();
+        let matched = if boundary_left {
+            BENIGN_PHRASES.iter().find(|phrase| {
+                lower[i..].starts_with(**phrase)
+                    && text
+                        .as_bytes()
+                        .get(i + phrase.len())
+                        .is_none_or(|b| !b.is_ascii_alphanumeric())
+            })
+        } else {
+            None
+        };
+        if let Some(phrase) = matched {
+            phrases.push(text[i..i + phrase.len()].to_string());
+            out.push_str(&format!("\u{e002}{}\u{e003}", phrases.len() - 1));
+            i += phrase.len();
+        } else {
+            let ch_len = utf8_len(text.as_bytes()[i]).min(text.len() - i);
+            out.push_str(&text[i..i + ch_len]);
+            i += ch_len;
+        }
+    }
+    (out, phrases)
+}
+
+fn restore_benign_label_phrases(text: &str, phrases: &[String]) -> String {
+    let mut out = text.to_string();
+    for (n, phrase) in phrases.iter().enumerate() {
+        out = out.replace(&format!("\u{e002}{n}\u{e003}"), phrase);
+    }
+    out
+}
+
 fn redact_inner(text: &str) -> (String, bool) {
     let mut found = false;
-    let mut s = strip_invisible(text);
+    let stripped = strip_invisible(text);
+    let (mut s, digests) = protect_structured_digests(&stripped);
     s = redact_pem(&s, &mut found);
     s = redact_url_credentials(&s, &mut found);
     s = redact_card_numbers(&s, &mut found);
     s = redact_labelled(&s, &mut found);
     s = redact_token_shapes(&s, &mut found);
-    (s, found)
+    // Gabung penyaring routing yang sudah dikeraskan (label
+    // majemuk/typo/leet, deskriptor, kartu bertitik dan 15
+    // digit Luhn, userinfo URL, PEM) supaya persist tidak
+    // pernah lebih lemah dari gerbang bridge, dengan frasa
+    // jinak label-lemah dilindungi dari over-redaksi egress.
+    let (protected, phrases) = protect_benign_label_phrases(&s);
+    let routed = crate::routing::redact_sensitive(&protected);
+    if routed != protected {
+        found = true;
+    }
+    s = restore_benign_label_phrases(&routed, &phrases);
+    (restore_structured_digests(&s, &digests), found)
 }
 
 fn redact_pem(text: &str, found: &mut bool) -> String {
@@ -366,7 +559,7 @@ fn card_pattern_len(b: &[u8]) -> Option<usize> {
         }
         idx += 4;
         if group < 3 {
-            if idx >= b.len() || !(b[idx] == b' ' || b[idx] == b'-') {
+            if idx >= b.len() || !(b[idx] == b' ' || b[idx] == b'-' || b[idx] == b'.') {
                 return None;
             }
             idx += 1;
@@ -392,6 +585,7 @@ fn utf8_len(first: u8) -> usize {
 }
 
 const LABEL_KEYWORDS: &[&str] = &[
+    "seed phrase",
     "kata sandi",
     "kata-sandi",
     "katasandi",
@@ -413,6 +607,15 @@ const LABEL_KEYWORDS: &[&str] = &[
     "sandi",
     "otp",
     "pin",
+    "pwd",
+    "passphrase",
+    "passcode",
+    "cvv",
+    "mnemonic",
+    "rahasia",
+    "kredensial",
+    "ktp",
+    "nik",
 ];
 
 fn credential_like(word: &str) -> bool {
@@ -509,20 +712,31 @@ fn redact_labelled(text: &str, found: &mut bool) -> String {
                 }
             }
         }
-        // Nilai: kutip pembuka opsional, lalu sampai spasi/batas.
+        // Nilai: kutip pembuka opsional. Nilai berkutip boleh
+        // multi-kata (password="rahasia besar banget"): seluruh
+        // isi kutip adalah nilainya, bukan kata pertama saja.
+        // Tanpa kutip penutup, nilai berjalan sampai akhir teks.
         let mut value_start = j;
+        let mut quote: Option<u8> = None;
         if value_start < text.len() && (bytes[value_start] == b'"' || bytes[value_start] == b'\'') {
+            quote = Some(bytes[value_start]);
             value_start += 1;
         }
         let mut value_end = value_start;
-        while value_end < text.len()
-            && !bytes[value_end].is_ascii_whitespace()
-            && !matches!(
-                bytes[value_end],
-                b',' | b';' | b')' | b']' | b'}' | b'"' | b'\''
-            )
-        {
-            value_end += 1;
+        if let Some(q) = quote {
+            while value_end < text.len() && bytes[value_end] != q {
+                value_end += 1;
+            }
+        } else {
+            while value_end < text.len()
+                && !bytes[value_end].is_ascii_whitespace()
+                && !matches!(
+                    bytes[value_end],
+                    b',' | b';' | b')' | b']' | b'}' | b'"' | b'\''
+                )
+            {
+                value_end += 1;
+            }
         }
         let value = &text[value_start..value_end];
         let should_redact = !value.is_empty()
@@ -588,7 +802,14 @@ fn token_is_secret(core: &str) -> bool {
         return true;
     }
     // Digit telanjang sangat panjang (nomor kartu/akun).
-    if core.len() >= 15 && core.chars().all(|c| c.is_ascii_digit()) {
+    // 15 digit hanya rahasia bila nomor kartu Luhn-valid
+    // (selaras routing::contains_card_number): nomor pesanan
+    // 15 digit non-Luhn bukan rahasia dan tidak boleh merusak
+    // restore snapshot yang memuatnya.
+    if core.len() == 15 && core.chars().all(|c| c.is_ascii_digit()) {
+        return crate::routing::contains_card_number(core);
+    }
+    if core.len() >= 16 && core.chars().all(|c| c.is_ascii_digit()) {
         return true;
     }
     // Token campuran panjang berbentuk kredensial.
@@ -1203,7 +1424,7 @@ impl PersistStore {
         // Baca terbatas: berkas yang tumbuh di tengah baca tetap
         // tidak bisa memaksa alokasi tak terbatas.
         let mut bytes = Vec::with_capacity(metadata.len() as usize);
-        let file = std::fs::File::open(&target)?;
+        let file = open_regular_no_follow(&target, false)?;
         file.take(MAX_FILE_BYTES as u64 + 1)
             .read_to_end(&mut bytes)?;
         match decode_snapshot(self.kind, &bytes) {
@@ -1343,34 +1564,108 @@ fn refuse_symlink(path: &Path) -> Result<(), PersistError> {
     Ok(())
 }
 
+/// Buka berkas biasa tanpa mengikuti tautan, dinilai dari
+/// handle yang sama dengan yang dibaca/ditulis (tanpa jendela
+/// check-then-open lewat path):
+///
+/// - Unix: `O_NOFOLLOW|O_NONBLOCK` (flag terverifikasi
+///   `sandbox::oflags`); symlink gagal dibuka, FIFO tidak
+///   menggantung lalu ditolak metadata handle.
+/// - Windows: `FILE_FLAG_OPEN_REPARSE_POINT` membuka
+///   symlink/junction apa adanya, lalu atribut reparse pada
+///   handle ditolak.
+/// - Wajib berkas biasa; hardlink ditolak (`nlink != 1` di
+///   Unix, `sandbox::reject_hardlink` di non-Unix) supaya isi
+///   berkas di luar direktori toko tidak pernah dibaca/ditimpa
+///   lewat nama di dalam toko.
+#[cfg(all(unix, target_os = "macos"))]
+const ELOOP: i32 = 62;
+#[cfg(all(unix, not(target_os = "macos")))]
+const ELOOP: i32 = 40;
+
+fn open_regular_no_follow(path: &Path, write: bool) -> Result<std::fs::File, PersistError> {
+    let mut options = OpenOptions::new();
+    if write {
+        options.write(true);
+    } else {
+        options.read(true);
+    }
+    #[cfg(unix)]
+    {
+        use crate::sandbox::oflags::{NOFOLLOW, NONBLOCK};
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(NOFOLLOW | NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path).map_err(|e| {
+        // ELOOP di Unix = komponen terakhir symlink yang
+        // ditolak O_NOFOLLOW; laporkan sebagai penolakan
+        // symlink, bukan galat I/O generik.
+        #[cfg(unix)]
+        if e.raw_os_error() == Some(ELOOP) {
+            return PersistError::SymlinkRefused(path.to_path_buf());
+        }
+        PersistError::from(e)
+    })?;
+    let metadata = file.metadata()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(PersistError::SymlinkRefused(path.to_path_buf()));
+        }
+    }
+    if metadata.file_type().is_symlink() {
+        return Err(PersistError::SymlinkRefused(path.to_path_buf()));
+    }
+    if !metadata.is_file() {
+        return Err(corrupt("berkas toko bukan berkas biasa"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.nlink() != 1 {
+            return Err(corrupt("berkas toko hardlink ditolak"));
+        }
+    }
+    #[cfg(not(unix))]
+    crate::sandbox::reject_hardlink(&file).map_err(|_| corrupt("berkas toko hardlink ditolak"))?;
+    Ok(file)
+}
+
 /// Timpa nol isi berkas biasa (best-effort, dibatasi ukuran
-/// berkas itu sendiri), sinkron, lalu hapus. Symlink dihapus
-/// sebagai symlink, tidak pernah diikuti. Mengembalikan byte
-/// yang ditimpa nol.
+/// berkas itu sendiri), sinkron, lalu hapus. Berkas yang gagal
+/// dibuka aman (symlink/hardlink/reparse/bukan berkas biasa)
+/// TIDAK ditimpa nol lewat path-nya — target eksternal tautan
+/// tetap utuh — melainkan langsung dicabut namanya dengan
+/// `remove_file`. Mengembalikan byte yang ditimpa nol.
 fn scrub_and_remove(path: &Path) -> Result<u64, PersistError> {
-    let metadata = match std::fs::symlink_metadata(path) {
-        Ok(m) => m,
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
         Err(e) => return Err(e.into()),
-    };
+    }
     let mut zeroed = 0u64;
-    if metadata.is_file() && !metadata.file_type().is_symlink() {
-        let len = metadata.len();
-        if len > 0 {
-            if let Ok(mut file) = OpenOptions::new().write(true).open(path) {
-                let zeros = [0u8; 8192];
-                let mut remaining = len;
-                while remaining > 0 {
-                    let chunk = remaining.min(zeros.len() as u64) as usize;
-                    if file.write_all(&zeros[..chunk]).is_err() {
-                        break;
-                    }
-                    remaining -= chunk as u64;
-                    zeroed += chunk as u64;
-                }
-                let _ = file.sync_all();
+    if let Ok(mut file) = open_regular_no_follow(path, true) {
+        let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let zeros = [0u8; 8192];
+        let mut remaining = len;
+        while remaining > 0 {
+            let chunk = remaining.min(zeros.len() as u64) as usize;
+            if file.write_all(&zeros[..chunk]).is_err() {
+                break;
             }
+            remaining -= chunk as u64;
+            zeroed += chunk as u64;
         }
+        let _ = file.sync_all();
+        drop(file);
     }
     std::fs::remove_file(path)?;
     Ok(zeroed)

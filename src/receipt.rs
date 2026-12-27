@@ -78,7 +78,7 @@ impl Receipt {
             after: sanitize_text(&after.into()),
             verification: sanitize_text(&verification.into()),
             reversibility,
-            undo_hint: undo_hint.map(|hint| sanitize_text(&hint)),
+            undo_hint: undo_hint.map(|hint| sanitize_undo_hint(&hint)),
         }
     }
 
@@ -90,7 +90,11 @@ impl Receipt {
     }
 
     fn is_expired(&self, now_ms: u64) -> bool {
-        now_ms.saturating_sub(self.at_ms) > RECEIPT_TTL_MS
+        // Jam mundur (now sebelum aksi tercatat) berarti cap
+        // waktu tidak lagi bisa membuktikan receipt masih segar:
+        // perlakukan kedaluwarsa, jangan hidupkan undo lama
+        // hanya karena jam sistem dimundurkan.
+        now_ms < self.at_ms || now_ms - self.at_ms > RECEIPT_TTL_MS
     }
 }
 
@@ -118,7 +122,7 @@ impl ReceiptStack {
         receipt.before = sanitize_text(&receipt.before);
         receipt.after = sanitize_text(&receipt.after);
         receipt.verification = sanitize_text(&receipt.verification);
-        receipt.undo_hint = receipt.undo_hint.map(|hint| sanitize_text(&hint));
+        receipt.undo_hint = receipt.undo_hint.map(|hint| sanitize_undo_hint(&hint));
         self.receipts.push(receipt);
         while self.receipts.len() > MAX_RECEIPTS {
             self.receipts.remove(0);
@@ -180,7 +184,31 @@ impl ReceiptStack {
 /// diganti label generik. Kata biasa dibiarkan supaya receipt tetap
 /// terbaca manusia.
 pub fn sanitize_text(text: &str) -> String {
-    let redacted = redact_sensitive_quoted_values(text);
+    sanitize_text_inner(text, false)
+}
+
+/// Saring petunjuk undo. Sama ketatnya soal rahasia dengan
+/// [`sanitize_text`], tetapi path relatif di dalam sandbox
+/// (mis. `sandbox/arsip/catatan.txt`) dipertahankan utuh:
+/// petunjuk undo yang path-nya digenerikkan menjadi `[path]`
+/// tidak bisa dijalankan. Path absolut, `..`, dan nilai
+/// rahasia di dalam path tetap direduksi.
+pub fn sanitize_undo_hint(text: &str) -> String {
+    sanitize_text_inner(text, true)
+}
+
+fn sanitize_text_inner(text: &str, preserve_relative_paths: bool) -> String {
+    // Penyaring routing yang lebih luas (label, bentuk token,
+    // dan pola rahasia yang dikenal di jalur perintah) jalan di
+    // atas teks ini, lalu penyaring receipt di atas hasilnya.
+    // Nilai berkutip diredaksi receipt lebih dulu dan sekali
+    // lagi sesudahnya: routing hanya meredaksi kata pertama di
+    // dalam kutip lengkung/guillemet dan menelan kutip
+    // pembukanya, sehingga kata berikutnya akan bocor bila
+    // routing jalan sendirian lebih dulu.
+    let pre = redact_sensitive_quoted_values(text);
+    let routed = crate::routing::redact_sensitive(&pre);
+    let redacted = redact_sensitive_quoted_values(&routed);
     let without_quotes = generalize_long_quotes(&redacted);
     let tokens: Vec<&str> = without_quotes.split_whitespace().collect();
     // Rangkaian grup angka (mis. nomor kartu/OTP yang dipecah spasi)
@@ -255,6 +283,10 @@ pub fn sanitize_text(text: &str) -> String {
                         | "nya"
                         | "wifi"
                         | "manager"
+                        | "akun"
+                        | "email"
+                        | "bank"
+                        | "server"
                 )
             {
                 out.push(token.to_string());
@@ -288,7 +320,7 @@ pub fn sanitize_text(text: &str) -> String {
             redact_next = true;
             continue;
         }
-        out.push(sanitize_token(token, &lower));
+        out.push(sanitize_token(token, &lower, preserve_relative_paths));
     }
     let joined = out.join(" ");
     if joined.chars().count() > MAX_FIELD_CHARS {
@@ -321,6 +353,16 @@ const SENSITIVE_LABELS: &[&str] = &[
     "apikey",
     "api_key",
     "authorization",
+    "passcode",
+    "passphrase",
+    "cvv",
+    "cvc",
+    "mnemonic",
+    "seed",
+    "ktp",
+    "nik",
+    "kredensial",
+    "credential",
 ];
 
 /// Label cocok persis, atau sebagai akhiran berpenanda
@@ -333,12 +375,34 @@ fn label_matches(label: &str, word: &str) -> bool {
     if label == word {
         return true;
     }
-    if ["pass", "pwd", "pin", "key", "otp", "basic"].contains(&word) {
+    if [
+        "pass", "pwd", "pin", "key", "otp", "basic", "cvv", "cvc", "seed", "ktp", "nik",
+    ]
+    .contains(&word)
+    {
         return label
             .strip_suffix(word)
             .is_some_and(|head| head.ends_with(['_', '-', '.']));
     }
     label.ends_with(word)
+}
+
+/// Lipat leetspeak label yang lazim (p4ssw0rd, s3cret, t0ken)
+/// ke bentuk hurufnya supaya label menyamar tetap dikenali.
+/// Hanya dipakai menilai label, tidak mengubah teks keluaran.
+fn fold_leetspeak(lower: &str) -> String {
+    lower
+        .chars()
+        .map(|c| match c {
+            '4' | '@' => 'a',
+            '3' => 'e',
+            '1' | '!' => 'i',
+            '0' => 'o',
+            '5' | '$' => 's',
+            '7' => 't',
+            c => c,
+        })
+        .collect()
 }
 
 fn is_sensitive_label(lower_token: &str) -> bool {
@@ -353,6 +417,15 @@ fn is_sensitive_label(lower_token: &str) -> bool {
     if SENSITIVE_LABELS
         .iter()
         .any(|word| label_matches(label, word))
+    {
+        return true;
+    }
+    // Label leetspeak: p4ssw0rd / p4ssw0rd=... / s3cret ...
+    let folded = fold_leetspeak(label);
+    if folded != label
+        && SENSITIVE_LABELS
+            .iter()
+            .any(|word| label_matches(&folded, word))
     {
         return true;
     }
@@ -574,7 +647,7 @@ fn redact_sensitive_quoted_values(text: &str) -> String {
     out
 }
 
-fn sanitize_token(token: &str, lower: &str) -> String {
+fn sanitize_token(token: &str, lower: &str, preserve_relative_paths: bool) -> String {
     // Nilai menempel label: "password_hunter2", "token-abc123",
     // "passwordhunter2". Sufiks nama label ("password_hash",
     // "token_value") dan kata biasa ("tokenisasi", "secretary",
@@ -584,7 +657,19 @@ fn sanitize_token(token: &str, lower: &str) -> String {
         "id", "key", "name", "label", "type", "format", "wifi", "akun", "account",
     ];
     for word in [
-        "password", "passwd", "sandi", "token", "secret", "rahasia", "cookie", "apikey",
+        "password",
+        "passwd",
+        "passcode",
+        "passphrase",
+        "sandi",
+        "token",
+        "secret",
+        "rahasia",
+        "cookie",
+        "apikey",
+        "mnemonic",
+        "credential",
+        "kredensial",
     ] {
         if let Some(rest) = lower.strip_prefix(word) {
             if let Some(value) = rest.strip_prefix(['_', '-', '.']) {
@@ -623,6 +708,12 @@ fn sanitize_token(token: &str, lower: &str) -> String {
             return format!("{label}=[rahasia]");
         }
     }
+    // Pasangan label:nilai leetspeak (p4ssw0rd:hunter2).
+    if let Some((label, _value)) = token.split_once(':') {
+        if is_sensitive_label(&label.to_lowercase()) {
+            return format!("{label}=[rahasia]");
+        }
+    }
     if lower.contains("://") || lower.starts_with("www.") {
         return "[tautan]".to_string();
     }
@@ -630,6 +721,17 @@ fn sanitize_token(token: &str, lower: &str) -> String {
         return "[email]".to_string();
     }
     if looks_like_path(token, lower) {
+        // Petunjuk undo: path relatif sandbox yang bersih
+        // dipertahankan; rahasia di dalamnya sudah disaring
+        // label/token di atas dan di bawah.
+        if preserve_relative_paths
+            && is_safe_relative_path(token)
+            && !token
+                .split(['/', '\\'])
+                .any(|segment| looks_like_token(segment, &segment.to_lowercase()))
+        {
+            return token.to_string();
+        }
         return "[path]".to_string();
     }
     if looks_like_token(token, lower) {
@@ -643,6 +745,34 @@ fn sanitize_token(token: &str, lower: &str) -> String {
         return "[angka]".to_string();
     }
     token.to_string()
+}
+
+/// Path relatif yang aman dipertahankan di petunjuk undo:
+/// tanpa akar, tanpa `..`, tanpa skema/email, komponen biasa.
+fn is_safe_relative_path(token: &str) -> bool {
+    let core = token.trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')' | '"' | '\''));
+    if core.is_empty()
+        || core.starts_with(['/', '~', '.'])
+        || core.contains("://")
+        || core.contains('@')
+        || core.contains('=')
+        || core.contains(':')
+    {
+        return false;
+    }
+    // Huruf drive Windows (C:...) bukan relatif.
+    let bytes = core.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return false;
+    }
+    core.split(['/', '\\']).all(|part| {
+        !part.is_empty()
+            && part != ".."
+            && part != "."
+            && part
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    }) && core.contains(['/', '\\'])
 }
 
 fn looks_like_path(token: &str, lower: &str) -> bool {
@@ -666,10 +796,14 @@ fn looks_like_token(token: &str, lower: &str) -> bool {
     // Buang tanda baca pembungkus seperti (token) atau token,
     let core = token.trim_matches(|c: char| !c.is_ascii_alphanumeric());
     let core_lower = lower.trim_matches(|c: char| !c.is_ascii_alphanumeric());
-    const PREFIXES: [&str; 7] = [
+    const PREFIXES: [&str; 11] = [
         "semar_muse_",
         "semar_mandor_",
         "sk-",
+        "sk_live_",
+        "sk_test_",
+        "rk_live_",
+        "rk_test_",
         "ghp_",
         "github_pat_",
         "xoxb-",

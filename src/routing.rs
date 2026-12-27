@@ -25,7 +25,7 @@ pub enum Route {
     LokalKatalog,
     /// Follow-up konteks lokal (ulangi/batalkan/yang tadi/dll).
     LokalFollowUp,
-    /// Ambigu/kurang jelas: diteruskan ke Otak AI (model kecil)
+    /// Ambigu/kurang jelas: diteruskan ke guru kepintaran (model kecil)
     /// untuk ditafsirkan dan dijalankan, bukan ditolak.
     Klarifikasi,
     /// Tujuan bahasa bebas sederhana: model kecil cukup.
@@ -1513,7 +1513,7 @@ pub fn classify(text: &str, local: LocalMatch) -> RouteDecision {
             ..base
         };
     }
-    // Ambiguitas -> label Klarifikasi = diteruskan ke Otak AI
+    // Ambiguitas -> label Klarifikasi = diteruskan ke guru kepintaran
     // model kecil untuk ditafsirkan: rujukan kabur tanpa isi,
     // pilihan "atau" yang belum diputuskan, atau permintaan
     // bantuan tanpa tujuan. Bukan penolakan.
@@ -2063,6 +2063,7 @@ pub fn redact_sensitive(text: &str) -> String {
         "ktp",
         "nik",
         "cvv",
+        "cvc",
         "passcode",
         "kredensial",
         "credential",
@@ -2179,20 +2180,72 @@ pub fn redact_sensitive(text: &str) -> String {
     // "sandi wifi X", "password adalah X"): bukan nilainya,
     // nilai sebenarnya kata berikutnya.
     const DESCRIPTORS: &[&str] = &[
-        "key", "value", "hash", "id", "code", "kode", "wifi", "akun", "account", "name", "nama",
-        "type", "jenis", "field", "kolom", "word", "adalah", "is", "yaitu", "yakni", "equals",
+        "key",
+        "value",
+        "hash",
+        "id",
+        "code",
+        "kode",
+        "wifi",
+        "akun",
+        "account",
+        "name",
+        "nama",
+        "type",
+        "jenis",
+        "field",
+        "kolom",
+        "word",
+        "adalah",
+        "is",
+        "yaitu",
+        "yakni",
+        "equals",
         // Konteks kredensial yang dikenal: nilai sebenarnya kata
         // sesudahnya ("auth server X", "kode verifikasi bank X",
         // "pass wifi X"). Kata antara di luar daftar ini tidak
         // ditebak; jalur memori menolak nilai seperti itu utuh.
-        "email", "server", "hp", "bank", "atm", "router", "hotspot", "jaringan", "aplikasi", "app",
-        "login", "masuk", "kantor", "sekolah", "rumahku",
+        "email",
+        "server",
+        "hp",
+        "bank",
+        "atm",
+        "router",
+        "hotspot",
+        "jaringan",
+        "aplikasi",
+        "app",
+        "login",
+        "masuk",
+        "kantor",
+        "sekolah",
+        "rumahku",
         // Kata pengantar posesif/kopula ("password saya X",
         // "token milik saya X", "sandi untuk wifi X"): bukan
         // nilainya, nilai sebenarnya kata berikutnya. "manager"
         // menjaga frasa biasa "password manager" tetap terbaca.
-        "saya", "aku", "milik", "milikku", "punyaku", "untuk", "buat", "the", "my", "ini", "itu",
-        "nya", "ku", "mu", "dari", "dengan", "manager",
+        "saya",
+        "aku",
+        "milik",
+        "milikku",
+        "punyaku",
+        "untuk",
+        "buat",
+        "the",
+        "my",
+        "ini",
+        "itu",
+        // "pengaturan cookie browser" adalah topik, bukan nilai.
+        "browser",
+        "pengaturan",
+        "settings",
+        "nya",
+        "ku",
+        "mu",
+        "dari",
+        "dengan",
+        "manager",
+        "api",
     ];
 
     // Blok PEM kunci privat, kata sandi pada userinfo URL, dan
@@ -2589,7 +2642,34 @@ pub fn redact_sensitive(text: &str) -> String {
                 }
             }
             let word: String = chars[start..i].iter().collect();
-            let folded = fold_obfuscation(&strip_markup(&word));
+            let folded_awal = fold_obfuscation(&strip_markup(&word));
+            // Leetspeak pada label ("p4ssw0rd", "s4ndi"): lipat
+            // angka jadi huruf hanya bila hasilnya memang label
+            // rahasia, supaya kata biasa berangka tidak berubah.
+            let folded = if folded_awal.chars().any(|c| c.is_alphabetic())
+                && folded_awal.chars().any(|c| c.is_ascii_digit())
+            {
+                let leet: String = folded_awal
+                    .chars()
+                    .map(|c| match c {
+                        '0' => 'o',
+                        '1' => 'i',
+                        '3' => 'e',
+                        '4' => 'a',
+                        '5' => 's',
+                        '7' => 't',
+                        other => other,
+                    })
+                    .collect();
+                let segmen_label = leet.split(['_', '-', '.']).any(|seg| LABELS.contains(&seg));
+                if LABELS.contains(&leet.as_str()) || segmen_label {
+                    leet
+                } else {
+                    folded_awal
+                }
+            } else {
+                folded_awal
+            };
 
             if pending_two_word.is_some_and(|expected| expected.contains(&folded.as_str())) {
                 out.push_str(&word);

@@ -365,6 +365,13 @@ fn spoken_word_is_plain(word: &str, prev: Option<&str>, next: Option<&str>) -> b
         "recovery",
         "mnemonic",
     ];
+    // Stem tambahan yang hanya cocok di awal kata (termasuk
+    // akhiran pemilik: kartuku, alamatnya, dompetku). Pencocokan
+    // `contains` untuk "alamat" akan menelan kata biasa
+    // "selamat", jadi stem ini tidak masuk daftar contains.
+    const SECRET_STEMS_AWAL: &[&str] = &[
+        "kartu", "ktp", "npwp", "debit", "kredit", "dompet", "alamat",
+    ];
     // Label pendek rahasia juga dengan akhiran pemilik Bahasa
     // Indonesia: PINmu, OTPnya, JWTku, pinnya, dan seterusnya.
     let short_secret = ["otp", "pin", "jwt"].iter().any(|stem| {
@@ -374,6 +381,7 @@ fn spoken_word_is_plain(word: &str, prev: Option<&str>, next: Option<&str>) -> b
                 .any(|suffix| lower == format!("{stem}{suffix}"))
     });
     !(SECRET_STEMS.iter().any(|stem| lower.contains(stem))
+        || SECRET_STEMS_AWAL.iter().any(|stem| lower.starts_with(stem))
         || short_secret
         || matches!(
             lower.as_str(),
@@ -385,6 +393,25 @@ fn spoken_word_is_plain(word: &str, prev: Option<&str>, next: Option<&str>) -> b
 /// dinilai dengan konteks kata tetangganya (pola digit aman).
 fn spoken_line_is_plain(line: &str) -> bool {
     let words: Vec<&str> = line.split_whitespace().collect();
+    // Dua token angka berurutan atau lebih adalah bentuk
+    // OTP/nomor kartu yang dipecah spasi ("kode 12 34 56",
+    // "4111 1111"), walau tiap tokennya sendiri pendek dan
+    // tampak polos. Satu angka dalam kalimat status tetap boleh.
+    let numeric = |word: &str| {
+        let core = word
+            .trim_matches(|c| matches!(c, '.' | ',' | ':' | ';' | '!' | '?' | '(' | ')'))
+            .strip_suffix('%')
+            .unwrap_or_else(|| {
+                word.trim_matches(|c| matches!(c, '.' | ',' | ':' | ';' | '!' | '?' | '(' | ')'))
+            });
+        !core.is_empty() && core.chars().all(|c| c.is_ascii_digit())
+    };
+    if words
+        .windows(2)
+        .any(|pair| numeric(pair[0]) && numeric(pair[1]))
+    {
+        return false;
+    }
     !words.is_empty()
         && words.iter().enumerate().all(|(i, word)| {
             spoken_word_is_plain(
@@ -420,9 +447,17 @@ pub fn spoken_summary(classification: &str, message: &str) -> String {
     // path tangkapan layar tidak pernah dibacakan: speaker adalah
     // kanal publik di ruangan. Awalan yang dikenal ini diganti
     // kalimat generik yang tetap memberi tahu Bos hasilnya.
-    let generic = if first_line.starts_with("Isi sandbox")
-        || first_line.starts_with("Sandbox kosong")
+    let generic = if first_line.starts_with("Fakta")
+        && first_line[5..].starts_with(|c: char| c.is_whitespace() || c == ':')
+        || first_line.starts_with("Memori")
+            && first_line[6..]
+                .starts_with(|c: char| c.is_whitespace() || c == ':' || c == '[' || c == '\'')
     {
+        // Isi fakta/memori tersimpan adalah data pemilik yang
+        // bisa memuat apa pun dengan kata yang tampak polos;
+        // jangan pernah dibacakan keras-keras.
+        Some("Catatan tersimpan tampil di layar, Bos.")
+    } else if first_line.starts_with("Isi sandbox") || first_line.starts_with("Sandbox kosong") {
         Some("Daftar berkas sandbox sudah tampil di layar, Bos.")
     } else if first_line.starts_with("Isi ") || first_line.starts_with("Isi:") {
         Some("Isi berkas sudah tampil di layar, Bos.")

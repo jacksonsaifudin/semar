@@ -151,7 +151,14 @@ impl PushToTalk {
                 PttState::Listening => PttEffect::Ignored,
                 PttState::Idle => {
                     if let Some(released) = self.last_release_ms {
-                        if now_ms.saturating_sub(released) < self.debounce_ms {
+                        if now_ms < released {
+                            // Jam mundur sesudah lepas (koreksi jam):
+                            // cap lepas lama tidak lagi bisa
+                            // membuktikan pantulan. Lupakan debounce
+                            // itu; menahannya akan mengunci tombol
+                            // sampai jam mengejar cap lama.
+                            self.last_release_ms = None;
+                        } else if now_ms - released < self.debounce_ms {
                             return PttEffect::Ignored;
                         }
                     }

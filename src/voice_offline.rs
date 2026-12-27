@@ -15,7 +15,7 @@
 // offline dibuat `synth` dengan seed deterministik dan pemisahan
 // seed latih/uji supaya tidak ada kebocoran templat ke data uji.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -144,7 +144,9 @@ impl SidecarKind {
             SidecarKind::WhisperCpp => "whisper.cpp",
         }
     }
-    /// Nama program bawaan yang dicari di PATH bila pemilik memasangnya.
+    /// Nama program bawaan sidecar. Sebelum dijalankan nama ini
+    /// wajib diubah pemanggil menjadi path absolut berkas
+    /// executable-nya; nama telanjang ditolak `run_sidecar_once`.
     pub fn default_program(self) -> &'static str {
         match self {
             SidecarKind::SherpaOnnx => "semar-sidecar-sherpa",
@@ -222,19 +224,72 @@ pub struct SidecarResponse {
 }
 
 impl SidecarResponse {
-    /// Parse satu baris jawaban. Baris rusak/terpotong = Err terstruktur.
+    /// Parse satu baris jawaban dengan parser JSON asli
+    /// (`crate::mcp::Json`), bukan pencarian substring: field
+    /// `"wake"`/`"error"` yang muncul di dalam isi `text` tidak
+    /// bisa membajak field sungguhan, dan bentuk yang rusak
+    /// ditolak utuh. `id` wajib angka bulat tak-negatif yang
+    /// hingga dan persis terwakili; field lain yang hadir wajib
+    /// bertipe benar.
     pub fn decode(line: &str) -> Result<SidecarResponse, String> {
-        let line = line.trim();
-        if !line.starts_with('{') || !line.ends_with('}') {
-            return Err("jawaban sidecar bukan objek JSON utuh".into());
+        let value = crate::mcp::Json::parse(line.trim())
+            .map_err(|_| "jawaban sidecar bukan JSON sah".to_string())?;
+        let crate::mcp::Json::Obj(pairs) = &value else {
+            return Err("jawaban sidecar bukan objek JSON".into());
+        };
+        // Kunci ganda ambigu: penafsir lain bisa membaca nilai
+        // yang berbeda dari yang dibaca di sini.
+        for (i, (key, _)) in pairs.iter().enumerate() {
+            if pairs[..i].iter().any(|(prev, _)| prev == key) {
+                return Err("jawaban sidecar memuat kunci ganda".into());
+            }
         }
-        let id = json_get_f64(line, "id").ok_or("jawaban sidecar tanpa id")? as u64;
+        let id_num = value
+            .get("id")
+            .and_then(|v| v.as_num())
+            .ok_or("jawaban sidecar tanpa id numerik")?;
+        if !id_num.is_finite()
+            || id_num < 0.0
+            || id_num.fract() != 0.0
+            || id_num > 9_007_199_254_740_991.0
+        {
+            return Err("id jawaban sidecar tidak sah".into());
+        }
+        let text = match value.get("text") {
+            None => String::new(),
+            Some(v) => v
+                .as_str()
+                .ok_or("field text sidecar bukan string")?
+                .to_string(),
+        };
+        let confidence = match value.get("confidence") {
+            None => 0.0,
+            Some(v) => {
+                let n = v.as_num().ok_or("field confidence sidecar bukan angka")?;
+                if !n.is_finite() {
+                    return Err("field confidence sidecar tidak hingga".into());
+                }
+                n.clamp(0.0, 1.0)
+            }
+        };
+        let wake = match value.get("wake") {
+            None => false,
+            Some(v) => v.as_bool().ok_or("field wake sidecar bukan boolean")?,
+        };
+        let error = match value.get("error") {
+            None | Some(crate::mcp::Json::Null) => None,
+            Some(v) => Some(
+                v.as_str()
+                    .ok_or("field error sidecar bukan string")?
+                    .to_string(),
+            ),
+        };
         Ok(SidecarResponse {
-            id,
-            text: json_get_str(line, "text").unwrap_or_default(),
-            confidence: json_get_f64(line, "confidence").unwrap_or(0.0),
-            wake: json_get_bool(line, "wake").unwrap_or(false),
-            error: json_get_str(line, "error"),
+            id: id_num as u64,
+            text,
+            confidence,
+            wake,
+            error,
         })
     }
 }
@@ -265,14 +320,60 @@ pub fn base64_encode(data: &[u8]) -> String {
     out
 }
 
+/// Batas keras satu baris jawaban sidecar: 1 MiB.
+pub const MAX_SIDECAR_LINE_BYTES: u64 = 1_048_576;
+
+/// Program sidecar wajib path absolut ke berkas executable.
+/// Nama telanjang yang dicari lewat PATH tidak diterima: folder
+/// kerja/PATH yang berubah tidak boleh mengganti program yang
+/// dijalankan SEMAR.
+fn validate_sidecar_program(program: &str) -> Result<(), String> {
+    let path = std::path::Path::new(program);
+    if !path.is_absolute() {
+        return Err(format!(
+            "sidecar belum dipasang: program {program:?} bukan path absolut"
+        ));
+    }
+    let metadata = std::fs::metadata(path).map_err(|_| {
+        format!(
+            "sidecar belum dipasang: program {} tidak ada",
+            path.display()
+        )
+    })?;
+    if !metadata.is_file() {
+        return Err(format!(
+            "sidecar belum dipasang: {} bukan berkas",
+            path.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o111 == 0 {
+            return Err(format!(
+                "sidecar belum dipasang: {} tidak executable",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Jalankan satu permintaan ke sidecar subprocess JSON-lines.
-/// Semua kegagalan (program tidak ada, macet melewati timeout,
-/// jawaban rusak, id tidak cocok) menjadi Err; pemanggil beralih ke
-/// fallback. Proses anak selalu dibunuh sesudahnya.
+/// Semua kegagalan (program tidak ada/bukan path absolut, macet
+/// melewati timeout, jawaban rusak/terlalu besar, id tidak
+/// cocok) menjadi Err; pemanggil beralih ke fallback. Proses
+/// anak selalu dibunuh sesudahnya.
+///
+/// Tulis stdin dan baca stdout masing-masing di thread sendiri:
+/// sidecar yang macet tanpa membaca stdin tidak bisa membuat
+/// penulisan permintaan besar menggantung melewati timeout,
+/// dan jawaban dibaca terbatas 1 MiB.
 pub fn run_sidecar_once(
     cfg: &SidecarConfig,
     req: &SidecarRequest,
 ) -> Result<SidecarResponse, String> {
+    validate_sidecar_program(&cfg.program)?;
     let mut child: Child = Command::new(&cfg.program)
         .args(&cfg.args)
         .stdin(Stdio::piped())
@@ -283,20 +384,25 @@ pub fn run_sidecar_once(
     let mut stdin = child.stdin.take().ok_or("stdin sidecar tertutup")?;
     let stdout = child.stdout.take().ok_or("stdout sidecar tertutup")?;
     let line = req.encode();
-    let write_res = writeln!(stdin, "{}", line).and_then(|_| stdin.flush());
-    drop(stdin);
-    if let Err(e) = write_res {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(format!("tulis ke sidecar gagal: {}", e));
-    }
-    let (tx, rx) = mpsc::channel::<Option<String>>();
+    // Thread penulis terpisah: writeln ke pipa yang tidak dibaca
+    // sidecar macet akan blokir di thread ini saja, timeout di
+    // thread utama tetap nyata. Sesudah anak dibunuh pipa
+    // tertutup dan thread ini selesai sendiri (tidak di-join:
+    // cucu proses yang mewarisi pipa tidak boleh menggantung).
     std::thread::spawn(move || {
-        let mut reader = BufReader::new(stdout);
+        let _ = writeln!(stdin, "{}", line).and_then(|_| stdin.flush());
+    });
+    let (tx, rx) = mpsc::channel::<Result<Option<String>, String>>();
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout).take(MAX_SIDECAR_LINE_BYTES + 1);
         let mut buf = String::new();
         let got = match reader.read_line(&mut buf) {
-            Ok(0) | Err(_) => None,
-            Ok(_) => Some(buf),
+            Ok(0) => Ok(None),
+            Ok(_) if buf.len() as u64 > MAX_SIDECAR_LINE_BYTES => {
+                Err("jawaban sidecar melewati batas 1 MiB".to_string())
+            }
+            Ok(_) => Ok(Some(buf)),
+            Err(e) => Err(format!("baca stdout sidecar gagal: {e}")),
         };
         let _ = tx.send(got);
     });
@@ -304,7 +410,7 @@ pub fn run_sidecar_once(
     let _ = child.kill();
     let _ = child.wait();
     match answer {
-        Ok(Some(text)) => {
+        Ok(Ok(Some(text))) => {
             let resp = SidecarResponse::decode(&text)?;
             if resp.id != req.id {
                 return Err(format!(
@@ -317,7 +423,8 @@ pub fn run_sidecar_once(
             }
             Ok(resp)
         }
-        Ok(None) => Err("sidecar menutup stdout tanpa jawaban".into()),
+        Ok(Ok(None)) => Err("sidecar menutup stdout tanpa jawaban".into()),
+        Ok(Err(e)) => Err(e),
         Err(_) => Err(format!("sidecar melewati timeout {} ms", cfg.timeout_ms)),
     }
 }
@@ -885,7 +992,13 @@ impl FallbackTranscriber {
                 source: TranscriptSource::FallbackRust,
                 segments,
                 wake,
-                sidecar_note: None,
+                // Kosong harus jujur menyebut sebabnya, bukan
+                // teks kosong diam yang terlihat seperti tidak
+                // ada yang terdengar.
+                sidecar_note: Some(
+                    "transkrip kosong: sidecar suara belum dipasang dan fallback lokal                      tidak mengenali frasa ini"
+                        .into(),
+                ),
             },
         }
     }
@@ -905,24 +1018,36 @@ pub fn transcribe_offline(
         let req = SidecarRequest::transcribe(request_id, pcm.to_vec(), sample_rate);
         match run_sidecar_once(cfg, &req) {
             Ok(resp) => {
+                let kosong = resp.text.trim().is_empty();
                 return Transcript {
                     text: resp.text,
                     confidence: resp.confidence,
                     source: TranscriptSource::Sidecar,
                     segments: vad_segments(pcm, sample_rate, &VadConfig::default()),
                     wake: resp.wake,
-                    sidecar_note: None,
+                    sidecar_note: kosong.then(|| {
+                        "sidecar menjawab kosong: tidak ada frasa yang dikenali".to_string()
+                    }),
                 };
             }
             Err(note) => {
                 let mut t = fallback.transcribe(pcm, sample_rate);
-                t.sidecar_note = Some(note);
+                t.sidecar_note = Some(if t.text.trim().is_empty() {
+                    format!(
+                        "{note}; transkrip kosong: fallback lokal juga tidak mengenali frasa ini"
+                    )
+                } else {
+                    note
+                });
                 return t;
             }
         }
     }
     let mut t = fallback.transcribe(pcm, sample_rate);
-    t.sidecar_note = Some("sidecar tidak dikonfigurasi".into());
+    if !t.text.trim().is_empty() {
+        t.sidecar_note = Some("sidecar belum dipasang/dikonfigurasi".into());
+    }
+    // Bila kosong, catatan fallback yang jelas sudah terpasang.
     t
 }
 
@@ -941,11 +1066,18 @@ pub fn parse_wav_pcm16(bytes: &[u8]) -> Result<(Vec<i16>, u32), String> {
     let mut audio_format = 0u16;
     let mut data: Option<&[u8]> = None;
     let mut pos = 12usize;
-    while pos + 8 <= bytes.len() {
+    // Semua penjumlahan offset diperiksa: ukuran chunk jahat
+    // (mendekati u32::MAX di target 32-bit) tidak boleh meluap
+    // membungkus ke offset kecil dan membaca ulang chunk yang
+    // sama tanpa akhir.
+    while pos.checked_add(8).is_some_and(|next| next <= bytes.len()) {
         let id = &bytes[pos..pos + 4];
         let size = u32le(&bytes[pos + 4..pos + 8]) as usize;
         let start = pos + 8;
-        let end = start.saturating_add(size).min(bytes.len());
+        let end = start
+            .checked_add(size)
+            .map(|end| end.min(bytes.len()))
+            .unwrap_or(bytes.len());
         match id {
             b"fmt " if end - start >= 16 => {
                 audio_format = u16le(&bytes[start..start + 2]);
@@ -956,7 +1088,12 @@ pub fn parse_wav_pcm16(bytes: &[u8]) -> Result<(Vec<i16>, u32), String> {
             b"data" => data = Some(&bytes[start..end]),
             _ => {}
         }
-        pos = start.saturating_add(size + (size % 2));
+        let padded = size.checked_add(size % 2);
+        pos = match padded.and_then(|padded| start.checked_add(padded)) {
+            Some(next) => next,
+            // Luapan: chunk ini yang terakhir yang bisa dibaca.
+            None => break,
+        };
     }
     if audio_format != 1 || bits != 16 || !(1..=2).contains(&channels) || sample_rate == 0 {
         return Err(format!(

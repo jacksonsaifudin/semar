@@ -250,6 +250,15 @@ pub fn verify_activate(
     let Some(after) = after else {
         return unverified("daftar elemen tidak bisa dibaca sesudah aktivasi");
     };
+    if after.is_empty() {
+        // Daftar kosong bukan bukti elemen hilang karena aktivasi:
+        // backend yang mengembalikan nol elemen (pohon gagal dibaca,
+        // jendela berpindah) tampak sama. Sama seperti verify_close,
+        // ketiadaan di daftar kosong tidak terverifikasi.
+        return unverified(
+            "daftar elemen sesudah aktivasi kosong; hilangnya elemen tidak terbukti",
+        );
+    }
     let identity = before.identity();
     let mut matches = after.iter().filter(|e| identity.matches(e));
     let first = matches.next();
@@ -641,7 +650,11 @@ pub fn verify_step_invariant(
             match verify_activate(before_el, after.elements.as_deref()) {
                 Verification::Verified(d) => inv_ok(d),
                 Verification::Unverified(d) => {
-                    if after.elements.is_none() || d.contains("ambigu") || d.contains("lemah") {
+                    if after.elements.is_none()
+                        || after.elements.as_ref().is_some_and(|els| els.is_empty())
+                        || d.contains("ambigu")
+                        || d.contains("lemah")
+                    {
                         inv_unknown(d)
                     } else {
                         inv_failed(d)
@@ -683,12 +696,13 @@ pub fn verify_step_invariant(
         | Action::Notify { .. } => inv_ok("hasil baca/laporan langkah itu sendiri"),
         Action::OpenSettings { .. } => {
             // Halaman pengaturan yang terbuka tidak bisa dibuktikan
-            // dari daftar jendela generik; rentang nilai diperiksa
-            // lewat Expectation::SettingRange bila pemanggil punya.
-            match after.setting_value {
-                Some(Some(_)) => inv_ok("nilai pengaturan terbaca sesudah membuka pengaturan"),
-                _ => inv_unknown("halaman pengaturan tidak bisa diverifikasi lokal"),
-            }
+            // dari daftar jendela generik, dan nilai pengaturan yang
+            // terbaca (setting_value) bukan bukti halaman itu yang
+            // terbuka — nilai itu ada sebelum/sesudah apa pun.
+            // Selalu unknown; rentang nilai diperiksa lewat
+            // Expectation::SettingRange bila pemanggil punya.
+            let _ = after.setting_value;
+            inv_unknown("halaman pengaturan tidak bisa diverifikasi lokal")
         }
         Action::TypeText { .. }
         | Action::PressKey { .. }
@@ -731,8 +745,13 @@ fn verify_daily_invariant(
 ) -> Invariant {
     match daily {
         DailyAction::VolumeSet { percent } => match after.volume {
-            Some(volume) if volume.percent == u16::from(*percent) => {
+            // Persen cocok saja belum cukup: volume yang masih bisu
+            // tidak terdengar pada persen itu.
+            Some(volume) if volume.percent == u16::from(*percent) && !volume.muted => {
                 inv_ok(format!("volume terbaca {percent} persen"))
+            }
+            Some(volume) if volume.percent == u16::from(*percent) && volume.muted => {
+                inv_failed(format!("volume terbaca {percent} persen tetapi masih bisu"))
             }
             Some(volume) => inv_failed(format!(
                 "volume terbaca {} persen, bukan {percent} persen",

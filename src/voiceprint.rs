@@ -64,10 +64,32 @@ pub fn normalize_features(raw: &[f64]) -> Result<Features, String> {
     // Yang membedakan pembicara adalah bentuk spektrumnya.
     let mean = raw.iter().sum::<f64>() / FEATURE_DIMS as f64;
     let mut out = [0.0f64; FEATURE_DIMS];
-    let mut norm = 0.0f64;
     for (i, v) in raw.iter().enumerate() {
         out[i] = *v - mean;
-        norm += out[i] * out[i];
+    }
+    // Kurangi tren linear (spectral tilt) sebelum normalisasi
+    // L2: kemiringan spektrum keseluruhan lebih ditentukan
+    // mikrofon/ruangan/jarak daripada pembicara, jadi dua
+    // rekaman orang yang sama di perangkat berbeda tidak boleh
+    // kalah hanya karena tilt-nya beda, dan dua orang berbeda
+    // tidak boleh terlihat sama hanya karena tilt-nya sama.
+    // Sumbu indeks dipusatkan supaya tren tidak menggeser rata-rata.
+    let center = (FEATURE_DIMS as f64 - 1.0) / 2.0;
+    let (mut slope_num, mut slope_den) = (0.0f64, 0.0f64);
+    for (i, v) in out.iter().enumerate() {
+        let x = i as f64 - center;
+        slope_num += x * v;
+        slope_den += x * x;
+    }
+    if slope_den > 0.0 {
+        let slope = slope_num / slope_den;
+        for (i, v) in out.iter_mut().enumerate() {
+            *v -= slope * (i as f64 - center);
+        }
+    }
+    let mut norm = 0.0f64;
+    for v in out.iter() {
+        norm += v * v;
     }
     let norm = norm.sqrt();
     if norm < 1e-6 {
@@ -289,6 +311,11 @@ pub struct VoiceGuard {
     broken: bool,
     failures: u32,
     locked_until_ms: u64,
+    /// Cap waktu terbesar yang pernah terlihat. Jam yang mundur
+    /// besar (koreksi jam) menggeser akhir kunci sebesar
+    /// mundurnya supaya sisa kunci tidak membengkak; jam mundur
+    /// kecil dinilai pada cap terakhir (monotonik konservatif).
+    last_seen_ms: u64,
     /// Penghitung penolakan tanpa ciri, terpisah penuh dari
     /// `failures`/`locked_until_ms`: hanya untuk audit
     /// rate-limited, tidak pernah mengunci atau membuka kunci.
@@ -310,6 +337,7 @@ impl VoiceGuard {
             broken: false,
             failures: 0,
             locked_until_ms: 0,
+            last_seen_ms: 0,
             missing_features_total: 0,
             missing_features_since_audit: 0,
             last_missing_features_audit_ms: None,
@@ -337,6 +365,7 @@ impl VoiceGuard {
         self.broken = false;
         self.failures = 0;
         self.locked_until_ms = 0;
+        self.last_seen_ms = 0;
         // Profil baru = epoch audit baru: hitungan tanpa ciri lama
         // tidak menempel ke profil berikutnya.
         self.missing_features_total = 0;
@@ -369,6 +398,29 @@ impl VoiceGuard {
             score,
             missing_features_audit: None,
             missing_features: false,
+        };
+        // Koreksi jam mundur sebelum menilai kunci: tanpa ini
+        // kunci 60 detik bisa terasa berjam-jam sesudah jam
+        // sistem dimundurkan. Mundur besar menggeser akhir kunci
+        // (dan cap audit terakhir) sebesar mundurnya, sisa kunci
+        // tetap seperti sebelum koreksi; mundur kecil memakai
+        // waktu efektif monotonik supaya kunci tidak terbuka
+        // hanya karena jitter cap waktu.
+        let now_ms = if now_ms < self.last_seen_ms {
+            let mundur = self.last_seen_ms - now_ms;
+            if mundur > 2_000 {
+                self.locked_until_ms = self.locked_until_ms.saturating_sub(mundur);
+                if let Some(last) = self.last_missing_features_audit_ms {
+                    self.last_missing_features_audit_ms = Some(last.saturating_sub(mundur));
+                }
+                self.last_seen_ms = now_ms;
+                now_ms
+            } else {
+                self.last_seen_ms
+            }
+        } else {
+            self.last_seen_ms = now_ms;
+            now_ms
         };
         if self.broken {
             return plain(VoiceDecision::Rejected, None);

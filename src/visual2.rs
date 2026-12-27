@@ -1367,11 +1367,21 @@ mod windows_capture {
         };
         let stride = width as usize * 4;
         let mut bgra = vec![0u8; stride * height as usize];
+        // SAFETY: memilih kembali objek lama melepaskan bitmap
+        // kami dari DC. GetDIBits wajib dipanggil sesudah bitmap
+        // tidak lagi terpilih di DC mana pun (syarat dokumentasi
+        // GDI), dan pelepasan ini juga yang membuat guard aman
+        // menghapus bitmap lalu DC.
+        #[allow(unsafe_code)]
+        unsafe {
+            SelectObject(memory_dc.0, old_object);
+        }
         let lines = if blit_ok != 0 {
-            // SAFETY: bitmap masih terpilih di memory_dc, buffer
-            // bgra berukuran stride*height persis untuk DIB
-            // 32bpp top-down yang dinyatakan di `info`, dan
-            // `info` hidup selama panggilan.
+            // SAFETY: bitmap sudah tidak terpilih di memory_dc
+            // (objek lama dipilih kembali di atas), buffer bgra
+            // berukuran stride*height persis untuk DIB 32bpp
+            // top-down yang dinyatakan di `info`, dan `info`
+            // hidup selama panggilan.
             #[allow(unsafe_code)]
             unsafe {
                 GetDIBits(
@@ -1387,12 +1397,6 @@ mod windows_capture {
         } else {
             0
         };
-        // SAFETY: memilih kembali objek lama melepaskan bitmap
-        // kami dari DC sebelum guard menghapus bitmap lalu DC.
-        #[allow(unsafe_code)]
-        unsafe {
-            SelectObject(memory_dc.0, old_object);
-        }
         if blit_ok == 0 {
             return Err(Visual2Error::CaptureUnavailable("BitBlt gagal".into()));
         }
@@ -2280,7 +2284,6 @@ const LEXICON_ID: &[&str] = &[
     "jendela",
     "tombol",
     "menu",
-    "daftar",
     "riwayat",
     "favorit",
     "arsip",
@@ -2293,7 +2296,6 @@ const LEXICON_ID: &[&str] = &[
     "baca",
     "dengar",
     "lihat",
-    "dengar",
     "atur",
     "ubah",
     "tambah",
@@ -2334,7 +2336,6 @@ const LEXICON_ID: &[&str] = &[
     "jalan",
     "nomor",
     "kode",
-    "sandi",
     "aman",
     "privasi",
     "izin",
@@ -2352,7 +2353,6 @@ const LEXICON_ID: &[&str] = &[
     "dukungan",
     "masalah",
     "laporan",
-    "kirim",
     "terima",
     "tolak",
     "setuju",
@@ -2403,7 +2403,11 @@ pub fn cer_permille(reference: &str, hypothesis: &str) -> u32 {
     ((levenshtein(reference, hypothesis) as u128 * 1000) / ref_len as u128) as u32
 }
 
-fn correct_word_id(word: &str, score_milli: u16) -> String {
+/// Koreksi satu kata OCR ke leksikon Indonesia bila tepat satu
+/// kandidat berjarak sunting 1 dan keyakinan OCR rendah. Kata
+/// yang sudah ada di leksikon, berkeyakinan tinggi, atau ambigu
+/// (lebih dari satu kandidat) dibiarkan apa adanya.
+pub fn correct_word_id(word: &str, score_milli: u16) -> String {
     if score_milli >= 900 || word.chars().count() < 4 {
         return word.to_string();
     }
@@ -2907,10 +2911,92 @@ pub fn parse_tesseract_tsv(tsv: &str) -> Vec<TsvWord> {
     words
 }
 
-/// Jalankan sidecar Tesseract bila ada di PATH: PNG lewat
-/// stdin, TSV lewat stdout, bahasa `ind` (jatuh ke `eng` tidak
-/// dilakukan diam-diam; galat diteruskan jujur). Timeout keras
-/// dengan kill; tidak ada binary = [`Visual2Error::SidecarUnavailable`].
+/// Batas byte stdout Tesseract yang dibaca ke memori.
+pub const MAX_TESSERACT_STDOUT_BYTES: usize = 8 * 1024 * 1024;
+
+/// Apakah path program sidecar boleh dijalankan: wajib absolut,
+/// berkas biasa yang bisa dieksekusi, dan (Unix) folder induknya
+/// tidak world-writable. PATH mentah tidak pernah dipercaya
+/// begitu saja: direktori relatif atau yang bisa ditulis siapa
+/// pun bisa menyisipkan binary palsu.
+pub fn validated_program_path(path: &std::path::Path) -> bool {
+    if !path.is_absolute() || !path.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let executable = std::fs::metadata(path)
+            .map(|meta| meta.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false);
+        if !executable {
+            return false;
+        }
+        if let Some(parent) = path.parent() {
+            let world_writable = std::fs::metadata(parent)
+                .map(|meta| meta.permissions().mode() & 0o002 != 0)
+                .unwrap_or(true);
+            if world_writable {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Cari binary Tesseract yang tervalidasi: override terdaftar
+/// `SEMAR_TESSERACT_PATH` (wajib absolut dan lolos
+/// [`validated_program_path`]), lokasi baku sistem, lalu entri
+/// PATH yang absolut dan tidak world-writable. `None` bila tidak
+/// ada yang lolos — pemanggil melaporkan sidecar tidak tersedia,
+/// bukan menjalankan nama mentah dari PATH.
+pub fn resolve_tesseract_program() -> Option<std::path::PathBuf> {
+    if let Some(registered) = std::env::var_os("SEMAR_TESSERACT_PATH") {
+        let path = std::path::PathBuf::from(registered);
+        return validated_program_path(&path).then_some(path);
+    }
+    #[cfg(windows)]
+    let (file_name, standard): (&str, &[&str]) = (
+        "tesseract.exe",
+        &[
+            "C:\\Program Files\\Tesseract-OCR\\tesseract.exe",
+            "C:\\Program Files (x86)\\Tesseract-OCR\\tesseract.exe",
+        ],
+    );
+    #[cfg(not(windows))]
+    let (file_name, standard): (&str, &[&str]) = (
+        "tesseract",
+        &[
+            "/usr/bin/tesseract",
+            "/usr/local/bin/tesseract",
+            "/opt/homebrew/bin/tesseract",
+        ],
+    );
+    for candidate in standard {
+        let path = std::path::PathBuf::from(candidate);
+        if validated_program_path(&path) {
+            return Some(path);
+        }
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        if !dir.is_absolute() {
+            continue;
+        }
+        let candidate = dir.join(file_name);
+        if validated_program_path(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Jalankan sidecar Tesseract tervalidasi (lihat
+/// [`resolve_tesseract_program`]): PNG lewat stdin, TSV lewat
+/// stdout yang dibatasi [`MAX_TESSERACT_STDOUT_BYTES`], bahasa
+/// `ind` (jatuh ke `eng` tidak dilakukan diam-diam; galat
+/// diteruskan jujur). Timeout keras dengan kill; tidak ada
+/// binary tervalidasi = [`Visual2Error::SidecarUnavailable`].
 pub fn run_tesseract_tsv(
     png_bytes: &[u8],
     language: &str,
@@ -2929,7 +3015,12 @@ pub fn run_tesseract_tsv(
             "kode bahasa tidak sah".into(),
         ));
     }
-    let mut child = Command::new("tesseract")
+    let Some(program) = resolve_tesseract_program() else {
+        return Err(Visual2Error::SidecarUnavailable(
+            "tesseract tervalidasi tidak ditemukan".into(),
+        ));
+    };
+    let mut child = Command::new(&program)
         .args(["stdin", "stdout", "-l", language, "tsv"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -2947,7 +3038,13 @@ pub fn run_tesseract_tsv(
     let reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(mut pipe) = stdout.take() {
-            let _ = pipe.read_to_end(&mut buf);
+            // Memori dibatasi take 8 MiB; sisanya dibuang ke sink
+            // agar anak tidak macet di pipa penuh sebelum timeout.
+            let _ = pipe
+                .by_ref()
+                .take(MAX_TESSERACT_STDOUT_BYTES as u64)
+                .read_to_end(&mut buf);
+            let _ = std::io::copy(&mut pipe, &mut std::io::sink());
         }
         buf
     });
@@ -3403,35 +3500,88 @@ pub fn draw_marks(image: &RgbaImage, marks: &[Mark]) -> RgbaImage {
     out
 }
 
-/// Skor kecocokan query ke label (milli). Persis > token >
-/// mengandung > mirip sunting.
+/// Token negasi: jumlahnya di query dan label wajib sama persis.
+/// "Simpan" tidak boleh cocok dengan "Jangan simpan", dan query
+/// "tidak simpan" tidak boleh cocok dengan label "Simpan" —
+/// beda jumlah negasi berarti beda maksud, skor 0.
+const NEGATION_TOKENS: &[&str] = &[
+    "tidak", "bukan", "jangan", "tanpa", "not", "no", "never", "non",
+];
+
+fn negation_count(tokens: &[&str]) -> usize {
+    tokens
+        .iter()
+        .filter(|token| NEGATION_TOKENS.contains(token))
+        .count()
+}
+
+/// Apakah `short` muncul di dalam `long` sebagai potongan kata
+/// (bukan token utuh) yang bukan sekadar huruf ganda salah ketik
+/// di ujung ("pengaturan"/"pengaturann" tetap toleransi OCR,
+/// tetapi "ya" di dalam "bayar", "ok" di dalam "blokir", dan
+/// "simpan" di dalam "simpang" adalah kata lain).
+fn is_word_fragment(short: &str, long: &str) -> bool {
+    if short == long || !long.contains(short) {
+        return false;
+    }
+    let duplicated_tail = long.len()
+        == short.len() + short.chars().last().map_or(0, char::len_utf8)
+        && long.starts_with(short)
+        && long.chars().nth_back(0) == short.chars().last();
+    !duplicated_tail
+}
+
+/// Ada pasangan token query/label yang satu adalah potongan kata
+/// dari yang lain tanpa pernah sama persis: kecocokan semacam itu
+/// tidak boleh menaikkan skor melewati ambang grounding.
+fn has_fragment_token(q_tokens: &[&str], l_tokens: &[&str]) -> bool {
+    q_tokens.iter().any(|q| {
+        !l_tokens.contains(q)
+            && l_tokens
+                .iter()
+                .any(|l| is_word_fragment(q, l) || is_word_fragment(l, q))
+    })
+}
+
+/// Skor kecocokan query ke label (milli). Persis > token utuh >
+/// mirip sunting. Potongan tengah kata tidak pernah cocok dan
+/// beda jumlah negasi selalu 0.
 pub fn label_match_milli(query: &str, label: &str) -> u16 {
     let q = normalize_label(query);
     let l = normalize_label(label);
     if q.is_empty() || l.is_empty() {
         return 0;
     }
+    let q_tokens: Vec<&str> = q.split_whitespace().collect();
+    let l_tokens: Vec<&str> = l.split_whitespace().collect();
+    if negation_count(&q_tokens) != negation_count(&l_tokens) {
+        return 0;
+    }
     if q == l {
         return 1000;
     }
-    let q_tokens: Vec<&str> = q.split_whitespace().collect();
-    let l_tokens: Vec<&str> = l.split_whitespace().collect();
     if q_tokens.iter().all(|t| l_tokens.contains(t)) {
         // Label lebih pendek yang tetap memuat semua token
         // query lebih spesifik.
         let extra = l_tokens.len().saturating_sub(q_tokens.len()) as u32;
         return 920u16.saturating_sub((extra * 40).min(200) as u16);
     }
-    if l.contains(&q) {
-        return 850;
-    }
-    if q.contains(&l) {
+    if l_tokens.iter().all(|t| q_tokens.contains(t)) {
+        // Query lebih panjang dari label, tetapi semua token
+        // label utuh ada di query.
         return 800;
     }
     let distance = levenshtein(&q, &l);
     let longest = q.chars().count().max(l.chars().count()).max(1);
     let similarity = 1000usize.saturating_sub(distance * 1000 / longest);
-    (similarity * 3 / 4).min(1000) as u16
+    let score = (similarity * 3 / 4).min(1000);
+    // Jarak sunting kecil tidak menyelamatkan potongan kata:
+    // "simpan" vs "simpang" berjarak 1 tetapi kata yang berbeda.
+    if has_fragment_token(&q_tokens, &l_tokens) {
+        score.min(400) as u16
+    } else {
+        score as u16
+    }
 }
 
 /// Ambang grounding untuk bertindak: di bawah ini query
@@ -3439,13 +3589,20 @@ pub fn label_match_milli(query: &str, label: &str) -> u16 {
 /// false-action pada query tanpa target.
 pub const GROUND_THRESHOLD_MILLI: u16 = 620;
 
+/// Margin minimum kandidat terbaik atas kandidat kedua agar
+/// grounding dianggap tidak ambigu (selaras ambang router).
+pub const GROUND_MARGIN_MILLI: u16 = 120;
+
 /// Pilih tanda terbaik untuk query label; `None` bila semua di
-/// bawah ambang.
+/// bawah ambang, atau bila kandidat kedua berjarak kurang dari
+/// [`GROUND_MARGIN_MILLI`] dari yang terbaik (ambigu: dua label
+/// nyaris sama cocoknya tidak boleh ditebak salah satu).
 pub fn ground_query<'a>(marks: &'a [Mark], query: &str) -> Option<&'a Mark> {
     let mut best: Option<(&Mark, u16)> = None;
+    let mut second_score: u16 = 0;
     for mark in marks {
         let score = label_match_milli(query, &mark.label);
-        if score < GROUND_THRESHOLD_MILLI {
+        if score == 0 {
             continue;
         }
         let better = match best {
@@ -3459,10 +3616,19 @@ pub fn ground_query<'a>(marks: &'a [Mark], query: &str) -> Option<&'a Mark> {
             }
         };
         if better {
+            if let Some((_, current_score)) = best {
+                second_score = second_score.max(current_score);
+            }
             best = Some((mark, score));
+        } else {
+            second_score = second_score.max(score);
         }
     }
-    best.map(|(mark, _)| mark)
+    let (mark, score) = best?;
+    if score < GROUND_THRESHOLD_MILLI || score.saturating_sub(second_score) < GROUND_MARGIN_MILLI {
+        return None;
+    }
+    Some(mark)
 }
 
 // ---------------------------------------------------------------------
@@ -3513,19 +3679,34 @@ pub struct DiffReport {
 }
 
 /// Bandingkan sebelum/sesudah pada ROI (rect diperluas 50%).
-/// Animasi kecil tidak dihitung berubah; perubahan kontrol
-/// nyata (dialog terbuka, tombol berubah) lolos ambang.
+/// Animasi/hover kecil tidak dihitung berubah; perubahan kontrol
+/// nyata (dialog terbuka, tombol berubah) lolos ambang
+/// (`changed_permille >= 20` atau `mean_abs_diff >= 8`). Rect di
+/// luar gambar atau dimensi sebelum/sesudah yang berbeda bukan
+/// bukti perubahan: `changed = false` dengan ROI apa adanya,
+/// bukan diam-diam membandingkan seluruh layar.
 pub fn verify_diff(before: &RgbaImage, after: &RgbaImage, rect: Rect2) -> DiffReport {
     let bounds = Rect2 {
         x: 0,
         y: 0,
-        w: before.width.min(after.width).max(1),
-        h: before.height.min(after.height).max(1),
+        w: before.width,
+        h: before.height,
     };
+    if before.width != after.width
+        || before.height != after.height
+        || rect.intersection(bounds).is_none()
+    {
+        return DiffReport {
+            changed_permille: 0,
+            mean_abs_diff: 0,
+            changed: false,
+            roi: rect,
+        };
+    }
     let roi = rect
         .expanded(rect.w / 2, rect.h / 2)
         .intersection(bounds)
-        .unwrap_or(bounds);
+        .unwrap_or(rect);
     let mut changed = 0u64;
     let mut total = 0u64;
     let mut diff_sum = 0u64;
@@ -3558,7 +3739,7 @@ pub fn verify_diff(before: &RgbaImage, after: &RgbaImage, rect: Rect2) -> DiffRe
     DiffReport {
         changed_permille,
         mean_abs_diff,
-        changed: changed_permille >= 5 || mean_abs_diff >= 3,
+        changed: changed_permille >= 20 || mean_abs_diff >= 8,
         roi,
     }
 }

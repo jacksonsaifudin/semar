@@ -1143,9 +1143,17 @@ impl Sandbox {
         options.create(true).append(true);
         #[cfg(unix)]
         {
-            use crate::sandbox::oflags::NOFOLLOW;
+            use crate::sandbox::oflags::{NOFOLLOW, NONBLOCK};
             use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600).custom_flags(NOFOLLOW);
+            // NONBLOCK: FIFO yang ditukar di path catatan tidak
+            // menggantung open append.
+            options.mode(0o600).custom_flags(NOFOLLOW | NONBLOCK);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
         }
         let mut file = options
             .open(&path)
@@ -1153,8 +1161,24 @@ impl Sandbox {
         let meta = file
             .metadata()
             .map_err(|e| format!("berkas catatan tidak bisa diperiksa: {e}"))?;
-        if !meta.is_file() {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Err(
+                    "berkas catatan wajib berkas biasa, bukan junction/reparse point".to_string(),
+                );
+            }
+        }
+        if meta.file_type().is_symlink() || !meta.is_file() {
             return Err("berkas catatan wajib berkas biasa".to_string());
+        }
+        // Batas total diperiksa pada handle di SEMUA platform,
+        // bukan hanya Unix: berkas yang tumbuh sesudah
+        // check_append tetap tertangkap sebelum menulis.
+        if meta.len() + line.len() as u64 + 1 > Self::MAX_NOTE_BYTES {
+            return Err("berkas catatan penuh".to_string());
         }
         // Periksa ulang pada handle yang sama sebelum menulis:
         // berkas yang ditukar jadi hardlink sesudah check_append
@@ -1164,9 +1188,6 @@ impl Sandbox {
             use std::os::unix::fs::MetadataExt;
             if meta.nlink() > 1 {
                 return Err("berkas catatan hardlink ditolak".to_string());
-            }
-            if meta.len() + line.len() as u64 + 1 > Self::MAX_NOTE_BYTES {
-                return Err("berkas catatan penuh".to_string());
             }
         }
         #[cfg(not(unix))]
@@ -1202,13 +1223,29 @@ impl Sandbox {
             use std::os::unix::fs::OpenOptionsExt;
             options.custom_flags(NOFOLLOW | NONBLOCK);
         }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
         let mut file = options
             .open(&path)
             .map_err(|e| format!("berkas catatan tidak bisa dibuka: {e}"))?;
         let meta = file
             .metadata()
             .map_err(|e| format!("berkas catatan tidak bisa diperiksa: {e}"))?;
-        if !meta.is_file() {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Err(
+                    "berkas catatan wajib berkas biasa, bukan junction/reparse point".to_string(),
+                );
+            }
+        }
+        if meta.file_type().is_symlink() || !meta.is_file() {
             return Err("berkas catatan wajib berkas biasa".to_string());
         }
         #[cfg(unix)]
@@ -1265,13 +1302,33 @@ impl Sandbox {
                 use std::os::unix::fs::OpenOptionsExt;
                 options.custom_flags(NOFOLLOW | NONBLOCK);
             }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+                options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+            }
             let mut file = options
                 .open(&path)
                 .map_err(|e| format!("berkas catatan tidak bisa dibuka: {e}"))?;
             let handle_meta = file
                 .metadata()
                 .map_err(|e| format!("berkas catatan tidak bisa diperiksa: {e}"))?;
-            if !handle_meta.is_file() || handle_meta.len() > Self::MAX_NOTE_BYTES {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+                if handle_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                    return Err(
+                        "berkas catatan wajib berkas biasa, bukan junction/reparse point"
+                            .to_string(),
+                    );
+                }
+            }
+            if handle_meta.file_type().is_symlink()
+                || !handle_meta.is_file()
+                || handle_meta.len() > Self::MAX_NOTE_BYTES
+            {
                 return Err("berkas catatan wajib berkas biasa di bawah batas".to_string());
             }
             #[cfg(unix)]
@@ -1286,11 +1343,18 @@ impl Sandbox {
                 reject_hardlink(&file)?;
                 verify_handle_inside_root(&file, &self.root)?;
             }
-            let mut buf = String::new();
-            use std::io::Read as _;
-            file.read_to_string(&mut buf)
+            // Baca terbatas MAX+1: berkas yang tumbuh di
+            // tengah baca tidak memaksa alokasi tak terbatas
+            // dan tetap tertangkap batasnya.
+            let mut bytes = Vec::new();
+            Read::by_ref(&mut file)
+                .take(Self::MAX_NOTE_BYTES + 1)
+                .read_to_end(&mut bytes)
                 .map_err(|e| format!("berkas catatan tidak bisa dibaca: {e}"))?;
-            buf
+            if bytes.len() as u64 > Self::MAX_NOTE_BYTES {
+                return Err("berkas catatan melewati batas; undo ditolak".to_string());
+            }
+            String::from_utf8(bytes).map_err(|_| "berkas catatan bukan teks UTF-8".to_string())?
         };
         let trimmed = content.strip_suffix('\n').unwrap_or(&content);
         let (head, last) = match trimmed.rsplit_once('\n') {
@@ -1304,12 +1368,13 @@ impl Sandbox {
         }
         // Tulis ulang lewat berkas sementara baru lalu rename:
         // tidak menulis melalui symlink yang ditukar di tengah.
-        let tmp = self.root.join(".semar-catatan.tmp");
-        match fs::remove_file(&tmp) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("undo catatan tidak bisa ditulis: {e}")),
-        }
+        // Nama sementara unik per proses+urutan: nama tetap bisa
+        // ditanam/ditukar pihak lain dan bertabrakan antar-undo.
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let tmp = self
+            .root
+            .join(format!(".semar-catatan.tmp-{}-{seq}", std::process::id()));
         let mut options = fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -1322,14 +1387,23 @@ impl Sandbox {
         } else {
             format!("{head}\n")
         };
-        options
-            .open(&tmp)
-            .and_then(|mut file| file.write_all(body.as_bytes()))
-            .map_err(|e| format!("undo catatan tidak bisa ditulis: {e}"))?;
+        let write_result = options.open(&tmp).and_then(|mut file| {
+            file.write_all(body.as_bytes())?;
+            file.sync_all()
+        });
+        if let Err(e) = write_result {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("undo catatan tidak bisa ditulis: {e}"));
+        }
         fs::rename(&tmp, &path).map_err(|e| {
             let _ = fs::remove_file(&tmp);
             format!("undo catatan tidak bisa disimpan: {e}")
-        })
+        })?;
+        #[cfg(unix)]
+        if let Ok(dir) = fs::File::open(&self.root) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
     }
 
     #[cfg(unix)]

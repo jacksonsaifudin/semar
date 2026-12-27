@@ -1080,6 +1080,19 @@ mod windows_impl {
     static WORKER_SLOTS: AtomicUsize = AtomicUsize::new(0);
     const MAX_WORKER_SLOTS: usize = 4;
 
+    /// Penjaga satu slot pekerja terklaim: dilepas tepat sekali
+    /// saat penjaga jatuh, termasuk panic pekerja (unwind) dan
+    /// kegagalan spawn (closure yang memuat penjaga jatuh).
+    /// Pelepasan manual sesudah pekerjaan selesai akan bocor
+    /// selamanya bila pekerja panic sebelum baris itu.
+    struct SlotGuard;
+
+    impl Drop for SlotGuard {
+        fn drop(&mut self) {
+            WORKER_SLOTS.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
     enum Job {
         Elements,
         Windows,
@@ -1119,12 +1132,14 @@ mod windows_impl {
                 "terlalu banyak thread pekerja UIA yang berjalan/macet di provider; backend elemen menolak jujur sampai pekerja kembali",
             ));
         }
+        // Penjaga dibuat sesudah klaim berhasil dan pindah ke
+        // pekerja: slot dilepas Drop-nya tepat sekali apa pun
+        // hasil/timeout pemanggil/panic pekerja.
+        let slot_guard = SlotGuard;
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || {
+            let _slot_guard = slot_guard;
             let result = run_job_in_apartment(job);
-            // Slot dilepas pekerja sendiri tepat sekali,
-            // apa pun hasil/timeout pemanggilnya.
-            WORKER_SLOTS.fetch_sub(1, Ordering::SeqCst);
             let _ = sender.send(result);
         });
         match receiver.recv_timeout(Duration::from_millis(ELEMENT_BACKEND_TIMEOUT_MS)) {

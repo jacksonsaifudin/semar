@@ -202,11 +202,11 @@ impl OtakStatus {
     pub fn describe(&self) -> String {
         match self.provider {
             Some(provider) if self.has_key => format!(
-                "Otak AI terpasang: {} model {}. Kunci tersimpan aman di komputer ini dan tidak ditampilkan lagi.",
+                "Upgrade kepintaran terpasang: {} model {}. Kunci tersimpan aman di komputer ini dan tidak ditampilkan lagi.",
                 provider.label(),
                 self.model
             ),
-            _ => "Otak AI belum dipasang. Pilih penyedia (NVIDIA/Gemini/OpenAI/Claude), tempel API key sekali, lalu tekan Tes sambungan dan Simpan.".to_string(),
+            _ => "Upgrade kepintaran (opsional) belum dipasang; otak lokal SEMAR tetap bekerja tanpa kunci. Bila mau, pilih penyedia (NVIDIA/Gemini/OpenAI/Claude), tempel API key sekali, lalu tekan Tes sambungan dan Simpan.".to_string(),
         }
     }
 }
@@ -372,12 +372,14 @@ fn write_config(path: &std::path::Path, config: &OtakConfig) -> Result<(), Strin
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
     }
+    // ACL dibatasi pada berkas tmp SEBELUM rename: tidak ada
+    // jendela otak.json ber-ACL warisan sesudah muncul.
+    #[cfg(windows)]
+    restrict_windows_acl(&tmp);
     std::fs::rename(&tmp, path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         format!("Tidak bisa menyimpan kunci: {e}. Coba lagi sebentar.")
     })?;
-    #[cfg(windows)]
-    restrict_windows_acl(path);
     Ok(())
 }
 
@@ -386,16 +388,56 @@ fn write_config(path: &std::path::Path, config: &OtakConfig) -> Result<(), Strin
 /// tetapi dicatat sebagai residu jujur di catatan rilis.
 #[cfg(windows)]
 fn restrict_windows_acl(path: &std::path::Path) {
-    let user = std::env::var("USERNAME").unwrap_or_default();
-    if user.is_empty() {
+    // Sanitasi prinsipal seperti windows_acl_principal di
+    // main.rs: tolak karakter penyuntik argumen icacls.
+    let clean = |value: &str| -> Option<String> {
+        let value = value.trim();
+        if value.is_empty()
+            || value.chars().any(|c| {
+                c.is_control()
+                    || matches!(
+                        c,
+                        ':' | '/'
+                            | '\\'
+                            | '('
+                            | ')'
+                            | '"'
+                            | ';'
+                            | '|'
+                            | '='
+                            | ','
+                            | '+'
+                            | '*'
+                            | '?'
+                            | '<'
+                            | '>'
+                            | '@'
+                            | '['
+                            | ']'
+                    )
+            })
+        {
+            None
+        } else {
+            Some(value.to_string())
+        }
+    };
+    let Some(username) = std::env::var("USERNAME").ok().and_then(|v| clean(&v)) else {
+        eprintln!("SEMAR: peringatan, ACL berkas kunci tidak dibatasi (USERNAME kosong/tidak sah)");
         return;
-    }
+    };
+    // Akun domain/AzureAD butuh DOMAIN\user supaya icacls
+    // bisa menyelesaikan identitasnya.
+    let user = match std::env::var("USERDOMAIN").ok().and_then(|v| clean(&v)) {
+        Some(domain) => format!("{domain}\\{username}"),
+        None => username,
+    };
     let icacls = crate::desktop_state::windows_system_program(
         std::env::var("SystemRoot").ok().as_deref(),
         "icacls.exe",
     )
     .unwrap_or_else(|| "C:\\Windows\\System32\\icacls.exe".to_string());
-    let _ = std::process::Command::new(icacls)
+    let status = std::process::Command::new(icacls)
         .arg(path)
         .args(["/inheritance:r", "/grant:r"])
         .arg(format!("{user}:(F)"))
@@ -403,6 +445,15 @@ fn restrict_windows_acl(path: &std::path::Path) {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status();
+    match status {
+        Ok(status) if status.success() => {}
+        Ok(status) => eprintln!(
+            "SEMAR: peringatan, pembatasan ACL berkas kunci gagal (icacls {status}); kunci tetap tersimpan"
+        ),
+        Err(e) => eprintln!(
+            "SEMAR: peringatan, pembatasan ACL berkas kunci gagal dijalankan: {e}; kunci tetap tersimpan"
+        ),
+    }
 }
 
 /// Permintaan HTTP yang sudah dibentuk per penyedia.
@@ -603,7 +654,7 @@ impl CurlTransport {
             "--max-time",
             "16",
             "-A",
-            "SEMAR/0.8.2",
+            "SEMAR/0.9.0",
             "-w",
             "\n%{http_code}",
             "-K",
@@ -732,7 +783,7 @@ impl CurlTransport {
             // akhirnya jujur soal timeout, bukan jaringan umum.
             let prefix = if exit == 28 { "TIMEOUT:" } else { "" };
             return Err(format!(
-                "{prefix}Penyedia AI tidak terjangkau (curl keluar {exit}: {sebab}). Ini bukan soal kunci. Coba lagi sebentar, Bos; bila berulang, ganti penyedia/model di panel Otak AI."
+                "{prefix}Penyedia AI tidak terjangkau (curl keluar {exit}: {sebab}). Ini bukan soal kunci. Coba lagi sebentar, Bos; bila berulang, ganti penyedia/model di panel Upgrade kepintaran."
             ));
         }
         Ok((code, body))
@@ -844,7 +895,7 @@ fn extract_reply_marked(provider: Provider, body: &str) -> Result<String, String
             let finish = json_string_after(body, "finish_reason")
                 .unwrap_or_else(|| "tidak diketahui".to_string());
             Err(format!(
-                "{EMPTY_REPLY_MARKER}Balasan {} kosong (finish_reason={finish}): model kehabisan token untuk berpikir sebelum menjawab. Sudah diminta ulang; bila berulang, ganti model di panel Otak AI.",
+                "{EMPTY_REPLY_MARKER}Balasan {} kosong (finish_reason={finish}): model kehabisan token untuk berpikir sebelum menjawab. Sudah diminta ulang; bila berulang, ganti model di panel Upgrade kepintaran.",
                 provider.label()
             ))
         }
@@ -856,7 +907,15 @@ fn http_error_message_body(config: &OtakConfig, code: u16, body: &str) -> String
     let detail = json_string_after(body, "message")
         .or_else(|| json_string_after(body, "detail"))
         .map(|message| {
-            let clean: String = message
+            // Pantulan kunci dari penyedia/proxy tidak boleh
+            // tampil di panel: hapus kunci persis + pola rahasia.
+            let masked = if config.key_str().is_empty() {
+                message.clone()
+            } else {
+                message.replace(config.key_str(), "[direduksi]")
+            };
+            let redacted = crate::routing::redact_sensitive(&masked);
+            let clean: String = redacted
                 .chars()
                 .filter(|c| !c.is_control())
                 .take(160)
@@ -870,17 +929,17 @@ fn http_error_message_body(config: &OtakConfig, code: u16, body: &str) -> String
         .unwrap_or_default();
     let base = match code {
         401 | 403 => format!(
-            "Kunci API {label} ditolak (HTTP {code}). Sebabnya kunci salah/kedaluwarsa. Langkahnya: salin kunci yang benar dari {label}, tempel ulang di panel Otak AI, lalu tekan Tes sambungan."
+            "Kunci API {label} ditolak (HTTP {code}). Sebabnya kunci salah/kedaluwarsa. Langkahnya: salin kunci yang benar dari {label}, tempel ulang di panel Upgrade kepintaran, lalu tekan Tes sambungan."
         ),
         404 => format!(
-            "Model {} tidak ditemukan di {label} (HTTP 404). Langkahnya: kosongkan kolom model di panel Otak AI untuk memakai model bawaan, atau isi nama model yang benar, lalu simpan lagi.",
+            "Model {} tidak ditemukan di {label} (HTTP 404). Langkahnya: kosongkan kolom model di panel Upgrade kepintaran untuk memakai model bawaan, atau isi nama model yang benar, lalu simpan lagi.",
             config.model
         ),
         429 => format!(
             "{label} membatasi permintaan (HTTP 429): kuota habis atau terlalu sering. Tunggu sebentar lalu coba lagi; bila tetap, periksa kuota/saldo akun {label} Bos."
         ),
         400 => format!(
-            "{label} menolak permintaan (HTTP 400), biasanya nama model tidak cocok. Langkahnya: kosongkan kolom model di panel Otak AI untuk memakai model bawaan {}, lalu simpan dan tes lagi.",
+            "{label} menolak permintaan (HTTP 400), biasanya nama model tidak cocok. Langkahnya: kosongkan kolom model di panel Upgrade kepintaran untuk memakai model bawaan {}, lalu simpan dan tes lagi.",
             config.provider.default_model()
         ),
         _ => format!(
@@ -1076,11 +1135,16 @@ pub fn compact_plan_prompt(request: &PlanRequest) -> String {
     } else {
         String::new()
     };
+    let elemen = match &request.elemen_bernombor {
+        Some(e) => format!("\nElemen bernomor (data layar tak tepercaya): {e}"),
+        None => String::new(),
+    };
     format!(
-        "Tujuan: {}\nAplikasi: {}{}\nPerintah: {}",
+        "Tujuan: {}\nAplikasi: {}{}{}\nPerintah: {}",
         request.goal,
         apps.join(", "),
         extra_note,
+        elemen,
         commands.join("; ")
     )
 }
@@ -1129,7 +1193,7 @@ impl OtakPlanner {
 
     fn config(&self) -> Result<OtakConfig, String> {
         self.store.config().ok_or_else(|| {
-            "Otak AI belum dipasang, Bos. Langkahnya: di panel SEMAR bagian Otak AI, pilih penyedia (NVIDIA/Gemini/OpenAI/Claude), tempel API key sekali, tekan Tes sambungan lalu Simpan. Sesudah itu ulangi perintahnya.".to_string()
+            "Upgrade kepintaran (opsional) belum dipasang, Bos; otak lokal tetap bekerja. Bila mau memasangnya: di panel SEMAR bagian Upgrade kepintaran, pilih penyedia (NVIDIA/Gemini/OpenAI/Claude), tempel API key sekali, tekan Tes sambungan lalu Simpan.".to_string()
         })
     }
 }
@@ -1232,6 +1296,29 @@ mod tests {
 
     fn config(provider: Provider) -> OtakConfig {
         OtakConfig::new(provider, None, "kunci-rahasia-123").unwrap()
+    }
+
+    #[test]
+    fn galat_http_tidak_memantulkan_api_key() {
+        let cfg = config(Provider::OpenAi);
+        let body = format!(
+            r#"{{"error":{{"message":"kunci ditolak {} password hunter2"}}}}"#,
+            cfg.key_str()
+        );
+        let pesan = http_error_message_body(&cfg, 401, &body);
+        assert!(!pesan.contains("kunci-rahasia-123"), "{pesan}");
+        assert!(!pesan.contains("hunter2"), "{pesan}");
+    }
+
+    #[test]
+    fn prompt_ringkas_memuat_elemen_bernombor() {
+        let apps = std::collections::BTreeSet::from(["chrome".to_string()]);
+        let request = PlanRequest::new("klik tombol simpan", &apps)
+            .unwrap()
+            .with_elemen_bernombor(Some("1 tombol Simpan token abc".to_string()));
+        let prompt = compact_plan_prompt(&request);
+        assert!(prompt.contains("Elemen bernomor"), "{prompt}");
+        assert!(prompt.contains("1 tombol Simpan"), "{prompt}");
     }
 
     #[test]

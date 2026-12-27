@@ -1224,6 +1224,11 @@ pub struct Component {
     /// blok solid mendekati 1000, huruf di tengah.
     pub density_permille: u32,
     pub touches_border: bool,
+    /// Satu piksel tinta milik komponen ini (titik awal flood-fill
+    /// saat enumerasi). Penghapusan komponen mulai dari sini,
+    /// bukan memindai bbox yang bisa memuat tinta komponen lain.
+    pub seed_x: u32,
+    pub seed_y: u32,
 }
 
 impl Component {
@@ -1325,6 +1330,8 @@ pub fn connected_components(mask: &Mask, connectivity: Connectivity) -> Componen
             centroid_y_milli: (sum_y as i64 * 1000) / area.max(1) as i64,
             density_permille: (area * 1000 / rect.area().max(1)).min(1000) as u32,
             touches_border: min_x == 0 || min_y == 0 || max_x + 1 == width || max_y + 1 == height,
+            seed_x: (start % width) as u32,
+            seed_y: (start / width) as u32,
         });
     }
     ComponentSet {
@@ -1931,20 +1938,17 @@ fn is_bad_for_ocr(mask: &Mask, component: &Component) -> bool {
 }
 
 /// Hapus piksel satu komponen secara eksak lewat flood-fill dari
-/// biji tinta pertama di tepi atas rect-nya: glyph terpisah di
-/// interior bingkai tidak ikut terhapus karena tidak terhubung
-/// 8-arah dengan bingkainya.
+/// seed yang disimpan saat enumerasi: glyph terpisah di interior
+/// bingkai tidak ikut terhapus karena tidak terhubung 8-arah
+/// dengan bingkainya, dan tinta komponen lain yang kebetulan
+/// berada di dalam bbox (mis. di sudut atasnya) tidak pernah
+/// dijadikan titik awal. Seed yang sudah terhapus = tidak ada
+/// yang dilakukan, bukan memindai bbox mencari tinta lain.
 fn erase_component(cleaned: &mut Mask, component: &Component) {
-    let mut seed: Option<(u32, u32)> = None;
-    'cari: for y in component.rect.y..(component.rect.bottom() as i32) {
-        for x in component.rect.x..(component.rect.right() as i32) {
-            if x >= 0 && y >= 0 && cleaned.get(x as u32, y as u32) {
-                seed = Some((x as u32, y as u32));
-                break 'cari;
-            }
-        }
+    let seed = (component.seed_x, component.seed_y);
+    if seed.0 >= cleaned.width() || seed.1 >= cleaned.height() || !cleaned.get(seed.0, seed.1) {
+        return;
     }
-    let Some(seed) = seed else { return };
     let mut stack = vec![seed];
     cleaned.set(seed.0, seed.1, false);
     while let Some((x, y)) = stack.pop() {
@@ -2242,25 +2246,81 @@ pub fn recognize_text_with_config(image: &GrayImage, config: &OcrConfig) -> OcrR
     }
 }
 
-/// Skor kemiripan teks label 0..=1000: persis 1000, memuat kata
+/// Token negasi: jumlahnya di query dan label wajib sama persis.
+/// "Simpan" tidak boleh cocok dengan "Jangan simpan", dan query
+/// "tidak simpan" tidak boleh cocok dengan label "Simpan" —
+/// beda jumlah negasi berarti beda maksud, skor 0.
+const NEGATION_TOKENS: &[&str] = &[
+    "tidak", "bukan", "jangan", "tanpa", "not", "no", "never", "non",
+];
+
+/// Token kata utuh huruf kecil: tanda baca adalah pemisah, jadi
+/// "non-aktif" menjadi ["non", "aktif"] dan negasinya terhitung.
+fn label_tokens(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|token| !token.is_empty())
+        .map(|token| token.to_lowercase())
+        .collect()
+}
+
+fn negation_count(tokens: &[String]) -> usize {
+    tokens
+        .iter()
+        .filter(|token| NEGATION_TOKENS.contains(&token.as_str()))
+        .count()
+}
+
+/// Apakah `short` muncul di dalam `long` sebagai potongan kata
+/// (bukan token utuh) yang bukan sekadar huruf ganda salah ketik
+/// di ujung ("pengaturan"/"pengaturann" tetap toleransi OCR,
+/// tetapi "ya" di dalam "bayar", "ok" di dalam "blokir", dan
+/// "simpan" di dalam "simpang" adalah kata lain).
+fn is_word_fragment(short: &str, long: &str) -> bool {
+    if short == long || !long.contains(short) {
+        return false;
+    }
+    // Huruf terakhir terduplikasi sekali: salah ketik/OCR wajar.
+    let mut chars = long.chars();
+    let duplicated_tail = long.len()
+        == short.len() + short.chars().last().map_or(0, char::len_utf8)
+        && long.starts_with(short)
+        && chars.nth_back(0) == short.chars().last();
+    !duplicated_tail
+}
+
+/// Ada pasangan token query/label yang satu adalah potongan kata
+/// dari yang lain tanpa pernah sama persis: kecocokan semacam itu
+/// tidak boleh menaikkan skor melewati ambang grounding.
+fn has_fragment_token(query_tokens: &[String], candidate_tokens: &[String]) -> bool {
+    query_tokens.iter().any(|q| {
+        !candidate_tokens.contains(q)
+            && candidate_tokens
+                .iter()
+                .any(|c| is_word_fragment(q, c) || is_word_fragment(c, q))
+    })
+}
+
+/// Skor kemiripan teks label 0..=1000: persis 1000, memuat token
 /// utuh tinggi, selain itu jarak sunting ternormalisasi. Huruf
-/// besar/kecil dan spasi berlebih diabaikan.
+/// besar/kecil, tanda baca, dan spasi berlebih diabaikan. Beda
+/// jumlah negasi = 0; potongan tengah kata tidak pernah cocok.
 pub fn text_match_score_milli(query: &str, candidate: &str) -> u16 {
-    let normalize = |text: &str| -> String {
-        text.to_ascii_uppercase()
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-    };
-    let query = normalize(query);
-    let candidate = normalize(candidate);
-    if query.is_empty() || candidate.is_empty() {
+    let query_tokens = label_tokens(query);
+    let candidate_tokens = label_tokens(candidate);
+    if query_tokens.is_empty() || candidate_tokens.is_empty() {
         return 0;
     }
+    if negation_count(&query_tokens) != negation_count(&candidate_tokens) {
+        return 0;
+    }
+    let query = query_tokens.join(" ");
+    let candidate = candidate_tokens.join(" ");
     if query == candidate {
         return 1000;
     }
-    if candidate.contains(&query) || query.contains(&candidate) {
+    let query_in_candidate = query_tokens.iter().all(|t| candidate_tokens.contains(t));
+    let candidate_in_query = candidate_tokens.iter().all(|t| query_tokens.contains(t));
+    if query_in_candidate || candidate_in_query {
         let shorter = query.chars().count().min(candidate.chars().count());
         let longer = query.chars().count().max(candidate.chars().count());
         return (700 + 300 * shorter / longer.max(1)) as u16;
@@ -2285,7 +2345,15 @@ pub fn text_match_score_milli(query: &str, candidate: &str) -> u16 {
     }
     let distance = previous[b.len()];
     let longer = a.len().max(b.len());
-    (1000usize.saturating_sub(distance * 1000 / longer.max(1))) as u16
+    let score = 1000usize.saturating_sub(distance * 1000 / longer.max(1));
+    // Jarak sunting kecil tidak menyelamatkan potongan kata:
+    // "simpan" vs "simpang" berjarak 1 tetapi kata yang berbeda,
+    // jadi skornya dijepit di bawah ambang grounding mana pun.
+    if has_fragment_token(&query_tokens, &candidate_tokens) {
+        score.min(400) as u16
+    } else {
+        score as u16
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -2766,10 +2834,19 @@ pub fn non_max_suppression(
     kept
 }
 
+/// Margin minimum kandidat terbaik atas pesaing terkuatnya agar
+/// grounding dianggap tidak ambigu (selaras ambang router).
+pub const GROUND_MARGIN_MILLI: u16 = 120;
+
 /// Grounding teks visual: cari wilayah yang label OCR-nya cocok
 /// dengan `query`. Skor akhir = 70% kemiripan teks + 30% skor
 /// kandidat. Hanya kecocokan teks >= 500 yang dikembalikan;
-/// tidak ada tebakan wilayah tanpa label yang cocok.
+/// tidak ada tebakan wilayah tanpa label yang cocok. Bila
+/// pesaing terkuat yang tidak tumpang tindih dengan kandidat
+/// terbaik berjarak < [`GROUND_MARGIN_MILLI`], hasilnya kosong:
+/// dua tombol berlabel sama tidak boleh ditebak salah satu.
+/// Kandidat yang menempel pada elemen yang sama (baris teks di
+/// dalam kontrolnya) bukan pesaing.
 pub fn ground_text(image: &GrayImage, query: &str, config: &DetectConfig) -> Vec<VisualCandidate> {
     let mut results: Vec<VisualCandidate> = Vec::new();
     for mut candidate in detect_regions_with_ocr(image, config) {
@@ -2777,7 +2854,7 @@ pub fn ground_text(image: &GrayImage, query: &str, config: &DetectConfig) -> Vec
             continue;
         };
         let text_score = text_match_score_milli(query, &text);
-        if text_score < 500 {
+        if text_score < 380 {
             continue;
         }
         candidate.score_milli =
@@ -2785,13 +2862,18 @@ pub fn ground_text(image: &GrayImage, query: &str, config: &DetectConfig) -> Vec
         candidate.source = CandidateSource::Ocr;
         results.push(candidate);
     }
-    if results.is_empty() {
+    let has_viable = results.iter().any(|c| {
+        c.text
+            .as_deref()
+            .is_some_and(|t| text_match_score_milli(query, t) >= 500)
+    });
+    if !has_viable {
         // Jalur cadangan: baris OCR gambar utuh (teks tanpa bingkai
         // yang tidak terkelompok sebagai kandidat).
         let ocr = recognize_text(image);
         for line in ocr.lines {
             let text_score = text_match_score_milli(query, &line.text);
-            if text_score >= 500 {
+            if text_score >= 380 {
                 results.push(VisualCandidate {
                     rect: line.rect,
                     kind: CandidateKind::TextLine,
@@ -2807,6 +2889,36 @@ pub fn ground_text(image: &GrayImage, query: &str, config: &DetectConfig) -> Vec
         }
     }
     let mut merged = merge_candidates(results, 500);
+    // Kandidat 380..500 hanya pesaing margin; hasil akhir
+    // wajib text_score >= 500 (dicek ulang dari teksnya).
+    let best_text_ok = merged.first().is_some_and(|best| {
+        best.text
+            .as_deref()
+            .is_some_and(|t| text_match_score_milli(query, t) >= 500)
+    });
+    if !best_text_ok {
+        return Vec::new();
+    }
+    if let Some(best) = merged.first() {
+        let rival = merged[1..]
+            .iter()
+            .filter(|c| {
+                c.rect.iou_permille(best.rect) < 500
+                    && c.rect.overlap_of_smaller_permille(best.rect) < 900
+            })
+            .map(|c| c.score_milli)
+            .max();
+        if let Some(rival_score) = rival {
+            if best.score_milli.saturating_sub(rival_score) < GROUND_MARGIN_MILLI {
+                return Vec::new();
+            }
+        }
+    }
+    merged.retain(|c| {
+        c.text
+            .as_deref()
+            .is_some_and(|t| text_match_score_milli(query, t) >= 500)
+    });
     merged.truncate(config.max_candidates.clamp(1, MAX_CANDIDATES));
     merged
 }

@@ -178,9 +178,12 @@ pub enum Reason {
 }
 
 /// Saran yang boleh ditampilkan. Mesin selalu mengisi
-/// `auto_execute: false`: saran tidak pernah mengeksekusi sendiri;
-/// pemanggil yang mengubah field itu sesudahnya bertanggung jawab
-/// sendiri, modul ini tidak punya jalur aksi.
+/// `auto_execute: false`: saran tidak pernah mengeksekusi sendiri
+/// dan modul ini tidak punya jalur aksi. Field-nya masih publik
+/// hanya demi pemanggil lama di berkas lain yang membacanya
+/// langsung (`wave.rs`); pemanggil baru wajib membaca lewat
+/// [`Suggestion::auto_execute`] dan tidak pernah memutasinya —
+/// begitu pemanggil lama pindah ke getter, field ini diprivatkan.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Suggestion {
     pub trigger_id: String,
@@ -190,7 +193,16 @@ pub struct Suggestion {
     pub title: String,
     pub detail: String,
     pub suggested_action: Option<String>,
-    pub auto_execute: bool,
+    auto_execute: bool,
+}
+
+impl Suggestion {
+    /// Apakah saran ini boleh mengeksekusi sendiri. Selalu
+    /// `false` dari mesin; getter ini jalur baca resmi supaya
+    /// field-nya bisa diprivatkan tanpa mengubah pemanggil baru.
+    pub fn auto_execute(&self) -> bool {
+        self.auto_execute
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -213,6 +225,11 @@ pub enum Feedback {
 struct CategoryState {
     weight: f32,
     cooldown_until_ms: u64,
+    /// Cooldown khusus dismiss: berlaku penuh untuk semua
+    /// trigger sekategori, termasuk trigger yang sama yang
+    /// sedang dieskalasi. Terpisah dari cooldown tampil biasa
+    /// yang memang boleh dilewati eskalasi trigger yang sama.
+    dismiss_cooldown_until_ms: u64,
     accepted: u64,
     dismissed: u64,
 }
@@ -222,6 +239,7 @@ impl Default for CategoryState {
         Self {
             weight: 1.0,
             cooldown_until_ms: 0,
+            dismiss_cooldown_until_ms: 0,
             accepted: 0,
             dismissed: 0,
         }
@@ -340,6 +358,26 @@ impl ProactiveEngine {
             .triggers
             .get(&trigger.id)
             .is_some_and(|t| t.category == trigger.category);
+        // Dismiss adalah kata pengguna sendiri: cooldown-nya
+        // berlaku penuh, termasuk untuk trigger yang sama dan
+        // termasuk yang kritis. Tanpa ini trigger yang baru
+        // saja ditolak pengguna dieskalasi ke suara lima menit
+        // kemudian lewat jalur eskalasi trigger yang sama.
+        let in_dismiss_cooldown = self
+            .categories
+            .get(&trigger.category)
+            .map(|c| now < c.dismiss_cooldown_until_ms)
+            .unwrap_or(false);
+        if in_dismiss_cooldown {
+            reasons.push(Reason::CooldownActive);
+            self.suppressed = self.suppressed.saturating_add(1);
+            return Decision {
+                level: Level::Silent,
+                score,
+                reasons,
+                suggestion: None,
+            };
+        }
         let in_cooldown = self
             .categories
             .get(&trigger.category)
@@ -388,7 +426,7 @@ impl ProactiveEngine {
                         reasons.push(Reason::DuplicateSuppressed);
                         self.suppressed = self.suppressed.saturating_add(1);
                         return Decision {
-                            level: prev.level,
+                            level: Level::Silent,
                             score,
                             reasons,
                             suggestion: None,
@@ -400,7 +438,7 @@ impl ProactiveEngine {
                         reasons.push(Reason::DuplicateSuppressed);
                         self.suppressed = self.suppressed.saturating_add(1);
                         return Decision {
-                            level: prev.level,
+                            level: Level::Silent,
                             score,
                             reasons,
                             suggestion: None,
@@ -414,7 +452,7 @@ impl ProactiveEngine {
                     reasons.push(Reason::DuplicateSuppressed);
                     self.suppressed = self.suppressed.saturating_add(1);
                     return Decision {
-                        level: prev.level,
+                        level: Level::Silent,
                         score,
                         reasons,
                         suggestion: None,
@@ -503,11 +541,13 @@ impl ProactiveEngine {
                 cat.accepted = cat.accepted.saturating_add(1);
                 cat.weight = (cat.weight + ACCEPT_STEP).clamp(WEIGHT_MIN, WEIGHT_MAX);
                 cat.cooldown_until_ms = 0;
+                cat.dismiss_cooldown_until_ms = 0;
             }
             Feedback::Dismissed => {
                 cat.dismissed = cat.dismissed.saturating_add(1);
                 cat.weight = (cat.weight - DISMISS_STEP).clamp(WEIGHT_MIN, WEIGHT_MAX);
                 cat.cooldown_until_ms = now.saturating_add(cooldown.saturating_mul(2));
+                cat.dismiss_cooldown_until_ms = cat.cooldown_until_ms;
             }
             Feedback::Ignored => {
                 cat.weight = (cat.weight - DISMISS_STEP / 4.0).clamp(WEIGHT_MIN, WEIGHT_MAX);
