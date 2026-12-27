@@ -1,6 +1,8 @@
 //! CLI SEMAR.
 //!
-//! - `semar serve --sandbox DIR [--allow-app nama=/path/absolut]...`
+//! - `semar` — langsung jalan: sandbox bawaan ~/semar-sandbox,
+//!   panel dibuka di browser bawaan (klik dua kali semar.exe juga)
+//! - `semar serve [--sandbox DIR] [--allow-app nama=/path/absolut]...`
 //! - `semar demo` — bukti ujung-ke-ujung di proses yang sama
 //! - `semar check [--allow-app nama=/path/absolut]... <perintah...>`
 //! - `semar stop|reset --port N --token-file BERKAS` — kendali HUD
@@ -23,8 +25,10 @@ use semar::engine::{
 };
 use semar::mandor::{
     execute_plan, execute_plan_replan, fetch_plan, fetch_plan_routed, plan_display, AnggaranTugas,
-    HttpPlanner, MandorConfig, MandorReplanHook, PatchRequest, PlanRequest, RingkasanKegagalan,
+    HttpPlanner, MandorConfig, MandorReplanHook, PatchRequest, PlanRequest, Planner,
+    RingkasanKegagalan,
 };
+use semar::otak::OtakStore;
 use semar::routing::{classify as classify_goal, estimate_tokens, LocalMatch, MAX_TOKEN_BUDGET};
 use semar::sandbox::Sandbox;
 use semar::server::Server;
@@ -35,26 +39,25 @@ fn print_help() {
         "SEMAR — asisten kontrol komputer tanpa izin: semua perintah persis langsung jalan.\n\
          \n\
          Pakai:\n\
-         \x20 semar serve --sandbox DIR [--allow-app nama=/path/absolut]...\n\
-         \x20       [--muse-url http://127.0.0.1:PORT/plan] [--muse-token-file BERKAS]\n\
+         \x20 semar                          (langsung jalan + panel dibuka)\n\
+         \x20 semar serve [--sandbox DIR] [--allow-app nama=/path/absolut]...\n\
+         \x20       [--bridge-url http://127.0.0.1:PORT/plan] [--bridge-token-file BERKAS]\n\
          \x20       [--mcp-allow tool1,tool2] [--a2a-allow agen1,agen2]\n\
          \x20       [--mcp-budget N] [--a2a-budget N]  (allowlist MCP/A2A pemilik;\n\
          \x20        alternatif env SEMAR_MCP_ALLOW/SEMAR_A2A_ALLOW/SEMAR_MCP_BUDGET/\n\
          \x20        SEMAR_A2A_BUDGET; pin hash tetap wajib cocok)\n\
-         \x20 semar muse --sandbox DIR --muse-url http://127.0.0.1:PORT/plan\n\
-         \x20       [--muse-token-file BERKAS] [--allow-app nama=/path/absolut]... <tujuan...>\n\
-         \x20       (alias kompatibilitas lama tetap jalan: semar mandor,\n\
-         \x20        --mandor-url, --mandor-token-file, SEMAR_MANDOR_TOKEN)\n\
+         \x20 semar otak <tujuan...>         (tujuan bahasa bebas lewat Otak AI\n\
+         \x20       panel; bridge lama bila --bridge-url diberikan)\n\
          \x20 semar demo\n\
          \x20 semar check [--allow-app nama=/path/absolut]... <perintah...>\n\
          \x20 semar routing [--allow-app nama=/path/absolut]... <tujuan...>\n\
          \x20       (tampilkan rute lokal/klarifikasi/model + byte payload;\n\
          \x20        tidak mengirim apa pun)\n\
-         \x20 Flag katalog (serve/muse/check/routing): --allow-dir nama=/path/absolut\n\
+         \x20 Flag katalog (serve/otak/check/routing): --allow-dir nama=/path/absolut\n\
          \x20       (folder hanya-baca ter-pin), --alias-file BERKAS (di luar sandbox),\n\
          \x20       --tz-offset +07:00 (offset zona jam/alarm/briefing),\n\
          \x20       --privasi-lokal (mode privasi nyala: nol egress bridge),\n\
-         \x20       --anggaran-token N (plafon token estimasi per tugas Muse AI)\n\
+         \x20       --anggaran-token N (plafon token estimasi per tugas Otak AI)\n\
          \x20 semar say [--suara robot|normal] <teks...>\n\
          \x20       (SEMAR membacakan teks; bawaan suara robot,\n\
          \x20        SEMAR_SUARA=normal mengubah bawaannya)\n\
@@ -75,7 +78,8 @@ fn print_help() {
          \x20 daftar/list file\n\
          \x20 baca/read <path-di-sandbox>\n\
          \x20 buat/create file <path> <isi...>   (berisiko: langsung jalan)\n\
-         \x20 buka/open <aplikasi-terdaftar>   (sepele)\n\
+         \x20 buka/open <aplikasi umum>        (chrome, kalkulator, file explorer,\n\
+         \x20       word, pengaturan, paint, cmd, powershell, ... tanpa daftar manual)\n\
          \x20 buka/open https://...              (berisiko: langsung jalan)\n\
          \x20 ketik/type <teks> | tekan/press <tombol> | klik/click kiri|kanan [ganda] [x y]\n\
          \x20 kursor <x> <y> | gulir/scroll atas|bawah | fokus/focus <aplikasi>\n\
@@ -94,11 +98,13 @@ fn print_help() {
          Windows langsung jalan. Token HUD adalah kendali penuh;\n\
          jangan bagikan token.\n\
          Kode keluar check: 0 sepele, 2 berisiko, 3 klarifikasi, 1 galat.\n\
-         Kunci penghubung SEMAR-Muse AI wajib untuk bridge: jalur utama\n\
-         --muse-token-file BERKAS (path berkas token pilihan Bos;\n\
+         Otak AI: tempel API key sekali di panel (NVIDIA/Gemini/OpenAI/Claude),\n\
+         tes sambungan, simpan; kunci tersimpan lokal dan tidak ditampilkan lagi.\n\
+         Kunci penghubung bridge lama hanya bila --bridge-url dipakai: jalur utama\n\
+         --bridge-token-file BERKAS (path berkas token pilihan Bos;\n\
          di Unix berizin 0600, di Windows bukan symlink/hardlink dan\n\
          ACL-nya tanggung jawab pemilik), alternatifnya variabel\n\
-         SEMAR_MUSE_TOKEN (SEMAR_MANDOR_TOKEN lama tetap diterima).\n\
+         SEMAR_BRIDGE_TOKEN (nama lama tetap diterima diam-diam).\n\
          Bila keduanya ada, berkas token menang dan variabel\n\
          lingkungan diabaikan; berkas yang disebut wajib sah, variabel\n\
          tidak jadi cadangan diam-diam. Nilai kunci tidak pernah\n\
@@ -367,7 +373,7 @@ fn token_hardlink_check_error(label: &str, cause: String) -> String {
 }
 
 /// Baca berkas token dengan syarat ketat yang sama untuk token
-/// Muse AI dan token sesi HUD: berkas biasa saja (symlink, FIFO,
+/// Otak AI dan token sesi HUD: berkas biasa saja (symlink, FIFO,
 /// perangkat, direktori ditolak), di Unix tanpa mengikuti symlink
 /// dan tanpa blokir (O_NOFOLLOW|O_NONBLOCK), tepat satu hardlink,
 /// izin tidak lebih terbuka dari 0600. Di Windows tidak ada izin
@@ -487,11 +493,11 @@ fn mandor_config(
     token_file: &Option<String>,
 ) -> Result<Option<MandorConfig>, String> {
     match (url, token_file) {
-        (None, Some(_)) => Err("--muse-token-file butuh --muse-url".to_string()),
+        (None, Some(_)) => Err("--bridge-token-file butuh --bridge-url".to_string()),
         (None, None) => Ok(None),
         (Some(url), token_file) => {
             let file_token = match token_file {
-                Some(path) => Some(read_token_file(Path::new(path), "token Muse AI")?),
+                Some(path) => Some(read_token_file(Path::new(path), "token Otak AI")?),
                 None => None,
             };
             // Berkas menang: variabel lingkungan bahkan tidak dibaca
@@ -499,9 +505,14 @@ fn mandor_config(
             let env_token = if file_token.is_none() {
                 // Nama baru menang; nilai kosong dianggap tidak
                 // dipasang dan tidak menutupi alias lama yang sah.
-                std::env::var("SEMAR_MUSE_TOKEN")
+                std::env::var("SEMAR_BRIDGE_TOKEN")
                     .ok()
                     .filter(|value| !value.trim().is_empty())
+                    .or_else(|| {
+                        std::env::var("SEMAR_MUSE_TOKEN")
+                            .ok()
+                            .filter(|value| !value.trim().is_empty())
+                    })
                     .or_else(|| {
                         std::env::var("SEMAR_MANDOR_TOKEN")
                             .ok()
@@ -522,12 +533,10 @@ fn mandor_config(
 /// dari /proc supaya pid yang dipakai ulang proses lain tidak
 /// dianggap instans lama yang masih hidup. Tanpa unsafe/FFI.
 ///
-/// Aturan fail-closed: kunci yang belum lengkap (direktori ada,
-/// berkas pid belum ada/rusak) dianggap instans lain sedang mulai
-/// dan tidak pernah dihapus pembaca. Kunci basi hanya dibuang di
-/// Linux, hanya bila pid-nya mati atau starttime-nya beda. Di
-/// Windows/macOS kunci yang ada selalu menolak instans kedua;
-/// penghapusan manual hanya bila prosesnya benar-benar mati.
+/// Kunci yatim (pemilik mati sesudah Ctrl+C/crash, atau pid
+/// dipakai ulang) dibersihkan otomatis di Windows/Linux/macOS
+/// berdasarkan identitas proses; instans yang benar-benar hidup
+/// tetap menolak instans kedua dengan pesan sederhana.
 struct InstanceLock {
     dir: PathBuf,
     pid: u32,
@@ -564,7 +573,31 @@ impl Drop for InstanceLock {
             return;
         }
         let _ = std::fs::remove_file(trash.join("pid"));
+        let _ = std::fs::remove_file(trash.join("session-token"));
         let _ = std::fs::remove_dir(&trash);
+    }
+}
+
+impl InstanceLock {
+    /// Token sesi panel disimpan hanya di dalam folder kunci
+    /// (0700 di Unix) dan ikut terhapus saat SEMAR berhenti atau
+    /// kunci yatim dibersihkan start berikutnya. Tidak ada token
+    /// yang tertinggal sesudah SEMAR mati.
+    fn write_session_token(&self, token: &str, port: u16) -> Result<(), String> {
+        let path = self.dir.join("session-token");
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600).custom_flags(oflags::NOFOLLOW);
+        }
+        let mut file = options
+            .open(&path)
+            .map_err(|e| format!("tidak bisa menulis token sesi: {e}"))?;
+        file.write_all(format!("{token}\n{port}\n").as_bytes())
+            .and_then(|()| file.flush())
+            .map_err(|e| format!("tidak bisa menulis token sesi: {e}"))
     }
 }
 
@@ -610,20 +643,22 @@ fn parse_lock_pid(raw: &str) -> Option<(u32, Option<u64>)> {
     if pid == 0 {
         return None;
     }
-    #[cfg(target_os = "linux")]
-    let starttime = Some(lines.next()?.trim().parse::<u64>().ok()?);
-    #[cfg(not(target_os = "linux"))]
-    let starttime = None;
+    let starttime = match lines.next() {
+        Some(line) if !line.trim().is_empty() => Some(line.trim().parse::<u64>().ok()?),
+        _ => None,
+    };
     if lines.any(|line| !line.trim().is_empty()) {
         return None;
     }
     Some((pid, starttime))
 }
 
-#[cfg(target_os = "linux")]
 enum ProcState {
     Dead,
-    Alive(u64),
+    /// Hidup; Some(waktu-mulai) bila OS memberi identitas proses
+    /// yang membedakan pid dipakai ulang (Linux starttime,
+    /// Windows creation time).
+    Alive(Option<u64>),
     Unknown,
 }
 
@@ -651,85 +686,221 @@ fn proc_state(pid: u32) -> ProcState {
         return ProcState::Dead;
     }
     match fields.nth(18).and_then(|s| s.parse::<u64>().ok()) {
-        Some(starttime) => ProcState::Alive(starttime),
+        Some(starttime) => ProcState::Alive(Some(starttime)),
         None => ProcState::Unknown,
     }
 }
 
-enum ExistingLock {
-    /// Kunci basi Linux dengan isi pid persis seperti yang dinilai.
-    /// Di Windows/macOS varian ini tidak pernah dibangun (kunci yang
-    /// ada selalu menolak), jadi peringatan dead-code dimatikan di sana.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    Stale(String),
+/// Keadaan proses Windows: OpenProcess + GetExitCodeProcess.
+/// Pid tidak ada (ERROR_INVALID_PARAMETER) = mati; akses ditolak
+/// = proses ada. Waktu pembuatan proses (FILETIME) jadi identitas
+/// anti pid-dipakai-ulang, sama peran starttime Linux.
+#[cfg(windows)]
+fn proc_state(pid: u32) -> ProcState {
+    use std::ffi::c_void;
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, process_id: u32) -> *mut c_void;
+        fn GetExitCodeProcess(process: *mut c_void, exit_code: *mut u32) -> i32;
+        fn GetProcessTimes(
+            process: *mut c_void,
+            creation: *mut FileTime,
+            exit: *mut FileTime,
+            kernel: *mut FileTime,
+            user: *mut FileTime,
+        ) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+        fn GetLastError() -> u32;
+    }
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const STILL_ACTIVE: u32 = 259;
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    const ERROR_INVALID_PARAMETER: u32 = 87;
+    // SAFETY: pid bukan nol (parse_lock_pid menolak 0); handle
+    // hasil diperiksa null dan selalu ditutup di semua jalur.
+    #[allow(unsafe_code)]
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        // SAFETY: membaca kode galat utas ini sesudah OpenProcess gagal.
+        #[allow(unsafe_code)]
+        let error = unsafe { GetLastError() };
+        return match error {
+            ERROR_INVALID_PARAMETER => ProcState::Dead,
+            ERROR_ACCESS_DENIED => ProcState::Alive(None),
+            _ => ProcState::Unknown,
+        };
+    }
+    let mut exit_code = 0u32;
+    // SAFETY: handle sah dari OpenProcess; penunjuk keluar lokal.
+    #[allow(unsafe_code)]
+    let ok = unsafe { GetExitCodeProcess(handle, &mut exit_code) };
+    if ok == 0 {
+        // SAFETY: menutup handle sah tepat sekali.
+        #[allow(unsafe_code)]
+        unsafe {
+            CloseHandle(handle)
+        };
+        return ProcState::Unknown;
+    }
+    if exit_code != STILL_ACTIVE {
+        // SAFETY: menutup handle sah tepat sekali.
+        #[allow(unsafe_code)]
+        unsafe {
+            CloseHandle(handle)
+        };
+        return ProcState::Dead;
+    }
+    let mut creation = FileTime::default();
+    let mut exit = FileTime::default();
+    let mut kernel = FileTime::default();
+    let mut user = FileTime::default();
+    // SAFETY: handle sah; keempat penunjuk keluar lokal terpisah.
+    #[allow(unsafe_code)]
+    let times_ok =
+        unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) };
+    // SAFETY: menutup handle sah tepat sekali.
+    #[allow(unsafe_code)]
+    unsafe {
+        CloseHandle(handle)
+    };
+    if times_ok == 0 {
+        ProcState::Alive(None)
+    } else {
+        ProcState::Alive(Some(((creation.high as u64) << 32) | creation.low as u64))
+    }
 }
 
-/// Nilai kunci yang sudah ada. Err = tolak instans ini (fail-closed)
-/// dengan pesan untuk Bos; Ok(Stale) hanya di Linux bila pid mati
-/// atau starttime beda (pid dipakai ulang).
+/// Keadaan proses macOS/Unix lain: kill(pid, 0) tanpa sinyal.
+/// ESRCH = mati, EPERM = ada tapi bukan milik kita.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn proc_state(pid: u32) -> ProcState {
+    extern "C" {
+        fn kill(pid: i32, signal: i32) -> i32;
+        #[cfg(target_os = "macos")]
+        fn __error() -> *mut i32;
+    }
+    if pid > i32::MAX as u32 {
+        return ProcState::Dead;
+    }
+    // SAFETY: sinyal 0 hanya memeriksa keberadaan proses.
+    #[allow(unsafe_code)]
+    let result = unsafe { kill(pid as i32, 0) };
+    if result == 0 {
+        return ProcState::Alive(None);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: __error mengembalikan penunjuk errno utas ini.
+        #[allow(unsafe_code)]
+        let errno = unsafe { *__error() };
+        match errno {
+            3 => ProcState::Dead,        // ESRCH
+            1 => ProcState::Alive(None), // EPERM
+            _ => ProcState::Unknown,
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        ProcState::Unknown
+    }
+}
+
+#[cfg(not(any(target_os = "linux", windows, unix)))]
+fn proc_state(_pid: u32) -> ProcState {
+    ProcState::Unknown
+}
+
+enum ExistingLock {
+    /// Kunci yatim: pemiliknya terbukti mati (atau pid dipakai
+    /// ulang proses lain, atau kunci belum lengkap yang sudah
+    /// lama). Isi pid persis seperti yang dinilai; None untuk
+    /// kunci belum lengkap tanpa berkas pid.
+    Stale(Option<String>),
+}
+
+/// Nilai kunci yang sudah ada. Err = SEMAR lain masih hidup,
+/// instans kedua ditolak dengan pesan sederhana. Ok(Stale) bila
+/// pemilik kunci terbukti mati di Windows/Linux/macOS, supaya
+/// start sesudah Ctrl+C/crash langsung jalan tanpa hapus manual.
 fn classify_existing_lock(dir: &Path) -> Result<ExistingLock, String> {
-    let incomplete = || {
-        format!(
-            "kunci instans {} belum lengkap; dianggap SEMAR lain sedang mulai, coba lagi sebentar. Bila yakin tidak ada SEMAR berjalan, hapus manual folder kunci itu",
-            dir.display()
-        )
-    };
     let meta = std::fs::symlink_metadata(dir)
         .map_err(|e| format!("tidak bisa memeriksa kunci instans {}: {e}", dir.display()))?;
-    if meta.file_type().is_symlink() {
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        // Bukan kunci buatan SEMAR: jangan dihapus diam-diam.
         return Err(format!(
-            "kunci instans {} adalah symlink, ditolak; periksa dan hapus manual bila yakin aman",
-            dir.display()
-        ));
-    }
-    if !meta.is_dir() {
-        return Err(format!(
-            "kunci instans {} bukan direktori (sisa format lama?); SEMAR lain mungkin berjalan. Bila yakin tidak ada SEMAR berjalan, hapus manual berkas itu",
+            "Ada berkas asing di tempat kunci SEMAR ({}). Periksa berkas itu, lalu coba lagi.",
             dir.display()
         ));
     }
     let pid_path = dir.join("pid");
     if let Ok(pid_meta) = std::fs::symlink_metadata(&pid_path) {
         if pid_meta.file_type().is_symlink() {
-            return Err(format!(
-                "berkas pid kunci instans {} adalah symlink, ditolak; periksa manual",
-                pid_path.display()
-            ));
+            return Err(
+                "Kunci SEMAR terlihat rusak. Tutup SEMAR lain bila ada, lalu coba lagi."
+                    .to_string(),
+            );
         }
     }
-    let raw = read_lock_pid_raw(dir).ok_or_else(incomplete)?;
-    let (pid, starttime) = parse_lock_pid(&raw).ok_or_else(incomplete)?;
-    #[cfg(target_os = "linux")]
-    {
-        match proc_state(pid) {
-            ProcState::Dead => Ok(ExistingLock::Stale(raw)),
-            ProcState::Alive(current) if Some(current) != starttime => {
-                Ok(ExistingLock::Stale(raw))
+    let Some(raw) = read_lock_pid_raw(dir) else {
+        // Kunci belum lengkap: instans lain mungkin sedang mulai.
+        // Bila sudah lebih dari 10 detik, itu sisa crash saat
+        // mulai dan aman dibersihkan.
+        let old_enough = meta
+            .modified()
+            .ok()
+            .and_then(|mtime| mtime.elapsed().ok())
+            .map(|age| age.as_secs() >= 10)
+            .unwrap_or(false);
+        if old_enough {
+            return Ok(ExistingLock::Stale(None));
+        }
+        return Err("SEMAR lain sedang mulai. Tunggu sebentar, lalu coba lagi.".to_string());
+    };
+    let Some((pid, starttime)) = parse_lock_pid(&raw) else {
+        let old_enough = meta
+            .modified()
+            .ok()
+            .and_then(|mtime| mtime.elapsed().ok())
+            .map(|age| age.as_secs() >= 10)
+            .unwrap_or(false);
+        if old_enough {
+            return Ok(ExistingLock::Stale(Some(raw)));
+        }
+        return Err("SEMAR lain sedang mulai. Tunggu sebentar, lalu coba lagi.".to_string());
+    };
+    match proc_state(pid) {
+        ProcState::Dead => Ok(ExistingLock::Stale(Some(raw))),
+        ProcState::Alive(current) => {
+            // Identitas proses (starttime Linux / creation time
+            // Windows) beda = pid dipakai ulang, kunci yatim.
+            if let (Some(recorded), Some(current)) = (starttime, current) {
+                if recorded != current {
+                    return Ok(ExistingLock::Stale(Some(raw)));
+                }
             }
-            ProcState::Alive(_) => Err(format!(
-                "SEMAR lain sudah berjalan dengan sandbox ini (pid {pid}); hentikan dulu instans itu"
-            )),
-            ProcState::Unknown => Err(format!(
-                "tidak bisa memastikan SEMAR pid {pid} masih hidup; dianggap berjalan, instans kedua ditolak"
-            )),
+            Err(
+                "SEMAR sudah berjalan, Bos. Panelnya yang sudah terbuka dipakai saja; tutup SEMAR lama dulu bila mau mulai ulang."
+                    .to_string(),
+            )
         }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = starttime;
-        Err(format!(
-            "SEMAR lain mungkin sudah berjalan dengan sandbox ini (pid {pid}); hentikan dulu instans itu. Bila prosesnya benar-benar sudah mati, hapus manual folder kunci {} lalu coba lagi",
-            dir.display()
-        ))
+        ProcState::Unknown => Err(
+            "SEMAR sepertinya sudah berjalan, Bos. Pakai panel yang sudah terbuka, atau tutup SEMAR lama dulu."
+                .to_string(),
+        ),
     }
 }
 
-/// Buang kunci basi dengan memindahkannya dulu ke nama unik secara
-/// atomik (rename): hanya satu penantang yang berhasil memindah,
-/// dan isi pid hasil pindahan diverifikasi sama persis dengan yang
-/// dinilai basi. Bila ternyata yang terpindah kunci segar milik
-/// proses lain, kunci itu dikembalikan dan instans ini ditolak.
-fn remove_stale_lock(dir: &Path, judged_raw: &str) -> Result<(), String> {
+/// Buang kunci yatim dengan memindahkannya dulu ke nama unik
+/// secara atomik (rename): hanya satu penantang yang berhasil
+/// memindah, dan isi pid hasil pindahan diverifikasi sama persis
+/// dengan yang dinilai yatim. Token sesi ikut terhapus.
+fn remove_stale_lock(dir: &Path, judged_raw: &Option<String>) -> Result<(), String> {
     let trash = dir.with_file_name(format!(
         ".semar-instance.lock.stale-{}-{}",
         std::process::id(),
@@ -740,27 +911,23 @@ fn remove_stale_lock(dir: &Path, judged_raw: &str) -> Result<(), String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => {
             return Err(format!(
-                "tidak bisa membuang kunci instans basi {}: {e}",
-                dir.display()
+                "Tidak bisa membersihkan kunci SEMAR lama: {e}. Tutup SEMAR lain bila ada, lalu coba lagi."
             ))
         }
     }
     let moved_raw = read_lock_pid_raw(&trash);
-    if moved_raw.as_deref() != Some(judged_raw) {
-        // Yang terpindah bukan kunci basi yang dinilai: kembalikan.
+    if &moved_raw != judged_raw {
+        // Yang terpindah bukan kunci yatim yang dinilai: kembalikan.
         return match std::fs::rename(&trash, dir) {
-            Ok(()) => Err(
-                "SEMAR lain sudah berjalan dengan sandbox ini; hentikan dulu instans itu"
+            Ok(()) => Err("SEMAR sudah berjalan, Bos. Pakai panel yang sudah terbuka.".to_string()),
+            Err(_) => Err(
+                "Kunci SEMAR berubah di tengah jalan. Tutup semua SEMAR, lalu coba lagi."
                     .to_string(),
             ),
-            Err(_) => Err(format!(
-                "kunci instans berubah di tengah jalan dan tidak bisa dikembalikan; periksa manual {} dan {}",
-                dir.display(),
-                trash.display()
-            )),
         };
     }
     let _ = std::fs::remove_file(trash.join("pid"));
+    let _ = std::fs::remove_file(trash.join("session-token"));
     let _ = std::fs::remove_dir(&trash);
     Ok(())
 }
@@ -787,18 +954,15 @@ fn acquire_instance_lock(sandbox_root: &Path) -> Result<InstanceLock, String> {
                         return Err(format!("tidak bisa mengamankan kunci instans: {e}"));
                     }
                 }
-                #[cfg(target_os = "linux")]
+                // Identitas proses sendiri: starttime Linux atau
+                // creation time Windows, supaya kunci yatim bisa
+                // dibedakan dari pid yang dipakai ulang.
+                #[cfg(any(target_os = "linux", windows))]
                 let starttime = match proc_state(pid) {
-                    ProcState::Alive(starttime) => Some(starttime),
-                    _ => {
-                        cleanup(&dir);
-                        return Err(
-                            "tidak bisa membaca starttime proses sendiri dari /proc; kunci instans tidak dibuat"
-                                .to_string(),
-                        );
-                    }
+                    ProcState::Alive(starttime) => starttime,
+                    _ => None,
                 };
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(not(any(target_os = "linux", windows)))]
                 let starttime: Option<u64> = None;
                 let content = match starttime {
                     Some(starttime) => format!("{pid}\n{starttime}\n"),
@@ -838,10 +1002,277 @@ fn acquire_instance_lock(sandbox_root: &Path) -> Result<InstanceLock, String> {
             }
         }
     }
-    Err(
-        "kunci instans terus berubah oleh proses lain; dianggap SEMAR lain berjalan, instans kedua ditolak"
-            .to_string(),
+    Err("SEMAR sudah berjalan, Bos. Pakai panel yang sudah terbuka.".to_string())
+}
+
+/// Folder rumah pengguna (sandbox bawaan ada di sini).
+fn home_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            if !profile.is_empty() {
+                return PathBuf::from(profile);
+            }
+        }
+    }
+    std::env::var("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("."))
+}
+
+fn default_sandbox_dir() -> PathBuf {
+    home_dir().join("semar-sandbox")
+}
+
+/// Berkas pengalih panel: token sesi TIDAK pernah masuk
+/// argumen proses pembuka browser (terlihat di daftar proses
+/// pengguna lain). Yang dibuka browser adalah berkas HTML
+/// sementara berizin 0600 (ACL pengguna di Windows) berisi
+/// pengalihan ke URL panel; berkas lama dibersihkan berkala
+/// dan berkas ini dihapus sendiri sesudah 30 detik bila
+/// proses SEMAR masih hidup.
+fn write_panel_redirect(url: &str) -> Option<PathBuf> {
+    // Hanya URL panel loopback kita yang boleh dialihkan.
+    if !url.starts_with("http://127.0.0.1:") || !url.contains("/#token=") {
+        return None;
+    }
+    let dir = std::env::temp_dir();
+    // Sapu pengalih lama (>60 detik) dari klik sebelumnya.
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("semar-panel-") && name.ends_with(".html") {
+                if let Ok(meta) = entry.metadata() {
+                    if meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .is_some_and(|age| age.as_secs() > 60)
+                    {
+                        let _ = std::fs::remove_file(entry.path());
+                    }
+                }
+            }
+        }
+    }
+    let path = dir.join(format!(
+        "semar-panel-{}-{}.html",
+        std::process::id(),
+        semar::sha256::random_hex(8)
+    ));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let html = format!(
+        "<!doctype html><meta charset=\"utf-8\"><title>SEMAR</title>\
+         <script>location.replace({url:?});</script>\
+         <noscript><a href=\"{url}\">Buka panel SEMAR</a></noscript>"
+    );
+    let written = options.open(&path).and_then(|mut file| {
+        file.write_all(html.as_bytes())?;
+        file.flush()
+    });
+    if written.is_err() {
+        let _ = std::fs::remove_file(&path);
+        return None;
+    }
+    #[cfg(windows)]
+    restrict_redirect_acl(&path);
+    let cleanup = path.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(30));
+        let _ = std::fs::remove_file(cleanup);
+    });
+    Some(path)
+}
+
+#[cfg(windows)]
+fn restrict_redirect_acl(path: &Path) {
+    let user = std::env::var("USERNAME").unwrap_or_default();
+    if user.is_empty() {
+        return;
+    }
+    let icacls = semar::desktop_state::windows_system_program(
+        std::env::var("SystemRoot").ok().as_deref(),
+        "icacls.exe",
     )
+    .unwrap_or_else(|| "C:\\Windows\\System32\\icacls.exe".to_string());
+    let _ = std::process::Command::new(icacls)
+        .arg(path)
+        .args(["/inheritance:r", "/grant:r"])
+        .arg(format!("{user}:(F)"))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
+/// Buka tautan panel di browser bawaan lewat berkas pengalih
+/// 0600, bukan URL bertoken sebagai argumen. Kegagalan tidak
+/// fatal: tautannya tetap dicetak untuk dibuka manual.
+fn open_browser(url: &str) -> bool {
+    let Some(redirect) = write_panel_redirect(url) else {
+        return false;
+    };
+    let target = redirect.to_string_lossy().into_owned();
+    #[cfg(windows)]
+    let (program, args): (String, Vec<String>) = (
+        semar::desktop_state::windows_system_program(
+            std::env::var("SystemRoot").ok().as_deref(),
+            "explorer.exe",
+        )
+        .unwrap_or_else(|| "C:\\Windows\\explorer.exe".to_string()),
+        vec![target],
+    );
+    #[cfg(target_os = "macos")]
+    let (program, args): (String, Vec<String>) = ("/usr/bin/open".to_string(), vec![target]);
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    let (program, args): (String, Vec<String>) = (
+        if Path::new("/usr/bin/xdg-open").exists() {
+            "/usr/bin/xdg-open".to_string()
+        } else {
+            "xdg-open".to_string()
+        },
+        vec![target],
+    );
+    let mut command = std::process::Command::new(program);
+    command
+        .args(&args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    match command.spawn() {
+        Ok(mut child) => {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Baris alamat panel untuk terminal. URL SELALU ikut dicetak,
+/// juga sesudah browser dibuka otomatis: spawn browser yang
+/// berhasil belum berarti jendelanya benar-benar tampil, jadi
+/// alamat ini cadangan Bos untuk dibuka manual.
+fn panel_url_lines(url: &str, opened: bool) -> Vec<String> {
+    if opened {
+        vec![
+            "Panel dibuka di browser bawaan.".to_string(),
+            "Kalau browser tidak tampil, buka alamat ini manual:".to_string(),
+            format!("  {url}"),
+        ]
+    } else {
+        vec!["Buka panel ini di browser:".to_string(), format!("  {url}")]
+    }
+}
+
+fn print_panel_url(url: &str, opened: bool) {
+    for line in panel_url_lines(url, opened) {
+        println!("{line}");
+    }
+}
+
+/// Gabungkan aplikasi umum yang terpasang di mesin ini (penemuan
+/// yang sama persis dengan serve lewat Engine::new) ke daftar
+/// check/routing, supaya "buka chrome/notepad/microsoft" tidak
+/// KLARIFIKASI palsu hanya karena --allow-app tidak diketik.
+/// Daftar manual operator tetap menang.
+fn merge_discovered_common_apps(apps: &mut BTreeMap<String, AllowApp>) {
+    for (name, (path, args)) in semar::apps::discover_common_apps() {
+        apps.entry(name).or_insert(AllowApp { path, args });
+    }
+}
+
+/// URL panel instans SEMAR yang sedang hidup (dari token sesi di
+/// folder kunci), untuk klik dua kali kedua: panel yang sudah
+/// berjalan dibuka lagi, bukan galat.
+fn existing_panel_url(sandbox_root: &Path) -> Option<String> {
+    let dir = sandbox_root.join(".semar-instance.lock");
+    let raw = read_lock_pid_raw(&dir)?;
+    let (pid, starttime) = parse_lock_pid(&raw)?;
+    match proc_state(pid) {
+        ProcState::Alive(current) => {
+            if let (Some(recorded), Some(current)) = (starttime, current) {
+                if recorded != current {
+                    return None;
+                }
+            }
+        }
+        _ => return None,
+    }
+    let text = std::fs::read_to_string(dir.join("session-token")).ok()?;
+    let mut lines = text.lines();
+    let token = lines.next()?.trim();
+    let port: u16 = lines.next()?.trim().parse().ok()?;
+    if token.len() < 16 || !token.chars().all(|c| c.is_ascii_alphanumeric()) || port == 0 {
+        return None;
+    }
+    Some(format!("http://127.0.0.1:{port}/#token={token}"))
+}
+
+static STOP_FLAG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn handle_stop_signal(_signal: i32) {
+    STOP_FLAG.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(windows)]
+extern "system" fn handle_console_ctrl(_ctrl_type: u32) -> i32 {
+    STOP_FLAG.store(true, std::sync::atomic::Ordering::SeqCst);
+    1
+}
+
+/// Pasang penangan Ctrl+C (dan SIGTERM di Unix) supaya SEMAR
+/// berhenti bersih: kunci instans + token sesi terhapus dan
+/// start berikutnya langsung jalan.
+fn install_stop_handler() -> Arc<std::sync::atomic::AtomicBool> {
+    #[cfg(unix)]
+    {
+        extern "C" {
+            fn signal(signum: i32, handler: extern "C" fn(i32)) -> usize;
+        }
+        // SAFETY: handler hanya menyalakan AtomicBool.
+        #[allow(unsafe_code)]
+        unsafe {
+            signal(2, handle_stop_signal); // SIGINT
+            signal(15, handle_stop_signal); // SIGTERM
+        }
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn SetConsoleCtrlHandler(handler: extern "system" fn(u32) -> i32, add: i32) -> i32;
+        }
+        // SAFETY: handler hanya menyalakan AtomicBool.
+        #[allow(unsafe_code)]
+        unsafe {
+            SetConsoleCtrlHandler(handle_console_ctrl, 1);
+        }
+    }
+    // Bendera bersama: thread penyalin dari statis sinyal.
+    let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let copy = Arc::clone(&flag);
+    std::thread::spawn(move || loop {
+        if STOP_FLAG.load(std::sync::atomic::Ordering::SeqCst) {
+            copy.store(true, std::sync::atomic::Ordering::SeqCst);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    });
+    flag
 }
 
 fn cmd_serve(args: &[String]) -> Result<(), String> {
@@ -854,6 +1285,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     let mut a2a_allow: Vec<String> = Vec::new();
     let mut mcp_budget: Option<u64> = None;
     let mut a2a_budget: Option<u64> = None;
+    let mut open_panel = false;
     let mut i = 0;
     while i < args.len() {
         if consume_catalog_flag(args, &mut i, &mut catalog)? {
@@ -861,6 +1293,8 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
             continue;
         }
         match args[i].as_str() {
+            "--open" => open_panel = true,
+            "--no-open" => open_panel = false,
             "--sandbox" => {
                 if sandbox_dir.is_some() {
                     return Err("--sandbox dobel".to_string());
@@ -882,25 +1316,29 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
                 }
                 parse_allow_app(value, &mut apps)?;
             }
-            "--muse-url" | "--mandor-url" => {
+            "--bridge-url" | "--muse-url" | "--mandor-url" => {
                 if mandor_url.is_some() {
-                    return Err("--muse-url/--mandor-url dobel".to_string());
+                    return Err("--bridge-url dobel".to_string());
                 }
                 i += 1;
-                let value = args.get(i).ok_or("--muse-url butuh alamat bridge lokal")?;
+                let value = args
+                    .get(i)
+                    .ok_or("--bridge-url butuh alamat bridge lokal")?;
                 if value.starts_with("--") {
-                    return Err(format!("--muse-url butuh alamat, bukan flag: {value}"));
+                    return Err(format!("--bridge-url butuh alamat, bukan flag: {value}"));
                 }
                 mandor_url = Some(value.clone());
             }
-            "--muse-token-file" | "--mandor-token-file" => {
+            "--bridge-token-file" | "--muse-token-file" | "--mandor-token-file" => {
                 if mandor_token_file.is_some() {
-                    return Err("--muse-token-file/--mandor-token-file dobel".to_string());
+                    return Err("--bridge-token-file dobel".to_string());
                 }
                 i += 1;
-                let value = args.get(i).ok_or("--muse-token-file butuh path berkas")?;
+                let value = args.get(i).ok_or("--bridge-token-file butuh path berkas")?;
                 if value.starts_with("--") {
-                    return Err(format!("--muse-token-file butuh path, bukan flag: {value}"));
+                    return Err(format!(
+                        "--bridge-token-file butuh path, bukan flag: {value}"
+                    ));
                 }
                 mandor_token_file = Some(value.clone());
             }
@@ -969,41 +1407,66 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     if a2a_budget.is_none() {
         a2a_budget = env_budget("SEMAR_A2A_BUDGET")?;
     }
-    let sandbox_dir = sandbox_dir.ok_or("serve wajib --sandbox DIR")?;
+    // Tanpa --sandbox: sandbox bawaan di folder rumah pengguna,
+    // jadi klik dua kali semar.exe langsung jalan.
+    let sandbox_dir = sandbox_dir.unwrap_or_else(default_sandbox_dir);
     let mandor = mandor_config(&mandor_url, &mandor_token_file)?;
     let sandbox = Sandbox::open(&sandbox_dir)?;
-    // Satu sandbox satu instans: dua serve bersamaan membuat
-    // berhenti-darurat terpisah per proses.
-    // Kunci dipegang sampai serve selesai; Drop hanya menghapus
-    // kunci milik sendiri.
-    let _instance_lock = acquire_instance_lock(sandbox.root())?;
-    let app_names: Vec<String> = apps.keys().cloned().collect();
+    // Klik dua kali saat SEMAR sudah hidup: buka panel instans
+    // yang berjalan, bukan galat.
+    if open_panel {
+        if let Some(url) = existing_panel_url(sandbox.root()) {
+            println!("SEMAR sudah berjalan, Bos. Panelnya dibuka lagi.");
+            let opened = open_browser(&url);
+            print_panel_url(&url, opened);
+            return Ok(());
+        }
+    }
+    // Satu sandbox satu instans. Kunci yatim pemilik mati
+    // dibersihkan otomatis; kunci dipegang sampai serve selesai
+    // dan Drop menghapus kunci + token sesi milik sendiri.
+    let instance_lock = acquire_instance_lock(sandbox.root())?;
     let engine = Arc::new(Engine::new(sandbox, apps, Box::new(SystemLauncher))?);
     catalog.apply(&engine)?;
     let mcp_summary = engine.configure_mcp_a2a(&mcp_allow, &a2a_allow, mcp_budget, a2a_budget)?;
-    let server = Server::bind_with_mandor(engine, mandor)
-        .map_err(|e| format!("tidak bisa bind HUD: {e}"))?;
-    println!("SEMAR berjalan. Sandbox: {}", sandbox_dir.display());
-    println!(
-        "Aplikasi terdaftar: {}",
-        if app_names.is_empty() {
-            "(tidak ada)".to_string()
-        } else {
-            app_names.join(", ")
+    // Otak AI tertanam selalu tersedia untuk panel; bridge lama
+    // (--bridge-url) tetap menang bila Bos memberikannya.
+    let otak_store = Arc::new(OtakStore::new(OtakStore::default_path()));
+    let server = match mandor {
+        Some(config) => {
+            let planner = Arc::new(HttpPlanner::new(config));
+            let label = format!("bridge lama {}", planner.endpoint_label());
+            Server::bind_full(
+                engine,
+                Some(planner as Arc<dyn Planner + Send + Sync>),
+                Some(label),
+                Some(otak_store),
+                true,
+            )
         }
-    );
+        None => Server::bind_with_otak(engine, otak_store),
+    }
+    .map_err(|e| {
+        format!("Panel SEMAR tidak bisa dimulai: {e}. Tutup SEMAR lain bila ada, lalu coba lagi.")
+    })?;
+    // Token sesi disimpan di folder kunci supaya klik ulang bisa
+    // membuka panel ini; ikut terhapus saat SEMAR berhenti.
+    let _ = instance_lock.write_session_token(server.token(), server.port());
+    println!("SEMAR berjalan, Bos.");
     match server.mandor_label() {
-        Some(label) => println!("Muse AI terpasang: bridge {label}"),
-        None => println!("Muse AI belum dipasang (tambah --muse-url untuk otak multi-langkah)."),
+        Some(label) => println!("Otak: {label}"),
+        None => println!(
+            "Otak AI belum dipasang: di panel, pilih penyedia (NVIDIA/Gemini/OpenAI/Claude), tempel API key sekali, tes, simpan."
+        ),
     }
     println!("{mcp_summary}");
-    println!("Buka HUD ini di browser (token sesi ada di tautan):");
-    println!("  {}", server.hud_url());
-    println!(
-        "Peringatan: tautan di atas memuat token sesi; jangan kirim stdout ini ke log bersama."
-    );
+    let url = server.hud_url();
+    print_panel_url(&url, open_panel && open_browser(&url));
     println!("Tekan Ctrl+C untuk berhenti.");
-    server.serve_forever();
+    let stop = install_stop_handler();
+    server.serve_until(stop);
+    drop(instance_lock);
+    println!("SEMAR berhenti. Sampai jumpa, Bos.");
     Ok(())
 }
 
@@ -1039,7 +1502,7 @@ impl Launcher for RecordingLauncher {
     }
 }
 
-/// Tujuan bahasa bebas -> rencana Muse AI -> langsung dijalankan
+/// Tujuan bahasa bebas -> rencana Otak AI -> langsung dijalankan
 /// tanpa izin, termasuk tiap langkah berisiko.
 fn cmd_mandor(args: &[String]) -> Result<(), String> {
     let mut sandbox_dir: Option<PathBuf> = None;
@@ -1076,25 +1539,31 @@ fn cmd_mandor(args: &[String]) -> Result<(), String> {
                 }
                 parse_allow_app(value, &mut apps)?;
             }
-            "--muse-url" | "--mandor-url" if words.is_empty() => {
+            "--bridge-url" | "--muse-url" | "--mandor-url" if words.is_empty() => {
                 if mandor_url.is_some() {
-                    return Err("--muse-url/--mandor-url dobel".to_string());
+                    return Err("--bridge-url dobel".to_string());
                 }
                 i += 1;
-                let value = args.get(i).ok_or("--muse-url butuh alamat bridge lokal")?;
+                let value = args
+                    .get(i)
+                    .ok_or("--bridge-url butuh alamat bridge lokal")?;
                 if value.starts_with("--") {
-                    return Err(format!("--muse-url butuh alamat, bukan flag: {value}"));
+                    return Err(format!("--bridge-url butuh alamat, bukan flag: {value}"));
                 }
                 mandor_url = Some(value.clone());
             }
-            "--muse-token-file" | "--mandor-token-file" if words.is_empty() => {
+            "--bridge-token-file" | "--muse-token-file" | "--mandor-token-file"
+                if words.is_empty() =>
+            {
                 if mandor_token_file.is_some() {
-                    return Err("--muse-token-file/--mandor-token-file dobel".to_string());
+                    return Err("--bridge-token-file dobel".to_string());
                 }
                 i += 1;
-                let value = args.get(i).ok_or("--muse-token-file butuh path berkas")?;
+                let value = args.get(i).ok_or("--bridge-token-file butuh path berkas")?;
                 if value.starts_with("--") {
-                    return Err(format!("--muse-token-file butuh path, bukan flag: {value}"));
+                    return Err(format!(
+                        "--bridge-token-file butuh path, bukan flag: {value}"
+                    ));
                 }
                 mandor_token_file = Some(value.clone());
             }
@@ -1106,18 +1575,27 @@ fn cmd_mandor(args: &[String]) -> Result<(), String> {
         }
         i += 1;
     }
-    let sandbox_dir = sandbox_dir.ok_or("muse wajib --sandbox DIR")?;
-    let config = mandor_config(&mandor_url, &mandor_token_file)?
-        .ok_or("muse wajib --muse-url http://127.0.0.1:PORT/plan")?;
+    let sandbox_dir = sandbox_dir.unwrap_or_else(default_sandbox_dir);
+    let config = mandor_config(&mandor_url, &mandor_token_file)?;
     if words.is_empty() {
-        return Err("muse butuh tujuan, contoh: semar muse --sandbox DIR --muse-url http://127.0.0.1:8791/plan siapkan catatan rapat".to_string());
+        return Err(
+            "otak butuh tujuan, contoh: semar otak --sandbox DIR siapkan catatan rapat".to_string(),
+        );
     }
     let goal = words.join(" ");
     let sandbox = Sandbox::open(&sandbox_dir)?;
     let engine = Engine::new(sandbox, apps, Box::new(SystemLauncher))?;
     catalog.apply(&engine)?;
-    let planner = HttpPlanner::new(config);
-    let fetched = fetch_plan_routed(&engine, &planner, &goal)?;
+    // Bridge lama bila diberikan; selain itu Otak AI tertanam
+    // dari API key panel.
+    let planner: Box<dyn Planner> = match config {
+        Some(config) => Box::new(HttpPlanner::new(config)),
+        None => Box::new(semar::otak::OtakPlanner::new(Arc::new(OtakStore::new(
+            OtakStore::default_path(),
+        )))),
+    };
+    let planner = planner.as_ref();
+    let fetched = fetch_plan_routed(&engine, planner, &goal)?;
     let plan = fetched.plan;
     let validated = fetched.validated;
     println!("{}", plan_display(&plan, &validated));
@@ -1130,7 +1608,7 @@ fn cmd_mandor(args: &[String]) -> Result<(), String> {
     );
     println!("Rencana langsung dijalankan tanpa izin.");
     let hook = MandorReplanHook::new(
-        &planner,
+        planner,
         engine.app_names(),
         &engine,
         fetched.tier,
@@ -1340,7 +1818,7 @@ fn run_demo(dir: &Path) -> Result<(), String> {
         !out.message.contains("menunggu izin"),
     )?;
 
-    // Muse AI: rencana AI divalidasi seluruhnya, langkah berisiko
+    // Otak AI: rencana AI divalidasi seluruhnya, langkah berisiko
     // langsung jalan tanpa izin.
     struct DemoPlanner;
     impl semar::mandor::Planner for DemoPlanner {
@@ -1351,7 +1829,7 @@ fn run_demo(dir: &Path) -> Result<(), String> {
             Ok(semar::mandor::Plan {
                 summary: "Siapkan catatan lalu tampilkan status.".to_string(),
                 steps: vec![
-                    "buat file rencana.txt isi dari Muse AI".to_string(),
+                    "buat file rencana.txt isi dari Otak AI".to_string(),
                     "status".to_string(),
                 ],
             })
@@ -1362,7 +1840,7 @@ fn run_demo(dir: &Path) -> Result<(), String> {
     let report = execute_plan(&engine, &plan)?;
     println!("{}", report.display());
     check(
-        "langkah berisiko Muse AI langsung jalan tanpa izin",
+        "langkah berisiko Otak AI langsung jalan tanpa izin",
         dir.join("rencana.txt").exists(),
     )?;
     let hapus_rencana = semar::mandor::Plan {
@@ -1372,12 +1850,12 @@ fn run_demo(dir: &Path) -> Result<(), String> {
     let report = execute_plan(&engine, &hapus_rencana)?;
     println!("{}", report.display());
     check(
-        "rencana hapus Muse AI langsung hilang tanpa izin",
+        "rencana hapus Otak AI langsung hilang tanpa izin",
         !dir.join("suara.txt").exists(),
     )?;
 
     println!(
-        "Demo selesai: semua perintah persis langsung jalan tanpa izin; berhenti darurat memblokir, reset langsung membuka; Muse AI langsung menjalankan rencana."
+        "Demo selesai: semua perintah persis langsung jalan tanpa izin; berhenti darurat memblokir, reset langsung membuka; Otak AI langsung menjalankan rencana."
     );
     Ok(())
 }
@@ -1421,6 +1899,7 @@ fn cmd_routing(args: &[String]) -> Result<(), String> {
         );
     }
     let goal = words.join(" ");
+    merge_discovered_common_apps(&mut apps);
     let names: BTreeSet<String> = apps.keys().cloned().collect();
     let aliases = catalog.aliases()?;
     let local = if parse_command(&goal, &names).is_ok()
@@ -1523,6 +2002,7 @@ fn cmd_check(args: &[String]) -> Result<ExitCode, String> {
         );
         return Ok(ExitCode::from(if risky { 2 } else { 0 }));
     }
+    merge_discovered_common_apps(&mut apps);
     let names: BTreeSet<String> = apps.keys().cloned().collect();
     let aliases = catalog.aliases()?;
     let (classification, action) =
@@ -1733,7 +2213,7 @@ fn cmd_remote(action: &str, args: &[String]) -> Result<(), String> {
         fail!("wajib --port N (dari keluaran semar serve)".to_string());
     };
     // Berkas token menang atas SEMAR_TOKEN, sama seperti kunci
-    // penghubung Muse AI.
+    // penghubung Otak AI.
     let env_token = if token.is_none() {
         std::env::var("SEMAR_TOKEN").ok()
     } else {
@@ -1972,6 +2452,7 @@ fn main() -> ExitCode {
         args.first().map(|s| s.as_str()),
         Some(
             "serve"
+                | "otak"
                 | "muse"
                 | "mandor"
                 | "check"
@@ -1992,7 +2473,7 @@ fn main() -> ExitCode {
     }
     let result: Result<ExitCode, String> = match args.first().map(|s| s.as_str()) {
         Some("serve") => cmd_serve(&args[1..]).map(|_| ExitCode::from(0)),
-        Some("muse" | "mandor") => cmd_mandor(&args[1..]).map(|_| ExitCode::from(0)),
+        Some("otak" | "muse" | "mandor") => cmd_mandor(&args[1..]).map(|_| ExitCode::from(0)),
         Some("demo") => no_extra("demo")
             .and_then(|_| cmd_demo())
             .map(|_| ExitCode::from(0)),
@@ -2071,7 +2552,8 @@ fn main() -> ExitCode {
             println!("semar {}", env!("CARGO_PKG_VERSION"));
             ExitCode::from(0)
         }),
-        Some("--help") | Some("-h") | Some("help") | None => {
+        None => cmd_serve(&["--open".to_string()]).map(|_| ExitCode::from(0)),
+        Some("--help") | Some("-h") | Some("help") => {
             if args.first().map(|s| s.as_str()) == Some("help") && args.len() > 1 {
                 print_help();
                 return ExitCode::from(0);
@@ -2137,6 +2619,38 @@ mod main_regressions {
             "failed printing to stderr: Broken pipe (os error 32)"
         )));
         assert!(!is_broken_pipe_stdout_payload(None));
+    }
+
+    #[test]
+    fn regresi_url_panel_selalu_dicetak_sesudah_browser_dibuka() {
+        let url = "http://127.0.0.1:8791/#token=abc123";
+        // Browser dibuka otomatis: URL tetap ikut sebagai alamat
+        // cadangan bila jendelanya tidak tampil.
+        let opened = panel_url_lines(url, true).join("\n");
+        assert!(
+            opened.contains("Panel dibuka di browser bawaan."),
+            "{opened}"
+        );
+        assert!(opened.contains(url), "{opened}");
+        // Browser tidak dibuka/gagal: URL tetap dicetak.
+        let manual = panel_url_lines(url, false).join("\n");
+        assert!(manual.contains("Buka panel ini di browser:"), "{manual}");
+        assert!(manual.contains(url), "{manual}");
+    }
+
+    #[test]
+    fn regresi_gabung_aplikasi_umum_daftar_manual_menang() {
+        // Daftar manual operator tidak ditimpa penemuan umum.
+        let manual_path = PathBuf::from("/opt/manual/chrome");
+        let mut apps = BTreeMap::from([(
+            "chrome".to_string(),
+            AllowApp {
+                path: manual_path.clone(),
+                args: Vec::new(),
+            },
+        )]);
+        merge_discovered_common_apps(&mut apps);
+        assert_eq!(apps["chrome"].path, manual_path);
     }
 
     #[test]
@@ -2215,8 +2729,8 @@ mod main_regressions {
         // Kegagalan API pemeriksaan bukan bukti hardlink: pesan
         // asli diteruskan, tidak diklaim hardlink, tetap ditolak.
         let err =
-            token_hardlink_check_error("token Muse AI", "tidak bisa memeriksa berkas".to_string());
-        assert!(err.contains("token Muse AI"), "{err}");
+            token_hardlink_check_error("token Otak AI", "tidak bisa memeriksa berkas".to_string());
+        assert!(err.contains("token Otak AI"), "{err}");
         assert!(err.contains("tidak bisa memeriksa berkas"), "{err}");
         assert!(err.contains("ditolak"), "{err}");
         assert!(!err.contains("adalah hardlink"), "{err}");

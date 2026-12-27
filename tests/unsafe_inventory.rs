@@ -29,7 +29,9 @@ const INVENTORY: &[(&str, &str, usize, usize)] = &[
     ("engine.rs", include_str!("../src/engine.rs"), 0, 0),
     ("grounding.rs", include_str!("../src/grounding.rs"), 0, 0),
     ("lib.rs", include_str!("../src/lib.rs"), 0, 0),
-    ("main.rs", include_str!("../src/main.rs"), 0, 0),
+    ("main.rs", include_str!("../src/main.rs"), 11, 11),
+    ("apps.rs", include_str!("../src/apps.rs"), 0, 0),
+    ("otak.rs", include_str!("../src/otak.rs"), 0, 0),
     ("mandor.rs", include_str!("../src/mandor.rs"), 0, 0),
     ("memory.rs", include_str!("../src/memory.rs"), 0, 0),
     ("observe.rs", include_str!("../src/observe.rs"), 0, 0),
@@ -95,8 +97,8 @@ fn inventaris_unsafe_per_berkas_tetap() {
         total_blocks += blocks;
         total_allows += allows;
     }
-    assert_eq!(total_blocks, 85);
-    assert_eq!(total_allows, 85);
+    assert_eq!(total_blocks, 96);
+    assert_eq!(total_allows, 96);
 }
 
 #[test]
@@ -138,8 +140,9 @@ fn deny_unsafe_berlaku_di_luar_berkas_ffi() {
         "`src/desktop.rs` | 30",
         "`src/sandbox.rs` | 10",
         "`src/sha256.rs` | 1",
+        "`src/main.rs` | 11",
         "`src/uia.rs` | 44",
-        "85 blok",
+        "96 blok",
     ] {
         assert!(security.contains(claim), "SECURITY.md menyebut {claim}");
     }

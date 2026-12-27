@@ -2442,8 +2442,8 @@ pub fn escape_regex_literal(text: &str) -> String {
 
 /// Program sistem Windows dari `SystemRoot` yang tervalidasi, bukan
 /// dari PATH dan bukan path tetap yang bisa salah drive: akar wajib
-/// berbentuk `<drive>:\\Windows` persis. Hanya explorer dan
-/// powershell sistem yang dikenal; selain itu `None`.
+/// berbentuk `<drive>:\\Windows` persis. Hanya explorer, powershell, curl, reg, dan icacls sistem
+/// yang dikenal; selain itu `None`.
 pub fn windows_system_program(system_root: Option<&str>, program: &str) -> Option<String> {
     let root = system_root?.trim().replace('/', "\\");
     let root = root.trim_end_matches('\\');
@@ -2459,6 +2459,9 @@ pub fn windows_system_program(system_root: Option<&str>, program: &str) -> Optio
     let relative = match program.to_ascii_lowercase().as_str() {
         "explorer" | "explorer.exe" => "explorer.exe",
         "powershell" | "powershell.exe" => "System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+        "curl" | "curl.exe" => "System32\\curl.exe",
+        "reg" | "reg.exe" => "System32\\reg.exe",
+        "icacls" | "icacls.exe" => "System32\\icacls.exe",
         _ => return None,
     };
     Some(format!("{root}\\{relative}"))

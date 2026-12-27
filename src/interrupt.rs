@@ -1006,7 +1006,7 @@ impl WakeGate {
                 if score < WAKE_STAGE1_MIN {
                     return Err(WakeReject::Stage1TooLow);
                 }
-                // "Muse AI ..." nama asisten dua kata: "ai" bukan
+                // "Otak AI ..." nama asisten dua kata: "ai" bukan
                 // bagian perintahnya.
                 let rest_start =
                     if word == "muse" && ws.get(pos + 1).map(String::as_str) == Some("ai") {

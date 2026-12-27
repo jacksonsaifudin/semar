@@ -1,4 +1,4 @@
-//! Regresi pengerasan bridge Muse AI dan gerbang rencana AI.
+//! Regresi pengerasan bridge lama dan gerbang rencana AI.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};

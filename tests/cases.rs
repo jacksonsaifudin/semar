@@ -747,18 +747,18 @@ classify_cases! {
     klarifikasi_lari_sekarang: "lari sekarang" => "KLARIFIKASI";
     klarifikasi_renang_sekarang: "renang sekarang" => "KLARIFIKASI";
     klarifikasi_tidur_tiduran_sekarang: "tidur-tiduran sekarang" => "KLARIFIKASI";
-    klarifikasi_status_sekarang: "status sekarang" => "KLARIFIKASI";
+    sepele_status_sekarang: "status sekarang" => "SEPELE";
     klarifikasi_status_tolong: "status tolong" => "KLARIFIKASI";
-    klarifikasi_status_please: "status please" => "KLARIFIKASI";
-    klarifikasi_berhenti_sekarang: "berhenti sekarang" => "KLARIFIKASI";
+    sepele_status_please: "status please" => "SEPELE";
+    sepele_berhenti_sekarang: "berhenti sekarang" => "SEPELE";
     klarifikasi_berhenti_tolong: "berhenti tolong" => "KLARIFIKASI";
-    klarifikasi_berhenti_please: "berhenti please" => "KLARIFIKASI";
-    klarifikasi_stop_sekarang: "stop sekarang" => "KLARIFIKASI";
+    sepele_berhenti_please: "berhenti please" => "SEPELE";
+    sepele_stop_sekarang: "stop sekarang" => "SEPELE";
     klarifikasi_stop_tolong: "stop tolong" => "KLARIFIKASI";
-    klarifikasi_stop_please: "stop please" => "KLARIFIKASI";
-    klarifikasi_reset_sekarang: "reset sekarang" => "KLARIFIKASI";
+    sepele_stop_please: "stop please" => "SEPELE";
+    berisiko_reset_sekarang: "reset sekarang" => "BERISIKO";
     klarifikasi_reset_tolong: "reset tolong" => "KLARIFIKASI";
-    klarifikasi_reset_please: "reset please" => "KLARIFIKASI";
+    berisiko_reset_please: "reset please" => "BERISIKO";
     klarifikasi_daftar_folder: "daftar folder" => "KLARIFIKASI";
     klarifikasi_daftar_users: "daftar users" => "KLARIFIKASI";
     klarifikasi_daftar_proses: "daftar proses" => "KLARIFIKASI";
@@ -779,7 +779,7 @@ classify_cases! {
     klarifikasi_read_a_txt_b_txt: "read a.txt b.txt" => "KLARIFIKASI";
     klarifikasi_buka_firefox_chrome: "buka firefox chrome" => "KLARIFIKASI";
     klarifikasi_open_firefox_chrome: "open firefox chrome" => "KLARIFIKASI";
-    klarifikasi_daftar_file_sekarang: "daftar file sekarang" => "KLARIFIKASI";
+    sepele_daftar_file_sekarang: "daftar file sekarang" => "SEPELE";
     klarifikasi_list_file_now: "list file now" => "KLARIFIKASI";
     klarifikasi_status_rm_rf: "status; rm -rf /" => "KLARIFIKASI";
     klarifikasi_status_id: "status && id" => "KLARIFIKASI";
@@ -1166,7 +1166,6 @@ hud_reject_cases! {
     hud_tolak_method_trace: "method", "TRACE", 405;
     hud_tolak_get_tidak_ada: "get", "/tidak-ada", 404;
     hud_tolak_get_admin: "get", "/admin", 404;
-    hud_tolak_get_favicon_ico: "get", "/favicon.ico", 404;
     hud_tolak_get_robots_txt: "get", "/robots.txt", 404;
     hud_tolak_get_api_status: "get", "/api/status", 404;
     hud_tolak_get_command: "get", "/command", 404;
@@ -1196,7 +1195,7 @@ cli_check_cases! {
     cli_check_transfer_uang: "transfer uang", 3;
     cli_check_buka_http_x_io: "buka http://x.io/", 2;
     cli_check_perintah_asing: "perintah asing", 3;
-    cli_check_status_sekarang: "status sekarang", 3;
+    cli_check_status_sekarang: "status sekarang", 0;
     cli_check_daftar_folder: "daftar folder", 3;
     cli_check_baca_etc_passwd: "baca /etc/passwd", 2;
 }

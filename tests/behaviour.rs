@@ -111,7 +111,7 @@ fn tulis_berisiko_langsung_jalan_tanpa_izin() {
     );
 
     // Menimpa file yang sudah ada tidak jalan lokal; diteruskan
-    // ke Muse AI dan isi lama utuh.
+    // ke Otak AI dan isi lama utuh.
     let out = engine.handle_command("buat file baru.txt timpa");
     assert_eq!(out.classification, "DITERUSKAN");
     assert_eq!(

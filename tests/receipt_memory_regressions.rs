@@ -349,8 +349,8 @@ fn rantai_hud_dan_grounding_tersambung_statis() {
         "field wave_summary"
     );
     // DOM HUD: elemen gelombang + saran proaktif terpisah.
-    assert!(server.contains("id=\"wave-status\""));
-    assert!(server.contains("id=\"wave-suggestion\""));
+    assert!(server.contains("id=\"loop-status\""));
+    assert!(server.contains("renderLoopPanel"));
     // JS merender wave_summary dengan cek tipe (null/salah tipe aman).
     assert!(server.contains("data.wave_summary"), "JS baca wave_summary");
     assert!(

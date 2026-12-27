@@ -36,7 +36,7 @@ async def main():
     res('Stop darurat meng-abort mikrofon', 'abort' in calls, str(calls))
     await pg.evaluate("(()=>{const r=__rec[__rec.length-1]; const f=[{transcript:'reset'}]; f.isFinal=true; r.onresult({resultIndex:0,results:[f]})})()")
     res('Hasil suara susulan sesudah Stop dibuang', await pg.evaluate("__log.filter(x=>x[1].source==='voice').length")==0)
-    pg,e=await fresh(); await pg.check('#wake-toggle'); await pg.click('#mic')
+    pg,e=await fresh(); await pg.click('#mic')  # always-on: konfirmasi cloud sekali
     await pg.evaluate("(()=>{const r=__rec[__rec.length-1]; const f=[{transcript:'berhenti'}]; f.isFinal=true; r.onresult({resultIndex:0,results:[f]})})()")
     res('Mode dengar-terus: "berhenti" tanpa "Semar" terkirim', await pg.evaluate("__log.filter(x=>x[1].command==='berhenti'||x[0]==='/stop').length")==1, 'errs=%s'%e)
     pg,e=await fresh(); await pg.click('#mic'); await pg.click('#mic')

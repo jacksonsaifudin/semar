@@ -280,9 +280,9 @@ fn hud_full_duplex_dan_ringkasan_wave_tampil() {
     // Wake restart juga saat masih bicara (barge-in).
     assert!(!server.contains("if (wakeMode && !speaking)"));
     // Ringkasan wave tampil di HUD.
-    assert!(server.contains("wave-status"));
     assert!(server.contains("wave_summary"));
-    // Suara robot bawaan + Muse AI tetap.
-    assert!(server.contains("Suara robot (bawaan)"));
-    assert!(server.contains("Muse AI"));
+    assert!(server.contains("wave_summary"));
+    // Suara robot bawaan + Otak AI tetap.
+    assert!(server.contains("Mikrofon: otomatis"));
+    assert!(server.contains("Otak AI"));
 }

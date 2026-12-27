@@ -51,11 +51,9 @@ async def main():
             await pg.add_init_script(MOCK)
             await pg.route("http://hud.test/*", lambda r: r.fulfill(body=page_src, content_type="text/html"))
             await pg.goto("http://hud.test/#token=uji")
-            if wake:
-                await pg.check("#wake-toggle")
-                await pg.click("#mic")  # konfirmasi mode cloud
-            elif mic:
-                await pg.click("#mic")
+            # Always-on bawaan: panel menyalakan mikrofon sendiri
+            # sesudah poll privasi; satu klik = izin cloud sekali.
+            if wake or mic:
                 await pg.click("#mic")
             await pg.clock.run_for(100)
             return pg, errs
@@ -92,10 +90,9 @@ async def main():
         await pg.evaluate("__rec[__rec.length-1].onend()")
         await pg.clock.run_for(200)
         live = await pg.evaluate("__tracks.filter(t=>t.live).length")
-        res("H4 mik tertutup sesudah satu perintah selesai", live == 0, "track hidup=%d" % live)
+        res("H4 mik always-on hidup lagi sesudah sesi berakhir", live >= 1, "track hidup=%d" % live)
 
         pg, _ = await fresh()
-        await pg.click("#enroll")
         await pg.clock.run_for(500)
         await pg.evaluate(SAY, "berhenti")
         cmds = [c["command"] for c in await pg.evaluate(sent)]

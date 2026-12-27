@@ -1,7 +1,7 @@
-//! Muse AI sebagai otak multi-langkah SEMAR.
+//! Otak AI sebagai otak multi-langkah SEMAR.
 //!
 //! SEMAR sendiri tetap tidak punya API key dan tidak bicara ke
-//! internet. Ia bicara ke satu bridge Muse AI di loopback mesin ini
+//! internet. Ia bicara ke satu bridge lama di loopback mesin ini
 //! (`http://127.0.0.1:<port>/plan`); bridge itulah yang memegang
 //! kredensial AI dan memanggil penyedia AI. Bridge mengembalikan
 //! rencana JSON berisi langkah-langkah perintah SEMAR yang sudah
@@ -106,7 +106,7 @@ const KEY_EXAMPLE_MARKERS: &[&str] = &[
 pub fn validate_bridge_key(key: &str) -> Result<(), String> {
     let weak = |alasan: &str| -> String {
         format!(
-            "kunci Muse AI lemah ({alasan}); buat kunci acak baru              (format semar_muse_ + 64 hex) dan samakan di SEMAR dan bridge"
+            "kunci Otak AI lemah ({alasan}); buat kunci acak baru              (format semar_muse_ + 64 hex) dan samakan di SEMAR dan bridge"
         )
     };
     let prefixed = key
@@ -309,7 +309,7 @@ impl RingkasanKegagalan {
     }
 }
 
-/// Bentuk perintah yang ditawarkan ke Muse AI, keterangan padat
+/// Bentuk perintah yang ditawarkan ke Otak AI, keterangan padat
 /// tanpa menghilangkan info risiko/format. Saklar mode privasi
 /// sengaja tidak ditawarkan: saklar pemilik, bukan AI.
 pub const OFFERED_COMMANDS: &[&str] = &[
@@ -586,10 +586,10 @@ impl MandorConfig {
     pub fn parse(url: &str, token: Option<String>) -> Result<Self, String> {
         let rest = url
             .strip_prefix("http://")
-            .ok_or("alamat Muse AI harus http://127.0.0.1:<port>/plan (bridge lokal)")?;
+            .ok_or("alamat Otak AI harus http://127.0.0.1:<port>/plan (bridge lokal)")?;
         if rest.contains(['?', '#', '@', ' ', '\t', '\\']) {
             return Err(
-                "alamat Muse AI tidak boleh memuat query, fragment, atau kredensial".into(),
+                "alamat Otak AI tidak boleh memuat query, fragment, atau kredensial".into(),
             );
         }
         let (authority, path) = match rest.split_once('/') {
@@ -603,26 +603,26 @@ impl MandorConfig {
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.'))
             || path.split('/').any(|part| part == "..")
         {
-            return Err("path Muse AI tidak valid".into());
+            return Err("path Otak AI tidak valid".into());
         }
         let addr: SocketAddr = authority
             .parse()
-            .map_err(|_| "alamat Muse AI harus 127.0.0.1 + port, contoh 127.0.0.1:8791")?;
+            .map_err(|_| "alamat Otak AI harus 127.0.0.1 + port, contoh 127.0.0.1:8791")?;
         if !is_loopback_literal(addr.ip()) {
             return Err(
-                "Muse AI hanya boleh di 127.0.0.1 persis (bukan ::1/loopback lain/alamat luar)"
+                "Otak AI hanya boleh di 127.0.0.1 persis (bukan ::1/loopback lain/alamat luar)"
                     .into(),
             );
         }
         if addr.port() == 0 {
             return Err(
-                "port Muse AI tidak valid: 0 (pakai port bebas, contoh 127.0.0.1:8791)".into(),
+                "port Otak AI tidak valid: 0 (pakai port bebas, contoh 127.0.0.1:8791)".into(),
             );
         }
         // Token bersama wajib: tanpanya proses lokal lain bisa
         // merebut port bridge dan menerima tujuan Bos.
         let token = token.ok_or(
-            "Muse AI wajib token bersama (--mandor-token-file atau SEMAR_MANDOR_TOKEN, \
+            "Otak AI wajib token bersama (--mandor-token-file atau SEMAR_MANDOR_TOKEN, \
              samakan dengan MANDOR_TOKEN di bridge)",
         )?;
         // Proof hello adalah verifier HMAC atas nonce yang diketahui
@@ -686,7 +686,7 @@ impl PlanRequest {
     pub fn new(goal: &str, apps: &BTreeSet<String>) -> Result<Self, String> {
         let goal = goal.trim();
         if goal.is_empty() {
-            return Err("tujuan untuk Muse AI kosong".into());
+            return Err("tujuan untuk Otak AI kosong".into());
         }
         if goal.len() > MAX_GOAL_BYTES {
             return Err(format!(
@@ -700,7 +700,7 @@ impl PlanRequest {
             return Err("tujuan mengandung karakter kontrol/tak terlihat".into());
         }
         // Keputusan pemilik: tujuan sensitif yang belum persis
-        // (hapus/sandi/uang) tetap diteruskan ke Muse AI dan
+        // (hapus/sandi/uang) tetap diteruskan ke Otak AI dan
         // rencananya langsung dijalankan. Yang tetap berhenti
         // lokal di bawah hanya pola rahasia sungguhan (nilai
         // kunci/sandi/OTP), supaya rahasia Bos tidak keluar.
@@ -1098,7 +1098,7 @@ pub fn parse_patch_json(
     hash_rencana: &str,
 ) -> Result<PatchResponse, String> {
     if body.len() > MAX_PLAN_RESPONSE_BYTES {
-        return Err("patch Muse AI terlalu besar, ditolak".into());
+        return Err("patch Otak AI terlalu besar, ditolak".into());
     }
     let mut parser = Parser {
         chars: body.chars().collect(),
@@ -1128,43 +1128,43 @@ pub fn parse_patch_json(
                 "hash_rencana" => &mut echo_hash,
                 "steps" => {
                     if steps.is_some() {
-                        return Err("patch Muse AI: field steps dobel".into());
+                        return Err("patch Otak AI: field steps dobel".into());
                     }
                     steps = Some(parser.string_array()?);
                     parser.skip_ws();
                     match parser.next() {
                         Some(',') => continue,
                         Some('}') => break,
-                        _ => return Err("patch Muse AI: JSON tidak valid".into()),
+                        _ => return Err("patch Otak AI: JSON tidak valid".into()),
                     }
                 }
                 other => {
                     return Err(format!(
-                        "patch Muse AI: field tidak dikenal {other:?}, ditolak"
+                        "patch Otak AI: field tidak dikenal {other:?}, ditolak"
                     ))
                 }
             };
             if slot.is_some() {
-                return Err(format!("patch Muse AI: field {key} dobel"));
+                return Err(format!("patch Otak AI: field {key} dobel"));
             }
             *slot = Some(parser.string()?);
             parser.skip_ws();
             match parser.next() {
                 Some(',') => continue,
                 Some('}') => break,
-                _ => return Err("patch Muse AI: JSON tidak valid".into()),
+                _ => return Err("patch Otak AI: JSON tidak valid".into()),
             }
         }
     }
     parser.skip_ws();
     if parser.pos != parser.chars.len() {
-        return Err("patch Muse AI: ada sisa sesudah objek JSON".into());
+        return Err("patch Otak AI: ada sisa sesudah objek JSON".into());
     }
     if echo_id.as_deref() != Some(id_tugas)
         || echo_nonce.as_deref() != Some(nonce)
         || echo_hash.as_deref() != Some(hash_rencana)
     {
-        return Err("patch Muse AI: echo id_tugas/nonce/hash_rencana tidak cocok, ditolak".into());
+        return Err("patch Otak AI: echo id_tugas/nonce/hash_rencana tidak cocok, ditolak".into());
     }
     let summary = summary.unwrap_or_default();
     if summary.len() > MAX_SUMMARY_BYTES
@@ -1172,9 +1172,9 @@ pub fn parse_patch_json(
             .chars()
             .any(|c| (c.is_control() && c != ' ') || is_invisible_format(c))
     {
-        return Err("ringkasan patch Muse AI tidak valid, ditolak".into());
+        return Err("ringkasan patch Otak AI tidak valid, ditolak".into());
     }
-    let steps = steps.ok_or("patch Muse AI tidak memuat steps")?;
+    let steps = steps.ok_or("patch Otak AI tidak memuat steps")?;
     Ok(PatchResponse { summary, steps })
 }
 
@@ -1430,7 +1430,7 @@ fn pesan_penolakan(status: u16, body: &str) -> String {
              {PROTOCOL_VERSION}; samakan versi SEMAR dan bridge"
         ),
         _ => format!(
-            "[{KODE_ISI_DITOLAK}] Muse AI menolak isi permintaan (HTTP {status}); \
+            "[{KODE_ISI_DITOLAK}] Otak AI menolak isi permintaan (HTTP {status}); \
              periksa bridge dan kredensial AI di bridge"
         ),
     }
@@ -1460,7 +1460,7 @@ impl HttpPlanner {
             deadline
                 .checked_duration_since(Instant::now())
                 .filter(|d| !d.is_zero())
-                .ok_or_else(|| "Muse AI melewati batas waktu total".to_string())
+                .ok_or_else(|| "Otak AI melewati batas waktu total".to_string())
         };
         stream.set_write_timeout(Some(remaining(deadline)?)).ok();
         let connection = if keep_alive { "keep-alive" } else { "close" };
@@ -1473,7 +1473,7 @@ impl HttpPlanner {
         );
         stream
             .write_all(http.as_bytes())
-            .map_err(|e| format!("gagal mengirim ke Muse AI: {e}"))?;
+            .map_err(|e| format!("gagal mengirim ke Otak AI: {e}"))?;
         stream.flush().ok();
         let mut raw: Vec<u8> = Vec::new();
         let mut chunk = [0u8; 4096];
@@ -1482,71 +1482,71 @@ impl HttpPlanner {
                 break pos + 4;
             }
             if raw.len() > 16 * 1024 {
-                return Err("header respons Muse AI terlalu besar, ditolak".into());
+                return Err("header respons Otak AI terlalu besar, ditolak".into());
             }
             stream.set_read_timeout(Some(remaining(deadline)?)).ok();
             match stream.read(&mut chunk) {
-                Ok(0) => return Err("respons Muse AI terputus sebelum header selesai".into()),
+                Ok(0) => return Err("respons Otak AI terputus sebelum header selesai".into()),
                 Ok(n) => raw.extend_from_slice(&chunk[..n]),
-                Err(e) => return Err(format!("gagal membaca jawaban Muse AI: {e}")),
+                Err(e) => return Err(format!("gagal membaca jawaban Otak AI: {e}")),
             }
         };
         let head = String::from_utf8(raw[..header_end].to_vec())
-            .map_err(|_| "header Muse AI bukan UTF-8 valid")?;
+            .map_err(|_| "header Otak AI bukan UTF-8 valid")?;
         let mut lines = head.split("\r\n").filter(|l| !l.is_empty());
         let mut status_parts = lines.next().unwrap_or("").split_whitespace();
         if !matches!(status_parts.next(), Some("HTTP/1.0" | "HTTP/1.1")) {
-            return Err("versi HTTP Muse AI tidak valid".into());
+            return Err("versi HTTP Otak AI tidak valid".into());
         }
         let status: u16 = status_parts
             .next()
             .and_then(|v| v.parse().ok())
-            .ok_or("status HTTP Muse AI tidak terbaca")?;
+            .ok_or("status HTTP Otak AI tidak terbaca")?;
         let mut headers: Vec<(String, String)> = Vec::new();
         let mut content_length: Option<usize> = None;
         for line in lines {
-            let (name, value) = line.split_once(':').ok_or("header Muse AI tidak valid")?;
+            let (name, value) = line.split_once(':').ok_or("header Otak AI tidak valid")?;
             let lower = name.trim().to_ascii_lowercase();
             let val = value.trim().to_string();
             if lower == "transfer-encoding" {
-                return Err("Transfer-Encoding dari Muse AI tidak didukung".into());
+                return Err("Transfer-Encoding dari Otak AI tidak didukung".into());
             }
             if matches!(
                 lower.as_str(),
                 "x-mandor-proof" | "x-mandor-proof-next" | "content-length"
             ) && headers.iter().any(|(n, _)| n == &lower)
             {
-                return Err("header keamanan Muse AI duplikat, ditolak".into());
+                return Err("header keamanan Otak AI duplikat, ditolak".into());
             }
             if lower == "content-length" {
                 if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
-                    return Err("Content-Length Muse AI tidak valid".into());
+                    return Err("Content-Length Otak AI tidak valid".into());
                 }
                 content_length = Some(val.parse().map_err(|_| "Content-Length overflow")?);
             }
             headers.push((lower, val));
         }
-        let length = content_length.ok_or("respons Muse AI wajib menyertakan Content-Length")?;
+        let length = content_length.ok_or("respons Otak AI wajib menyertakan Content-Length")?;
         if length > MAX_PLAN_RESPONSE_BYTES {
-            return Err("respons Muse AI terlalu besar, ditolak".into());
+            return Err("respons Otak AI terlalu besar, ditolak".into());
         }
         let mut body_bytes = raw[header_end..].to_vec();
         while body_bytes.len() < length {
             stream.set_read_timeout(Some(remaining(deadline)?)).ok();
             match stream.read(&mut chunk) {
-                Ok(0) => return Err("body respons Muse AI terputus".into()),
+                Ok(0) => return Err("body respons Otak AI terputus".into()),
                 Ok(n) => body_bytes.extend_from_slice(&chunk[..n]),
-                Err(e) => return Err(format!("gagal membaca body Muse AI: {e}")),
+                Err(e) => return Err(format!("gagal membaca body Otak AI: {e}")),
             }
         }
         if body_bytes.len() > length {
             // Byte di luar Content-Length pada koneksi keep-alive
             // adalah framing rusak/penyelundupan respons berikutnya:
             // tolak, jangan dibuang diam-diam.
-            return Err("respons Muse AI memuat byte berlebih di luar Content-Length".into());
+            return Err("respons Otak AI memuat byte berlebih di luar Content-Length".into());
         }
         let response_body =
-            String::from_utf8(body_bytes).map_err(|_| "respons Muse AI bukan UTF-8 valid")?;
+            String::from_utf8(body_bytes).map_err(|_| "respons Otak AI bukan UTF-8 valid")?;
         Ok((status, headers, response_body))
     }
 }
@@ -1570,17 +1570,17 @@ impl HttpPlanner {
             .config
             .token
             .as_deref()
-            .ok_or("Muse AI wajib token bersama")?;
+            .ok_or("Otak AI wajib token bersama")?;
         // Sudah divalidasi ASCII grafis saat parse.
-        let token = std::str::from_utf8(token_bytes).map_err(|_| "token Muse AI tidak valid")?;
+        let token = std::str::from_utf8(token_bytes).map_err(|_| "token Otak AI tidak valid")?;
         // Satu koneksi untuk hello + permintaan, dan kunci mentah
         // tidak pernah dikirim: kedua arah membuktikan HMAC atas
         // nonce kedua pihak + hash badan persisnya. Relay hello ke
         // bridge asli tidak lagi memanen kunci di koneksi kedua.
         let mut stream = TcpStream::connect_timeout(&self.config.addr, timeout).map_err(|e| {
             format!(
-                "tidak bisa menghubungi Muse AI di {}: {e}. \
-                     Pastikan bridge Muse AI berjalan di mesin ini.",
+                "tidak bisa menghubungi Otak AI di {}: {e}. \
+                     Pastikan bridge lama berjalan di mesin ini.",
                 self.config.endpoint_label()
             )
         })?;
@@ -1668,7 +1668,7 @@ impl HttpPlanner {
         );
         if !crate::sha256::constant_time_eq(proof.as_bytes(), expected.as_bytes()) {
             return Err(self
-                .kunci_auth("balasan Muse AI tidak terbukti asli untuk permintaan ini, ditolak"));
+                .kunci_auth("balasan Otak AI tidak terbukti asli untuk permintaan ini, ditolak"));
         }
         Ok(response_body)
     }
@@ -1805,7 +1805,7 @@ pub fn escape_json(text: &str) -> String {
 /// ditolak, tidak ada sisa sesudah objek.
 pub fn parse_plan_json(body: &str) -> Result<Plan, String> {
     if body.len() > MAX_PLAN_RESPONSE_BYTES {
-        return Err("rencana Muse AI terlalu besar, ditolak".into());
+        return Err("rencana Otak AI terlalu besar, ditolak".into());
     }
     let mut parser = Parser {
         chars: body.chars().collect(),
@@ -1828,19 +1828,19 @@ pub fn parse_plan_json(body: &str) -> Result<Plan, String> {
             match key.as_str() {
                 "summary" => {
                     if summary.is_some() {
-                        return Err("rencana Muse AI: field summary dobel".into());
+                        return Err("rencana Otak AI: field summary dobel".into());
                     }
                     summary = Some(parser.string()?);
                 }
                 "steps" => {
                     if steps.is_some() {
-                        return Err("rencana Muse AI: field steps dobel".into());
+                        return Err("rencana Otak AI: field steps dobel".into());
                     }
                     steps = Some(parser.string_array()?);
                 }
                 other => {
                     return Err(format!(
-                        "rencana Muse AI: field tidak dikenal {other:?}, ditolak"
+                        "rencana Otak AI: field tidak dikenal {other:?}, ditolak"
                     ))
                 }
             }
@@ -1848,17 +1848,17 @@ pub fn parse_plan_json(body: &str) -> Result<Plan, String> {
             match parser.next() {
                 Some(',') => continue,
                 Some('}') => break,
-                _ => return Err("rencana Muse AI: JSON tidak valid".into()),
+                _ => return Err("rencana Otak AI: JSON tidak valid".into()),
             }
         }
     }
     parser.skip_ws();
     if parser.pos != parser.chars.len() {
-        return Err("rencana Muse AI: ada sisa sesudah objek JSON".into());
+        return Err("rencana Otak AI: ada sisa sesudah objek JSON".into());
     }
     let summary = summary.unwrap_or_default();
     if summary.len() > MAX_SUMMARY_BYTES {
-        return Err("ringkasan rencana Muse AI terlalu panjang, ditolak".into());
+        return Err("ringkasan rencana Otak AI terlalu panjang, ditolak".into());
     }
     // Ringkasan AI tidak boleh menyelundupkan escape terminal atau
     // BiDi override ke layar Bos; keamanan tampilan tidak hanya
@@ -1868,10 +1868,10 @@ pub fn parse_plan_json(body: &str) -> Result<Plan, String> {
         .any(|c| (c.is_control() && c != ' ') || is_invisible_format(c))
     {
         return Err(
-            "ringkasan rencana Muse AI mengandung karakter kontrol/tak terlihat; ditolak".into(),
+            "ringkasan rencana Otak AI mengandung karakter kontrol/tak terlihat; ditolak".into(),
         );
     }
-    let steps = steps.ok_or("rencana Muse AI tidak memuat steps")?;
+    let steps = steps.ok_or("rencana Otak AI tidak memuat steps")?;
     Ok(Plan { summary, steps })
 }
 
@@ -1898,18 +1898,18 @@ impl Parser {
         if self.next() == Some(want) {
             Ok(())
         } else {
-            Err("rencana Muse AI: JSON tidak valid".into())
+            Err("rencana Otak AI: JSON tidak valid".into())
         }
     }
     fn string(&mut self) -> Result<String, String> {
         self.expect('"')?;
         let mut out = String::new();
         loop {
-            let c = self.next().ok_or("rencana Muse AI: string tidak ditutup")?;
+            let c = self.next().ok_or("rencana Otak AI: string tidak ditutup")?;
             match c {
                 '"' => return Ok(out),
                 '\\' => {
-                    let esc = self.next().ok_or("rencana Muse AI: escape tidak lengkap")?;
+                    let esc = self.next().ok_or("rencana Otak AI: escape tidak lengkap")?;
                     match esc {
                         '"' => out.push('"'),
                         '\\' => out.push('\\'),
@@ -1924,44 +1924,44 @@ impl Parser {
                             if (0xD800..0xDC00).contains(&first) {
                                 // Pasangan surrogate wajib lengkap.
                                 if self.next() != Some('\\') || self.next() != Some('u') {
-                                    return Err("rencana Muse AI: surrogate tidak lengkap".into());
+                                    return Err("rencana Otak AI: surrogate tidak lengkap".into());
                                 }
                                 let second = self.hex4()?;
                                 if !(0xDC00..0xE000).contains(&second) {
-                                    return Err("rencana Muse AI: surrogate tidak valid".into());
+                                    return Err("rencana Otak AI: surrogate tidak valid".into());
                                 }
                                 let code = 0x10000 + ((first - 0xD800) << 10) + (second - 0xDC00);
                                 out.push(
                                     char::from_u32(code)
-                                        .ok_or("rencana Muse AI: kode Unicode tidak valid")?,
+                                        .ok_or("rencana Otak AI: kode Unicode tidak valid")?,
                                 );
                             } else if (0xDC00..0xE000).contains(&first) {
-                                return Err("rencana Muse AI: surrogate yatim".into());
+                                return Err("rencana Otak AI: surrogate yatim".into());
                             } else {
                                 out.push(
                                     char::from_u32(first)
-                                        .ok_or("rencana Muse AI: kode Unicode tidak valid")?,
+                                        .ok_or("rencana Otak AI: kode Unicode tidak valid")?,
                                 );
                             }
                         }
-                        _ => return Err("rencana Muse AI: escape tidak dikenal".into()),
+                        _ => return Err("rencana Otak AI: escape tidak dikenal".into()),
                     }
                 }
                 c if (c as u32) < 0x20 => {
-                    return Err("rencana Muse AI: karakter kontrol mentah di string".into())
+                    return Err("rencana Otak AI: karakter kontrol mentah di string".into())
                 }
                 c => out.push(c),
             }
             if out.len() > MAX_PLAN_RESPONSE_BYTES {
-                return Err("rencana Muse AI terlalu besar, ditolak".into());
+                return Err("rencana Otak AI terlalu besar, ditolak".into());
             }
         }
     }
     fn hex4(&mut self) -> Result<u32, String> {
         let mut value: u32 = 0;
         for _ in 0..4 {
-            let c = self.next().ok_or("rencana Muse AI: \\u tidak lengkap")?;
-            let digit = c.to_digit(16).ok_or("rencana Muse AI: \\u bukan heksa")?;
+            let c = self.next().ok_or("rencana Otak AI: \\u tidak lengkap")?;
+            let digit = c.to_digit(16).ok_or("rencana Otak AI: \\u bukan heksa")?;
             value = value * 16 + digit;
         }
         Ok(value)
@@ -1979,14 +1979,14 @@ impl Parser {
             out.push(self.string()?);
             if out.len() > MAX_STEPS {
                 return Err(format!(
-                    "rencana Muse AI melebihi {MAX_STEPS} langkah, ditolak"
+                    "rencana Otak AI melebihi {MAX_STEPS} langkah, ditolak"
                 ));
             }
             self.skip_ws();
             match self.next() {
                 Some(',') => continue,
                 Some(']') => return Ok(out),
-                _ => return Err("rencana Muse AI: larik steps tidak valid".into()),
+                _ => return Err("rencana Otak AI: larik steps tidak valid".into()),
             }
         }
     }
@@ -2357,7 +2357,7 @@ pub fn validate_plan_subset(
         if let Some((label, offered)) = gated {
             if !offered {
                 return Err(format!(
-                    "langkah {} rencana Muse AI memakai {label} yang tidak ditawarkan \
+                    "langkah {} rencana Otak AI memakai {label} yang tidak ditawarkan \
                      untuk tujuan ini; rencana dibatalkan, perbaiki usulannya",
                     index + 1
                 ));
@@ -2368,7 +2368,7 @@ pub fn validate_plan_subset(
         let lower = step.trim().to_ascii_lowercase();
         if (lower.starts_with("unduh ") || lower.starts_with("download ")) && !download {
             return Err(format!(
-                "langkah {} rencana Muse AI memakai unduh yang tidak ditawarkan \
+                "langkah {} rencana Otak AI memakai unduh yang tidak ditawarkan \
                  untuk tujuan ini; rencana dibatalkan, perbaiki usulannya",
                 index + 1
             ));
@@ -2387,11 +2387,11 @@ pub fn validate_plan_subset(
 /// punya jalur persisnya untuk semua itu.
 pub fn validate_plan(plan: &Plan, apps: &BTreeSet<String>) -> Result<Vec<ValidatedStep>, String> {
     if plan.steps.is_empty() {
-        return Err("rencana Muse AI kosong; tidak ada langkah yang dijalankan".into());
+        return Err("rencana Otak AI kosong; tidak ada langkah yang dijalankan".into());
     }
     if plan.steps.len() > MAX_STEPS {
         return Err(format!(
-            "rencana Muse AI {} langkah, melebihi batas {MAX_STEPS}; rencana dibatalkan",
+            "rencana Otak AI {} langkah, melebihi batas {MAX_STEPS}; rencana dibatalkan",
             plan.steps.len()
         ));
     }
@@ -2405,7 +2405,7 @@ pub fn validate_plan(plan: &Plan, apps: &BTreeSet<String>) -> Result<Vec<Validat
         let step = raw.trim();
         if step.is_empty() || step.len() > MAX_COMMAND_BYTES {
             return Err(format!(
-                "langkah {} rencana Muse AI kosong/terlalu panjang; rencana dibatalkan",
+                "langkah {} rencana Otak AI kosong/terlalu panjang; rencana dibatalkan",
                 index + 1
             ));
         }
@@ -2414,7 +2414,7 @@ pub fn validate_plan(plan: &Plan, apps: &BTreeSet<String>) -> Result<Vec<Validat
             .any(|c| c.is_control() || is_invisible_format(c))
         {
             return Err(format!(
-                "langkah {} rencana Muse AI mengandung karakter kontrol/tak terlihat; rencana dibatalkan",
+                "langkah {} rencana Otak AI mengandung karakter kontrol/tak terlihat; rencana dibatalkan",
                 index + 1
             ));
         }
@@ -2422,7 +2422,7 @@ pub fn validate_plan(plan: &Plan, apps: &BTreeSet<String>) -> Result<Vec<Validat
         match &classification {
             Classification::Clarify(reason) => {
                 return Err(format!(
-                    "langkah {} rencana Muse AI belum persis ({reason}); \
+                    "langkah {} rencana Otak AI belum persis ({reason}); \
                      seluruh rencana dibatalkan sebelum langkah apa pun jalan, perbaiki usulannya",
                     index + 1
                 ));
@@ -2431,13 +2431,13 @@ pub fn validate_plan(plan: &Plan, apps: &BTreeSet<String>) -> Result<Vec<Validat
                 risky += 1;
                 if risky > MAX_RISKY_STEPS {
                     return Err(format!(
-                        "rencana Muse AI memuat lebih dari {MAX_RISKY_STEPS} langkah berisiko; rencana dibatalkan"
+                        "rencana Otak AI memuat lebih dari {MAX_RISKY_STEPS} langkah berisiko; rencana dibatalkan"
                     ));
                 }
             }
             Classification::Trivial => {}
         }
-        let action = action.ok_or("langkah rencana Muse AI tidak terurai")?;
+        let action = action.ok_or("langkah rencana Otak AI tidak terurai")?;
         // Langkah bernomor dari bridge wajib mengikat token
         // snapshot daftar yang dikirim ke bridge; nomor tanpa
         // token hanya sah untuk perintah pemilik langsung,
@@ -2446,7 +2446,7 @@ pub fn validate_plan(plan: &Plan, apps: &BTreeSet<String>) -> Result<Vec<Validat
             if let Some(numbered) = &description.numbered {
                 if numbered.snapshot.is_empty() {
                     return Err(format!(
-                        "langkah {} rencana Muse AI memakai elemen nomor {} tanpa token snapshot; \
+                        "langkah {} rencana Otak AI memakai elemen nomor {} tanpa token snapshot; \
                          bentuk bridge wajib 'elemen nomor <n> snapshot <token>', rencana dibatalkan",
                         index + 1,
                         numbered.number
@@ -2464,7 +2464,7 @@ pub fn validate_plan(plan: &Plan, apps: &BTreeSet<String>) -> Result<Vec<Validat
             .any(|seen| seen == &action.display_exact())
         {
             return Err(
-                "rencana Muse AI memuat langkah berulang persis; rencana dibatalkan".into(),
+                "rencana Otak AI memuat langkah berulang persis; rencana dibatalkan".into(),
             );
         }
         seen_steps.push(action.display_exact());
@@ -2473,7 +2473,7 @@ pub fn validate_plan(plan: &Plan, apps: &BTreeSet<String>) -> Result<Vec<Validat
                 open_apps += 1;
                 if open_apps > 1 {
                     return Err(
-                        "rencana Muse AI membuka lebih dari satu aplikasi; rencana dibatalkan"
+                        "rencana Otak AI membuka lebih dari satu aplikasi; rencana dibatalkan"
                             .into(),
                     );
                 }
@@ -2482,7 +2482,7 @@ pub fn validate_plan(plan: &Plan, apps: &BTreeSet<String>) -> Result<Vec<Validat
                 volumes += 1;
                 if volumes > 1 {
                     return Err(
-                        "rencana Muse AI mengubah volume lebih dari sekali; rencana dibatalkan"
+                        "rencana Otak AI mengubah volume lebih dari sekali; rencana dibatalkan"
                             .into(),
                     );
                 }
@@ -2513,7 +2513,7 @@ pub fn validate_plan(plan: &Plan, apps: &BTreeSet<String>) -> Result<Vec<Validat
                 || !ALLOWED_AI_EXTS.contains(&ext.as_str())
             {
                 return Err(format!(
-                    "langkah {} rencana Muse AI membuat berkas tersembunyi/di luar ekstensi teks aman; rencana dibatalkan",
+                    "langkah {} rencana Otak AI membuat berkas tersembunyi/di luar ekstensi teks aman; rencana dibatalkan",
                     index + 1
                 ));
             }
@@ -2528,7 +2528,7 @@ pub fn validate_plan(plan: &Plan, apps: &BTreeSet<String>) -> Result<Vec<Validat
                 || url.split('/').any(|segment| segment.len() > 64);
             if opaque {
                 return Err(format!(
-                    "langkah {} rencana Muse AI membuka URL dengan muatan opak panjang; rencana dibatalkan",
+                    "langkah {} rencana Otak AI membuka URL dengan muatan opak panjang; rencana dibatalkan",
                     index + 1
                 ));
             }
@@ -2551,7 +2551,7 @@ pub fn validate_plan(plan: &Plan, apps: &BTreeSet<String>) -> Result<Vec<Validat
             // subset tujuan menawarkannya).
             if !matches!(action, crate::command::Action::Shell { .. }) && typed_shell_like(text) {
                 return Err(format!(
-                    "langkah {} rencana Muse AI mengetik perintah mirip shell; \
+                    "langkah {} rencana Otak AI mengetik perintah mirip shell; \
                      pakai bentuk terminal persis, rencana dibatalkan",
                     index + 1
                 ));
@@ -2561,7 +2561,7 @@ pub fn validate_plan(plan: &Plan, apps: &BTreeSet<String>) -> Result<Vec<Validat
                 || contains_local_or_dangerous_url(&combined_typed)
             {
                 return Err(format!(
-                    "langkah {} rencana Muse AI mengetik URL lokal/skema berbahaya; pakai bentuk buka URL persis, rencana dibatalkan",
+                    "langkah {} rencana Otak AI mengetik URL lokal/skema berbahaya; pakai bentuk buka URL persis, rencana dibatalkan",
                     index + 1
                 ));
             }
@@ -2592,7 +2592,7 @@ pub fn validate_plan(plan: &Plan, apps: &BTreeSet<String>) -> Result<Vec<Validat
             risky += 1;
             if risky > MAX_RISKY_STEPS {
                 return Err(format!(
-                    "rencana Muse AI memuat lebih dari {MAX_RISKY_STEPS} langkah berisiko; rencana dibatalkan"
+                    "rencana Otak AI memuat lebih dari {MAX_RISKY_STEPS} langkah berisiko; rencana dibatalkan"
                 ));
             }
         }
@@ -2669,7 +2669,7 @@ impl PlanReport {
         let mut out = String::new();
         if !self.summary.trim().is_empty() {
             out.push_str(&format!(
-                "Muse AI: {}\n",
+                "Otak AI: {}\n",
                 sanitize_line(self.summary.trim())
             ));
         }
@@ -2698,7 +2698,7 @@ impl PlanReport {
             for step in shown {
                 out.push_str(&format!("- {}\n", sanitize_line(step)));
             }
-            out.push_str("Minta Muse AI lagi untuk sisa tujuannya bila masih diperlukan.\n");
+            out.push_str("Minta Otak AI lagi untuk sisa tujuannya bila masih diperlukan.\n");
         }
         out.trim_end().to_string()
     }
@@ -2744,7 +2744,7 @@ pub fn execute_plan_replan(
     let validated = validate_plan(plan, &apps)?;
     if engine.is_stopped() {
         return Err(
-            "SEMAR sedang berhenti darurat; rencana Muse AI tidak dijalankan sampai reset".into(),
+            "SEMAR sedang berhenti darurat; rencana Otak AI tidak dijalankan sampai reset".into(),
         );
     }
     let task_id = match task_id {
@@ -2820,7 +2820,7 @@ pub struct FetchedPlan {
     pub ack_sesi: String,
 }
 
-/// Minta rencana ke Muse AI dan validasi bentuknya. Routing dulu:
+/// Minta rencana ke Otak AI dan validasi bentuknya. Routing dulu:
 /// lokal/klarifikasi/lokal-sensitif tidak memanggil AI sama
 /// sekali; privasi nyala menutup egress; anggaran direservasi
 /// sebelum panggilan. Pemanggil langsung menjalankan rencana
@@ -2831,18 +2831,18 @@ pub fn fetch_plan_routed(
     goal: &str,
 ) -> Result<FetchedPlan, String> {
     if engine.is_stopped() {
-        return Err("SEMAR sedang berhenti darurat; Muse AI tidak dipanggil sampai reset".into());
+        return Err("SEMAR sedang berhenti darurat; Otak AI tidak dipanggil sampai reset".into());
     }
     let decision = engine.route_goal(goal);
     // Keputusan pemilik: SEMAR tidak pernah menolak permintaannya.
     // Tujuan asing, ambigu, maupun sensitif yang belum persis
-    // diteruskan ke Muse AI; rencananya divalidasi lokal lalu
+    // diteruskan ke Otak AI; rencananya divalidasi lokal lalu
     // langsung dijalankan. Mode privasi yang Bos nyalakan sendiri
     // tetap menutup egress (check_egress).
     let epoch = engine.check_egress(None)?;
     let tier = match decision.route {
         Route::LokalKatalog | Route::LokalFollowUp => {
-            return Err("perintah lokal dijalankan langsung tanpa Muse AI, Bos".into())
+            return Err("perintah lokal dijalankan langsung tanpa Otak AI, Bos".into())
         }
         // Ambigu: model kecil menyusun rencananya; sensitif:
         // model kuat, target persisnya dari rencana tervalidasi.
@@ -2889,7 +2889,7 @@ pub fn plan_display(plan: &Plan, validated: &[ValidatedStep]) -> String {
     let mut out = String::new();
     if !plan.summary.trim().is_empty() {
         out.push_str(&format!(
-            "Usulan Muse AI: {}\n",
+            "Usulan Otak AI: {}\n",
             sanitize_line(plan.summary.trim())
         ));
     }
@@ -2912,7 +2912,7 @@ pub fn plan_display(plan: &Plan, validated: &[ValidatedStep]) -> String {
     out
 }
 
-/// Minta rencana ke Muse AI lalu langsung jalankan tanpa izin.
+/// Minta rencana ke Otak AI lalu langsung jalankan tanpa izin.
 pub fn ask_and_execute(
     engine: &Engine,
     planner: &dyn Planner,

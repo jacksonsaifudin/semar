@@ -7,7 +7,7 @@
 //! terikat aksi/perintah persisnya.
 //! Semua perintah persis (suara/ketik/CLI/AI) langsung jalan tanpa izin,
 //! termasuk langkah susunan AI.
-//! Masukan yang tidak dikenal/ambigu diteruskan mesin ke Muse
+//! Masukan yang tidak dikenal/ambigu diteruskan mesin ke Otak AI
 //! AI (bridge) dan rencananya langsung dijalankan: SEMAR tidak
 //! pernah menolak permintaan pemilik.
 
@@ -2143,8 +2143,8 @@ pub fn wake_call_rest(input: &str) -> Option<(&str, bool)> {
     if EXACT.contains(&call.as_str()) {
         return Some((rest, true));
     }
-    // Nama asisten di SEMAR adalah Muse AI: "Muse AI, ..." dan
-    // "Muse ..." adalah panggilan yang sama sahnya dengan Semar.
+    // Nama asisten di SEMAR adalah Otak AI: "Otak AI, ..." dan
+    // Kata panggil lama tetap diterima diam-diam demi kompatibilitas.
     if call == "muse" {
         if let Some((second, rest2)) = next_word(rest) {
             if second == "ai" {
@@ -2563,6 +2563,94 @@ fn strip_app_url_prefix(rest: &str) -> &str {
     rest
 }
 
+/// Partikel sopan ucapan Bos ("tolong buka chrome dong",
+/// "status ya", "bukain kalkulator sekarang") bukan bagian
+/// perintah. Dibuang hanya untuk bentuk perintah pendek yang
+/// aman; payload literal (ketik/buat/notifikasi/...) tidak
+/// pernah disentuh.
+fn strip_polite_particles(text: &str) -> String {
+    // Payload literal bertab/baris baru tidak pernah disentuh.
+    if text.contains(['\t', '\n', '\r']) {
+        return text.to_string();
+    }
+    let mut words: Vec<&str> = text.split_whitespace().collect();
+    while words.len() > 1
+        && matches!(
+            words[0].to_ascii_lowercase().as_str(),
+            "tolong" | "mohon" | "silakan" | "silahkan" | "please" | "coba"
+        )
+    {
+        words.remove(0);
+    }
+    let verb = words
+        .first()
+        .map(|w| w.to_ascii_lowercase())
+        .unwrap_or_default();
+    let safe_verb = matches!(
+        verb.as_str(),
+        "buka"
+            | "open"
+            | "bukakan"
+            | "bukain"
+            | "jalankan"
+            | "run"
+            | "status"
+            | "daftar"
+            | "list"
+            | "volume"
+            | "fokus"
+            | "focus"
+            | "tutup"
+            | "close"
+            | "pengaturan"
+            | "settings"
+            | "jendela"
+            | "gulir"
+            | "scroll"
+            | "klik"
+            | "click"
+            | "cek"
+            | "check"
+            | "berhenti"
+            | "stop"
+            | "setop"
+            | "reset"
+            | "ulangi"
+            | "batalkan"
+            | "jam"
+            | "tanggal"
+            | "baterai"
+            | "hari"
+            | "berapa"
+            | "kecilkan"
+            | "besarkan"
+            | "naikkan"
+            | "turunkan"
+            | "matikan"
+            | "nyalakan"
+            | "sisa"
+            | "ulang"
+            | "bisa"
+            | "gimana"
+            | "bagaimana"
+            | "hidupkan"
+    );
+    if safe_verb && words.len() <= 5 {
+        while words.len() > 1
+            && matches!(
+                words[words.len() - 1]
+                    .trim_end_matches(['.', '!', '?'])
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "dong" | "ya" | "deh" | "sih" | "nih" | "sekarang" | "please"
+            )
+        {
+            words.pop();
+        }
+    }
+    words.join(" ")
+}
+
 pub fn parse_command(input: &str, allow_apps: &BTreeSet<String>) -> Result<Action, String> {
     if input.len() > MAX_COMMAND_BYTES {
         return Err(format!(
@@ -2573,7 +2661,24 @@ pub fn parse_command(input: &str, allow_apps: &BTreeSet<String>) -> Result<Actio
     // pemisah yang sama, tanda baca akhir hanya dibuang dari
     // dikte biasa, payload literal persis.
     let normalized = normalize_command_text(input)?;
-    let trimmed = normalized.as_str();
+    let cleaned = strip_polite_particles(&normalized);
+    // Sinonim buka aplikasi: "bisa buka chrome", "nyalakan
+    // chrome", "hidupkan chrome" adalah perintah lokal yang
+    // sama dengan "buka chrome", bukan tujuan Otak AI. Hanya
+    // bila sisanya nama aplikasi dikenal/terdaftar, supaya
+    // "nyalakan lampu" tidak ditebak jadi aplikasi.
+    {
+        let lower = cleaned.to_ascii_lowercase();
+        for prefix in ["bisa buka ", "tolong buka ", "nyalakan ", "hidupkan "] {
+            if let Some(rest) = lower.strip_prefix(prefix) {
+                let rest = rest.trim().trim_end_matches(['.', '!', '?']);
+                if crate::apps::canonical_common_app(rest).is_some() || allow_apps.contains(rest) {
+                    return parse_command(&format!("buka {rest}"), allow_apps);
+                }
+            }
+        }
+    }
+    let trimmed = cleaned.as_str();
     let (verb_raw, rest) = split_first_word(trimmed);
     let verb = verb_raw.to_ascii_lowercase();
 
@@ -2713,11 +2818,13 @@ pub fn parse_command(input: &str, allow_apps: &BTreeSet<String>) -> Result<Actio
                 Ok(Action::Status)
             } else if arg == "volume" {
                 Ok(Action::VolumeStatus)
+            } else if matches!(arg.as_str(), "semar" | "komputer" | "sistem") {
+                Ok(Action::Status)
             } else {
                 Err("status tidak memakai argumen selain 'status volume'".to_string())
             }
         }
-        "berhenti" | "stop" => {
+        "berhenti" | "stop" | "setop" => {
             if !rest.is_empty() {
                 return Err("berhenti tidak memakai argumen".to_string());
             }
@@ -2854,17 +2961,36 @@ pub fn parse_command(input: &str, allow_apps: &BTreeSet<String>) -> Result<Actio
         }
         "buka" | "open" | "bukakan" | "bukain" => {
             let rest = strip_app_url_prefix(rest);
-            if rest.is_empty() || rest.split_whitespace().count() != 1 {
+            if rest.is_empty() {
                 return Err(
-                    "buka/bukakan/bukain butuh tepat satu nama aplikasi daftar aplikasi terdaftar atau URL persis"
-                        .to_string(),
+                    "buka butuh nama aplikasi (mis. buka chrome) atau URL persis".to_string(),
                 );
             }
-            if rest.contains("://") {
+            if rest.split_whitespace().count() == 1 && rest.contains("://") {
                 validate_url(rest)?;
                 return Ok(Action::OpenUrl {
                     url: rest.to_string(),
                 });
+            }
+            // Aplikasi umum dikenali tanpa daftar manual, termasuk
+            // nama dua kata: "buka file explorer", "buka microsoft
+            // word", "buka kalkulator", "buka pengaturan".
+            if let Some(canonical) = crate::apps::canonical_common_app(rest) {
+                if canonical == "settings" {
+                    return Ok(Action::OpenSettings {
+                        page: SettingsPage::General,
+                    });
+                }
+                if allow_apps.contains(canonical) {
+                    return Ok(Action::OpenApp {
+                        name: canonical.to_string(),
+                    });
+                }
+            }
+            if rest.split_whitespace().count() != 1 {
+                return Err(format!(
+                    "aplikasi '{rest}' belum dikenal SEMAR. Coba nama umumnya, mis. buka chrome / buka kalkulator / buka file explorer, atau sebutkan tujuannya supaya Otak AI yang menyusun langkahnya"
+                ));
             }
             let name = rest.to_ascii_lowercase();
             if !name
@@ -2877,7 +3003,7 @@ pub fn parse_command(input: &str, allow_apps: &BTreeSet<String>) -> Result<Actio
                 Ok(Action::OpenApp { name })
             } else {
                 Err(format!(
-                    "aplikasi '{name}' tidak ada di daftar aplikasi terdaftar"
+                    "aplikasi '{name}' belum dikenal SEMAR. Coba nama umumnya, mis. buka chrome / buka kalkulator / buka file explorer"
                 ))
             }
         }
@@ -2903,10 +3029,25 @@ pub fn parse_command(input: &str, allow_apps: &BTreeSet<String>) -> Result<Actio
                 return parse_shell_command(ShellKind::Terminal, after);
             }
             let rest = strip_app_url_prefix(rest);
-            if rest.is_empty() || rest.split_whitespace().count() != 1 {
-                return Err(
-                    "jalankan butuh tepat satu nama aplikasi daftar aplikasi terdaftar".to_string(),
-                );
+            if rest.is_empty() {
+                return Err("jalankan butuh nama aplikasi, mis. jalankan chrome".to_string());
+            }
+            if let Some(canonical) = crate::apps::canonical_common_app(rest) {
+                if canonical == "settings" {
+                    return Ok(Action::OpenSettings {
+                        page: SettingsPage::General,
+                    });
+                }
+                if allow_apps.contains(canonical) {
+                    return Ok(Action::RunApp {
+                        name: canonical.to_string(),
+                    });
+                }
+            }
+            if rest.split_whitespace().count() != 1 {
+                return Err(format!(
+                    "aplikasi '{rest}' belum dikenal SEMAR. Coba nama umumnya, mis. jalankan chrome / jalankan kalkulator"
+                ));
             }
             let name = rest.to_ascii_lowercase();
             if !name
@@ -2919,7 +3060,7 @@ pub fn parse_command(input: &str, allow_apps: &BTreeSet<String>) -> Result<Actio
                 Ok(Action::RunApp { name })
             } else {
                 Err(format!(
-                    "aplikasi '{name}' tidak ada di daftar aplikasi terdaftar"
+                    "aplikasi '{name}' belum dikenal SEMAR. Coba nama umumnya, mis. jalankan chrome / jalankan kalkulator"
                 ))
             }
         }
@@ -3125,16 +3266,23 @@ fn parse_screenshot(rest: &str) -> Result<Action, String> {
 }
 
 fn parse_allow_app_name(rest: &str, allow_apps: &BTreeSet<String>) -> Result<String, String> {
-    if rest.is_empty() || rest.split_whitespace().count() != 1 {
-        return Err("butuh tepat satu nama aplikasi daftar aplikasi terdaftar".to_string());
+    if rest.is_empty() {
+        return Err("butuh nama aplikasi, mis. chrome".to_string());
+    }
+    // Aplikasi umum (termasuk dua kata) yang terpasang/terdaftar.
+    if let Some(canonical) = crate::apps::canonical_common_app(rest) {
+        if allow_apps.contains(canonical) {
+            return Ok(canonical.to_string());
+        }
+    }
+    if rest.split_whitespace().count() != 1 {
+        return Err(format!("aplikasi '{rest}' belum dikenal SEMAR"));
     }
     let name = rest.to_ascii_lowercase();
     if allow_apps.contains(&name) {
         Ok(name)
     } else {
-        Err(format!(
-            "aplikasi '{name}' tidak ada di daftar aplikasi terdaftar"
-        ))
+        Err(format!("aplikasi '{name}' belum dikenal SEMAR"))
     }
 }
 
@@ -3329,8 +3477,54 @@ fn parse_daily_phrase(
     }
 
     // ---- Frasa persis ----
+    // Perintah lokal sederhana tidak pernah bergantung penyedia
+    // AI/internet: status/jam/volume/baterai dijawab lokal.
     match exact {
-        "bisukan suara" | "bisukan" | "mute" | "mute suara" => {
+        "cek status"
+        | "check status"
+        | "lihat status"
+        | "tampilkan status"
+        | "status semar"
+        | "status komputer"
+        | "status sistem"
+        | "cek kondisi"
+        | "kondisi semar"
+        | "bagaimana status"
+        | "bagaimana statusnya"
+        | "gimana status"
+        | "gimana statusnya"
+        | "statusnya gimana"
+        | "statusnya bagaimana"
+        | "cek status semar"
+        | "cek status komputer"
+        | "status laptop"
+        | "cek status laptop"
+        | "status laptopnya"
+        | "gimana laptopnya"
+        | "bagaimana laptopnya" => return Some(Ok(Action::Status)),
+        "cek volume"
+        | "volume"
+        | "volume berapa"
+        | "berapa volume"
+        | "volume berapa persen"
+        | "berapa volume sekarang"
+        | "cek status volume"
+        | "status volume"
+        | "status volume sekarang" => return Some(Ok(Action::VolumeStatus)),
+        "naikkan volume" | "volume naikkan" | "besarkan volume" | "besarkan suara"
+        | "naikkan suara" | "volume besarkan" | "suara besarkan" | "suara naikkan" => {
+            return Some(Ok(Action::Volume {
+                action: VolumeAction::Up,
+            }))
+        }
+        "turunkan volume" | "volume turunkan" | "kecilkan volume" | "kecilkan suara"
+        | "turunkan suara" | "volume kecilkan" | "suara kecilkan" | "suara turunkan" => {
+            return Some(Ok(Action::Volume {
+                action: VolumeAction::Down,
+            }))
+        }
+        "bisukan suara" | "bisukan" | "mute" | "mute suara" | "matikan suara"
+        | "matikan volume" | "suara matikan" => {
             return Some(Ok(Action::Volume {
                 action: VolumeAction::Mute,
             }))
@@ -3362,6 +3556,16 @@ fn parse_daily_phrase(
             })
         }
         "sekarang jam berapa dan tanggal berapa"
+        | "jam berapa"
+        | "jam"
+        | "pukul berapa"
+        | "jam berapa ini"
+        | "hari apa"
+        | "hari apa ini"
+        | "hari apa sekarang"
+        | "hari ini hari apa"
+        | "tanggal berapa"
+        | "tanggal berapa sekarang"
         | "jam berapa sekarang"
         | "sekarang jam berapa"
         | "tanggal berapa hari ini"
@@ -3372,6 +3576,13 @@ fn parse_daily_phrase(
         | "what's the time"
         | "what time and date is it" => return daily(DailyAction::ClockDate),
         "baterai tinggal berapa persen"
+        | "baterai"
+        | "berapa baterai"
+        | "sisa baterai"
+        | "sisa baterai berapa"
+        | "baterai berapa"
+        | "baterai tinggal berapa"
+        | "cek status baterai"
         | "baterai berapa persen"
         | "cek baterai"
         | "status baterai"
@@ -3486,8 +3697,8 @@ fn parse_daily_phrase(
         "pemakaian token"
         | "token usage"
         | "laporan pemakaian token"
-        | "pemakaian muse ai"
-        | "pemakaian muse"
+        | "pemakaian otak ai"
+        | "pemakaian otak"
         | "pemakaian mandor" => return daily(DailyAction::TokenUsage),
         _ => {}
     }
@@ -3821,17 +4032,34 @@ fn parse_daily_phrase(
         "open app ",
     ] {
         if let Some(rest) = rest_after(prefix) {
-            if rest.is_empty() || rest.split_whitespace().count() != 1 {
+            if rest.is_empty() {
                 return Some(Err(
-                    "buka aplikasi butuh tepat satu nama aplikasi".to_string()
+                    "buka aplikasi butuh nama aplikasi, mis. buka aplikasi chrome".to_string(),
                 ));
+            }
+            if let Some(canonical) = crate::apps::canonical_common_app(rest) {
+                if canonical == "settings" {
+                    return Some(Ok(Action::OpenSettings {
+                        page: SettingsPage::General,
+                    }));
+                }
+                if allow_apps.contains(canonical) {
+                    return Some(Ok(Action::OpenApp {
+                        name: canonical.to_string(),
+                    }));
+                }
+            }
+            if rest.split_whitespace().count() != 1 {
+                return Some(Err(format!(
+                    "aplikasi '{rest}' belum dikenal SEMAR. Coba nama umumnya, mis. buka chrome"
+                )));
             }
             let name = rest.to_ascii_lowercase();
             if allow_apps.contains(&name) {
                 return Some(Ok(Action::OpenApp { name }));
             }
             return Some(Err(format!(
-                "aplikasi '{name}' tidak ada di daftar aplikasi terdaftar"
+                "aplikasi '{name}' belum dikenal SEMAR. Coba nama umumnya, mis. buka chrome"
             )));
         }
     }
@@ -4298,10 +4526,28 @@ pub fn normalize_follow_up(input: &str) -> Option<String> {
     let lowered = input.trim().to_lowercase();
     let trimmed = lowered.trim_end_matches(['.', '!', '?']).trim();
     let words: Vec<&str> = trimmed.split_whitespace().collect();
-    let words = match words.first() {
-        Some(&"tolong") | Some(&"please") => &words[1..],
-        _ => &words[..],
-    };
+    let mut words: &[&str] = &words;
+    while words.len() > 1
+        && matches!(
+            words.first(),
+            Some(&"tolong") | Some(&"please") | Some(&"coba")
+        )
+    {
+        words = &words[1..];
+    }
+    while words.len() > 1
+        && matches!(
+            words.last(),
+            Some(&"dong")
+                | Some(&"ya")
+                | Some(&"deh")
+                | Some(&"sih")
+                | Some(&"nih")
+                | Some(&"sekarang")
+        )
+    {
+        words = &words[..words.len() - 1];
+    }
     if words.is_empty() {
         return None;
     }
@@ -4499,7 +4745,7 @@ pub fn parse_follow_up(input: &str) -> Option<FollowUpPhrase> {
     }
 
     match joined {
-        "ulangi" | "ulangi lagi" | "ulangi itu" | "ulangi yang tadi" | "ulangi yang barusan"
+        "ulang" | "ulangi" | "coba ulangi" | "ulangi lagi" | "ulangi itu" | "ulangi yang tadi" | "ulangi yang barusan"
         | "ulangi yang terakhir" | "repeat" | "repeat that" | "repeat it" | "do it again" => {
             return Some(FollowUpPhrase::Repeat)
         }

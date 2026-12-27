@@ -28,7 +28,7 @@ use crate::command::{
 pub enum CommandSource {
     Text,
     Voice,
-    /// Langkah rencana Muse AI (AI). Internal saja: tidak bisa
+    /// Langkah rencana Otak AI (AI). Internal saja: tidak bisa
     /// dipilih dari JSON/HUD.
     AiPlan,
 }

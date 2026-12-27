@@ -115,7 +115,7 @@ renderLoopPanel({
   loop_status: {
     step_current: 0, step_total: 0, status: 'berhenti',
     verification: 'belum_dijalankan',
-    stop_reason: 'kunci penghubung bridge Muse AI tidak cocok'
+    stop_reason: 'kunci penghubung bridge lama tidak cocok'
   },
   receipt: '',
   bridge_auth: { rejected: true, message: 'kunci tidak cocok', secret: secret }

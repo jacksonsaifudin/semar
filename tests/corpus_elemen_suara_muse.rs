@@ -1,4 +1,4 @@
-//! Corpus elemen bernomor, suara robot, dan nama Muse AI.
+//! Corpus elemen bernomor, suara robot, dan nama Otak AI.
 //!
 //! Tiap nomor 1..=60 diuji sebagai digit, kata bilangan
 //! Indonesia, dan kata bilangan Inggris, untuk aktivasi dan

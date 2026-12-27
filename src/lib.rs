@@ -11,7 +11,7 @@
 //! atau kedaluwarsa persetujuan. Klasifikasi sepele/berisiko
 //! hanya label audit. SEMAR tidak pernah menolak permintaan
 //! pemilik: yang asing/tidak dikenal/ambigu/sensitif belum persis
-//! diteruskan ke Muse AI dan rencananya langsung dijalankan;
+//! diteruskan ke Otak AI dan rencananya langsung dijalankan;
 //! bridge belum dipasang dijawab cara memasangnya. Yang tidak
 //! bisa dieksekusi teknis (mis. uang tanpa kanal pembayaran
 //! terhubung) gagal jujur. Semua aksi tercatat di audit log dan tombol Berhenti
@@ -20,7 +20,7 @@
 //! Siapa pun yang memegang token HUD, atau suara siapa pun yang
 //! terdengar, bisa memerintah apa pun. Jangan bagikan token HUD.
 //!
-//! Muse AI: tujuan bahasa bebas diteruskan ke bridge Muse AI lokal
+//! Otak AI: tujuan bahasa bebas diteruskan ke bridge lama lokal
 //! di loopback, yang mengembalikan rencana langkah perintah
 //! SEMAR. Rencana divalidasi bentuknya secara lokal lalu
 //! langkahnya langsung dijalankan dan diverifikasi dari keadaan
@@ -42,7 +42,9 @@
 //! mematikannya pun langsung tanpa izin.
 
 pub mod alias;
+pub mod apps;
 pub mod atspi;
+pub mod avatar_data;
 pub mod bench_harness;
 pub mod bestn;
 pub mod catalog;
@@ -65,6 +67,7 @@ pub mod mcp_transport;
 pub mod memory;
 pub mod memory_temporal;
 pub mod observe;
+pub mod otak;
 pub mod persist;
 pub mod proactive;
 pub mod push_to_talk;

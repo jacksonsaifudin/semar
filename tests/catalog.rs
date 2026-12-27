@@ -523,7 +523,7 @@ fn salin_judul_tab_eksplisit_tanpa_audit_isi() {
 fn salin_url_hanya_bila_terbaca_di_judul() {
     let fake = FakeDesktop::new();
     let (engine, dir) = engine_with(&fake);
-    // Tab Satu: URL tidak terbaca -> diteruskan ke Muse AI,
+    // Tab Satu: URL tidak terbaca -> diteruskan ke Otak AI,
     // tanpa panen bilah alamat dan clipboard tetap kosong.
     let out = engine.handle_command("salin url tab");
     assert_eq!(out.classification, "DITERUSKAN", "{}", out.message);
@@ -989,7 +989,7 @@ fn screenshot_jendela_dan_area_berisiko() {
     let message = run_risky(&engine, "screenshot area 0 0 100 50 area.png");
     assert!(message.contains("area.png"), "{message}");
     assert!(dir.join("area.png").exists());
-    // Nama sama tidak menimpa lokal; diteruskan ke Muse AI.
+    // Nama sama tidak menimpa lokal; diteruskan ke Otak AI.
     let out = engine.handle_command("screenshot jendela jendela.png");
     assert_eq!(out.classification, "DITERUSKAN", "{}", out.message);
 }
@@ -1200,7 +1200,7 @@ fn alias_berantai_dan_nama_reserved_tidak_tercipta() {
     // teknis jujur, aliasnya tidak tercipta.
     let out = engine.handle_command("buat alias gelap = malam");
     assert_eq!(out.classification, "KLARIFIKASI", "{}", out.message);
-    // Nama reserved belum persis: diteruskan ke Muse AI,
+    // Nama reserved belum persis: diteruskan ke Otak AI,
     // aliasnya tetap tidak tercipta lokal.
     let out = engine.handle_command("buat alias status = aktifkan mode gelap");
     assert_eq!(out.classification, "DITERUSKAN", "{}", out.message);
@@ -1726,7 +1726,7 @@ fn adversarial_majemuk_argumen_teks_segmen_akhir_tidak_dibelah() {
 #[test]
 fn adversarial_majemuk_prasyarat_gagal_diteruskan_nol_eksekusi() {
     // Buat file yang sudah ada gagal prasyarat; seluruh majemuk
-    // diteruskan ke Muse AI dan langkah sepele sebelumnya tidak
+    // diteruskan ke Otak AI dan langkah sepele sebelumnya tidak
     // boleh jalan lebih dulu secara lokal.
     let fake = FakeDesktop::new();
     let (engine, dir) = engine_with(&fake);

@@ -1,7 +1,7 @@
 //! Benchmark deterministik >=200 tugas lintas katalog, grounding,
 //! follow-up, memori, routing, interrupt, dan proaktif. Setiap
 //! tugas dinilai lulus/gagal apa adanya; hasil per kategori
-//! ditulis ke ~/workspace/semar-fase6/benchmark/hasil-upgrade.md.
+//! ditulis ke target/benchmark/hasil.md.
 //! Tanpa jaringan, tanpa desktop sungguhan, tanpa izin/BLOCK:
 //! yang diukur ketepatan jalur deterministik, bukan penolakan.
 
@@ -577,9 +577,9 @@ fn benchmark_200_tugas() {
             let _ = writeln!(md, "- {g}");
         }
     }
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../semar-fase6/benchmark");
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/benchmark");
     std::fs::create_dir_all(&dir).expect("buat folder benchmark");
-    std::fs::write(dir.join("hasil-upgrade.md"), &md).expect("tulis hasil benchmark");
+    std::fs::write(dir.join("hasil.md"), &md).expect("tulis hasil benchmark");
     println!("benchmark: {lulus}/{total} = {persen:.1}%");
     assert!(
         persen >= 90.0,

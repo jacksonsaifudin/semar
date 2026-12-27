@@ -441,7 +441,7 @@ fn regresi_serve_dual_start_ditolak() {
         Duration::from_secs(5),
     );
     assert_eq!(status.code(), Some(1), "{stderr}");
-    assert!(stderr.contains("SEMAR lain"), "{stderr}");
+    assert!(stderr.contains("sudah berjalan"), "{stderr}");
 
     // Bunuh instans pertama (Drop tidak jalan): di Linux kunci
     // basi pid mati harus diambil alih instans berikutnya.

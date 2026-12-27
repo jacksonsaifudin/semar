@@ -923,9 +923,11 @@ parse_klarifikasi!(block_bentuk_type_in_field_name, "type in field Name");
 parse_klarifikasi!(block_bentuk_ketik_di_kolom, "ketik di kolom");
 parse_klarifikasi!(block_bentuk_daftar_jendela_rm, "daftar jendela; rm");
 parse_klarifikasi!(block_bentuk_list_windows_cat, "list windows | cat");
-parse_klarifikasi!(
-    block_bentuk_jendela_aktif_sekarang,
-    "jendela aktif sekarang"
+parse_ok!(
+    sepele_jendela_aktif_sekarang,
+    "jendela aktif sekarang",
+    "active_window",
+    "SEPELE"
 );
 // Tanda tanya akhir dikte dibuang selaras jalur suara/wake:
 // "volume status?" adalah perintah yang sama dengan

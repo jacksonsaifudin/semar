@@ -1,4 +1,4 @@
-//! Suara robot, nama Muse AI, dan varian perintah elemen
+//! Suara robot, nama Otak AI, dan varian perintah elemen
 //! bernomor yang dipakai pemilik di Windows: tanpa/dengan kata
 //! nomor, ejaan elemen/element, digit dan kata bilangan
 //! Indonesia/Inggris, kapitalisasi bebas. Bentuk ini perintah
@@ -179,7 +179,7 @@ fn routing_elemen_bernomor_sah_lokal_cacat_diteruskan() {
             out.message
         );
     }
-    // Cacat sesudah usaha elemen lokal: diteruskan ke Muse AI
+    // Cacat sesudah usaha elemen lokal: diteruskan ke Otak AI
     // bersama daftar elemen bernomor, bukan klarifikasi menolak.
     for input in ["aktifkan elemen 61", "aktifkan elemen", "isi elemen 3"] {
         let out = engine.handle_command(input);
@@ -209,9 +209,9 @@ fn hud_suara_robot_bawaan_dan_bisa_dipilih() {
 }
 
 #[test]
-fn teks_pengguna_muse_ai_bukan_mandor() {
+fn teks_pengguna_otak_ai_bukan_mandor() {
     let server = include_str!("../src/server.rs");
-    assert!(server.contains("Tujuan untuk Muse AI"), "label HUD Muse AI");
+    assert!(server.contains("Otak AI"), "label HUD Otak AI");
     let label_lama = format!("Tujuan untuk Man{}dor", "");
     assert!(!server.contains(&label_lama), "label HUD lama masih ada");
     let main = include_str!("../src/main.rs");
@@ -242,7 +242,7 @@ fn perintah_asing_diteruskan_ke_muse_ai_bukan_ditolak() {
             .unwrap_or_else(|| panic!("{input}: miss terstruktur"));
         assert!(miss.offer_bridge, "{input}: {}", out.message);
         assert!(
-            out.message.contains("diteruskan ke Muse AI"),
+            out.message.contains("diteruskan ke Otak AI"),
             "{input}: {}",
             out.message
         );
@@ -259,14 +259,14 @@ fn perintah_asing_diteruskan_ke_muse_ai_bukan_ditolak() {
 #[test]
 fn bridge_belum_dipasang_pesan_cara_pasang_bukan_penolakan() {
     let server = include_str!("../src/server.rs");
-    assert!(server.contains("bridge Muse AI belum dipasang"));
-    assert!(server.contains("--muse-url http://127.0.0.1:<port>/plan"));
-    assert!(server.contains("langsung saya teruskan dan jalankan"));
+    assert!(server.contains("Otak AI belum dipasang"));
+    assert!(server.contains("NVIDIA/Gemini/OpenAI/Claude"));
+    assert!(server.contains("langsung saya jalankan"));
     // Klasifikasi konfigurasi, bukan kegagalan teknis: konstanta
     // pesan dipakai dengan klasifikasi KLARIFIKASI di /command
     // dan /muse.
     assert!(server.contains("BRIDGE_BELUM_DIPASANG"));
-    assert!(server.contains("fuzzy katalog/alias/elemen"));
+    assert!(server.contains("sudah dicoba lokal"));
     assert!(
         server.contains("\"KLARIFIKASI\", BRIDGE_BELUM_DIPASANG")
             || server.contains("bridge_absent"),

@@ -556,7 +556,7 @@ classify_extra_cases! {
     kelas_kursor_negatif: "kursor -1 5" => "KLARIFIKASI";
     kelas_klik_tengah: "klik tengah" => "BERISIKO";
     kelas_tekan_alt_f4: "tekan alt+f4" => "BERISIKO";
-    kelas_berhenti_argumen: "berhenti sekarang" => "KLARIFIKASI";
+    kelas_berhenti_argumen: "berhenti sekarang" => "SEPELE";
     kelas_tangkap_jpg: "tangkap layar a.jpg" => "KLARIFIKASI";
     kelas_reset_berisiko: "reset" => "BERISIKO";
     kelas_buka_http: "buka http://example.com" => "BERISIKO";

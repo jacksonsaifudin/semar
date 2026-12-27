@@ -1,4 +1,4 @@
-//! Muse AI: rencana AI divalidasi lokal, langkah berisiko
+//! Otak AI: rencana AI divalidasi lokal, langkah berisiko
 //! berhenti menunggu Bos, AI tidak menyetujui langkahnya sendiri.
 
 use std::collections::BTreeMap;
@@ -333,7 +333,7 @@ fn http_planner_ke_bridge_lokal() {
     .with_timeout(Duration::from_secs(5));
     let planner = HttpPlanner::new(config);
     let (engine, _dir, _launcher) = engine();
-    let report = ask_and_execute(&engine, &planner, "cek status").unwrap();
+    let report = ask_and_execute(&engine, &planner, "siapkan laporan mingguan").unwrap();
     assert_eq!(report.executed(), 1);
     let request = seen.lock().unwrap().clone();
     assert!(request.starts_with("POST /plan HTTP/1.1"));
@@ -342,7 +342,7 @@ fn http_planner_ke_bridge_lokal() {
         "token mentah tidak dikirim"
     );
     assert!(request.contains("X-Mandor-Auth:"));
-    assert!(request.contains("cek status"));
+    assert!(request.contains("siapkan laporan mingguan"));
 }
 
 #[test]
@@ -360,7 +360,7 @@ fn bridge_mati_gagal_jelas_tanpa_menjalankan() {
     let planner = HttpPlanner::new(config);
     let (engine, _dir, _launcher) = engine();
     let err = ask_and_execute(&engine, &planner, "siapkan catatan rapat").unwrap_err();
-    assert!(err.contains("bridge Muse AI"), "pesan jelas: {err}");
+    assert!(err.contains("bridge lama"), "pesan jelas: {err}");
 }
 
 #[test]

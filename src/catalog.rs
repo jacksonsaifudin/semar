@@ -544,7 +544,7 @@ impl DailyAction {
                     .to_string()
             }
             DailyAction::PrivacyStatus => "status mode privasi lokal".to_string(),
-            DailyAction::TokenUsage => "laporan pemakaian token estimasi Muse AI".to_string(),
+            DailyAction::TokenUsage => "laporan pemakaian token estimasi Otak AI".to_string(),
             DailyAction::Memory(memory) => memory.display_exact(),
         }
     }
@@ -1147,7 +1147,7 @@ pub fn miss_reason_code(input: &str) -> &'static str {
 }
 
 /// Jarak sunting kecil untuk usaha lokal terakhir sebelum
-/// perintah diteruskan ke Muse AI: satu sisip/hapus/ganti, atau
+/// perintah diteruskan ke Otak AI: satu sisip/hapus/ganti, atau
 /// satu transposisi huruf bersebelahan (salah ketik paling umum).
 /// Sengaja sempit: kemiripan longgar adalah urusan tafsir bridge,
 /// bukan tebakan lokal.
@@ -1889,7 +1889,7 @@ pub const CATALOG: &[CatalogEntry] = &[
 /// Render penjelajah katalog dari tabel yang sama.
 pub fn render_catalog() -> String {
     let mut out = String::from(
-        "Katalog perintah SEMAR (offline, deterministik). Semua perintah persis langsung jalan tanpa izin; BERISIKO hanya label audit. SEMAR tidak pernah menolak permintaan Bos; yang tidak dikenal/ambigu diteruskan ke Muse AI.\n",
+        "Katalog perintah SEMAR (offline, deterministik). Semua perintah persis langsung jalan tanpa izin; BERISIKO hanya label audit. SEMAR tidak pernah menolak permintaan Bos; yang tidak dikenal/ambigu diteruskan ke Otak AI.\n",
     );
     let mut group = "";
     for entry in CATALOG {
@@ -1903,7 +1903,7 @@ pub fn render_catalog() -> String {
         ));
     }
     out.push_str(
-        "\nMajemuk: pisah dengan \" lalu \" / \" kemudian \" / \" dan \" (maks 4 langkah lokal; langkah yang belum persis membuat seluruh perintah diteruskan ke Muse AI untuk ditafsirkan dan dijalankan; semua langkah langsung jalan tanpa izin).\n\
+        "\nMajemuk: pisah dengan \" lalu \" / \" kemudian \" / \" dan \" (maks 4 langkah lokal; langkah yang belum persis membuat seluruh perintah diteruskan ke Otak AI untuk ditafsirkan dan dijalankan; semua langkah langsung jalan tanpa izin).\n\
          Alias: nama alias persis menjalankan ekspansinya sesudah parse+klasifikasi ulang; tanpa rantai.\n\
          Playbook ditunda dan belum tersedia.\n",
     );

@@ -1,5 +1,140 @@
 # Catatan perubahan
 
+## 0.8.2 — 27 Desember 2026
+
+- Suara tidak lagi gagal diam-diam: watchdog 2 detik bila mesin
+  suara browser tidak mulai (cancel, status "Suara tidak bunyi"
+  di layar, perintah berikutnya tidak tertelan), status jujur
+  yang sama pada setiap galat suara termasuk yang tiba lambat,
+  dan ucapan panjang dibacakan utuh per potongan 180 karakter
+  tanpa ekor terbuang.
+- Mode privasi nyala memutus mikrofon cloud seketika
+  (abort sesi pengenalan suara) dengan indikator jujur; elemen
+  keterangan privasi suara tampil nyata di panel, termasuk
+  pemberitahuan audio dikirim ke layanan browser pada mode
+  cloud. Berhenti lewat suara mengubah panel ke berhenti dan
+  mematikan mikrofon. Indikator/tombol/avatar "dengar" hanya
+  sesudah audio benar-benar masuk; backoff mikrofon tidak
+  ditimpa akhir sesi dan hanya direset hasil nyata; akhir sesi
+  lama tidak mengubah sesi baru.
+- Model bawaan diperbarui mengikuti penyedia: Claude
+  `claude-sonnet-5-6` (thinking selalu nyala, effort low, tanpa
+  parameter sampling), Gemini `gemini-3.5-flash-lite`
+  (pengganti resmi 2.5 Flash yang dialihkan diam-diam; tanpa
+  sampling/thinking_budget), OpenAI `gpt-6-luna`
+  (reasoning_effort none, max_completion_tokens, tanpa stop;
+  4o-mini berhenti 14 Januari 2027), NVIDIA tetap
+  `qwen/qwen4-35b-a3b`. Tes sambungan kini memanggil model
+  terpilih dengan batas token kecil, bukan hanya daftar model,
+  jadi model yang tidak tersedia untuk kunci itu ketahuan
+  sebagai 404 jujur saat tes. Model tersimpan pilihan sendiri
+  tidak ditimpa; kosongkan kolom model lalu Simpan untuk
+  pindah ke bawaan baru.
+- Panel tidak lagi mengaku membatalkan: batas tunggu panel
+  100 detik selaras deadline server 85 detik (rencana 25 +
+  eksekusi 60), dan perintah/tujuan yang sama yang masih
+  berjalan ditolak server sebagai dobel, bukan dijalankan dua
+  kali saat Bos mengulang.
+- Sinonim perintah lokal baru: status laptop, jam, hari apa
+  ini, volume/berapa volume, kecilkan/besarkan volume-suara,
+  naikkan suara, matikan suara, baterai/berapa/sisa baterai,
+  ulang/coba ulangi, bisa buka chrome, nyalakan chrome;
+  partikel sih/nih/sekarang diterima pada perintah lokal.
+- Keamanan: curl memakai `-q` sebagai argumen pertama
+  (mengabaikan ~/.curlrc), timeout curl dilaporkan sebagai
+  timeout, token sesi tidak lagi masuk argumen proses pembuka
+  browser (berkas pengalih sementara berizin 0600/ACL
+  pengguna), dan penyimpanan kunci anti-symlink
+  (create_new nama acak).
+- Permukaan pengguna dibersihkan dari nama lama: flag bridge
+  menjadi `--bridge-url`/`--bridge-token-file`, subcommand
+  `semar otak`, kata panggil hanya "Semar". Nama lama tetap
+  diterima diam-diam demi kompatibilitas.
+
+## 0.8.1 — 27 Desember 2026
+
+- Suara robot bunyi lagi: panel ringkas v0.8.0 membuang
+  penugasan keadaan privasi dari server sehingga suara dan
+  mikrofon cloud selalu ditolak diam-diam. Keadaan privasi
+  kini dibaca dari server sebelum apa pun; tanpa suara
+  Indonesia lokal, suara bawaan browser dipakai (robot dari
+  nada/tempo), mulut avatar dan subtitle tetap sinkron, dan
+  bila suara memang tidak bisa bunyi statusnya jujur di layar.
+- Mikrofon always-on kembali: menyala sendiri saat panel
+  dibuka sesudah izin sekali (izin tersimpan), indikator
+  Mikrofon ON, dengar terus kata panggil "Semar", hidup lagi
+  sendiri sesudah SEMAR bicara, sesudah galat, dan saat tab
+  kembali fokus. Tombol mikrofon hanya matikan/nyalakan
+  manual dan pilihannya tersimpan.
+- Otak AI lebih cepat dan tidak menggantung: pengakuan
+  "Siap, Bos" seketika (suara, subtitle, status detik
+  berjalan), prompt rencana padat, batas token rencana
+  1200→500 dan patch 800→400, mode berpikir panjang
+  dimatikan pada model yang mendukung, curl dibatasi
+  sambung 5 detik/total 16 detik (sebelumnya 90 detik),
+  panggilan rencana berbatas total 25 detik dengan watchdog
+  pembatal, timeout tidak diulang, dan panel menyerah jujur
+  pada 45 detik sambil menawarkan coba lagi. SEMAR tidak
+  lagi diam tanpa status.
+- Perintah lokal sederhana tidak bergantung Otak AI/internet:
+  "cek status", "jam berapa", "cek volume", "baterai berapa",
+  "berhenti dong", "ulangi dong" dan varian sopan/typo ringan
+  aplikasi dikenal dijawab lokal seketika bersuara. Pesan
+  galat penyedia menyebut sebab sebenarnya (kode HTTP, kode
+  keluar curl, timeout sekian detik, rincian penyedia), bukan
+  "periksa internet" membabi buta; balasan model berpikir
+  yang hanya berisi reasoning tetap dipakai.
+- Favicon SEMAR terpasang (konsol browser bersih dari 404);
+  indikator Mikrofon ON hanya saat pengenalan suara benar
+  mendengar, OFF jujur beserta sebabnya di status.
+- Model bawaan NVIDIA diganti dari `z-ai/glm-5.3-flash` ke
+  `qwen/qwen4-35b-a3b`. Uji live 27 Desember 2026 (prompt
+  satu kata): Qwen menjawab HTTP 200 dalam 3.580 ms,
+  `nemotron-3.5-lightning` 6.525 ms, sedangkan GLM timeout
+  pada 35.070 ms. Mode berpikir panjang tetap dimatikan
+  (`enable_thinking=false`) untuk model bawaan baru. Model
+  yang sudah tersimpan pilihan sendiri tidak ditimpa; untuk
+  pindah ke bawaan baru kosongkan kolom model lalu Simpan.
+- Galat HTTP 400/404 dari penyedia tidak lagi diulang sia-sia:
+  keputusan mengulang balasan kosong kini memakai penanda
+  terstruktur, bukan substring kata "kosong" yang ikut cocok
+  dengan frasa "kosongkan kolom model" pada pesan 400/404.
+  POST rencana untuk 400/404 tepat satu kali; balasan kosong
+  sungguhan tetap diminta ulang tepat sekali.
+
+## 0.8.0 — 26 Desember 2026
+
+- Mudah dan anti-gagal: klik dua kali `semar.exe` (atau `semar`
+  tanpa argumen) langsung jalan — sandbox bawaan di folder rumah
+  pengguna, panel terbuka sendiri di browser bawaan, token sesi
+  tidak perlu disalin. Klik ulang membuka panel instans yang
+  hidup. Ctrl+C berhenti bersih (kunci instans + token sesi
+  terhapus); kunci yatim pemilik mati dibersihkan otomatis di
+  Windows/Linux; instans hidup kedua ditolak dengan pesan
+  sederhana. Perintah lama tetap jalan.
+- Otak AI tertanam: di panel pilih penyedia AI pilihan Bos —
+  NVIDIA (`z-ai/glm-5.3-flash`), Gemini (`gemini-2.5-flash`),
+  OpenAI (`gpt-4o-mini`), Claude (`claude-sonnet-4-5`, Anthropic
+  Messages API) — tempel API key sekali, tes sambungan, simpan.
+  Model bisa diganti di panel. Kunci tersimpan lokal saja
+  (0600/ACL pengguna), tidak pernah ditampilkan lagi, bisa
+  diganti/dihapus. Tanpa Python/terminal kedua/token manual:
+  panggilan HTTPS lewat curl bawaan OS, kunci lewat stdin.
+  Bridge lama (`--muse-url`) tetap kompatibel.
+- Aplikasi umum tanpa daftar manual: Chrome, Edge, Notepad,
+  Kalkulator, File Explorer, Word, Excel, PowerPoint,
+  Pengaturan, Paint, CMD, PowerShell (padanan Linux juga),
+  ditemukan lewat lokasi baku/App Paths registry/shortcut
+  Start Menu. Perintah bahasa bebas dicoba ulang otomatis dan
+  galatnya sederhana dalam Bahasa Indonesia.
+- Istilah pengguna diseragamkan menjadi Otak AI / penyedia AI
+  pilihan Bos di panel, pesan galat, dan dokumen.
+- Alamat panel selalu dicetak di terminal, juga sesudah browser
+  dibuka otomatis, sebagai alamat cadangan bila jendela browser
+  tidak tampil. `semar check` dan `semar routing` memakai
+  penemuan aplikasi umum yang sama dengan serve, jadi aplikasi
+  umum yang terpasang tidak lagi dilaporkan belum dikenal.
+
 ## 0.7.0 — 26 Desember 2026
 
 - Avatar panel HUD: SEMAR cyborg wayang beranimasi berlapis
@@ -94,7 +229,7 @@
   diagnosis rencana, saran pengingat tampilan-saja, cermin
   memori semantik/learn RAM, catatan grounding, dan endpoint
   keputusan selaan suara; MCP/A2A jujur belum terhubung
-  (allowlist kosong). Panggilan "Muse AI" dikenali suara.
+  (allowlist kosong). Panggilan "Otak AI" dikenali suara.
 - Kepintaran: crop-zoom rekursif target kecil, router
   Mixture-of-Grounding, verifikasi DAG + read-back, replan
   proaktif + Best-of-N, belajar dari koreksi bi-temporal +
@@ -108,7 +243,7 @@
 
 - SEMAR tidak pernah menolak permintaan Bos: perintah asing,
   tidak dikenal, ambigu, atau sensitif yang belum persis
-  diteruskan ke Muse AI dan rencananya langsung dijalankan;
+  diteruskan ke Otak AI dan rencananya langsung dijalankan;
   bridge belum dipasang dijawab cara memasangnya
   (KLARIFIKASI konfigurasi), GAGAL hanya kegagalan teknis
   nyata. Nilai rahasia sungguhan tetap tidak dikirim keluar,
@@ -123,7 +258,7 @@
   atau `SEMAR_SUARA`. Audio speechSynthesis tidak bisa diakses
   WebAudio, jadi ring modulator atas suara HUD memang mustahil
   dan tidak diklaim.
-- Nama asisten AI di semua teks pengguna kini **Muse AI**:
+- Nama asisten AI di semua teks pengguna kini **Otak AI**:
   HUD, CLI, dokumen, pesan bridge, dan prompt bridge. Nama
   baru `semar muse`, `--muse-url`, `--muse-token-file`,
   `SEMAR_MUSE_TOKEN`, variabel bridge `MUSE_*`, format kunci
@@ -198,7 +333,7 @@
   setuju, hash persetujuan, TTL persetujuan, panel persetujuan
   HUD, atau pratinjau rencana menunggu klik. Semua perintah
   persis langsung jalan dari suara yang terdengar, ketikan
-  panel, CLI, dan rencana AI/bridge/Muse AI — termasuk hapus,
+  panel, CLI, dan rencana AI/bridge/Otak AI — termasuk hapus,
   kata sandi/OTP, uang/transfer, URL lokal/privat, berkas
   operasional Windows, elemen berbahaya, shell
   destruktif/eskalasi/encoded, DevTools, terminal, reset, mode
@@ -370,7 +505,7 @@
   yang targetnya wilayah sistem.
 - Replan patch terbatas + taint penuh: langkah non-destruktif yang
   gagal verifikasi sesudah retry deterministik bisa meminta patch
-  pengganti sufiks ke bridge Muse AI, maks 2 kali per run dalam
+  pengganti sufiks ke bridge lama, maks 2 kali per run dalam
   anggaran yang sama (8 percobaan/2 berisiko/60 detik, deadline
   bridge min(15 detik, sisa)). Patch wajib berada di dalam amplop
   tuple persis rencana asli tervalidasi (campuran bidang
@@ -551,7 +686,7 @@ dilonggarkan.
   suara antre kini menolak perintah itu, dengan penolakan yang
   sama persis. Pra-cek di luar gerbang dan pengecualian berhenti
   darurat tetap seperti sebelumnya.
-- Alamat bridge Muse AI dipersempit ke tepat `127.0.0.1` dengan
+- Alamat bridge lama dipersempit ke tepat `127.0.0.1` dengan
   port bebas (bukan 0); loopback lain seperti `::1` dan
   `127.0.0.2` kini ditolak dengan pesan yang menyebut alamat
   yang benar.
@@ -570,7 +705,7 @@ dilonggarkan.
 
 Rilis pertama SEMAR.
 
-- Loop observasi rencana Muse AI: satu langkah sekali jalan,
+- Loop observasi rencana Otak AI: satu langkah sekali jalan,
   keadaan dibaca sebelum/sesudah, hasil diverifikasi terhadap
   invariant langkah itu. Langkah gagal/tidak terverifikasi
   menghentikan sisa rencana apa adanya; retry hanya aksi sepele
@@ -586,7 +721,7 @@ Rilis pertama SEMAR.
   berkedaluwarsa: `ulangi`, `batalkan` (hanya volume/fokus yang
   reversibel; menimpa keadaan lebih baru wajib izin), `yang tadi`
   (ambigu/basi = klarifikasi, bukan tebakan).
-- Kunci penghubung Muse AI: bentuk `semar_mandor_` + 64
+- Kunci penghubung Otak AI: bentuk `semar_mandor_` + 64
   heksadesimal acak, satu per mesin, berkas 0600 menang atas
   lingkungan, perbandingan waktu tetap, kunci lemah/kamus/pola
   ditolak, rotasi kunci berikutnya dan pencabutan lewat
@@ -620,7 +755,7 @@ Rilis pertama SEMAR.
   dengan persetujuan.
 - Mikrofon sesi biasa berhenti sendiri sesudah 30 detik, dan
   ketukan tahan-untuk-bicara di bawah 50 ms dibuang utuh.
-- Bridge Muse AI: koneksi belum-autentikasi tidak bisa menahan
+- Bridge lama: koneksi belum-autentikasi tidak bisa menahan
   semua slot; yang tertua dikorbankan untuk SEMAR yang sah.
 - Berhenti darurat tidak lagi mengantre di belakang banjir
   koneksi: jalur penuh server ditangani paralel berkuota, jadi
@@ -647,7 +782,7 @@ Rilis pertama SEMAR.
   SEMAR sendiri tidak memegang kunci API dan tidak bicara ke
   internet; bridge lokal yang memegangnya.
 - `semar --version` untuk melaporkan versi binary.
-- Pengerasan bridge Muse AI: autentikasi dua arah terikat endpoint
+- Pengerasan bridge lama: autentikasi dua arah terikat endpoint
   persis, deadline total anti slow-drip, token acak wajib, dan
   filter URL lokal/rahasia rencana AI diperketat.
 - Pengerasan server HUD: kuota koneksi keras tanpa memutus koneksi

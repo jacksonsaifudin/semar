@@ -1,6 +1,6 @@
 //! Keputusan pemilik: SEMAR tidak pernah menolak permintaannya.
 //! Perintah asing, ambigu, sensitif, majemuk yang katalognya
-//! gagal, dan elemen yang belum persis diteruskan ke Muse AI
+//! gagal, dan elemen yang belum persis diteruskan ke Otak AI
 //! bridge untuk ditafsirkan dan dijalankan — bukan dijawab
 //! penolakan. Usaha lokal terakhir (fuzzy katalog/alias/elemen,
 //! kata sopan) jalan dulu; bridge belum dipasang dijawab pesan
@@ -89,7 +89,7 @@ fn perintah_asing_apa_pun_diteruskan_bukan_ditolak() {
         let miss = out.miss.expect("miss terstruktur");
         assert!(miss.offer_bridge, "{input}: {}", out.message);
         assert!(
-            out.message.contains("diteruskan ke Muse AI"),
+            out.message.contains("diteruskan ke Otak AI"),
             "{input}: {}",
             out.message
         );
@@ -222,9 +222,9 @@ fn privasi_dan_memori_tetap_lokal_tanpa_penolakan() {
 fn bridge_belum_dipasang_pesan_teknis_cara_memasang() {
     let server = include_str!("../src/server.rs");
     assert!(server.contains("BRIDGE_BELUM_DIPASANG"), "konstanta pesan");
-    assert!(server.contains("--muse-url"), "cara memasang bridge");
+    assert!(server.contains("--bridge-url"), "cara memasang bridge");
     assert!(
-        server.contains("fuzzy katalog/alias/elemen"),
+        server.contains("sudah dicoba lokal"),
         "usaha lokal terakhir disebut"
     );
     assert!(
@@ -233,7 +233,7 @@ fn bridge_belum_dipasang_pesan_teknis_cara_memasang() {
     );
     let catalog = semar::catalog::render_catalog();
     assert!(
-        catalog.contains("diteruskan ke Muse AI"),
+        catalog.contains("diteruskan ke Otak AI"),
         "katalog menyebut penerusan"
     );
     assert!(

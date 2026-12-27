@@ -6,7 +6,7 @@ tuannya dari keputusan gegabah. Inti amannya ada di sini, beserta pembacaan kead
 
 Prinsipnya satu, keputusan pemilik: **tidak perlu izin apa pun.**
 Semua perintah persis langsung jalan — dari suara yang terdengar,
-ketikan panel, CLI, maupun rencana AI/bridge/Muse AI. Tidak ada
+ketikan panel, CLI, maupun rencana Otak AI. Tidak ada
 pending persetujuan, klik setuju, hash persetujuan, atau TTL
 persetujuan. Klasifikasi **SEPELE**/**BERISIKO** hanya label audit
 dan tidak menahan eksekusi: hapus, kata sandi/OTP, uang/transfer,
@@ -15,9 +15,10 @@ shell destruktif/eskalasi/encoded, DevTools, reset, mode privasi
 mati, memori, grounding, dan patch replan semuanya langsung jalan
 bila perintahnya persis. **SEMAR tidak pernah menolak permintaan
 Bos:** perintah asing, tidak dikenal, ambigu, atau sensitif yang
-belum persis diteruskan ke **Muse AI** (bridge) dan rencananya
-langsung dijalankan; bila bridge belum dipasang, SEMAR memberi
-tahu cara memasangnya. **KLARIFIKASI** hanya untuk bentuk lokal
+belum persis diteruskan ke **Otak AI** — penyedia AI pilihan Bos
+(NVIDIA/Gemini/OpenAI/Claude) yang API key-nya ditempel sekali
+di panel — dan rencananya langsung dijalankan; bila Otak AI
+belum dipasang, SEMAR memberi tahu cara memasangnya di panel. **KLARIFIKASI** hanya untuk bentuk lokal
 persis yang kurang satu keterangan (mis. nomor elemen) dan
 konfigurasi yang belum terpasang; **GAGAL** hanya kegagalan
 teknis nyata.
@@ -48,7 +49,7 @@ dari jaringan dan tidak butuh berkas pendamping.
 
 ## Unduh
 
-Rilis tersedia di
+Rilis saat ini **0.8.2**, tersedia di
 [halaman rilis GitHub](https://github.com/jacksonsaifudin/semar/releases):
 binary Linux x86_64 (`.tar.gz`) dan pratinjau Windows x86_64
 (`.zip`, hasil cross-compile; uji terbatas di laptop Windows
@@ -61,17 +62,27 @@ distro lebih lama bangun dari sumber):
 
 ```sh
 sha256sum -c SHA256SUMS
-./semar --version
-./semar demo
-./semar serve --sandbox ~/semar-sandbox \
-  --allow-app firefox=/usr/bin/firefox \
-  --allow-app chrome=/usr/bin/google-chrome
+./semar
 ```
 
-Windows (pratinjau): ekstrak `.zip`, lalu di PowerShell
-`Get-FileHash .\semar.exe -Algorithm SHA256` untuk memeriksa hash
-terhadap `SHA256SUMS`, kemudian `.\semar.exe --version` dan
-`.\semar.exe serve --sandbox $HOME\semar-sandbox --allow-app chrome="C:\Program Files\Google\Chrome\Application\chrome.exe"`.
+Tanpa argumen SEMAR langsung jalan: sandbox bawaan
+`~/semar-sandbox` dibuat otomatis dan panel terbuka sendiri di
+browser bawaan (token sesi tidak perlu disalin). Aplikasi umum
+(Chrome, Edge, Notepad, Kalkulator, File Explorer, Word, Excel,
+PowerPoint, Pengaturan, Paint, CMD, PowerShell) dikenali tanpa
+daftar manual. Ctrl+C berhenti bersih; klik/jalankan lagi
+membuka panel yang sama atau mulai lagi tanpa hapus kunci
+manual. Perintah lama (`semar serve --sandbox DIR
+--allow-app ...`) tetap jalan.
+
+Windows: ekstrak `.zip`, lalu **klik dua kali `semar.exe`** —
+panel terbuka sendiri di browser bawaan. Di panel bagian
+**Otak AI**, pilih penyedia (NVIDIA/Gemini/OpenAI/Claude),
+tempel API key sekali, tekan **Tes sambungan** lalu **Simpan**.
+Sesudah itu perintah bahasa bebas langsung dikerjakan. Kunci
+tersimpan aman hanya di komputer itu (`%LOCALAPPDATA%\SEMAR\otak.json`),
+tidak pernah ditampilkan lagi, dan bisa diganti/dihapus dari
+panel.
 
 Di Linux, sebagian aksi desktop butuh program bantu eksternal:
 `xdotool`, `xprop`, `xwininfo` (keyboard/mouse/klik), `wmctrl`
@@ -111,51 +122,44 @@ modulnya masing-masing (juga tampil di `daftar perintah`):
   `semar benchmark [jumlah]` (simulasi deterministik +
   red-team; bukan bukti laptop nyata).
 
-## Muse AI (otak multi-langkah)
+## Otak AI (penyedia AI pilihan Bos)
 
-Bos memberi tujuan bahasa bebas, Muse AI menyusun rencana langkah,
-SEMAR yang menjaga gerbangnya:
+Bos memberi tujuan bahasa bebas, Otak AI menyusun rencana
+langkah, SEMAR menjalankannya langsung:
 
-1. Jalankan bridge Muse AI lokal (bridge yang memegang API key AI,
-   SEMAR tidak pernah memegangnya):
+1. Jalankan SEMAR (klik dua kali `semar.exe`, atau `./semar`).
+   Panel terbuka sendiri.
+2. Di panel bagian **Otak AI**, pilih penyedia: **NVIDIA**
+   (model bawaan `qwen/qwen4-35b-a3b`), **Gemini**
+   (`gemini-3.5-flash-lite`), **OpenAI** (`gpt-6-luna`), atau
+   **Claude** (`claude-sonnet-5-6`). Model bisa diganti di
+   kolom model; kosongkan untuk model bawaan. Model yang
+   sudah tersimpan tidak ditimpa otomatis saat model bawaan
+   berubah; untuk pindah ke bawaan baru, kosongkan kolom
+   model lalu tekan **Simpan** (penyedia yang sama tidak
+   perlu menempel ulang API key).
+3. Tempel API key sekali, tekan **Tes sambungan**, lalu
+   **Simpan**. Kunci tersimpan lokal saja (Windows:
+   `%LOCALAPPDATA%\SEMAR\otak.json` dengan ACL pengguna; Linux:
+   `~/.config/semar/otak.json` izin 0600), tidak pernah
+   ditampilkan lagi, dan bisa diganti/dihapus dari panel.
+   Tidak ada Python, terminal kedua, atau token bersama manual:
+   otak AI tertanam di binary dan memanggil penyedia lewat
+   curl bawaan OS, kunci dikirim lewat stdin bukan argumen
+   proses.
+4. Tulis/ucapkan tujuan bahasa bebas, atau perintah yang belum
+   persis — SEMAR meneruskannya ke Otak AI dan rencananya
+   langsung dijalankan tanpa pratinjau/izin per langkah.
+   Kegagalan jaringan/kuota dicoba ulang otomatis; galat
+   ditampilkan sederhana dalam Bahasa Indonesia beserta
+   langkah perbaikannya.
 
-   ```sh
-   MUSE_API_KEY=... MANDOR_MODEL=... MANDOR_TOKEN=<token-bersama> python3 examples/mandor-bridge.py
-   ```
+### Bridge lama (kompatibilitas)
 
-   Preset Rewind AI (gratis, kuota jujur 5.000 token/hari):
-   kunci Rewind ditempel pemilik sendiri di laptopnya, tidak
-   pernah lewat chat. Windows PowerShell, satu baris per langkah:
-
-   ```powershell
-   $env:MUSE_PRESET = "rewind"
-   $env:MUSE_API_KEY = "<kunci-rewind-milikmu>"
-   $env:MUSE_TOKEN = "<token-bersama-semar-bridge>"
-   py examples\mandor-bridge.py
-   ```
-
-   Model bawaannya `deepseek/deepseek-v4-flash-0731`;
-   alternatif gratis `google/gemini-3.1-flash-lite` dan
-   `qwen/qwen3-coder-flash` lewat `$env:MUSE_MODEL = "..."`.
-   Base API preset: `https://api.rewind.ai/v1`.
-
-2. Pasang ke SEMAR:
-
-   ```sh
-   SEMAR_MUSE_TOKEN=<token-bersama> semar serve --sandbox ~/semar-sandbox \
-       --muse-url http://127.0.0.1:8791/plan
-   ```
-
-   Atau sekali jalan dari terminal:
-   `semar muse --sandbox DIR --muse-url http://127.0.0.1:8791/plan <tujuan...>`
-
-3. Di HUD, tulis tujuan di kotak "Tujuan untuk Muse AI", klik
-   "Jalankan tujuan lewat Muse AI". Rencana yang kembali langsung
-   dijalankan dalam permintaan yang sama, semua langkahnya,
-   tanpa pratinjau menunggu klik dan tanpa persetujuan per
-   langkah. Miss ketik/suara yang layak bridge juga diteruskan
-   HUD ke Muse AI otomatis. Langkah yang gagal atau tidak
-   terverifikasi menghentikan sisa rencana.
+Jalur bridge lokal lama tetap jalan bila Bos memberikannya
+eksplisit (`--bridge-url http://127.0.0.1:PORT/plan` dengan
+`--bridge-token-file`); contohnya `examples/mandor-bridge.py`.
+Tanpa flag itu, Otak AI panel di atas yang dipakai.
 
 Aturan kerasnya, ditegakkan SEMAR bukan prompt AI:
 
@@ -166,20 +170,20 @@ Aturan kerasnya, ditegakkan SEMAR bukan prompt AI:
   acak (token lama acak kuat 32–256 karakter grafis ASCII masih
   diterima demi kompatibilitas; kunci pola berulang, berurutan,
   kata kamus, atau semua nol ditolak). Berkas kunci
-  (`--muse-token-file`; di Unix izin 0600, di Windows bukan
+  (`--bridge-token-file`; di Unix izin 0600, di Windows bukan
   symlink/hardlink dan ACL tanggung jawab pemilik) menang atas
   variabel lingkungan
-  (`SEMAR_MUSE_TOKEN`); nilainya sama dengan `MUSE_TOKEN` di
+  (`SEMAR_BRIDGE_TOKEN`); nilainya sama dengan `BRIDGE_TOKEN` di
   bridge dan tidak pernah tampil di layar, audit, atau laporan.
   Autentikasinya dua arah dan dibandingkan dengan waktu tetap:
   bridge membuktikan memegang kunci atas nonce acak dan endpoint
   persisnya sebelum tujuan dikirim, respons rencana terikat nonce
   itu anti-replay. Rotasi: pasang kunci baru sebagai kunci
-  berikutnya di bridge (`MUSE_TOKEN_NEXT` /
-  `MUSE_TOKEN_NEXT_FILE`) selama jendela pergantian, lalu jadikan
+  berikutnya di bridge (`BRIDGE_TOKEN_NEXT` /
+  `BRIDGE_TOKEN_NEXT_FILE`) selama jendela pergantian, lalu jadikan
   kunci utama dan buang yang lama; pencabutan adalah mengganti
   konfigurasi bridge. Bila autentikasi ditolak, SEMAR gagal
-  tertutup: jalur Muse AI berhenti sampai proses dimulai ulang
+  tertutup: jalur Otak AI berhenti sampai proses dimulai ulang
   dengan kunci yang benar, perintah lokal tetap jalan. Bridge
   contoh wajib versi yang sama dengan SEMAR.
 
@@ -216,17 +220,17 @@ Bila nama baru dan lama sama-sama ada, nama baru yang menang
   follow-up, atau majemuk lokal dijalankan lokal tanpa panggilan
   AI; tujuan ambigu ("bantu saya", "kerjakan itu") dan tujuan
   sensitif yang belum persis (hapus/sandi/uang) diteruskan ke
-  Muse AI — SEMAR tidak pernah menolak permintaan Bos; nilai
+  Otak AI — SEMAR tidak pernah menolak permintaan Bos; nilai
   rahasia sungguhan (kunci/sandi/OTP) tetap tidak dikirim keluar.
   Tujuan bahasa bebas sederhana
   dirutekan ke tingkat model kecil, yang struktural kompleks
   (banyak tujuan/kendala/ketergantungan/kata perencanaan) atau
   multi-langkah berurutan (mis. ringkas dokumen lalu buat
-  laporan dan kirim) ke tingkat kuat; bridge memilih model lewat `MUSE_MODEL_KECIL` /
-  `MUSE_MODEL_KUAT` (bawaan keduanya `MUSE_MODEL` yang sama).
+  laporan dan kirim) ke tingkat kuat; bridge memilih model lewat `BRIDGE_MODEL_KECIL` /
+  `BRIDGE_MODEL_KUAT` (bawaan keduanya `BRIDGE_MODEL` yang sama).
   Routing hanya optimasi biaya, bukan otoritas: semua jalur
   langsung jalan tanpa izin. Perintah teks/suara yang meleset
-  dari katalog dan layak Muse AI diteruskan HUD ke Muse AI
+  dari katalog dan layak Otak AI diteruskan HUD ke Otak AI
   otomatis dan rencananya langsung dijalankan. `semar routing
   <tujuan...>` menampilkan rute dan byte payload tanpa mengirim
   apa pun.
@@ -249,7 +253,7 @@ Bila nama baru dan lama sama-sama ada, nama baru yang menang
   tidak direset retry/replan/eskalasi, dan kegagalan/timeout
   tidak gratis. Plafon bawaan 6.000 token estimasi per tugas,
   diatur `--anggaran-token N`; anggaran habis menghentikan jalur
-  Muse AI dengan jujur sementara perintah lokal aman tetap jalan.
+  Otak AI dengan jujur sementara perintah lokal aman tetap jalan.
   Perintah `pemakaian token` dan panel HUD menampilkan byte
   payload, jumlah panggilan, tingkat, dan estimasi berlabel
   estimasi — bukan token penyedia. Audit pemakaian hanya
@@ -260,7 +264,7 @@ Bila nama baru dan lama sama-sama ada, nama baru yang menang
   baru ditolak jujur dan jalan keluarnya mulai ulang SEMAR,
   sementara perintah lokal tetap jalan.
 - Mode privasi lokal: `mode privasi nyala` (atau flag
-  `--privasi-lokal` saat serve/muse) mematikan seluruh egress
+  `--privasi-lokal` saat serve/otak) mematikan seluruh egress
   bridge — rencana, patch, dan laporan kegagalan nol panggilan —
   sementara perintah katalog/follow-up lokal dan HUD tetap jalan.
   Menyalakan di tengah run membatalkan kelanjutan dari epoch
@@ -278,7 +282,7 @@ Bila nama baru dan lama sama-sama ada, nama baru yang menang
   seperti perintah suara/ketik/CLI. Guard yang tersisa hanya
   validasi bentuk/provenance dan anggaran rencana AI.
 - Audit rencana hanya hitungan langkah, tidak pernah tujuan atau
-  isi langkah. Ringkasan AI ditandai "Usulan Muse AI" dan tidak
+  isi langkah. Ringkasan AI ditandai "Usulan Otak AI" dan tidak
   dibacakan keras-keras; yang mengikat adalah langkah persisnya.
 - Hasil langkah baca/daftar tidak dikembalikan ke AI dalam satu
   rencana; rencana yang bergantung pada isi yang belum diketahui
@@ -296,17 +300,19 @@ browser yang sama, Bahasa Indonesia, tanpa API key:
 
 1. Jalankan `semar serve`, buka tautan HUD di **Chrome atau Edge**
    terbaru (browser lain umumnya tidak punya pengenalan suara).
-2. Klik **"Bicara ke SEMAR"**, izinkan mikrofon sekali, lalu ucapkan
+2. Izinkan mikrofon sekali (tombol **"Izinkan mikrofon sekali"** bila muncul); sesudah itu mikrofon menyala sendiri tiap panel dibuka dan mendengar terus — ucapkan
    perintah, contoh "Semar, status" atau "daftar file". Transkrip
    tampil di layar dan masuk parser yang sama persis dengan teks:
    yang persis langsung jalan, sepele maupun berisiko, yang
-   belum dikenal diteruskan ke Muse AI dan langsung dijalankan.
+   belum dikenal diteruskan ke Otak AI dan langsung dijalankan.
 3. SEMAR membacakan ringkasan jawabannya (suara `id-ID` browser).
    Ringkasan lisan tidak pernah membacakan isi berkas, daftar berkas,
    teks notifikasi, URL, hash, atau token.
-4. Mode **"Dengar terus"** (opsional, mati secara bawaan): SEMAR
-   mendengarkan terus dan hanya memproses ucapan yang diawali
-   panggilan "Semar, …".
+4. Mikrofon **always-on secara bawaan**: sesudah izin sekali,
+   SEMAR mendengarkan terus (indikator **Mikrofon ON**) dan
+   memproses ucapan yang diawali panggilan "Semar, …"; mikrofon
+   hidup lagi sendiri sesudah SEMAR bicara atau sesudah galat.
+   Tombol mikrofon hanya untuk mematikan/menyalakan manual.
 5. Tombol **"Tahan untuk bicara"**: tahan untuk mendengar, lepas
    untuk berhenti. Gunungan di HUD menunjukkan keadaan Semar:
    diam, mendengar (menyala), atau berhenti darurat (memucat merah).
@@ -407,7 +413,7 @@ Sepele — label audit, langsung jalan:
   Indonesia/Inggris ("aktifkan elemen tiga puluh delapan",
   "activate element thirty-eight", "isi elemen tiga dengan
   halo"). Perintah ini lokal persis: tidak pernah diteruskan
-  ke Muse AI, dan bentuk cacatnya (nomor di luar 1–60, tanpa
+  ke Otak AI, dan bentuk cacatnya (nomor di luar 1–60, tanpa
   nomor, isi tanpa teks) klarifikasi lokal. Nomor terikat sidik jari
   dan kedaluwarsa 120 detik. Langkah bernomor dari rencana
   bridge wajib menyertakan `snapshot <token>` dari daftar
@@ -520,7 +526,7 @@ Berisiko — label audit, langsung jalan tanpa izin:
   supaya yang persis yang ditulis.
 - Replan patch terbatas: langkah non-destruktif yang gagal
   verifikasi sesudah retry deterministik dapat meminta patch
-  pengganti sufiks ke bridge Muse AI (maks 2 kali per run, anggaran
+  pengganti sufiks ke bridge lama (maks 2 kali per run, anggaran
   sama 8 percobaan/2 berisiko/60 detik, deadline bridge
   min(15 detik, sisa)). Patch hanya boleh mengulang langkah rencana asli
   tervalidasi sebagai tuple persis (jenis/sub-jenis, aplikasi,
@@ -721,11 +727,11 @@ cargo build --release
     --allow-app firefox=/usr/bin/firefox \
     --allow-app chrome=/usr/bin/google-chrome
 
-# Muse AI terpasang (bridge lokal berjalan lebih dulu):
-SEMAR_MUSE_TOKEN=<token-bersama> ./target/release/semar serve \
-    --sandbox ~/semar-sandbox --muse-url http://127.0.0.1:8791/plan
-SEMAR_MUSE_TOKEN=<token-bersama> ./target/release/semar mandor \
-    --sandbox ~/semar-sandbox --muse-url http://127.0.0.1:8791/plan \
+# Otak AI terpasang (bridge lokal berjalan lebih dulu):
+SEMAR_BRIDGE_TOKEN=<token-bersama> ./target/release/semar serve \
+    --sandbox ~/semar-sandbox --bridge-url http://127.0.0.1:8791/plan
+SEMAR_BRIDGE_TOKEN=<token-bersama> ./target/release/semar mandor \
+    --sandbox ~/semar-sandbox --bridge-url http://127.0.0.1:8791/plan \
     siapkan catatan rapat
 
 # Bukti ujung-ke-ujung tanpa membuka apa pun di mesin:
@@ -805,7 +811,7 @@ terverifikasi, bukan sukses.
 
 ## Loop observasi, receipt, dan follow-up
 
-Rencana Muse AI dijalankan sebagai loop tertutup, satu langkah
+Rencana Otak AI dijalankan sebagai loop tertutup, satu langkah
 sekali jalan: keadaan dibaca, langkah dijalankan (berisiko tetap
 langsung jalan atas aksi persisnya), keadaan dibaca ulang, lalu
 hasilnya diverifikasi terhadap invariant langkah itu. Vonisnya
@@ -914,7 +920,7 @@ Berkas audit sendiri tidak bisa dibaca/ditulis lewat perintah.
   catatan dan rem sesudahnya, bukan gerbang sebelumnya.
   Uang tanpa kanal pembayaran gagal jujur, bukan penolakan
   izin.
-- **Muse AI bergantung bridge + penyedia AI.** Tanpa bridge, SEMAR
+- **Otak AI bergantung bridge + penyedia AI.** Tanpa bridge, SEMAR
   deterministik tetap jalan penuh. Kualitas rencana adalah kualitas
   model di bridge; SEMAR hanya menjamin bentuk, klasifikasi, dan
   gerbangnya, bukan kebijaksanaan rencananya. Tujuan Bos meninggalkan
@@ -1002,7 +1008,7 @@ Berkas audit sendiri tidak bisa dibaca/ditulis lewat perintah.
 - **Kunci penghubung.** Token lama acak kuat masih diterima demi
   kompatibilitas; bentuk baru `semar_muse_` + 64 heksadesimal
   yang dianjurkan. Sesudah autentikasi bridge ditolak, jalur
-  Muse AI gagal tertutup sampai SEMAR dimulai ulang — belum ada
+  Otak AI gagal tertutup sampai SEMAR dimulai ulang — belum ada
   tombol buka ulang di HUD. Laporan kegagalan ke bridge tersedia
   di protokol tetapi belum dikirim otomatis dari jalur rencana.
 - **Windows/macOS belum mesin asli.** Binary Windows hasil
@@ -1083,7 +1089,7 @@ Bos bisa menyela kapan pun, dan gema suara SEMAR sendiri
 diabaikan lewat keputusan selaan endpoint `/interrupt`.
 Semua ini diagnostik/saran: tidak ada gerbang, blok, atau izin
 baru, dan perintah Bos tetap langsung jalan seperti biasa.
-Panggilan suara "Semar" dan "Muse AI" sama-sama dikenali.
+Panggilan suara "Semar" dan "Otak AI" sama-sama dikenali.
 
 ## Tes
 
@@ -1136,7 +1142,7 @@ lihat `src/avatar/OFL.txt`.
   penunjuk, bukan jendela berfokus; klik berkoordinat yang gagal
   di tujuan (atau pemindahan yang gagal) memulihkan posisi
   kursor lama.
-- Berkas token (`--token-file`, `--muse-token-file`) wajib
+- Berkas token (`--token-file`, `--bridge-token-file`) wajib
   berkas biasa, bukan symlink/hardlink/FIFO, maksimum 4096 byte:
   di Unix langsung jalan tidak lebih terbuka dari 0600; di Windows
   dibuka tanpa mengikuti reparse point, hardlink ditolak pada
@@ -1144,7 +1150,7 @@ lihat `src/avatar/OFL.txt`.
   pemilik (SEMAR tidak memeriksa/mengatur ACL Windows).
   `--token` di baris perintah dihapus dan ditolak tanpa
   memantulkan nilainya. Alternatifnya variabel lingkungan
-  `SEMAR_TOKEN` / `SEMAR_MUSE_TOKEN`.
+  `SEMAR_TOKEN` / `SEMAR_BRIDGE_TOKEN`.
 - Residu: terminal/konsol di dalam halaman web, bilah alamat
   browser, DNS rebinding pada URL yang dibuka, kelas jendela
   samaran, celah batch ketikan (sampai 16 unit) saat fokus pindah

@@ -127,7 +127,7 @@ fn perintah_berbahaya_lewat_suara_jalan_atas_persetujuan_ucapan() {
     let out =
         engine.handle_command_source("Semar buka https://127.0.0.1/admin", CommandSource::Voice);
     assert_eq!(out.classification, "BERISIKO", "{}", out.message);
-    // Uang tanpa nominal/tujuan persis: diteruskan ke Muse AI.
+    // Uang tanpa nominal/tujuan persis: diteruskan ke Otak AI.
     let out = engine.handle_command_source("Semar transfer uang sekarang", CommandSource::Voice);
     assert_eq!(out.classification, "DITERUSKAN", "{}", out.message);
     assert!(out.miss.expect("miss").offer_bridge);
@@ -188,12 +188,12 @@ fn hud_memuat_mikrofon_dan_jawaban_bersuara() {
         &format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
     );
     for needle in [
-        "Bicara ke SEMAR",
+        "Mikrofon: otomatis",
         "SpeechRecognition",
         "speechSynthesis",
         "id-ID",
         "source: 'voice'",
-        "suara siapa pun yang terdengar",
+        "Mikrofon OFF",
         "Permissions-Policy: microphone=(self)",
     ] {
         assert!(page.contains(needle), "HUD wajib memuat {needle}");

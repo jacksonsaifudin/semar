@@ -15,14 +15,14 @@ Yang sudah diketahui dan dinyatakan terbuka di README (bagian
 "Residu dan batas jujur") bukan temuan baru, tetapi laporan yang
 memperluas atau membuktikan dampaknya tetap diterima.
 
-Versi yang didukung: rilis terbaru saja.
+Versi yang didukung: rilis terbaru saja (saat ini 0.8.2).
 
 ## Model ancaman singkat
 
 SEMAR mengendalikan keyboard, mouse, dan aplikasi pemiliknya.
 Keputusan pemilik: **tidak perlu izin apa pun.** Semua perintah
 persis langsung jalan dari suara yang terdengar, ketikan panel,
-CLI, dan rencana AI/bridge/Muse AI. Tidak ada pending
+CLI, dan rencana AI/bridge/Otak AI. Tidak ada pending
 persetujuan, klik setuju, hash persetujuan, atau TTL
 persetujuan; klasifikasi SEPELE/BERISIKO hanya label audit.
 Shell, hapus, kata sandi/OTP, uang/transfer, URL lokal/privat,
@@ -207,7 +207,7 @@ sampai tulisan atau hapus menyeluruh berikutnya. Batas kunci
 
 `deny(unsafe_code)` berlaku untuk seluruh crate (atribut di
 `src/lib.rs` dan lints di `Cargo.toml`). Pengecualiannya hanya
-FFI sistem operasi yang terisolasi di empat berkas, total 85 blok,
+FFI sistem operasi yang terisolasi di lima berkas, total 96 blok,
 masing-masing per-statement dan berkomentar SAFETY;
 jumlahnya disematkan tes statis supaya tidak berubah diam-diam.
 
@@ -216,9 +216,10 @@ jumlahnya disematkan tes statis supaya tidak berubah diam-diam.
 | `src/desktop.rs` | 30 | FFI Windows user32/kernel32/advapi32: SendInput, jendela foreground/di bawah kursor, proses dan integritasnya |
 | `src/sandbox.rs` | 10 | FFI Unix `open`/`openat`/`close` per komponen path sandbox, `kill` grup proses shell, dan FFI Windows informasi berkas/path akhir dari handle |
 | `src/sha256.rs` | 1 | FFI Windows `BCryptGenRandom` untuk byte acak sistem |
+| `src/main.rs` | 11 | FFI keadaan proses Windows/Unix untuk kunci instans dan penangan Ctrl+C/SIGTERM |
 | `src/uia.rs` | 44 | FFI COM UI Automation Windows (ole32/oleaut32/user32): CoInitializeEx/CoCreateInstance, vtable IUIAutomation/Element/TreeWalker/pattern, BSTR/SAFEARRAY, jendela foreground |
 
-Di luar empat berkas itu tidak ada blok unsafe sama sekali.
+Di luar lima berkas itu tidak ada blok unsafe sama sekali.
 Backend elemen Linux (AT-SPI) dan logika elemen bernomor
 murni tanpa unsafe: codec D-Bus manual berbatas atas soket
 Unix, pesan bus diperlakukan tak tepercaya (ukuran, string,

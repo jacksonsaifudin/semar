@@ -58,7 +58,7 @@ impl Planner for RecordingPlanner {
     fn plan(&self, request: &PlanRequest) -> Result<Plan, String> {
         self.plans.lock().unwrap().push(request.clone());
         if self.fail_plan {
-            return Err("bridge Muse AI tidak terjangkau (uji)".into());
+            return Err("bridge lama tidak terjangkau (uji)".into());
         }
         Ok(Plan {
             summary: "Rencana uji.".into(),
@@ -275,7 +275,7 @@ fn kata_sensitif_diteruskan_model_kuat() {
     ] {
         let decision = classify(goal, LocalMatch::Miss);
         assert_eq!(decision.route, Route::LokalSensitif, "{goal}");
-        // Sensitif belum persis diteruskan ke Muse AI model kuat.
+        // Sensitif belum persis diteruskan ke Otak AI model kuat.
         assert_eq!(decision.route.tier(), Some(ModelTier::Kuat), "{goal}");
     }
 }
@@ -305,21 +305,21 @@ fn miss_suara_ditawarkan_ke_mandor() {
     let (engine, _dir) = temp_engine("offer-suara");
     let out = engine.handle_command_source("siapkan catatan rapat besok", CommandSource::Voice);
     let miss = out.miss.expect("miss terstruktur");
-    assert!(miss.offer_bridge, "suara miss langsung diteruskan Muse AI");
+    assert!(miss.offer_bridge, "suara miss langsung diteruskan Otak AI");
     assert_eq!(miss.goal, "siapkan catatan rapat besok");
 }
 
 #[test]
 fn miss_sensitif_diteruskan_ke_muse_ai() {
     // Keputusan pemilik: SEMAR tidak pernah menolak; perintah
-    // sensitif yang belum persis diteruskan ke Muse AI.
+    // sensitif yang belum persis diteruskan ke Otak AI.
     let (engine, _dir) = temp_engine("offer-sensitif");
     let out = engine.handle_command("hapus berkas lama sekali");
     let miss = out.miss.expect("miss");
     assert_eq!(miss.decision.route, Route::LokalSensitif);
     assert!(miss.offer_bridge, "{}", out.message);
     assert!(
-        out.message.contains("diteruskan ke Muse AI"),
+        out.message.contains("diteruskan ke Otak AI"),
         "{}",
         out.message
     );
@@ -333,7 +333,7 @@ fn miss_ambigu_diteruskan_ke_muse_ai() {
     assert_eq!(miss.decision.route, Route::Klarifikasi);
     assert!(miss.offer_bridge, "{}", out.message);
     assert!(
-        out.message.contains("diteruskan ke Muse AI"),
+        out.message.contains("diteruskan ke Otak AI"),
         "{}",
         out.message
     );
@@ -944,7 +944,7 @@ fn redaksi_label_terpisah_nilai_ikut_hilang() {
 #[test]
 fn plan_request_tujuan_sensitif_diteruskan_rahasia_tetap_lokal() {
     // Keputusan pemilik: tujuan sensitif belum persis diteruskan
-    // ke Muse AI; nilai rahasia sungguhan tetap tidak keluar.
+    // ke Otak AI; nilai rahasia sungguhan tetap tidak keluar.
     let apps = BTreeSet::new();
     assert!(PlanRequest::new("menghapus berkas lama", &apps).is_ok());
     assert!(PlanRequest::new("kirim duit ke teman", &apps).is_ok());

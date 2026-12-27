@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bridge Muse AI untuk SEMAR.
+"""Bridge lama untuk SEMAR.
 
 SEMAR bicara ke bridge ini di loopback; bridge yang memegang API key
 AI dan memanggil penyedia AI yang kompatibel OpenAI. SEMAR sendiri
@@ -8,33 +8,33 @@ tidak pernah memegang key dan tidak bicara ke internet.
 Jalankan (key hanya lewat environment, tidak pernah ditulis ke berkas
 atau dicetak):
 
-    MUSE_API_KEY=... MANDOR_MODEL=... python3 examples/mandor-bridge.py
+    BRIDGE_API_KEY=... MANDOR_MODEL=... python3 examples/mandor-bridge.py
 
 Opsional:
-    MUSE_API_URL     bawaan https://api.openai.com/v1/chat/completions
+    BRIDGE_API_URL     bawaan https://api.openai.com/v1/chat/completions
                      (wajib https, kecuali loopback untuk model lokal).
                      Root berakhiran /v1 (dengan atau tanpa garis
                      miring akhir) dinormalisasi menjadi
                      /v1/chat/completions; path lain tidak diubah.
-    MUSE_PRESET=rewind
+    BRIDGE_PRESET=rewind
                      preset Rewind AI: API
                      https://api.rewind.ai/v1/chat/completions,
                      model gratis deepseek/deepseek-v4-flash-0731
                      (alternatif google/gemini-3.1-flash-lite,
                      qwen/qwen3-coder-flash). Kuota gratis jujur:
                      5.000 token/hari. Kunci Rewind ditempel pemilik
-                     sendiri sebagai MUSE_API_KEY di mesinnya.
-    MUSE_PORT        bawaan 8791
+                     sendiri sebagai BRIDGE_API_KEY di mesinnya.
+    BRIDGE_PORT        bawaan 8791
     Nama variabel lama MANDOR_* tetap diterima sebagai alias;
-    bila keduanya ada, MUSE_* yang menang.
-    MUSE_MODEL_KECIL / MUSE_MODEL_KUAT
+    bila keduanya ada, BRIDGE_* yang menang.
+    BRIDGE_MODEL_KECIL / BRIDGE_MODEL_KUAT
                      model per tingkat routing SEMAR; bawaan keduanya
-                     MUSE_MODEL yang sama
-    MUSE_TOKEN       kunci bersama SEMAR<->bridge (samakan dengan
-                     --muse-token-file / SEMAR_MUSE_TOKEN di SEMAR)
-    --token-file F   berkas kunci 0600; menang atas MUSE_TOKEN
-                     (atau MUSE_TOKEN_FILE=path)
-    MUSE_TOKEN_NEXT / --token-next-file F
+                     BRIDGE_MODEL yang sama
+    BRIDGE_TOKEN       kunci bersama SEMAR<->bridge (samakan dengan
+                     --bridge-token-file / SEMAR_BRIDGE_TOKEN di SEMAR)
+    --token-file F   berkas kunci 0600; menang atas BRIDGE_TOKEN
+                     (atau BRIDGE_TOKEN_FILE=path)
+    BRIDGE_TOKEN_NEXT / --token-next-file F
                      kunci berikutnya selama jendela rotasi: bridge
                      menerima current+next. Sesudah jendela, cabut
                      kunci lama secara eksplisit (hapus dari
@@ -53,7 +53,7 @@ ditolak saat bridge mulai, di kedua bentuk.
 Lalu pasang di SEMAR:
 
     semar serve --sandbox ~/semar-sandbox \
-        --muse-url http://127.0.0.1:8791/plan
+        --bridge-url http://127.0.0.1:8791/plan
 
 Bridge hanya mendengar 127.0.0.1; kunci bukan pengganti batas itu.
 Tujuan Bos dikirim ke penyedia AI; jangan tulis kata sandi/rahasia
@@ -96,8 +96,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, urlunsplit
 
 def _env(name, default=""):
-    """Variabel MUSE_<name> menang; MANDOR_<name> lama tetap jalan."""
-    return os.environ.get("MUSE_" + name) or os.environ.get("MANDOR_" + name, default)
+    """Variabel BRIDGE_<name> menang; nama lama tetap jalan diam-diam."""
+    return (os.environ.get("BRIDGE_" + name) or os.environ.get("MUSE_" + name)
+            or os.environ.get("MANDOR_" + name, default))
 
 
 API_KEY = _env("API_KEY")
@@ -118,7 +119,7 @@ DEFAULT_API_URL = "https://api.openai.com/v1/chat/completions"
 def normalize_api_url(url):
     """Normalisasi root /v1 menjadi endpoint chat completions.
 
-    Pemilik wajar menulis MUSE_API_URL=https://api.rewind.ai/v1
+    Pemilik wajar menulis BRIDGE_API_URL=https://api.rewind.ai/v1
     (bentuk root yang diiklankan penyedia); bridge memanggil
     endpoint lengkapnya. Garis miring akhir dibuang. Path kustom
     lain tidak diubah sama sekali.
@@ -168,7 +169,7 @@ class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 _OPENER = urllib.request.build_opener(NoRedirectHandler())
 
-SYSTEM_PROMPT = """Kamu Muse AI, perencana untuk SEMAR, asisten kontrol komputer Bos.
+SYSTEM_PROMPT = """Kamu Otak AI, perencana untuk SEMAR, asisten kontrol komputer Bos.
 Tugasmu hanya menyusun rencana langkah perintah SEMAR dari daftar commands
 yang diberikan. Balas HANYA JSON valid berbentuk:
 {"summary": "satu kalimat Bahasa Indonesia", "steps": ["perintah", ...]}
@@ -235,21 +236,21 @@ def _validate_api_url(url):
     # bisa terkirim ke host yang salah.
     if PRESET not in ("", "rewind"):
         raise ValueError(
-            "MUSE_PRESET tidak dikenal: pakai rewind atau kosongkan"
+            "BRIDGE_PRESET tidak dikenal: pakai rewind atau kosongkan"
         )
     parsed = urlsplit(url)
     if parsed.username or parsed.password or parsed.fragment:
-        raise ValueError("MUSE_API_URL tidak boleh memuat kredensial/fragment")
+        raise ValueError("BRIDGE_API_URL tidak boleh memuat kredensial/fragment")
     if PRESET == "rewind" and parsed.hostname != "api.rewind.ai":
         raise ValueError(
             "preset rewind wajib host api.rewind.ai; "
-            "kosongkan MUSE_PRESET untuk penyedia lain"
+            "kosongkan BRIDGE_PRESET untuk penyedia lain"
         )
     if parsed.scheme == "https" and parsed.hostname:
         return
     if parsed.scheme == "http" and parsed.hostname in ("127.0.0.1", "::1"):
         return
-    raise ValueError("MUSE_API_URL wajib https (http hanya loopback)")
+    raise ValueError("BRIDGE_API_URL wajib https (http hanya loopback)")
 
 
 
@@ -286,7 +287,7 @@ def validate_bridge_key(key):
     32-256 karakter grafis ASCII. Pola berulang/berurutan dan
     kunci contoh ditolak di kedua bentuk.
     """
-    weak = "kunci Muse AI lemah ({}); buat kunci acak baru " \
+    weak = "kunci Otak AI lemah ({}); buat kunci acak baru " \
         "(format semar_muse_ + 64 hex)"
     if key.lower().startswith(("semar_muse_", "semar_mandor_")) and not (
         key.startswith(("semar_muse_", "semar_mandor_"))
@@ -369,24 +370,24 @@ def load_keys(token_file=None, token_next_file=None, environ=None):
     env (fail-closed). Nilai kunci tidak masuk pesan error.
     """
     environ = os.environ if environ is None else environ
-    current_file = token_file or environ.get("MUSE_TOKEN_FILE") or environ.get("MANDOR_TOKEN_FILE") or None
+    current_file = token_file or environ.get("BRIDGE_TOKEN_FILE") or environ.get("MUSE_TOKEN_FILE") or environ.get("MANDOR_TOKEN_FILE") or None
     next_file = (
-        token_next_file or environ.get("MUSE_TOKEN_NEXT_FILE") or environ.get("MANDOR_TOKEN_NEXT_FILE") or None
+        token_next_file or environ.get("BRIDGE_TOKEN_NEXT_FILE") or environ.get("MUSE_TOKEN_NEXT_FILE") or environ.get("MANDOR_TOKEN_NEXT_FILE") or None
     )
     if current_file:
         current = _read_token_file(current_file, "kunci current")
     else:
-        current = environ.get("MUSE_TOKEN") or environ.get("MANDOR_TOKEN", "")
+        current = environ.get("BRIDGE_TOKEN") or environ.get("MUSE_TOKEN") or environ.get("MANDOR_TOKEN", "")
     if not current:
         raise ValueError(
-            "wajib kunci bersama: --token-file BERKAS (0600) atau MUSE_TOKEN"
+            "wajib kunci bersama: --token-file BERKAS (0600) atau BRIDGE_TOKEN"
         )
     validate_bridge_key(current)
     keys = [current]
     if next_file:
         nxt = _read_token_file(next_file, "kunci next")
     else:
-        nxt = environ.get("MUSE_TOKEN_NEXT") or environ.get("MANDOR_TOKEN_NEXT", "")
+        nxt = environ.get("BRIDGE_TOKEN_NEXT") or environ.get("MUSE_TOKEN_NEXT") or environ.get("MANDOR_TOKEN_NEXT", "")
     if nxt:
         validate_bridge_key(nxt)
         if hmac.compare_digest(nxt, current):
@@ -1243,16 +1244,16 @@ class Handler(BaseHTTPRequestHandler):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        description="Bridge Muse AI lokal untuk SEMAR (loopback saja)."
+        description="Bridge lama lokal untuk SEMAR (loopback saja)."
     )
     parser.add_argument(
         "--token-file",
-        help="berkas kunci current 0600 (menang atas MUSE_TOKEN)",
+        help="berkas kunci current 0600 (menang atas BRIDGE_TOKEN)",
     )
     parser.add_argument(
         "--token-next-file",
         help="berkas kunci next 0600 selama jendela rotasi "
-        "(menang atas MUSE_TOKEN_NEXT)",
+        "(menang atas BRIDGE_TOKEN_NEXT)",
     )
     args = parser.parse_args(argv)
     if (
@@ -1262,8 +1263,8 @@ def main(argv=None):
         or not (1 <= PORT <= 65535)
     ):
         print(
-            "Wajib MUSE_API_KEY, MUSE_MODEL (atau MUSE_MODEL_KECIL "
-            "dan MUSE_MODEL_KUAT), dan MUSE_PORT sah.",
+            "Wajib BRIDGE_API_KEY, BRIDGE_MODEL (atau BRIDGE_MODEL_KECIL "
+            "dan BRIDGE_MODEL_KUAT), dan BRIDGE_PORT sah.",
             file=sys.stderr,
         )
         return 1
@@ -1276,10 +1277,10 @@ def main(argv=None):
         print(str(exc), file=sys.stderr)
         return 1
     server = ExclusiveThreadingHTTPServer(("127.0.0.1", PORT), Handler)
-    print(f"Bridge Muse AI mendengar http://127.0.0.1:{PORT}/plan")
+    print(f"Bridge lama mendengar http://127.0.0.1:{PORT}/plan")
     if len(TOKENS) > 1:
         print("Jendela rotasi aktif: kunci current+next diterima.")
-    print("Pasang di SEMAR: --muse-url http://127.0.0.1:%d/plan" % PORT)
+    print("Pasang di SEMAR: --bridge-url http://127.0.0.1:%d/plan" % PORT)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

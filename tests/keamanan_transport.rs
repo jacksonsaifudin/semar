@@ -384,7 +384,7 @@ fn rute_modul_terhubung_runtime() {
     )
     .unwrap();
     // Tiap frasa registry yang tanpa argumen/argumen contoh
-    // harus dijawab jalur modul (bukan miss ke Muse AI).
+    // harus dijawab jalur modul (bukan miss ke Otak AI).
     for cmd in [
         "alat mcp",
         "benchmark semar 8",
@@ -401,7 +401,7 @@ fn rute_modul_terhubung_runtime() {
     ] {
         let out = engine.handle_command(cmd);
         assert!(
-            out.miss.is_none() && !out.message.contains("diteruskan ke Muse AI"),
+            out.miss.is_none() && !out.message.contains("diteruskan ke Otak AI"),
             "rute modul belum terhubung: {cmd} -> {}",
             out.message
         );

@@ -415,13 +415,13 @@ fn a2a_url_loopback_palsu_ditolak() {
 }
 
 #[test]
-fn panggilan_muse_ai_dikenali() {
+fn panggilan_semar_dikenali() {
     assert_eq!(
-        semar::wake::WakeWord::split_wake("Muse AI, buka chrome").as_deref(),
+        semar::wake::WakeWord::split_wake("Semar, buka chrome").as_deref(),
         Some("buka chrome")
     );
     assert_eq!(
-        semar::wake::WakeWord::split_wake("hei Muse buka chrome").as_deref(),
+        semar::wake::WakeWord::split_wake("hei semar buka chrome").as_deref(),
         Some("buka chrome")
     );
 }

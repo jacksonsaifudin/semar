@@ -25,7 +25,7 @@ pub enum Route {
     LokalKatalog,
     /// Follow-up konteks lokal (ulangi/batalkan/yang tadi/dll).
     LokalFollowUp,
-    /// Ambigu/kurang jelas: diteruskan ke Muse AI (model kecil)
+    /// Ambigu/kurang jelas: diteruskan ke Otak AI (model kecil)
     /// untuk ditafsirkan dan dijalankan, bukan ditolak.
     Klarifikasi,
     /// Tujuan bahasa bebas sederhana: model kecil cukup.
@@ -33,7 +33,7 @@ pub enum Route {
     /// Tujuan multi-tujuan/berkendala/perencanaan: model kuat.
     ModelKuat,
     /// Tujuan sensitif/berisiko yang belum persis: diteruskan ke
-    /// Muse AI (model kuat); target persisnya datang dari
+    /// Otak AI (model kuat); target persisnya datang dari
     /// rencana yang divalidasi lokal lalu langsung dijalankan.
     LokalSensitif,
 }
@@ -1513,7 +1513,7 @@ pub fn classify(text: &str, local: LocalMatch) -> RouteDecision {
             ..base
         };
     }
-    // Ambiguitas -> label Klarifikasi = diteruskan ke Muse AI
+    // Ambiguitas -> label Klarifikasi = diteruskan ke Otak AI
     // model kecil untuk ditafsirkan: rujukan kabur tanpa isi,
     // pilihan "atau" yang belum diputuskan, atau permintaan
     // bantuan tanpa tujuan. Bukan penolakan.
@@ -1546,7 +1546,7 @@ pub fn classify(text: &str, local: LocalMatch) -> RouteDecision {
         };
     }
     // Pilihan "atau/or" yang belum diputuskan diteruskan ke
-    // Muse AI untuk ditafsirkan dari konteks, sepanjang apa pun
+    // Otak AI untuk ditafsirkan dari konteks, sepanjang apa pun
     // kalimatnya.
     if words.iter().any(|w| w == "atau" || w == "or") {
         return RouteDecision {
@@ -1685,7 +1685,7 @@ impl UsageSnapshot {
     pub fn display(&self) -> String {
         let tier = self.tier.map(|t| t.label()).unwrap_or("-");
         format!(
-            "Pemakaian Muse AI (estimasi token = byte payload/4 + plafon keluaran; \
+            "Pemakaian Otak AI (estimasi token = byte payload/4 + plafon keluaran; \
              bukan token penyedia): tugas terakhir {reserved} dari anggaran {budget} \
              token estimasi (sisa {remaining}), {calls} panggilan, {bytes} byte payload, \
              tingkat {tier}. Total sesi: {total_calls} panggilan, {total_bytes} byte, \
@@ -1972,7 +1972,7 @@ impl PrivacyState {
                 .to_string()
         } else {
             "Mode privasi lokal mati: tujuan bahasa bebas diteruskan ke \
-             bridge Muse AI lokal dan rencananya langsung dijalankan tanpa izin."
+             bridge lama lokal dan rencananya langsung dijalankan tanpa izin."
                 .to_string()
         }
     }

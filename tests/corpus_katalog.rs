@@ -935,9 +935,10 @@ fn klarifikasi_14() {
 
 #[test]
 fn klarifikasi_15() {
+    // v0.8.2: "volume" saja adalah status volume lokal.
     let (label, _kind) = kelas("volume");
-    assert_eq!(label, "KLARIFIKASI", "volume");
-    assert!(parse_command("volume", &apps()).is_err(), "volume");
+    assert_eq!(label, "SEPELE", "volume");
+    assert!(parse_command("volume", &apps()).is_ok(), "volume");
 }
 
 #[test]
@@ -1040,9 +1041,9 @@ fn klarifikasi_25() {
 #[test]
 fn klarifikasi_26() {
     let (label, _kind) = kelas("tolong status");
-    assert_eq!(label, "KLARIFIKASI", "tolong status");
+    assert_eq!(label, "SEPELE", "tolong status");
     assert!(
-        parse_command("tolong status", &apps()).is_err(),
+        parse_command("tolong status", &apps()).is_ok(),
         "tolong status"
     );
 }
@@ -1050,9 +1051,9 @@ fn klarifikasi_26() {
 #[test]
 fn klarifikasi_27() {
     let (label, _kind) = kelas("tolong volume naik");
-    assert_eq!(label, "KLARIFIKASI", "tolong volume naik");
+    assert_eq!(label, "SEPELE", "tolong volume naik");
     assert!(
-        parse_command("tolong volume naik", &apps()).is_err(),
+        parse_command("tolong volume naik", &apps()).is_ok(),
         "tolong volume naik"
     );
 }

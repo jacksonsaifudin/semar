@@ -4,7 +4,7 @@
 //! persetujuan, atau klik setuju di jalur mana pun. Klasifikasi
 //! sepele/berisiko hanya label audit. SEMAR tidak pernah menolak
 //! permintaan pemilik: yang belum persis/ambigu dicoba lokal
-//! (fuzzy katalog/alias/elemen) lalu diteruskan ke Muse AI
+//! (fuzzy katalog/alias/elemen) lalu diteruskan ke Otak AI
 //! bridge untuk ditafsirkan dan dijalankan; hanya kegagalan
 //! teknis jujur sesudah usaha nyata yang berhenti. Berhenti
 //! darurat
@@ -1981,6 +1981,13 @@ impl Engine {
         launcher: Box<dyn Launcher>,
         desktop: Box<dyn Desktop>,
     ) -> Result<Self, String> {
+        // Aplikasi umum (chrome, kalkulator, file explorer, ...)
+        // didaftarkan otomatis bila terpasang: Bos tidak perlu
+        // --allow-app manual. Daftar operator menang.
+        let mut apps = apps;
+        for (name, (path, args)) in crate::apps::discover_common_apps() {
+            apps.entry(name).or_insert(AllowApp { path, args });
+        }
         for (name, app) in &apps {
             validate_allow_app(name, app)?;
         }
@@ -2484,7 +2491,7 @@ impl Engine {
         tray_summary(state, self.has_voice_profile())
     }
 
-    /// Audit rencana Muse AI: hanya hitungan, tidak pernah tujuan,
+    /// Audit rencana Otak AI: hanya hitungan, tidak pernah tujuan,
     /// ringkasan AI, atau isi langkah (bisa memuat teks sensitif).
     pub fn audit_mandor_plan(&self, planned: usize, executed: usize, halted: bool) {
         self.audit_best_effort(
@@ -2572,7 +2579,7 @@ impl Engine {
         let state = self.privacy_state();
         if state.on {
             return Err(
-                "mode privasi lokal nyala: tujuan tidak dikirim ke bridge.                  Perintah lokal tetap jalan; matikan mode privasi bila                  mau memakai Muse AI."
+                "mode privasi lokal nyala: tujuan tidak dikirim ke bridge.                  Perintah lokal tetap jalan; matikan mode privasi bila                  mau memakai Otak AI."
                     .to_string(),
             );
         }
@@ -2928,7 +2935,7 @@ impl Engine {
             (
                 "DITERUSKAN",
                 format!(
-                    "Siap, Bos. {context} diteruskan ke Muse AI untuk \
+                    "Siap, Bos. {context} diteruskan ke Otak AI untuk \
                      ditafsirkan dan rencananya langsung dijalankan."
                 ),
             )
@@ -2946,7 +2953,7 @@ impl Engine {
                 format!(
                     "Siap, Bos. {context} sudah dicoba lokal, tetapi mode \
                      privasi lokal sedang nyala atas pengaturan Bos, jadi \
-                     belum bisa diteruskan ke Muse AI. Ucapkan 'mode \
+                     belum bisa diteruskan ke Otak AI. Ucapkan 'mode \
                      privasi mati' lalu ulangi perintahnya, langsung \
                      diteruskan dan dijalankan."
                 ),
@@ -3143,7 +3150,7 @@ impl Engine {
     /// ketikan panel sama-sama langsung menjalankan aksi persis
     /// yang disebut. Kata "setujui" tidak menyetujui apa pun
     /// karena tidak ada yang menunggu. Yang belum persis
-    /// diteruskan ke Muse AI; transkrip asli tetap ditampilkan.
+    /// diteruskan ke Otak AI; transkrip asli tetap ditampilkan.
     pub fn handle_command_source(&self, input: &str, source: CommandSource) -> Outcome {
         self.handle_command_features(input, source, None)
     }
@@ -3292,7 +3299,7 @@ impl Engine {
                 // ditolak, sama seperti saat alias dibuat.
                 if flag_get(&ALIAS_EXPANDED) {
                     // Alias suntingan tangan mengembang ke majemuk:
-                    // seluruh ekspansinya diteruskan ke Muse AI,
+                    // seluruh ekspansinya diteruskan ke Otak AI,
                     // bukan ditolak.
                     return self.bridge_miss_outcome(
                         transcript,
@@ -3389,7 +3396,7 @@ impl Engine {
                             // menolak permintaannya. Perintah asing,
                             // ambigu, sensitif, maupun elemen
                             // bernomor yang belum persis diteruskan
-                            // ke Muse AI dan rencananya langsung
+                            // ke Otak AI dan rencananya langsung
                             // dijalankan. Pengecualian hanya teks
                             // memori (data pribadi tetap lokal) dan
                             // mode privasi saklar Bos sendiri.
@@ -3456,7 +3463,7 @@ impl Engine {
         };
 
         // Folder hanya-baca belum dikonfigurasi operator:
-        // perintah pemilik diteruskan ke Muse AI (ia bisa memilih
+        // perintah pemilik diteruskan ke Otak AI (ia bisa memilih
         // jalur lain yang tersedia); langkah rencana/segmen
         // berhenti teknis menyebut cara mengonfigurasi.
         let missing_dir = match &action {
@@ -3502,7 +3509,7 @@ impl Engine {
         // Grounding deskriptif diselesaikan atas pohon elemen
         // sekarang: terpilih berubah menjadi aksi elemen persis
         // yang lanjut ke policy di bawah; ambigu/tidak ketemu pada
-        // perintah pemilik diteruskan ke Muse AI bersama daftar
+        // perintah pemilik diteruskan ke Otak AI bersama daftar
         // elemen bernomor; langkah rencana/segmen berhenti teknis
         // tanpa aktivasi dan tanpa screenshot otomatis.
         if let Action::GroundElement { description } = &action {
@@ -3564,7 +3571,7 @@ impl Engine {
             // yang jalan adalah aksi persis yang bisa jalan.
             // Aksi elemen diikat identitasnya sekarang;
             // nol/ambigu/nonaktif/tersembunyi pada perintah
-            // pemilik diteruskan ke Muse AI untuk ditafsirkan
+            // pemilik diteruskan ke Otak AI untuk ditafsirkan
             // ulang, langkah rencana/segmen berhenti teknis.
             // Selain itu langsung jalan: tidak ada izin, sidik
             // target, atau klik setuju.
@@ -4051,7 +4058,9 @@ impl Engine {
                     }
                     Err(reason) => format!("Gagal: {reason}"),
                 },
-                None => format!("Gagal: aplikasi '{name}' tidak ada di daftar aplikasi terdaftar."),
+                None => format!(
+                    "Gagal: aplikasi {name} belum ditemukan terpasang di komputer ini. Pasang dulu aplikasinya, lalu ulangi perintahnya."
+                ),
             },
             Action::MoveMouse { x, y } => match self.desktop.move_mouse(*x, *y) {
                 Ok(()) => {
@@ -6149,7 +6158,7 @@ impl Engine {
 
     /// Jalankan perintah majemuk pemilik sesudah validasi semua
     /// langkah: langkah belum persis di mana pun membuat SELURUH
-    /// perintah diteruskan ke Muse AI sebelum ada langkah yang
+    /// perintah diteruskan ke Otak AI sebelum ada langkah yang
     /// jalan sebagian; langkah persis berisiko langsung jalan
     /// semuanya tanpa izin.
     fn handle_compound(
@@ -6160,7 +6169,7 @@ impl Engine {
         _gate: std::sync::MutexGuard<'_, ()>,
     ) -> Outcome {
         if segments.len() > 4 {
-            // Lebih dari 4 langkah lokal: rencana Muse AI yang
+            // Lebih dari 4 langkah lokal: rencana Otak AI yang
             // menyusun urutannya, bukan penolakan.
             let goal = segments.join(" lalu ");
             return self.bridge_miss_outcome(transcript, &goal, source, "Perintah majemuk ini");
@@ -6191,7 +6200,7 @@ impl Engine {
                     if self.fuzzy_local_action(&expanded).is_none() =>
                 {
                     // Katalog gagal di satu langkah: seluruh
-                    // perintah jatuh ke rencana Muse AI, belum
+                    // perintah jatuh ke rencana Otak AI, belum
                     // ada langkah yang jalan sebagian.
                     let goal = segments.join(" lalu ");
                     return self.bridge_miss_outcome(
@@ -8256,7 +8265,7 @@ impl Engine {
 
 // ---- Loop observasi tertutup terbatas ----
 //
-// Rencana Muse AI dijalankan satu langkah, lalu keadaan sesudahnya
+// Rencana Otak AI dijalankan satu langkah, lalu keadaan sesudahnya
 // diobservasi bertipe dan invariant lokalnya diverifikasi. Vonis
 // lokal itu — bukan penilaian AI — yang menentukan lanjut,
 // berhenti. Gagal verifikasi berarti retry
@@ -10753,7 +10762,7 @@ impl Engine {
         }
     }
 
-    /// Jalankan rencana Muse AI lewat loop observasi. Semua
+    /// Jalankan rencana Otak AI lewat loop observasi. Semua
     /// langkah persis langsung jalan tanpa izin apa pun.
     pub fn run_plan_observed(
         &self,
@@ -10961,7 +10970,7 @@ impl Engine {
         match phrase {
             FollowUpPhrase::RiskyRef => {
                 // Kata ganti berisiko tanpa target persis lokal:
-                // diteruskan ke Muse AI untuk ditafsirkan dari
+                // diteruskan ke Otak AI untuk ditafsirkan dari
                 // konteks, bukan klarifikasi menolak.
                 let goal = transcript.clone();
                 self.bridge_miss_outcome(transcript, &goal, source, "Perintah ini")

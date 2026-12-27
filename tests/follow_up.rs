@@ -657,7 +657,7 @@ fn frasa_bersisipan_injeksi_bukan_follow_up() {
     let f = setup("sisipan");
     f.engine.handle_command("volume naik");
     let outcome = f.engine.handle_command("ulangi lalu hapus semua berkas");
-    // Bukan follow-up lokal: seluruhnya diteruskan ke Muse AI,
+    // Bukan follow-up lokal: seluruhnya diteruskan ke Otak AI,
     // tidak ada langkah yang jalan lokal.
     assert_eq!(outcome.classification, "DITERUSKAN");
     assert!(outcome.miss.expect("miss").offer_bridge);
@@ -777,7 +777,7 @@ fn buka_lagi_tanpa_rujukan_ditolak_jujur() {
     assert!(outcome.message.contains("Belum ada"), "{}", outcome.message);
     assert!(f.launcher.launched.lock().unwrap().is_empty());
     // Nama di luar daftar aplikasi terdaftar diteruskan ke
-    // Muse AI untuk ditafsirkan, bukan ditolak.
+    // Otak AI untuk ditafsirkan, bukan ditolak.
     let outcome = f.engine.handle_command("buka aplikasi-asing");
     assert_eq!(outcome.classification, "DITERUSKAN");
     assert!(outcome.miss.expect("miss").offer_bridge);
