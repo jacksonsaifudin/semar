@@ -15,7 +15,7 @@ Yang sudah diketahui dan dinyatakan terbuka di README (bagian
 "Residu dan batas jujur") bukan temuan baru, tetapi laporan yang
 memperluas atau membuktikan dampaknya tetap diterima.
 
-Versi yang didukung: rilis terbaru saja (saat ini 0.9.0).
+Versi yang didukung: rilis terbaru saja (saat ini 0.9.1).
 
 ## Model ancaman singkat
 

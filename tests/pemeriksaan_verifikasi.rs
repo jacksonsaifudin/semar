@@ -113,15 +113,12 @@ fn sedang_wakegate_tiga_sapaan_dan_echo_perintah() {
         matches!(verdict, WakeVerdict::Confirmed { .. }),
         "tiga sapaan ditolak: {verdict:?}"
     );
-    // Perintah 3 kata berawalan kata kerja bukan echo walau
-    // kata-katanya sama dengan ucapan SEMAR.
+    // Potongan 3 kata ucapan SEMAR sendiri adalah gema,
+    // bukan perintah (mikrofon dijeda saat SEMAR bicara).
     let mut ctl = InterruptController::new();
     ctl.start_speaking("Chrome sudah terbuka, silakan buka halaman baru di Chrome");
     let decision = ctl.on_user_speech("buka halaman baru", 0.9, 1_000);
-    assert!(
-        matches!(decision, InterruptDecision::RealInterruption { .. }),
-        "perintah 3 kata tertelan: {decision:?}"
-    );
+    assert_eq!(decision, InterruptDecision::IgnoreEcho);
     // "tunggu sebentar" kendali bicara: ucapan berhenti.
     let mut ctl = InterruptController::new();
     ctl.start_speaking("Saya sedang menjelaskan panjang lebar sekali");

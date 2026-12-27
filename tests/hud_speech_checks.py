@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Regresi ucapan HUD full-duplex: mikrofon tetap mendengar saat
-SEMAR bicara (barge-in), callback ucapan lama tidak boleh
-mematikan keadaan bicara, dan gema dirutekan ke /interrupt.
+"""Regresi ucapan HUD anti-gema: mikrofon dijeda selama SEMAR
+bicara + jeda pengaman sesudahnya (hanya berhenti/batalkan yang
+boleh menyela), callback ucapan lama tidak boleh mematikan
+keadaan bicara.
 
 Butuh node. Jalankan dari akar repo:
 
@@ -18,7 +19,7 @@ path = sys.argv[1] if len(sys.argv) > 1 else "src/server.rs"
 with open(path, encoding="utf-8") as fh:
     src = fh.read()
 
-start = src.index("function speakAloud(text) {{")
+start = src.index("function splitSpeechChunks(text) {{")
 end = src.index(
     "if ('speechSynthesis' in window) {{\n"
     "  window.speechSynthesis.onvoiceschanged",
@@ -31,6 +32,10 @@ harness = r"""
 var speaking = false, speakingRemote = false, listening = false, wakeMode = true;
 var speakingText = '', lastSpeakingText = '', speakingEndedAt = 0;
 var privacyOn = false;
+var micAlways = true, micLocked = false;
+var SPEAK_GUARD_MS = 1500;
+var micRestarts = [];
+function scheduleMicRestart(d) { micRestarts.push(d); }
 var recognition = { stop() { listening = false; } };
 function robotVoice() { return true; }
 function servoBlip() {}
@@ -46,6 +51,11 @@ var window = { speechSynthesis: {
 } };
 function SpeechSynthesisUtterance(text) { this.text = text; }
 function pickIndonesianVoice() { return null; }
+var avatarChunks = [], avatarChunkAt = 0, avatarChunkStart = 0;
+var avatarFallbackText = '', avatarFallbackStart = 0, avatarFallbackUntil = 0;
+var avatarStopped = false;
+function avatarWake() {}
+function ackStatus(t) {}
 function startListening(fromWake) {
   if (listening) return;
   listening = true;
@@ -66,8 +76,8 @@ speakAloud('Status aman, Bos.');
 speakAloud('Aksi berisiko langsung dijalankan, Bos.');
 setTimeout(() => {
   check('masih bicara sesudah callback lama', speaking === true);
-  check('full-duplex: mikrofon mendengar saat bicara', listening === true);
-  check('mikrofon dibuka sekali untuk barge-in', micStarts.length === 1);
+  check('mikrofon dijeda selama bicara', listening === false);
+  check('mikrofon tidak dibuka saat bicara', micStarts.length === 0);
   check('potongan ucapan baru masih antre', queue.length >= 1);
 
   // Selesaikan ucapan baru: keadaan bicara mati, mikrofon
@@ -75,7 +85,8 @@ setTimeout(() => {
   const current = queue; queue = [];
   current.forEach(u => u.onend && u.onend());
   check('selesai bicara mematikan keadaan bicara', speaking === false);
-  check('mikrofon tetap hidup tepat sekali', micStarts.length === 1 && listening === true);
+  check('mikrofon dibuka lagi sesudah jeda pengaman',
+        micRestarts.length === 1 && micRestarts[0] >= 1500);
 
   // Teks tanpa potongan ucapan tetap menghidupkan lagi
   // dengar-terus, bukan meninggalkannya mati.

@@ -1,5 +1,15 @@
 # Catatan perubahan
 
+## 0.9.1 — 28 Desember 2026
+
+- Anti-gema suara sendiri: mikrofon dijeda selama SEMAR
+  bicara dan 1,5 detik sesudahnya; hanya kata
+  berhenti/batalkan yang boleh menyela. Transkrip yang sama,
+  potongan, atau salah dengar dekat dari ucapan SEMAR sendiri
+  (mis. "belum jalan bos") dibuang dan tidak masuk lagi
+  sebagai perintah, termasuk ekor gema yang tiba terlambat
+  dari pengenalan suara.
+
 ## 0.9.0 — 27 Desember 2026
 
 - Otak lokal: SEMAR kini menafsirkan Bahasa Indonesia bebas

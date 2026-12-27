@@ -588,11 +588,18 @@ pub enum InterruptDecision {
 /// Berapa lama menunggu bukti lanjutan untuk selaan ambigu.
 pub const VERIFY_WINDOW_MS: u64 = 800;
 
+/// Jeda pengaman sesudah SEMAR selesai bicara: transkrip gema
+/// ekor ucapan yang tiba terlambat dari STT dalam jendela ini
+/// tetap dibuang, bukan masuk perintah.
+pub const ECHO_GUARD_MS: u64 = 6_000;
+
 pub struct InterruptController {
     pipeline: FramePipeline,
     speaking_text: String,
     spoken_words: usize,
     speaking: bool,
+    last_spoken_text: String,
+    last_finished_at_ms: Option<u64>,
     paused_for_verify: bool,
     false_interruptions: u64,
     real_interruptions: u64,
@@ -612,6 +619,8 @@ impl InterruptController {
             speaking_text: String::new(),
             spoken_words: 0,
             speaking: false,
+            last_spoken_text: String::new(),
+            last_finished_at_ms: None,
             paused_for_verify: false,
             false_interruptions: 0,
             real_interruptions: 0,
@@ -667,43 +676,139 @@ impl InterruptController {
     }
 
     pub fn finish_speaking(&mut self) {
+        self.finish_speaking_at(u64::MAX);
+    }
+
+    /// Selesai bicara pada cap waktu monotonik `at_ms`; teks
+    /// terakhir disimpan untuk penapis gema ekor ucapan.
+    pub fn finish_speaking_at(&mut self, at_ms: u64) {
+        if !self.speaking_text.is_empty() {
+            self.last_spoken_text = std::mem::take(&mut self.speaking_text);
+        }
+        self.last_finished_at_ms = Some(at_ms);
         self.speaking = false;
         self.paused_for_verify = false;
-        self.speaking_text.clear();
         self.spoken_words = 0;
     }
 
-    fn token_overlap(&self, heard: &[String]) -> f32 {
+    /// Kata terdengar cocok dengan kata terucap: persis, atau
+    /// salah dengar dekat (jarak edit 1 untuk kata >= 3 huruf,
+    /// mis. bos/boss/pos, jalan/jalam).
+    fn word_matches(heard: &str, spoken: &str) -> bool {
+        if heard == spoken {
+            return true;
+        }
+        let h: Vec<char> = heard.chars().collect();
+        let t: Vec<char> = spoken.chars().collect();
+        if h.len() < 3 || t.len() < 3 || h.len().abs_diff(t.len()) > 1 {
+            return false;
+        }
+        // Jarak edit <= 1 tanpa alokasi matriks penuh.
+        let (mut i, mut j, mut edits) = (0usize, 0usize, 0usize);
+        while i < h.len() && j < t.len() {
+            if h[i] == t[j] {
+                i += 1;
+                j += 1;
+            } else {
+                edits += 1;
+                if edits > 1 {
+                    return false;
+                }
+                if h.len() == t.len() {
+                    i += 1;
+                    j += 1;
+                } else if h.len() > t.len() {
+                    i += 1;
+                } else {
+                    j += 1;
+                }
+            }
+        }
+        edits + (h.len() - i) + (t.len() - j) <= 1
+    }
+
+    /// Skor gema: jendela berurutan terbaik pada teks terucap
+    /// untuk kata yang terdengar (potongan + salah dengar dekat).
+    fn echo_score(heard: &[String], spoken_text: &str) -> f32 {
         if heard.is_empty() {
             return 0.0;
         }
-        let spoken: BTreeSet<String> = words(&self.speaking_text).into_iter().collect();
-        let hit = heard.iter().filter(|w| spoken.contains(*w)).count();
-        hit as f32 / heard.len() as f32
+        let spoken = words(spoken_text);
+        if spoken.is_empty() {
+            return 0.0;
+        }
+        if heard.len() == 1 {
+            return if spoken.iter().any(|w| Self::word_matches(&heard[0], w)) {
+                1.0
+            } else {
+                0.0
+            };
+        }
+        let mut best = 0usize;
+        for start in 0..spoken.len() {
+            let mut hit = 0usize;
+            for (k, hw) in heard.iter().enumerate() {
+                match spoken.get(start + k) {
+                    Some(sw) if Self::word_matches(hw, sw) => hit += 1,
+                    _ => {}
+                }
+            }
+            best = best.max(hit);
+        }
+        best as f32 / heard.len() as f32
     }
 
-    /// Apakah kata yang terdengar adalah potongan berurutan
-    /// persis dari ucapan SEMAR yang sedang berjalan (gema
-    /// pengeras suara yang ditangkap mikrofon).
-    fn is_echo_subsequence(&self, heard: &[String]) -> bool {
-        if heard.is_empty() {
-            return false;
+    fn is_echo(&self, heard: &[String]) -> bool {
+        // Dua kata potongan persis/dekat sudah gema; tiga kata
+        // atau lebih cukup dua pertiga cocok berurutan. Urutan
+        // acak STT tetap gema bila hampir semua kata terdengar
+        // ada di ucapan SEMAR.
+        let score = Self::echo_score(heard, &self.speaking_text);
+        if score >= 0.99 || (heard.len() >= 3 && score >= 0.66) {
+            return true;
         }
-        let spoken = words(&self.speaking_text);
-        spoken.windows(heard.len()).any(|window| window == heard)
+        if heard.len() >= 4 {
+            let spoken = words(&self.speaking_text);
+            let hit = heard
+                .iter()
+                .filter(|hw| spoken.iter().any(|sw| Self::word_matches(hw, sw)))
+                .count();
+            return hit as f32 / heard.len() as f32 >= 0.85;
+        }
+        false
     }
 
     /// Pengguna terdengar saat SEMAR bicara. `confidence` keyakinan
     /// pengenal suara 0..1, `at_ms` cap waktu monotonik pemanggil.
     pub fn on_user_speech(&mut self, text: &str, confidence: f32, at_ms: u64) -> InterruptDecision {
-        if !self.speaking {
-            return InterruptDecision::NotSpeaking;
-        }
         let norm = normalize(text);
         if norm.is_empty() {
             return InterruptDecision::IgnoreEcho;
         }
         let ws: Vec<String> = norm.split_whitespace().map(|s| s.to_string()).collect();
+        if !self.speaking {
+            // Ekor gema: transkrip STT yang tiba sesudah ucapan
+            // selesai tetapi masih potongan/salah dengar dekat
+            // teks terakhir SEMAR dibuang dalam jendela pengaman.
+            // Kata berhenti selalu lolos.
+            let in_guard = self
+                .last_finished_at_ms
+                .is_some_and(|done| at_ms >= done && at_ms - done <= ECHO_GUARD_MS);
+            let stop = ws.iter().any(|w| {
+                matches!(
+                    w.as_str(),
+                    "berhenti" | "stop" | "setop" | "batal" | "batalkan" | "cancel"
+                )
+            });
+            if in_guard && !stop {
+                let score = Self::echo_score(&ws, &self.last_spoken_text);
+                if score >= 0.99 || (ws.len() >= 3 && score >= 0.66) {
+                    self.echoes_ignored = self.echoes_ignored.saturating_add(1);
+                    return InterruptDecision::IgnoreEcho;
+                }
+            }
+            return InterruptDecision::NotSpeaking;
+        }
 
         // Negasi murni ("jangan berhenti dulu", "terus bicara"):
         // pengguna menyuruh ucapan lanjut, bukan menyela. Dinilai
@@ -744,25 +849,23 @@ impl InterruptController {
                 resume_text: self.remaining_text(),
             };
         }
-        // Perintah berawalan kata kerja perintah dikenal
-        // ("buka chrome", "buka halaman baru") adalah selaan
-        // sungguhan langsung, berapa pun keyakinannya dan walau
-        // kata-katanya kebetulan sama dengan yang sedang
-        // diucapkan SEMAR: perintah tidak boleh ditelan
-        // sebagai gema atau ditahan verifikasi.
+        // Gema dinilai SEBELUM kata kerja perintah: potongan
+        // ucapan SEMAR sendiri yang berawalan kata perintah
+        // ("buka chrome" dari "buka chrome belum jalan, Bos")
+        // adalah gema, bukan selaan. Mikrofon dijeda selama
+        // SEMAR bicara; hanya berhenti/batalkan di atas yang
+        // boleh menyela.
+        if self.is_echo(&ws) {
+            self.echoes_ignored = self.echoes_ignored.saturating_add(1);
+            return InterruptDecision::IgnoreEcho;
+        }
+        // Perintah berawalan kata kerja perintah dikenal yang
+        // bukan gema adalah selaan sungguhan langsung.
         if ws.len() >= 2
             && COMMAND_VERBS.contains(&ws[0].as_str())
             && (ws.len() == 2 || clamp01(confidence) >= 0.50)
         {
             return self.real_interruption(norm);
-        }
-        // Gema hanya untuk ucapan tiga kata atau lebih yang
-        // benar-benar potongan berurutan ucapan SEMAR sendiri,
-        // atau tumpang-tindih katanya sangat tinggi. Di bawah
-        // tiga kata kemiripan kata terlalu mudah kebetulan.
-        if ws.len() >= 3 && (self.is_echo_subsequence(&ws) || self.token_overlap(&ws) >= 0.85) {
-            self.echoes_ignored = self.echoes_ignored.saturating_add(1);
-            return InterruptDecision::IgnoreEcho;
         }
         // Kalimat substantif dengan keyakinan cukup: selaan sungguhan.
         if ws.len() >= 3 && clamp01(confidence) >= 0.45 {

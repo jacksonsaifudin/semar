@@ -1,6 +1,6 @@
 //! PoC regresi integrasi gelombang: persist learn/semantik ke
 //! sandbox, allowlist MCP/A2A konfigurasi pemilik, kandidat
-//! visual/OCR + crop-zoom nyata, dan HUD full-duplex.
+//! visual/OCR + crop-zoom nyata, dan HUD anti-gema.
 //! Tanpa BLOCK/izin: tidak ada tes di sini yang mengharapkan
 //! penolakan perintah pemilik.
 
@@ -269,16 +269,14 @@ fn crop_zoom_nyata_target_kecil() {
 }
 
 #[test]
-fn hud_full_duplex_dan_ringkasan_wave_tampil() {
+fn hud_anti_gema_dan_ringkasan_wave_tampil() {
     let server = include_str!("../src/server.rs");
-    // Mikrofon tidak dimatikan saat SEMAR bicara.
-    assert!(
-        !server.contains("Mikrofon berhenti DULU"),
-        "HUD masih half-duplex"
-    );
-    assert!(server.contains("Full-duplex: mikrofon TIDAK dimatikan"));
-    // Wake restart juga saat masih bicara (barge-in).
-    assert!(!server.contains("if (wakeMode && !speaking)"));
+    // Mikrofon dijeda selama SEMAR bicara + jeda pengaman;
+    // hanya berhenti/batalkan yang boleh menyela, gema suara
+    // sendiri dibuang.
+    assert!(server.contains("Mikrofon dijeda selama SEMAR bicara"));
+    assert!(server.contains("SPEAK_GUARD_MS = 1500"));
+    assert!(server.contains("isEchoOfSpeech"));
     // Ringkasan wave tampil di HUD.
     assert!(server.contains("wave_summary"));
     assert!(server.contains("wave_summary"));

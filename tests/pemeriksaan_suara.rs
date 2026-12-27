@@ -195,15 +195,14 @@ fn batal_dan_perintah_dua_kata_selaan_sungguhan_langsung() {
         sela("jangan batalkan", 0.9),
         InterruptDecision::FalseInterruption { .. }
     ));
-    // Perintah dua kata berawalan kata kerja dikenal langsung
-    // selaan sungguhan walau keyakinan rendah dan kata-katanya
-    // sama dengan ucapan SEMAR (tidak ditelan gema).
+    // Potongan ucapan SEMAR sendiri berawalan kata perintah
+    // adalah gema (mikrofon dijeda saat SEMAR bicara).
     let mut ctl = InterruptController::new();
     ctl.start_speaking("saya akan buka chrome untuk Bos sekarang juga");
-    assert!(matches!(
+    assert_eq!(
         ctl.on_user_speech("buka chrome", 0.1, 1_000),
-        InterruptDecision::RealInterruption { .. }
-    ));
+        InterruptDecision::IgnoreEcho
+    );
     assert!(matches!(
         sela("tutup jendela", 0.1),
         InterruptDecision::RealInterruption { .. }
@@ -211,7 +210,7 @@ fn batal_dan_perintah_dua_kata_selaan_sungguhan_langsung() {
 }
 
 #[test]
-fn gema_hanya_tiga_kata_ke_atas() {
+fn gema_potongan_dua_kata_ke_atas() {
     // Potongan berurutan ucapan SEMAR sendiri: gema.
     assert_eq!(sela("cuaca hari ini", 0.9), InterruptDecision::IgnoreEcho);
     // Tumpang-tindih kata sangat tinggi walau urutan beda: gema.
@@ -219,12 +218,8 @@ fn gema_hanya_tiga_kata_ke_atas() {
         sela("cerah sekali ini hari cuaca laporan", 0.9),
         InterruptDecision::IgnoreEcho
     );
-    // Dua kata bukan kata kerja perintah tidak ditelan gema:
-    // ditahan untuk verifikasi.
-    assert!(matches!(
-        sela("cuaca hari", 0.9),
-        InterruptDecision::HoldVerify { .. }
-    ));
+    // Potongan dua kata ucapan sendiri juga gema.
+    assert_eq!(sela("cuaca hari", 0.9), InterruptDecision::IgnoreEcho);
     // Tiga kata yang bukan gema dan keyakinan cukup: selaan.
     assert!(matches!(
         sela("tolong putar musik", 0.9),

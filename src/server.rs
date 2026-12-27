@@ -3113,6 +3113,54 @@ function speechWords(text) {{
   return String(text || '').toLowerCase().replace(/['\u2019]/g, '')
     .split(/[^a-z0-9]+/).filter(function (w) {{ return !!w; }});
 }}
+// Mikrofon dijeda selama SEMAR bicara + jeda pengaman ini
+// sesudahnya: transkrip yang tiba dalam jendela itu dibuang
+// kecuali kata berhenti/batalkan. Gema ekor yang tiba lebih
+// lambat lagi ditapis kemiripan teks sampai ECHO_WINDOW_MS.
+var SPEAK_GUARD_MS = 1500;
+var ECHO_WINDOW_MS = 6000;
+function speakGuardLeft() {{
+  if (typeof speaking !== 'undefined' && speaking) return SPEAK_GUARD_MS;
+  if (typeof speakingEndedAt === 'undefined' || !speakingEndedAt) return 0;
+  return Math.max(0, SPEAK_GUARD_MS - (Date.now() - speakingEndedAt));
+}}
+function echoWordMatch(heard, spoken) {{
+  if (heard === spoken) return true;
+  if (heard.length < 3 || spoken.length < 3) return false;
+  if (Math.abs(heard.length - spoken.length) > 1) return false;
+  var i = 0, j = 0, edits = 0;
+  while (i < heard.length && j < spoken.length) {{
+    if (heard[i] === spoken[j]) {{ i++; j++; }}
+    else {{
+      edits++;
+      if (edits > 1) return false;
+      if (heard.length === spoken.length) {{ i++; j++; }}
+      else if (heard.length > spoken.length) i++;
+      else j++;
+    }}
+  }}
+  return edits + (heard.length - i) + (spoken.length - j) <= 1;
+}}
+function isEchoOfSpeech(text) {{
+  var heard = speechWords(text);
+  var spoken = speechWords(
+    (typeof speakingText !== 'undefined' && speakingText) ||
+    (typeof lastSpeakingText !== 'undefined' ? lastSpeakingText : ''));
+  if (!heard.length || !spoken.length) return false;
+  if (heard.length === 1) {{
+    return spoken.some(function (w) {{ return echoWordMatch(heard[0], w); }});
+  }}
+  var best = 0;
+  for (var start = 0; start < spoken.length; start++) {{
+    var hit = 0;
+    for (var k = 0; k < heard.length; k++) {{
+      if (spoken[start + k] && echoWordMatch(heard[k], spoken[start + k])) hit++;
+    }}
+    if (hit > best) best = hit;
+  }}
+  var score = best / heard.length;
+  return score >= 0.99 || (heard.length >= 3 && score >= 0.66);
+}}
 // Inti frasa murni sesudah awalan sopan/panggilan dibuang dan
 // kata pengisi akhir (dulu/ya/please) ditoleransi. Mengembalikan
 // 'kendali', 'negasi', atau null.
@@ -3194,6 +3242,7 @@ function cancelSpeakingNow(status) {{
   if ('speechSynthesis' in window) window.speechSynthesis.cancel();
   speakGen++;
   speaking = false;
+  speakingEndedAt = Date.now();
   avatarWake();
   speakingText = '';
   setVoiceStatus(status);
@@ -3473,6 +3522,10 @@ function maybeAutoMic() {{
 }}
 function scheduleMicRestart(delay) {{
   if (!micAlways || micLocked) return;
+  // Jeda pengaman gema: mikrofon tidak dibuka lagi selama
+  // SEMAR bicara dan sesaat sesudahnya.
+  var guardLeft = speakGuardLeft();
+  if (guardLeft > 0) delay = Math.max(delay || 0, guardLeft + 50);
   if (micRestartTimer !== null) clearTimeout(micRestartTimer);
   micRestartTimer = setTimeout(function () {{
     micRestartTimer = null;
@@ -3573,8 +3626,8 @@ function speakAloud(text) {{
   if (!chunks.length) {{
     speaking = false;
     avatarWake();
-    speakingEndedAt = Date.now();
-    if (wakeMode) startListening(true);
+    speakingEndedAt = 0;
+    if (wakeMode && !listening) startListening(true);
     return;
   }}
   speakingRemote = !voice || !voice.localService;
@@ -3587,16 +3640,12 @@ function speakAloud(text) {{
   var ttsFailed = false;
   speakingText = text;
   lastSpeakingText = text;
-  // Full-duplex: mikrofon TIDAK dimatikan saat SEMAR bicara.
-  // Sesi dengar yang hidup tetap hidup dan mode dengar-terus
-  // yang miknya mati dibuka lagi, supaya Bos bisa menyela
-  // (barge-in) kapan pun. Gema suara sendiri tidak jadi
-  // perintah: transkrip saat bicara dirutekan ke /interrupt
-  // dan server mengklasifikasikannya (gema diabaikan, selaan
-  // sungguhan menghentikan TTS lalu finalnya dieksekusi).
-  if (wakeMode && !listening && typeof startListening === 'function') {{
-    startListening(true);
-  }}
+  // Mikrofon dijeda selama SEMAR bicara: sesi dengar yang
+  // sudah hidup tetap hidup hanya sebagai penjaga kata
+  // berhenti/batalkan (transkrip lain dibuang di onresult),
+  // dan mikrofon yang mati tidak dibuka sampai jeda pengaman
+  // sesudah bicara lewat. Suara SEMAR sendiri tidak pernah
+  // masuk lagi sebagai perintah.
   if (robotVoice()) servoBlip();
   var done = 0;
   var finishSpeaking = function () {{
@@ -3614,8 +3663,13 @@ function speakAloud(text) {{
       avatarFallbackUntil = avatarFallbackStart + Math.min(30000,
         avatarFallbackText.length / cps * 1000);
     }}
-    if (micAlways && !listening && !micLocked) scheduleMicRestart(200);
-    else if (wakeMode && !micLocked) startListening(true);
+    if (!utterStarted) speakingEndedAt = 0;
+    if (micAlways && !listening && !micLocked) scheduleMicRestart(SPEAK_GUARD_MS);
+    else if (wakeMode && !listening && !micLocked) {{
+      setTimeout(function () {{
+        if (wakeMode && !listening && !micLocked && !speaking) startListening(true);
+      }}, SPEAK_GUARD_MS + 50);
+    }}
   }};
   // Watchdog onstart: mesin TTS yang menggantung tanpa event
   // apa pun tidak boleh mengunci speaking=true selamanya
@@ -3685,6 +3739,7 @@ hushBtn.addEventListener('click', function () {{
   if ('speechSynthesis' in window) window.speechSynthesis.cancel();
   speakGen++;
   speaking = false;
+  speakingEndedAt = Date.now();
   avatarFallbackUntil = 0;
   speakingText = '';
   avatarWake();
@@ -3887,34 +3942,38 @@ function buildRecognition() {{
     for (var i = ev.resultIndex; i < ev.results.length; i++) {{
       var result = ev.results[i];
       var text = result[0].transcript.trim();
-      // Saat SEMAR bicara: "berhenti" darurat final langsung
-      // lolos, kecuali frasa kendali bicara/negasi ("stop
-      // bicara", "jangan berhenti dulu") yang bukan darurat.
-      // Ucapan lain dilaporkan sebagai selaan ke /interrupt
-      // beserta flag finalnya: interim boleh menghentikan
-      // ucapan SEMAR tetapi tidak pernah dieksekusi, final
-      // diteruskan tepat sekali.
-      if (speaking && !(result.isFinal && isUrgent(text) &&
-          !classifySpeechPhrase(text) &&
-          !/^berhenti darurat aktif/i.test(text))) {{
+      // Selama SEMAR bicara + jeda pengaman sesudahnya
+      // mikrofon dijeda: hanya kata berhenti/batalkan dan
+      // frasa kendali bicara yang boleh menyela; transkrip
+      // lain (termasuk gema suara SEMAR sendiri seperti
+      // "belum jalan bos") dibuang, tidak masuk perintah.
+      var inSpeakGuard = speaking || speakGuardLeft() > 0;
+      if (inSpeakGuard) {{
+        var phraseNow = classifySpeechPhrase(text);
+        var stopWord = /^(berhenti|batalkan|batal|stop|setop|diam)\b/i
+          .test(speechWords(text).join(' '));
+        if (result.isFinal && isUrgent(text) && !phraseNow &&
+            !/^berhenti darurat aktif/i.test(text)) {{
+          // Berhenti darurat final: jatuh ke jalur normal di bawah.
+        }} else if (phraseNow || stopWord) {{
+          takeFeatures();
+          reportInterrupt(text, result[0].confidence, 'suara', result.isFinal);
+          continue;
+        }} else {{
+          takeFeatures();
+          continue;
+        }}
+      }}
+      // Gema ekor yang tiba sesudah jeda pengaman tetapi masih
+      // dalam jendela gema: potongan/salah dengar dekat teks
+      // terakhir SEMAR dibuang (berhenti darurat tetap lolos).
+      if (!speaking && speakingEndedAt &&
+          Date.now() - speakingEndedAt < ECHO_WINDOW_MS &&
+          !isUrgent(text) && isEchoOfSpeech(text)) {{
         takeFeatures();
-        reportInterrupt(text, result[0].confidence, 'suara', result.isFinal);
         continue;
       }}
       if (result.isFinal) {{
-        // Ekor gema TTS yang tiba sesaat sesudah SEMAR selesai
-        // bicara: teks yang merupakan potongan ucapan SEMAR
-        // sendiri dalam 800 ms bukan perintah Bos (berhenti
-        // darurat tetap lolos).
-        if (!speaking && speakingEndedAt &&
-            Date.now() - speakingEndedAt < 800 && !isUrgent(text)) {{
-          var heardNorm = speechWords(text).join(' ');
-          var spokenNorm = speechWords(lastSpeakingText).join(' ');
-          if (heardNorm && spokenNorm.indexOf(heardNorm) >= 0) {{
-            takeFeatures();
-            continue;
-          }}
-        }}
         // Transkrip yang tiba <50 ms sesudah tombol tahan ditekan
         // bukan ucapan yang dimulai sesudah tekanan itu (gema/antre);
         // buang, jangan kirim sebagai perintah/persetujuan.
@@ -4008,8 +4067,8 @@ function buildRecognition() {{
     if (!wakeMode && !pttHeld) stopFeatures();
     syncMicButton();
     if (micAlways && !micLocked && !privacyOn) {{
-      // Full-duplex + always-on: sesi yang berakhir dibuka lagi
-      // sendiri, tetapi delay backoff galat (mis. network)
+      // Always-on: sesi yang berakhir dibuka lagi sendiri
+      // sesudah jeda pengaman gema, tetapi delay backoff galat
       // TIDAK ditimpa 400 ms oleh onend.
       wakeMode = true;
       scheduleMicRestart(micErrorDelay || 400);
@@ -4031,13 +4090,19 @@ function startListening(fromWake) {{
   }}
   if (!RecognitionCtor) return;
   if (listening) return;
-  // Full-duplex: jalur dengar-terus membuka mikrofon juga saat
-  // SEMAR bicara (barge-in lewat /interrupt). Tombol manual
-  // (mik/tahan-untuk-bicara) adalah kehendak Bos: ucapan dibatalkan.
+  // Jalur otomatis tidak membuka mikrofon selama SEMAR bicara
+  // + jeda pengaman gema; dibuka lagi sesudahnya.
+  if (fromWake && speakGuardLeft() > 0) {{
+    scheduleMicRestart(speakGuardLeft() + 50);
+    return;
+  }}
+  // Tombol manual (mik/tahan-untuk-bicara) adalah kehendak
+  // Bos: ucapan dibatalkan dan jeda pengaman dilepas.
   if (!fromWake && 'speechSynthesis' in window) {{
     speakGen++;
     window.speechSynthesis.cancel();
     speaking = false;
+    speakingEndedAt = 0;
   }}
   if (!localMode) {{
     voicePrivacy.textContent = 'Mode cloud aktif: audio dikirim ke layanan pengenalan suara browser (Google di Chrome, Microsoft di Edge). Mode privasi nyala mematikannya seketika.';

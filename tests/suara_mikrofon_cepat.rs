@@ -88,8 +88,8 @@ fn panel_mikrofon_always_on_restart_sendiri() {
         "Mikrofon OFF — nyalakan",
         "Izinkan mikrofon sekali",
         "navigator.permissions.query",
-        "scheduleMicRestart(200)",    // sesudah SEMAR bicara
-        "micBackoff = Math.min(5000", // sesudah galat, backoff
+        "scheduleMicRestart(SPEAK_GUARD_MS)", // sesudah jeda pengaman gema
+        "micBackoff = Math.min(5000",         // sesudah galat, backoff
     ] {
         assert!(src.contains(needle), "panel wajib memuat {needle}");
     }
