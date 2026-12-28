@@ -224,6 +224,19 @@ jumlahnya disematkan tes statis supaya tidak berubah diam-diam.
 | `src/uia.rs` | 44 | FFI COM UI Automation Windows (ole32/oleaut32/user32): CoInitializeEx/CoCreateInstance, vtable IUIAutomation/Element/TreeWalker/pattern, BSTR/SAFEARRAY, jendela foreground |
 
 Di luar lima berkas itu tidak ada blok unsafe sama sekali.
+Pohon elemen semantik fase 4 (`src/fase4.rs`) menyusun elemen
+datar hasil UIA/AT-SPI menjadi pohon berdasarkan kurungan
+bounds tanpa unsafe baru dan tanpa menampilkan nilai kolom
+elemen. MCP host fase 4 hanya menjalankan tool yang masuk
+allowlist katalog lokal pemilik, dengan pin hash deskripsi
+tool dan budget; transport HTTP-nya tanpa TLS bawaan
+(nol dependensi) sehingga hanya `http://` loopback/LAN
+tepercaya, `https://` ditolak jujur. Watcher otonom tidak
+menjalankan aksi permanen/berisiko tanpa pemilik: aksi itu
+ditahan sebagai pemberitahuan (perintah langsung pemilik
+tidak ditahan). Unduhan SLM lokal hanya atas klik pemilik,
+dari katalog lokal ber-hash terpin, diverifikasi SHA-256
+sebelum dipasang; hash tidak cocok berarti unduhan dibuang.
 Backend elemen Linux (AT-SPI) dan logika elemen bernomor
 murni tanpa unsafe: codec D-Bus manual berbatas atas soket
 Unix, pesan bus diperlakukan tak tepercaya (ukuran, string,

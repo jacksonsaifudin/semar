@@ -16,7 +16,7 @@ use std::path::PathBuf;
 
 use crate::catalog::{
     normalize_dir_name, parse_clock, parse_duration, parse_percent, split_compound, DailyAction,
-    ReminderKind, ScreenshotScope,
+    RadioTarget, ReminderKind, ScreenshotScope,
 };
 use crate::desktop::{MediaAction, MouseButton, SettingsPage, VolumeAction};
 use crate::desktop_state::{ElementIdentity, ElementRole, MAX_ELEMENT_NAME_BYTES};
@@ -3715,6 +3715,75 @@ fn parse_daily_phrase(
         "matikan mode gelap" | "mode terang" | "dark mode off" | "turn off dark mode" => {
             return daily(DailyAction::DarkMode { on: false })
         }
+        // Sakelar radio: langkah kanonik penafsir bahasa bebas
+        // ("nyalakan wifi", "matikan mode pesawat") mendarat di
+        // sini dan lolos validasi rencana seperti katalog lain.
+        "nyalakan wifi" | "aktifkan wifi" | "wifi nyala" | "turn on wifi" | "wifi on" => {
+            return daily(DailyAction::Radio {
+                target: RadioTarget::Wifi,
+                on: true,
+            })
+        }
+        "matikan wifi" | "nonaktifkan wifi" | "wifi mati" | "turn off wifi" | "wifi off" => {
+            return daily(DailyAction::Radio {
+                target: RadioTarget::Wifi,
+                on: false,
+            })
+        }
+        "nyalakan bluetooth" | "aktifkan bluetooth" | "bluetooth nyala" | "turn on bluetooth"
+        | "bluetooth on" => {
+            return daily(DailyAction::Radio {
+                target: RadioTarget::Bluetooth,
+                on: true,
+            })
+        }
+        "matikan bluetooth"
+        | "nonaktifkan bluetooth"
+        | "bluetooth mati"
+        | "turn off bluetooth"
+        | "bluetooth off" => {
+            return daily(DailyAction::Radio {
+                target: RadioTarget::Bluetooth,
+                on: false,
+            })
+        }
+        "nyalakan hotspot" | "aktifkan hotspot" | "hotspot nyala" | "turn on hotspot"
+        | "hotspot on" => {
+            return daily(DailyAction::Radio {
+                target: RadioTarget::Hotspot,
+                on: true,
+            })
+        }
+        "matikan hotspot"
+        | "nonaktifkan hotspot"
+        | "hotspot mati"
+        | "turn off hotspot"
+        | "hotspot off" => {
+            return daily(DailyAction::Radio {
+                target: RadioTarget::Hotspot,
+                on: false,
+            })
+        }
+        "nyalakan mode pesawat"
+        | "aktifkan mode pesawat"
+        | "mode pesawat nyala"
+        | "turn on airplane mode"
+        | "airplane mode on" => {
+            return daily(DailyAction::Radio {
+                target: RadioTarget::Airplane,
+                on: true,
+            })
+        }
+        "matikan mode pesawat"
+        | "nonaktifkan mode pesawat"
+        | "mode pesawat mati"
+        | "turn off airplane mode"
+        | "airplane mode off" => {
+            return daily(DailyAction::Radio {
+                target: RadioTarget::Airplane,
+                on: false,
+            })
+        }
         "ambil screenshot sekarang"
         | "screenshot sekarang"
         | "ambil screenshot"
@@ -5165,6 +5234,7 @@ pub fn is_destructive_or_external(action: &Action) -> bool {
                 | DailyAction::VolumeSet { .. }
                 | DailyAction::BrightnessSet { .. }
                 | DailyAction::DarkMode { .. }
+                | DailyAction::Radio { .. }
                 | DailyAction::PrivacyStatus
                 | DailyAction::TokenUsage
         );
@@ -5197,6 +5267,7 @@ pub fn failed_step_retryable(action: &Action) -> bool {
                 DailyAction::VolumeSet { .. }
                     | DailyAction::BrightnessSet { .. }
                     | DailyAction::DarkMode { .. }
+                    | DailyAction::Radio { .. }
             )
     ) && !is_destructive_or_external(action)
 }

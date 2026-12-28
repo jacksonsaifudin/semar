@@ -1451,6 +1451,32 @@ impl DomSnapshot {
     pub fn by_index(&self, index: usize) -> Option<&DomElement> {
         self.elements.iter().find(|e| e.index == index)
     }
+    /// Ringkasan DOM untuk observasi replan: indeks, tag, dan
+    /// label terpotong saja. Tanpa href (bisa memuat token
+    /// query), tanpa nilai kolom, tanpa koordinat.
+    pub fn ringkasan_observasi(&self, maks_elemen: usize) -> String {
+        let mut out = format!(
+            "halaman {:?} elemen={}\n",
+            self.title.chars().take(80).collect::<String>(),
+            self.elements.len()
+        );
+        for el in self.elements.iter().take(maks_elemen) {
+            let label = if !el.name.is_empty() {
+                &el.name
+            } else if !el.text.is_empty() {
+                &el.text
+            } else {
+                &el.placeholder
+            };
+            out.push_str(&format!(
+                "[{}] <{}> {:?}\n",
+                el.index,
+                el.tag,
+                label.chars().take(80).collect::<String>()
+            ));
+        }
+        out
+    }
     pub fn render_text(&self) -> String {
         let mut out = format!(
             "halaman {:?} {} elemen={}\n",

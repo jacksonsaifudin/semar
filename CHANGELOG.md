@@ -1,5 +1,48 @@
 # Catatan perubahan
 
+## 0.9.3 — dalam pengembangan (belum dirilis)
+
+- Delapan lompatan fase 4: (1) pohon elemen semantik UIA
+  Windows dari elemen datar COM yang sudah ada; (2) shadow
+  workspace CDP tab latar tanpa merebut fokus; (3) Mode
+  Ajari di panel: rekam aksi jadi skill berparameter lokal,
+  putar ulang terverifikasi per langkah; (4) SLM lokal
+  zero-setup: deteksi RAM/GPU, rencana unduh llama.cpp+model
+  kecil sekali klik dari katalog ber-hash terpin, di luar
+  paket inti dan tidak pernah dipaksa; (5) MCP host katalog
+  konektor stdio + Streamable HTTP dengan allowlist, budget,
+  dan pin hash deskripsi tool, API/MCP didahulukan atas GUI;
+  (6) barge-in suara ke loop replan dengan anti-gema lama
+  utuh, stop/cancel tembus; (7) watcher lokal
+  berkas/jadwal/jendela, aksi permanen otonom ditahan untuk
+  pemilik; (8) eval harness Indonesia 383 skenario headless
+  (`semar eval-indonesia`, berkas `eval/skenario-indonesia.jsonl`)
+  mengukur sukses/latensi/replan/bocor privasi. Residu jujur:
+  jalur COM UIA, tab latar Chrome nyata, suara/mikrofon
+  nyata, dan unduhan SLM nyata belum teruji di laptop pemilik.
+
+- Otak lokal bertambah lapis klasifikasi intent sendiri
+  (TF-IDF + regresi logistik terkuantisasi, model sparse
+  tertanam sekitar 147 KB, tanpa API): hanya dipakai sesudah
+  pola perintah dan bank contoh gagal, hanya bila sangat
+  yakin (keyakinan dan margin tinggi; intent berisiko lebih
+  tinggi lagi), dan slot wajibnya tetap diisi dari kalimat
+  Bos secara simbolik. Di bawah ambang itu SEMAR menjawab
+  jujur atau memakai guru opsional seperti sebelumnya.
+  Keputusan klasifikasi tercatat di audit log.
+- Memori episodik lokal: perintah Bos yang terverifikasi
+  dicatat termasker (maks 8.192 episode/2 MiB/90 hari,
+  rahasia ditolak, tidak pernah dikirim ke guru), untuk
+  rujukan "ulangi yang tadi", preferensi slot opsional
+  sesudah lima keberhasilan yang sama, dan contoh negatif.
+  "Lupakan episode terakhir" menghapusnya fisik.
+- Perencana multi-langkah: tujuan majemuk dipecah, tiap
+  langkah diverifikasi mesin, dan kegagalan satu langkah
+  menghentikan rencana dengan laporan jujur.
+- Bank contoh dan pengetahuan lokal diperluas, terutama
+  antitesis yang sering tertukar (ganti nama vs hapus,
+  volume naik vs turun, nyala vs mati, negasi).
+
 ## 0.9.2 — 28 Desember 2026
 
 - Tangan dan mata lebih teliti: fokus/tutup aplikasi Windows

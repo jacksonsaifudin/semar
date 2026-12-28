@@ -33,21 +33,136 @@ pub struct ContohDistilasi {
     pub angka_asal: Option<String>,
 }
 
-/// Masker slot pada teks: aplikasi -> {app}, angka -> {angka},
-/// teks kutip -> {teks}. Generalisasi supaya satu pelajaran
-/// guru berlaku untuk kalimat serupa.
-pub fn masker_slot(teks: &str, apps: &BTreeSet<String>) -> String {
-    let mut hasil = teks.to_string();
-    if let Some(app) = cari_aplikasi(teks, apps) {
-        hasil = hasil.replace(&app, "{app}");
-        let kapital = {
-            let mut c = app.chars();
-            match c.next() {
-                Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
-                None => app.clone(),
+/// Rentang byte teks berkutip ("...", '...', “...”, ‘...’),
+/// termasuk tanda kutipnya. Kutip tunggal di tengah kata
+/// (don't, jum'at) bukan pembuka kutip. Kutip pembuka tanpa
+/// penutup memasker sampai akhir teks: isi bebas yang belum
+/// tertutup tidak boleh tersimpan mentah hanya karena tanda
+/// penutupnya hilang.
+fn rentang_kutip(teks: &str) -> Vec<(usize, usize)> {
+    let chars: Vec<(usize, char)> = teks.char_indices().collect();
+    let mut rentang = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let (pos, c) = chars[i];
+        let penutup = match c {
+            '"' => Some('"'),
+            '“' => Some('”'),
+            '‘' => Some('’'),
+            '\'' => {
+                // Pembuka hanya di batas kata: sebelumnya
+                // awal/spasi/tanda baca dan sesudahnya bukan
+                // spasi. Apostrof di tengah kata dilewati.
+                let sebelum_ok = i == 0
+                    || chars[i - 1].1.is_whitespace()
+                    || matches!(chars[i - 1].1, '(' | '[' | ':' | ',' | '=');
+                let sesudah_ok = chars
+                    .get(i + 1)
+                    .is_some_and(|(_, n)| !n.is_whitespace() && *n != '\'');
+                if sebelum_ok && sesudah_ok {
+                    Some('\'')
+                } else {
+                    None
+                }
             }
+            _ => None,
         };
-        hasil = hasil.replace(&kapital, "{app}");
+        let Some(penutup) = penutup else {
+            i += 1;
+            continue;
+        };
+        // Cari penutup pasangannya; kutip lain di dalam isi
+        // adalah isi, bukan penutup.
+        let mut j = i + 1;
+        let mut akhir = teks.len();
+        while j < chars.len() {
+            if chars[j].1 == penutup {
+                // Penutup kutip tunggal juga wajib di batas
+                // kata supaya apostrof isi tidak menutup dini.
+                if penutup == '\'' && chars.get(j + 1).is_some_and(|(_, n)| n.is_alphanumeric()) {
+                    j += 1;
+                    continue;
+                }
+                akhir = chars[j].0 + penutup.len_utf8();
+                break;
+            }
+            j += 1;
+        }
+        rentang.push((pos, akhir));
+        // Lanjut sesudah rentang ini (j menunjuk penutup, atau
+        // akhir teks bila tidak tertutup).
+        i = if akhir == teks.len() {
+            chars.len()
+        } else {
+            j + 1
+        };
+    }
+    rentang
+}
+
+/// Teks dengan setiap rentang berkutip diganti `pengganti`.
+fn ganti_kutip(teks: &str, pengganti: &str) -> String {
+    let rentang = rentang_kutip(teks);
+    if rentang.is_empty() {
+        return teks.to_string();
+    }
+    let mut out = String::with_capacity(teks.len());
+    let mut dari = 0usize;
+    for (awal, akhir) in rentang {
+        out.push_str(&teks[dari..awal]);
+        out.push_str(pengganti);
+        dari = akhir;
+    }
+    out.push_str(&teks[dari..]);
+    out
+}
+
+/// Ganti kemunculan `app` sebagai kata utuh (tanpa peka huruf)
+/// menjadi {app}; substring di dalam kata lain tidak disentuh.
+fn ganti_app(teks: &str, app: &str) -> String {
+    let lower = teks.to_ascii_lowercase();
+    let app_lower = app.to_ascii_lowercase();
+    if app_lower.is_empty() {
+        return teks.to_string();
+    }
+    let mut out = String::with_capacity(teks.len());
+    let mut dari = 0usize;
+    while let Some(rel) = lower[dari..].find(&app_lower) {
+        let awal = dari + rel;
+        let akhir = awal + app_lower.len();
+        let batas_awal = teks[..awal]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric());
+        let batas_akhir = teks[akhir..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric());
+        if batas_awal && batas_akhir {
+            out.push_str(&teks[dari..awal]);
+            out.push_str("{app}");
+            dari = akhir;
+        } else {
+            // Bukan kata utuh: salin satu karakter dan lanjut.
+            let satu = teks[awal..].chars().next().map_or(1, char::len_utf8);
+            out.push_str(&teks[dari..awal + satu]);
+            dari = awal + satu;
+        }
+    }
+    out.push_str(&teks[dari..]);
+    out
+}
+
+/// Masker slot pada teks: teks kutip -> {teks} LEBIH DULU,
+/// lalu aplikasi -> {app} dan angka -> {angka}. Urutan ini
+/// wajib: nama aplikasi dan angka di dalam kutip adalah isi
+/// bebas Bos, bukan slot app/angka, dan tidak boleh tersimpan
+/// mentah di contoh distilasi. Generalisasi supaya satu
+/// pelajaran guru berlaku untuk kalimat serupa.
+pub fn masker_slot(teks: &str, apps: &BTreeSet<String>) -> String {
+    let mut hasil = ganti_kutip(teks, "{teks}");
+    if let Some(app) = cari_aplikasi(&hasil, apps) {
+        hasil = ganti_app(&hasil, &app);
     }
     // Angka digit -> {angka}.
     let mut out = String::with_capacity(hasil.len());
@@ -101,10 +216,18 @@ pub fn generalisasi(
     // Nama skill = kunci tujuan utuh supaya contoh bisa
     // ditemukan lagi persis dari toko belajar sesudah restart.
     let nama_skill = kunci.clone();
-    let app_asal =
-        cari_aplikasi(tujuan, apps).or_else(|| langkah.iter().find_map(|l| cari_aplikasi(l, apps)));
+    // Nilai asal hanya dari luar kutip: aplikasi/angka di
+    // dalam teks berkutip adalah isi bebas, bukan konstanta
+    // pelajaran, dan tidak disimpan mentah.
+    let tujuan_tanpa_kutip = ganti_kutip(tujuan, " ");
+    let app_asal = cari_aplikasi(&tujuan_tanpa_kutip, apps).or_else(|| {
+        langkah
+            .iter()
+            .find_map(|l| cari_aplikasi(&ganti_kutip(l, " "), apps))
+    });
     let angka_asal = langkah.iter().find_map(|l| {
-        l.split(|c: char| !c.is_ascii_digit())
+        ganti_kutip(l, " ")
+            .split(|c: char| !c.is_ascii_digit())
             .find(|w| !w.is_empty())
             .map(str::to_string)
     });
@@ -119,12 +242,15 @@ pub fn generalisasi(
 
 /// Isi slot contoh tergeneralisasi dari kalimat baru Bos:
 /// {app} dari aplikasi yang disebut, {angka} dari angka yang
-/// disebut. Slot yang muncul di kunci tujuan adalah slot
-/// wajib: kalimat baru tanpa nilainya menghasilkan None,
-/// nilai lama tidak ditebak ("siapkan rapat" tidak membuka
-/// aplikasi pelajaran lama). Nilai asal hanya dipakai sebagai
-/// konstanta pelajaran bila kunci tidak memuat slot itu
-/// (mis. langkah tetap "atur volume ke 50 persen").
+/// disebut, {teks} dari teks berkutip yang disebut. Slot yang
+/// muncul di kunci tujuan adalah slot wajib: kalimat baru
+/// tanpa nilainya menghasilkan None, nilai lama tidak ditebak
+/// ("siapkan rapat" tidak membuka aplikasi pelajaran lama).
+/// Nilai asal hanya dipakai sebagai konstanta pelajaran bila
+/// kunci tidak memuat slot itu (mis. langkah tetap "atur
+/// volume ke 50 persen"). {teks} tidak punya nilai asal yang
+/// tersimpan (isi kutip lama memang dimasker), jadi tanpa
+/// kutip baru hasilnya None, bukan langkah harfiah "{teks}".
 pub fn isi_slot(
     contoh: &ContohDistilasi,
     kalimat: &str,
@@ -154,6 +280,10 @@ pub fn isi_slot(
                     }
                 })?;
             isi = isi.replace("{angka}", &angka);
+        }
+        if isi.contains("{teks}") {
+            let teks = crate::bahasa::teks_kutip(kalimat)?;
+            isi = isi.replace("{teks}", &teks);
         }
         out.push(isi);
     }

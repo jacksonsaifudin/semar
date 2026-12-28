@@ -23,6 +23,7 @@
 //! manual nol dependensi di Linux. Bus/provider yang tidak ada
 //! gagal jujur terstruktur, tidak pernah daftar karangan.
 
+use crate::catalog::RadioTarget;
 use crate::desktop_state::{ElementIdentity, ElementSnapshot, VolumeStatus, WindowSnapshot};
 use crate::grounding::GroundingElement;
 
@@ -318,6 +319,21 @@ pub trait Desktop: Send + Sync {
     }
     fn dark_mode_status(&self) -> Result<bool, String> {
         Err("status mode gelap belum bisa dibaca di backend desktop ini".to_string())
+    }
+    /// Sakelar radio ke arah pasti. Kegagalan hak akses/admin
+    /// dilaporkan apa adanya sebagai kegagalan teknis; perintah
+    /// pemilik tidak pernah ditolak di sini.
+    fn set_radio(&self, target: RadioTarget, _on: bool) -> Result<(), String> {
+        Err(format!(
+            "sakelar {} belum tersedia di backend desktop ini",
+            target.label()
+        ))
+    }
+    fn radio_status(&self, target: RadioTarget) -> Result<bool, String> {
+        Err(format!(
+            "status {} belum bisa dibaca di backend desktop ini",
+            target.label()
+        ))
     }
     fn battery_status(&self) -> Result<BatteryInfo, String> {
         Err("baterai belum bisa dibaca di platform ini".to_string())
@@ -685,6 +701,105 @@ pub fn volume_vk(action: VolumeAction) -> Option<u16> {
     }
 }
 
+/// Urai keluaran `nmcli radio wifi`: "enabled"/"disabled".
+pub fn parse_nmcli_radio(text: &str) -> Option<bool> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "enabled" => Some(true),
+        "disabled" => Some(false),
+        _ => None,
+    }
+}
+
+/// Urai `bluetoothctl show`: baris "Powered: yes/no".
+pub fn parse_bluetoothctl_powered(text: &str) -> Option<bool> {
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("Powered:") {
+            return match rest.trim() {
+                "yes" => Some(true),
+                "no" => Some(false),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
+/// Urai `rfkill list`: mode pesawat nyala bila semua radio yang
+/// terdaftar soft-blocked; satu saja terbuka berarti mati. Tanpa
+/// baris "Soft blocked" sama sekali: tidak diketahui.
+pub fn parse_rfkill_airplane(text: &str) -> Option<bool> {
+    let mut seen = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("Soft blocked:") {
+            seen = true;
+            if rest.trim() == "no" {
+                return Some(false);
+            }
+        }
+    }
+    seen.then_some(true)
+}
+
+/// Urai `nmcli -t -f NAME connection show --active`: hotspot
+/// nyala bila koneksi aktif bernama persis "Hotspot" ada.
+pub fn parse_nmcli_hotspot_active(text: &str) -> bool {
+    text.lines().any(|line| line.trim() == "Hotspot")
+}
+
+/// Urai `netsh interface show interface` (Windows, locale
+/// Inggris): baris antarmuka wifi memuat kolom Admin State
+/// Enabled/Disabled di awal baris. Nama antarmuka wifi umum:
+/// "Wi-Fi"/"WiFi". Locale lain tidak terurai: `None` jujur.
+pub fn parse_netsh_wifi_admin(text: &str) -> Option<bool> {
+    for line in text.lines() {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("wi-fi") || lower.contains("wifi") {
+            if lower.contains("enabled") {
+                return Some(true);
+            }
+            if lower.contains("disabled") {
+                return Some(false);
+            }
+        }
+    }
+    None
+}
+
+/// Urai `reg query ... SystemRadioState`: nilai DWORD 0x1 berarti
+/// mode pesawat nyala, 0x0 berarti radio hidup normal.
+pub fn parse_reg_airplane(text: &str) -> Option<bool> {
+    for line in text.lines() {
+        if line.contains("SystemRadioState") {
+            if line.contains("0x1") {
+                return Some(true);
+            }
+            if line.contains("0x0") {
+                return Some(false);
+            }
+        }
+    }
+    None
+}
+
+/// Urai `sc.exe query bthserv` (Windows): STATE RUNNING berarti
+/// layanan bluetooth jalan, STOPPED berarti mati.
+pub fn parse_sc_service_running(text: &str) -> Option<bool> {
+    for line in text.lines() {
+        let upper = line.to_ascii_uppercase();
+        if upper.contains("STATE") {
+            if upper.contains("RUNNING") {
+                return Some(true);
+            }
+            if upper.contains("STOPPED") {
+                return Some(false);
+            }
+        }
+    }
+    None
+}
+
 /// Batas tunggu program bantu: proses macet tidak boleh menahan gerbang
 /// serial (dan dengan itu berhenti darurat).
 const HELPER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
@@ -845,8 +960,9 @@ fn capture(program: &str, args: &[&str]) -> Option<String> {
 /// kehabisan waktu, berhenti darurat) adalah `Err`, bukan diam-diam
 /// kosong: pemanggil fail-closed wajib membedakan "alat gagal"
 /// dari "properti memang absen" (xprop mencetak `not found.` dengan
-/// kode keluar 0 untuk yang kedua).
-#[cfg(unix)]
+/// kode keluar 0 untuk yang kedua). Dipakai juga di Windows
+/// (netsh/reg/sc dari SystemRoot tervalidasi) untuk membaca
+/// status radio; programnya tetap path absolut terverifikasi.
 fn capture_result(program: &str, args: &[&str]) -> Result<String, String> {
     // Lewat capture_bytes: batas waktu, berhenti darurat, dan batas
     // ukuran selalu berlaku, tanpa bergantung /usr/bin/timeout.
@@ -857,7 +973,6 @@ fn capture_result(program: &str, args: &[&str]) -> Result<String, String> {
 /// Jalankan program bantu dan tangkap stdout sebagai byte, dengan
 /// batas ukuran dan batas waktu. Dipakai tangkapan layar: keluaran
 /// yang melewati batas dibuang dan prosesnya dimatikan.
-#[cfg(unix)]
 fn capture_bytes(program: &str, args: &[&str], max_bytes: usize) -> Result<Vec<u8>, String> {
     use std::io::Read;
     use std::process::{Command, Stdio};
@@ -901,9 +1016,7 @@ fn capture_bytes(program: &str, args: &[&str], max_bytes: usize) -> Result<Vec<u
     };
     let buf = reader.join().unwrap_or_default();
     if !status.success() {
-        return Err(format!(
-            "{program} gagal ({status}); layar X11 mungkin tidak tersedia"
-        ));
+        return Err(format!("{program} gagal ({status})"));
     }
     if buf.len() > max_bytes {
         return Err(format!(
@@ -1642,6 +1755,78 @@ impl Desktop for SystemDesktop {
         .map_err(|e| format!("status mode gelap tidak bisa dibaca (butuh gsettings GNOME): {e}"))?;
         Ok(raw.contains("prefer-dark"))
     }
+    fn set_radio(&self, target: RadioTarget, on: bool) -> Result<(), String> {
+        // Jalur utama alat pengelola radio distro; rfkill jadi
+        // cadangan bila alat utama tidak ada/gagal. Kegagalan
+        // hak akses dilaporkan apa adanya, bukan ditolak.
+        let nyala = if on { "on" } else { "off" };
+        let hasil = match target {
+            RadioTarget::Wifi => run_fixed("nmcli", &["radio", "wifi", nyala])
+                .or_else(|_| run_fixed("rfkill", &[if on { "unblock" } else { "block" }, "wifi"])),
+            RadioTarget::Bluetooth => run_fixed("bluetoothctl", &["power", nyala]).or_else(|_| {
+                run_fixed(
+                    "rfkill",
+                    &[if on { "unblock" } else { "block" }, "bluetooth"],
+                )
+            }),
+            RadioTarget::Airplane => {
+                // Mode pesawat nyala = semua radio diblokir.
+                run_fixed("rfkill", &[if on { "block" } else { "unblock" }, "all"]).or_else(|_| {
+                    run_fixed("nmcli", &["radio", "all", if on { "off" } else { "on" }])
+                })
+            }
+            RadioTarget::Hotspot => {
+                // Profil hotspot tersimpan bernama "Hotspot"
+                // (bawaan NetworkManager). Tanpa profil itu SEMAR
+                // tidak mengarang SSID/sandi hotspot terbuka;
+                // kegagalannya dilaporkan jujur.
+                run_fixed(
+                    "nmcli",
+                    &["connection", if on { "up" } else { "down" }, "Hotspot"],
+                )
+            }
+        };
+        hasil.map_err(|e| {
+            format!(
+                "{} {} tidak tercapai (butuh nmcli/bluetoothctl/rfkill; profil hotspot tersimpan untuk hotspot): {e}",
+                target.label(),
+                if on { "nyala" } else { "mati" }
+            )
+        })
+    }
+    fn radio_status(&self, target: RadioTarget) -> Result<bool, String> {
+        let tidak_terbaca = |e: String| {
+            format!(
+                "status {} tidak bisa dibaca (butuh nmcli/bluetoothctl/rfkill): {e}",
+                target.label()
+            )
+        };
+        match target {
+            RadioTarget::Wifi => {
+                let raw = capture_result("nmcli", &["radio", "wifi"]).map_err(tidak_terbaca)?;
+                parse_nmcli_radio(&raw)
+                    .ok_or_else(|| "keluaran nmcli radio wifi tidak bisa diurai".to_string())
+            }
+            RadioTarget::Bluetooth => {
+                let raw = capture_result("bluetoothctl", &["show"]).map_err(tidak_terbaca)?;
+                parse_bluetoothctl_powered(&raw)
+                    .ok_or_else(|| "keluaran bluetoothctl show tidak bisa diurai".to_string())
+            }
+            RadioTarget::Airplane => {
+                let raw = capture_result("rfkill", &["list"]).map_err(tidak_terbaca)?;
+                parse_rfkill_airplane(&raw)
+                    .ok_or_else(|| "keluaran rfkill list tidak bisa diurai".to_string())
+            }
+            RadioTarget::Hotspot => {
+                let raw = capture_result(
+                    "nmcli",
+                    &["-t", "-f", "NAME", "connection", "show", "--active"],
+                )
+                .map_err(tidak_terbaca)?;
+                Ok(parse_nmcli_hotspot_active(&raw))
+            }
+        }
+    }
     fn battery_status(&self) -> Result<BatteryInfo, String> {
         // /sys/class/power_supply/BAT*/capacity + status. Tanpa
         // baterai terbaca: jujur tidak tersedia, tidak mengarang.
@@ -2038,7 +2223,8 @@ pub(crate) fn windows_type_text(text: &str) -> Result<(), crate::elements::Eleme
 #[cfg(windows)]
 mod windows_impl {
     use super::{
-        BatteryInfo, MediaAction, MouseButton, SettingsPage, VolumeAction, WindowCandidate,
+        BatteryInfo, MediaAction, MouseButton, RadioTarget, SettingsPage, VolumeAction,
+        WindowCandidate,
     };
     use std::ffi::c_void;
 
@@ -3291,6 +3477,132 @@ mod windows_impl {
                 })?;
         super::run_fixed(&program, &[if restart { "/r" } else { "/s" }, "/t", "0"])
     }
+
+    /// Program sistem tervalidasi untuk sakelar radio; bukan PATH.
+    fn system_program(name: &str) -> Result<String, String> {
+        let system_root = std::env::var("SystemRoot").ok();
+        crate::desktop_state::windows_system_program(system_root.as_deref(), name)
+            .ok_or_else(|| "SystemRoot tidak bisa divalidasi; sakelar radio ditolak".to_string())
+    }
+
+    pub fn set_radio(target: RadioTarget, on: bool) -> Result<(), String> {
+        // Semua jalur ini butuh hak admin di Windows; bila SEMAR
+        // tidak berjalan sebagai admin, perintah sistemnya gagal
+        // dan kegagalan teknis itu dilaporkan apa adanya.
+        let hasil = match target {
+            RadioTarget::Wifi => {
+                // Nama antarmuka wifi bawaan "Wi-Fi" (kadang
+                // "WiFi"); keduanya dicoba berurutan.
+                let netsh = system_program("netsh.exe")?;
+                let admin = if on {
+                    "admin=enabled"
+                } else {
+                    "admin=disabled"
+                };
+                super::run_fixed(
+                    &netsh,
+                    &["interface", "set", "interface", "name=Wi-Fi", admin],
+                )
+                .or_else(|_| {
+                    super::run_fixed(
+                        &netsh,
+                        &["interface", "set", "interface", "name=WiFi", admin],
+                    )
+                })
+            }
+            RadioTarget::Bluetooth => {
+                // Layanan bluetooth Windows (bthserv): berhenti =
+                // bluetooth mati, jalan = bluetooth hidup lagi.
+                let sc = system_program("sc.exe")?;
+                super::run_fixed(&sc, &[if on { "start" } else { "stop" }, "bthserv"])
+            }
+            RadioTarget::Airplane => {
+                // Windows tidak menyediakan API publik mode
+                // pesawat; menulis SystemRadioState hanya trik
+                // pihak ketiga yang tidak terbukti menggerakkan
+                // radio, jadi SEMAR gagal jujur di sini alih-alih
+                // mengklaim sukses dari nilai registri. Status
+                // tetap bisa dibaca (radio_status). Jalan yang
+                // benar: sakelar wifi/bluetooth di atas, atau
+                // mode pesawat dari Pengaturan Windows.
+                let _ = on;
+                Err("mode pesawat Windows tidak punya API publik; \
+                     pakai sakelar wifi/bluetooth atau Pengaturan Windows"
+                    .to_string())
+            }
+            RadioTarget::Hotspot => {
+                // Hosted network netsh: jalur lama yang masih ada
+                // di banyak driver wifi; driver tanpa dukungan
+                // gagal jujur di sini.
+                let netsh = system_program("netsh.exe")?;
+                if on {
+                    super::run_fixed(&netsh, &["wlan", "set", "hostednetwork", "mode=allow"])
+                        .and_then(|()| {
+                            super::run_fixed(&netsh, &["wlan", "start", "hostednetwork"])
+                        })
+                } else {
+                    super::run_fixed(&netsh, &["wlan", "stop", "hostednetwork"])
+                }
+            }
+        };
+        hasil.map_err(|e| {
+            format!(
+                "{} {} tidak tercapai (sakelar radio Windows butuh hak admin; jalankan SEMAR sebagai admin bila gagal): {e}",
+                target.label(),
+                if on { "nyala" } else { "mati" }
+            )
+        })
+    }
+
+    pub fn radio_status(target: RadioTarget) -> Result<bool, String> {
+        let tidak_terbaca = |e: String| format!("status {} tidak bisa dibaca: {e}", target.label());
+        match target {
+            RadioTarget::Wifi => {
+                let netsh = system_program("netsh.exe")?;
+                let raw = super::capture_result(&netsh, &["interface", "show", "interface"])
+                    .map_err(tidak_terbaca)?;
+                super::parse_netsh_wifi_admin(&raw)
+                    .ok_or_else(|| "keluaran netsh interface tidak bisa diurai".to_string())
+            }
+            RadioTarget::Bluetooth => {
+                let sc = system_program("sc.exe")?;
+                let raw =
+                    super::capture_result(&sc, &["query", "bthserv"]).map_err(tidak_terbaca)?;
+                super::parse_sc_service_running(&raw)
+                    .ok_or_else(|| "keluaran sc query bthserv tidak bisa diurai".to_string())
+            }
+            RadioTarget::Airplane => {
+                let reg = system_program("reg.exe")?;
+                let raw = super::capture_result(
+                    &reg,
+                    &[
+                        "query",
+                        r"HKLM\SYSTEM\CurrentControlSet\Control\RadioManagement",
+                        "/v",
+                        "SystemRadioState",
+                    ],
+                )
+                .map_err(tidak_terbaca)?;
+                super::parse_reg_airplane(&raw).ok_or_else(|| {
+                    "keluaran reg query SystemRadioState tidak bisa diurai".to_string()
+                })
+            }
+            RadioTarget::Hotspot => {
+                let netsh = system_program("netsh.exe")?;
+                let raw = super::capture_result(&netsh, &["wlan", "show", "hostednetwork"])
+                    .map_err(tidak_terbaca)?;
+                // Locale Inggris: "Status : Started/Not started".
+                let lower = raw.to_ascii_lowercase();
+                if lower.contains("not started") {
+                    Ok(false)
+                } else if lower.contains("started") {
+                    Ok(true)
+                } else {
+                    Err("keluaran netsh wlan show hostednetwork tidak bisa diurai".to_string())
+                }
+            }
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -3377,5 +3689,11 @@ impl Desktop for SystemDesktop {
     }
     fn restart(&self) -> Result<(), String> {
         windows_impl::shutdown(true)
+    }
+    fn set_radio(&self, target: RadioTarget, on: bool) -> Result<(), String> {
+        windows_impl::set_radio(target, on)
+    }
+    fn radio_status(&self, target: RadioTarget) -> Result<bool, String> {
+        windows_impl::radio_status(target)
     }
 }

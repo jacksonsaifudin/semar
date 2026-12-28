@@ -33,6 +33,9 @@ pub const KATA_HENTI: &[&str] = &[
 /// Kunci sudah dalam bentuk dasar sesudah stemming ringan.
 pub const SINONIM: &[(&str, &str)] = &[
     ("bukain", "buka"),
+    ("tangkapan", "tangkap"),
+    ("wifi", "wifi"),
+    ("bluetooth", "bluetooth"),
     ("bukakan", "buka"),
     ("bukaan", "buka"),
     ("nyalakan", "buka"),
@@ -343,8 +346,88 @@ pub fn kanonik(kata: &str) -> String {
     if let Some((_, canon)) = SINONIM.iter().find(|(k, _)| *k == stemmed) {
         return canon.to_string();
     }
+    // Typo wajar (eval Indonesia fase 4): huruf dobel
+    // berlebih ("bukaa", "bukkka", "hapuss") dilipat dulu,
+    // lalu jarak edit 1 ke kata kerja dikenal untuk kata
+    // panjang ("bukakn"->"bukakan"). Kata pendek tidak
+    // disentuh supaya slot ("buku") tidak berubah jadi kata
+    // kerja ("buka").
+    // Toleransi typo tidak pernah menebak kata kerja berisiko:
+    // "hapuus catatan.txt" diteruskan, bukan dijalankan lokal
+    // (regresi tidak_menolak). Bentuk persis/slang terdaftar
+    // ("hapusin") tetap seperti sebelumnya.
+    const KANONIK_BERISIKO: &[&str] = &["hapus"];
+    let dilipat = lipat_huruf_dobel(&lower);
+    if dilipat != lower && !KANONIK_BERISIKO.contains(&dilipat.as_str()) {
+        if let Some((_, canon)) = SINONIM
+            .iter()
+            .find(|(k, canon)| *k == dilipat && !KANONIK_BERISIKO.contains(canon))
+        {
+            return canon.to_string();
+        }
+        if SINONIM.iter().any(|(_, canon)| *canon == dilipat) {
+            return dilipat;
+        }
+    }
+    if lower.len() >= 6 {
+        for (kunci, canon) in SINONIM {
+            if kunci.len() >= 6
+                && !KANONIK_BERISIKO.contains(canon)
+                && kunci.as_bytes()[0] == lower.as_bytes()[0]
+                && jarak_edit_satu(&lower, kunci)
+            {
+                return canon.to_string();
+            }
+        }
+    }
     // Varian -kan/-in dari sinonim dasar: kecilkan->kecil.
     stemmed
+}
+
+/// Lipat huruf berurutan yang sama menjadi satu.
+fn lipat_huruf_dobel(kata: &str) -> String {
+    let mut out = String::with_capacity(kata.len());
+    let mut terakhir = None;
+    for c in kata.chars() {
+        if Some(c) != terakhir {
+            out.push(c);
+        }
+        terakhir = Some(c);
+    }
+    out
+}
+
+/// Jarak edit tepat 1 (sisip/hapus/ganti satu huruf).
+fn jarak_edit_satu(a: &str, b: &str) -> bool {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    if a.len().abs_diff(b.len()) > 1 {
+        return false;
+    }
+    let (pendek, panjang) = if a.len() <= b.len() {
+        (&a, &b)
+    } else {
+        (&b, &a)
+    };
+    let mut i = 0;
+    let mut j = 0;
+    let mut beda = 0;
+    while i < pendek.len() && j < panjang.len() {
+        if pendek[i] == panjang[j] {
+            i += 1;
+            j += 1;
+        } else {
+            beda += 1;
+            if beda > 1 {
+                return false;
+            }
+            if pendek.len() == panjang.len() {
+                i += 1;
+            }
+            j += 1;
+        }
+    }
+    beda + (panjang.len() - j) == 1
 }
 
 /// Token kanonik bermakna: normalisasi, buang kata sopan/henti,
@@ -495,6 +578,16 @@ fn kelompok_ratusan(tokens: &[String]) -> Option<(f64, usize)> {
 /// "seratus empat puluh empat" = 144, bukan akumulator yang
 /// mengalikan seluruh jumlah berjalan. Mengembalikan (nilai,
 /// jumlah token terpakai).
+/// Pecahan kata yang bisa mengikuti bilangan bulat:
+/// "dua setengah" = 2,5, bukan 0,5.
+fn pecahan_kata(token: Option<&str>) -> Option<f64> {
+    match token {
+        Some("setengah") => Some(0.5),
+        Some("seperempat") => Some(0.25),
+        _ => None,
+    }
+}
+
 pub fn urai_angka_kata(tokens: &[String]) -> Option<(f64, usize)> {
     if tokens.is_empty() {
         return None;
@@ -517,7 +610,28 @@ pub fn urai_angka_kata(tokens: &[String]) -> Option<(f64, usize)> {
             }
         }
         if let Ok(v) = t.replace(',', ".").parse::<f64>() {
-            return Some((v, 1));
+            // "2 setengah" = 2,5: pecahan kata sesudah bilangan
+            // bulat menambah, bukan menggantikan.
+            let (mut nilai, mut pakai) = (v, 1usize);
+            if v == v.trunc() {
+                if let Some(pecahan) = pecahan_kata(tokens.get(1).map(String::as_str)) {
+                    nilai = v + pecahan;
+                    pakai = 2;
+                }
+            }
+            // Skala kata sesudah digit: "2 juta", "2,5 juta",
+            // "2 setengah juta", "200 ribu".
+            let skala = match tokens.get(pakai).map(String::as_str) {
+                Some("ribu") => Some(1_000.0),
+                Some("juta") => Some(1_000_000.0),
+                Some("miliar") | Some("milyar") => Some(1_000_000_000.0),
+                Some("triliun") => Some(1_000_000_000_000.0),
+                _ => None,
+            };
+            if let Some(skala) = skala {
+                return Some((nilai * skala, pakai + 1));
+            }
+            return Some((nilai, pakai));
         }
         return None;
     }
@@ -606,6 +720,15 @@ pub fn urai_angka_kata(tokens: &[String]) -> Option<(f64, usize)> {
             used += 1 + digit_used;
         }
     }
+    // Pecahan kata sesudah bilangan bulat: "dua setengah jam"
+    // = 2,5 jam. Tanpa ini pemanggil yang mencoba frasa
+    // terpanjang gagal lalu jatuh ke "setengah" saja = 0,5.
+    if total == total.trunc() {
+        if let Some(pecahan) = pecahan_kata(tokens.get(used).map(String::as_str)) {
+            total += pecahan;
+            used += 1;
+        }
+    }
     Some((total, used))
 }
 
@@ -627,10 +750,19 @@ pub fn cari_angka(teks: &str) -> Option<f64> {
 /// "delapan puluh persen" = 80, bukan "puluh" = 10.
 pub fn cari_persen(teks: &str) -> Option<u8> {
     let lower = teks.to_ascii_lowercase();
-    if lower.contains("setengah") {
+    // "setengah" sesudah bilangan adalah pecahan bilangan itu
+    // ("dua setengah persen" = 2,5 persen), bukan 50 persen.
+    let token_awal = token(teks);
+    let pecahan_mandiri = |kata: &str| {
+        token_awal.iter().enumerate().any(|(i, t)| {
+            t == kata
+                && (i == 0 || urai_angka_kata(std::slice::from_ref(&token_awal[i - 1])).is_none())
+        })
+    };
+    if pecahan_mandiri("setengah") {
         return Some(50);
     }
-    if lower.contains("seperempat") {
+    if pecahan_mandiri("seperempat") {
         return Some(25);
     }
     if lower.contains("penuh") || lower.contains("maksimal") || lower.contains("full") {
@@ -907,4 +1039,421 @@ pub fn kemiripan_embedding(a: &str, b: &str) -> f64 {
     } else {
         (dot / (na * nb)).clamp(-1.0, 1.0)
     }
+}
+
+/// Nama aplikasi yang tidak ambigu sebagai kata biasa. Dipakai
+/// masker slot klasifikasi supaya bingkai niat tetap terbaca
+/// walau aplikasi itu belum terdaftar di mesin ini; slot
+/// aplikasi yang dieksekusi tetap wajib terdaftar
+/// (`cari_aplikasi`), nama di sini tidak memberi akses apa pun.
+const APLIKASI_JELAS: &[&str] = &[
+    "chrome",
+    "chromium",
+    "firefox",
+    "edge",
+    "notepad",
+    "word",
+    "excel",
+    "powerpoint",
+    "paint",
+    "calculator",
+    "kalkulator",
+    "explorer",
+    "settings",
+    "spotify",
+    "telegram",
+    "discord",
+    "whatsapp",
+    "vscode",
+    "zoom",
+    "vlc",
+    "brave",
+    "opera",
+    "steam",
+    "obs",
+    "capcut",
+    "outlook",
+    "onenote",
+    "teams",
+    "slack",
+    "notion",
+    "figma",
+    "blender",
+    "gimp",
+    "inkscape",
+    "audacity",
+    "winrar",
+    "7zip",
+    "putty",
+    "winscp",
+    "filezilla",
+    "thunderbird",
+    "libreoffice",
+    "anydesk",
+    "teamviewer",
+    "utorrent",
+    "qbittorrent",
+    "potplayer",
+    "kmplayer",
+    "winamp",
+    "itunes",
+    "safari",
+    "vivaldi",
+    "signal",
+    "skype",
+    "webex",
+    "instagram",
+    "tiktok",
+    "youtube",
+    "netflix",
+    "twitch",
+    "reddit",
+    "twitter",
+    "facebook",
+    "gmail",
+    "xbox",
+    "minecraft",
+    "roblox",
+    "fortnite",
+    "valorant",
+    "genshin",
+    "pubg",
+];
+
+/// Nama folder baku yang menjadi slot folder bila kalimatnya
+/// memang menyebut folder.
+const FOLDER_BAKU: &[&str] = &[
+    "dokumen",
+    "documents",
+    "unduhan",
+    "downloads",
+    "download",
+    "desktop",
+    "gambar",
+    "pictures",
+    "musik",
+    "music",
+    "video",
+    "videos",
+];
+
+/// Inti token untuk pencocokan masker: huruf kecil tanpa tanda
+/// baca pinggir.
+fn inti_token(token: &str) -> String {
+    token
+        .trim_matches(|c: char| !c.is_alphanumeric() && c != '.' && c != '+' && c != '-')
+        .to_ascii_lowercase()
+}
+
+/// Apakah token berbentuk path/nama berkas berekstensi.
+fn tampak_path(token: &str) -> bool {
+    let inti = inti_token(token);
+    if inti.contains('/') || inti.contains('\\') {
+        return inti.len() > 2;
+    }
+    match inti.rsplit_once('.') {
+        Some((stem, ext)) => {
+            !stem.is_empty()
+                && (2..=5).contains(&ext.len())
+                && ext.chars().all(|c| c.is_ascii_alphabetic())
+                && stem.chars().any(|c| c.is_ascii_alphabetic())
+        }
+        None => false,
+    }
+}
+
+/// Masker slot untuk klasifikasi intent lokal: nilai slot
+/// diganti penanda slotapp/slotangka/slotkueri/slotteks/
+/// slotfolder/slotpath/slotcombo, bingkai niatnya dibiarkan
+/// persis (termasuk tanda baca) supaya fitur kata+karakter
+/// sama bentuknya dengan data latih. Ini hanya praproses
+/// tafsir; ekstraksi slot yang dieksekusi tetap simbolik dan
+/// slot wajib tidak pernah ditebak dari penanda ini.
+pub fn masker_slot_intent(teks: &str, apps: &BTreeSet<String>) -> String {
+    // Teks berkutip adalah slot teks utuh.
+    let mut kerja = teks.to_ascii_lowercase();
+    if let Some(isi) = teks_kutip(&kerja) {
+        for kutip in ['"', '\''] {
+            let pola = format!("{kutip}{isi}{kutip}");
+            if kerja.contains(&pola) {
+                kerja = kerja.replace(&pola, "slotteks");
+                break;
+            }
+        }
+    }
+    let mut tokens: Vec<String> = kerja.split_whitespace().map(str::to_string).collect();
+    let inti: Vec<String> = tokens.iter().map(|t| inti_token(t)).collect();
+    let ada = |kata: &str| inti.iter().any(|t| t == kata);
+
+    // --- Span teks bebas (catat/ketik/cari/pengingat/buat) ---
+    // Dilakukan sebelum masker per token supaya isi bebas tidak
+    // bocor sebagai fitur dan tidak termasker sepotong-sepotong.
+    let masker_span = |tokens: &mut Vec<String>, mulai: usize, penanda: &str| {
+        if mulai < tokens.len() {
+            tokens.splice(mulai.., [penanda.to_string()]);
+        }
+    };
+    // Buat berkas: sesudah path adalah isi bebas.
+    if (ada("buat") || ada("bikin") || ada("create"))
+        && (ada("file") || ada("berkas"))
+        && inti.iter().any(|t| tampak_path(t))
+    {
+        if let Some(pos) = inti.iter().position(|t| tampak_path(t)) {
+            let mut mulai = pos + 1;
+            if inti
+                .get(mulai)
+                .is_some_and(|t| matches!(t.as_str(), "isinya" | "isi" | "berisi"))
+            {
+                mulai += 1;
+            }
+            if mulai < tokens.len() {
+                // Path tetap termasker per token di bawah; isi
+                // sesudahnya satu penanda slotteks.
+                let ekor: Vec<String> = tokens.drain(mulai..).collect();
+                let _ = ekor;
+                tokens.push("slotteks".to_string());
+                return selesaikan_masker(tokens, apps);
+            }
+        }
+    }
+    // Catat: "catat X", "memo X", "tulis catatan X".
+    let pemicu_catat = inti.iter().position(|t| {
+        matches!(t.as_str(), "catat" | "catatkan" | "catetin" | "memo")
+            || (matches!(t.as_str(), "tulis" | "tuliskan" | "buat" | "buatkan")
+                && inti.iter().any(|x| x == "catatan"))
+    });
+    if let Some(pos) = pemicu_catat {
+        // "memo terakhirku ..." membaca catatan, bukan span catat.
+        if !inti.iter().any(|t| {
+            t.starts_with("terakhir")
+                || jarak_edit(t, "terakhir") <= 2
+                || jarak_edit(t, "terakhirku") <= 2
+        }) {
+            let mut mulai = pos + 1;
+            while inti
+                .get(mulai)
+                .is_some_and(|t| matches!(t.as_str(), "catatan" | "ya" | "dong" | ":"))
+            {
+                mulai += 1;
+            }
+            if mulai < tokens.len() {
+                masker_span(&mut tokens, mulai, "slotteks");
+                return selesaikan_masker(tokens, apps);
+            }
+        }
+    }
+    // Ketik/tulis isi: benda draf (surat/daftar/pesan/pantun)
+    // bukan slot ketik.
+    if let Some(pos) = inti.iter().position(|t| {
+        matches!(
+            t.as_str(),
+            "ketik" | "ketikin" | "ketikkan" | "tulis" | "tuliskan" | "tulisin"
+        )
+    }) {
+        let benda_draf = inti.iter().any(|t| {
+            matches!(
+                t.as_str(),
+                "surat" | "daftar" | "pesan" | "pantun" | "catatan" | "chat"
+            )
+        });
+        if !benda_draf && pos + 1 < tokens.len() {
+            masker_span(&mut tokens, pos + 1, "slotteks");
+            return selesaikan_masker(tokens, apps);
+        }
+    }
+    // Pengingat: label sesudah untuk/buat atau sesudah "lagi".
+    if ada("ingatkan") || ada("ingetin") || ada("pengingat") || ada("remind") {
+        if let Some(pos) = inti.iter().position(|t| t == "untuk" || t == "buat") {
+            if pos + 1 < tokens.len() {
+                masker_span(&mut tokens, pos + 1, "slotteks");
+                return selesaikan_masker(tokens, apps);
+            }
+        }
+        if let Some(pos) = inti.iter().position(|t| t == "lagi") {
+            if pos + 1 < tokens.len() {
+                masker_span(&mut tokens, pos + 1, "slotteks");
+                return selesaikan_masker(tokens, apps);
+            }
+        }
+    }
+    // Cari: kueri sesudah kata bingkai (berkas/web/google/...).
+    if let Some(pos) = inti.iter().position(|t| {
+        matches!(
+            t.as_str(),
+            "cari" | "carikan" | "cariin" | "temukan" | "search" | "googling" | "riset"
+        )
+    }) {
+        let mut mulai = pos + 1;
+        while inti.get(mulai).is_some_and(|t| {
+            matches!(
+                t.as_str(),
+                "berkas"
+                    | "file"
+                    | "dokumen"
+                    | "folder"
+                    | "di"
+                    | "google"
+                    | "web"
+                    | "internet"
+                    | "youtube"
+                    | "chrome"
+                    | "tentang"
+                    | "berita"
+                    | "terbaru"
+            )
+        }) {
+            mulai += 1;
+        }
+        if mulai < tokens.len() {
+            // Akhiran "di mana" adalah bingkai, bukan kueri.
+            let ekor_di_mana = inti.len() >= 2
+                && inti[inti.len() - 2] == "di"
+                && inti[inti.len() - 1] == "mana"
+                && mulai < inti.len() - 2;
+            if ekor_di_mana {
+                tokens.splice(mulai..inti.len() - 2, ["slotkueri".to_string()]);
+            } else {
+                masker_span(&mut tokens, mulai, "slotkueri");
+            }
+            return selesaikan_masker(tokens, apps);
+        }
+    }
+    // "berkas X di mana" tanpa kata cari.
+    if (ada("berkas") || ada("file") || ada("dokumen"))
+        && inti.windows(2).any(|w| w[0] == "di" && w[1] == "mana")
+    {
+        if let Some(pos) = inti
+            .iter()
+            .position(|t| matches!(t.as_str(), "berkas" | "file" | "dokumen"))
+        {
+            if pos + 1 < inti.len().saturating_sub(2) {
+                tokens.splice(pos + 1..inti.len() - 2, ["slotkueri".to_string()]);
+                return selesaikan_masker(tokens, apps);
+            }
+        }
+    }
+    selesaikan_masker(tokens, apps)
+}
+
+/// Masker per token sesudah span teks bebas ditangani: combo,
+/// path, aplikasi, folder, angka (digit dan kata), lalu satuan
+/// persen/menit persis sesudah slotangka dibuang seperti data
+/// latih.
+fn selesaikan_masker(tokens: Vec<String>, apps: &BTreeSet<String>) -> String {
+    let inti: Vec<String> = tokens.iter().map(|t| inti_token(t)).collect();
+    let menyebut_folder = inti
+        .iter()
+        .any(|t| t.starts_with("fold") || t == "foldernya");
+    let mut out: Vec<String> = Vec::with_capacity(tokens.len());
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let token = &tokens[i];
+        let core = &inti[i];
+        // Penanda slot yang sudah jadi dibiarkan.
+        if core.starts_with("slot") {
+            out.push(token.clone());
+            i += 1;
+            continue;
+        }
+        // Combo tombol: ctrl+shift+t, alt+tab, win+d.
+        if core.contains('+')
+            && core.split('+').next().is_some_and(|m| {
+                matches!(m, "ctrl" | "control" | "alt" | "shift" | "win" | "super")
+            })
+        {
+            out.push("slotcombo".to_string());
+            i += 1;
+            continue;
+        }
+        // Modifier + tombol terpisah: "ctrl c".
+        if matches!(core.as_str(), "ctrl" | "control" | "alt" | "shift" | "win")
+            && inti.get(i + 1).is_some_and(|n| {
+                n.len() == 1
+                    || (n.len() >= 2
+                        && n.starts_with('f')
+                        && n[1..].chars().all(|c| c.is_ascii_digit()))
+                    || matches!(
+                        n.as_str(),
+                        "tab" | "enter" | "escape" | "esc" | "space" | "spasi" | "delete"
+                    )
+            })
+        {
+            out.push("slotcombo".to_string());
+            i += 2;
+            continue;
+        }
+        if tampak_path(token) {
+            out.push("slotpath".to_string());
+            i += 1;
+            continue;
+        }
+        // Aplikasi dua kata terdaftar ("file explorer").
+        if i + 1 < tokens.len() {
+            let frasa = format!("{} {}", core, inti[i + 1]);
+            if apps.contains(&frasa) {
+                out.push("slotapp".to_string());
+                i += 2;
+                continue;
+            }
+        }
+        let tanpa_nya = core
+            .strip_suffix("-nya")
+            .or_else(|| core.strip_suffix("nya"));
+        let nama_app = [Some(core.as_str()), tanpa_nya]
+            .into_iter()
+            .flatten()
+            .find(|nama| apps.contains(*nama) || APLIKASI_JELAS.contains(nama));
+        if let Some(nama) = nama_app {
+            if core.ends_with("-nya") && nama.len() < core.len() {
+                out.push("slotapp-nya".to_string());
+            } else {
+                out.push("slotapp".to_string());
+            }
+            i += 1;
+            continue;
+        }
+        if menyebut_folder && FOLDER_BAKU.contains(&core.as_str()) {
+            out.push("slotfolder".to_string());
+            i += 1;
+            continue;
+        }
+        // Angka digit/persen.
+        if core.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+            out.push("slotangka".to_string());
+            i += 1;
+            if inti
+                .get(i)
+                .is_some_and(|n| matches!(n.as_str(), "persen" | "menit" | "%"))
+            {
+                i += 1;
+            }
+            continue;
+        }
+        // Angka kata: frasa terpanjang yang sah dari token ini.
+        // Kata tunggal yang ambigu dalam bahasa biasa ("satu"
+        // pada "salah satu") tetap dimasker; bingkai niatnya
+        // yang menentukan, bukan angka itu sendiri.
+        let sisa: Vec<String> = inti[i..].to_vec();
+        if let Some((_, pakai)) = urai_angka_kata(&sisa) {
+            if pakai > 0
+                && sisa[0]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic())
+            {
+                out.push("slotangka".to_string());
+                i += pakai;
+                if inti
+                    .get(i)
+                    .is_some_and(|n| matches!(n.as_str(), "persen" | "menit" | "%"))
+                {
+                    i += 1;
+                }
+                continue;
+            }
+        }
+        out.push(token.clone());
+        i += 1;
+    }
+    out.join(" ")
 }

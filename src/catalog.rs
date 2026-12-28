@@ -81,6 +81,36 @@ impl ReminderKind {
     }
 }
 
+/// Sakelar radio laptop: wifi, bluetooth, hotspot, mode pesawat.
+/// Arahnya selalu pasti (nyala/mati), tidak pernah toggle buta:
+/// keadaan sebelumnya dibaca untuk undo dan verifikasi hasil.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RadioTarget {
+    Wifi,
+    Bluetooth,
+    Hotspot,
+    Airplane,
+}
+
+impl RadioTarget {
+    pub fn label(&self) -> &'static str {
+        match self {
+            RadioTarget::Wifi => "wifi",
+            RadioTarget::Bluetooth => "bluetooth",
+            RadioTarget::Hotspot => "hotspot",
+            RadioTarget::Airplane => "mode pesawat",
+        }
+    }
+    pub fn key(&self) -> &'static str {
+        match self {
+            RadioTarget::Wifi => "wifi",
+            RadioTarget::Bluetooth => "bluetooth",
+            RadioTarget::Hotspot => "hotspot",
+            RadioTarget::Airplane => "airplane",
+        }
+    }
+}
+
 /// Aksi katalog harian. Risiko, tampilan persis, dan field kanonik
 /// untuk sidik target tinggal di sini supaya satu sumber.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,6 +180,14 @@ pub enum DailyAction {
     /// Nyalakan ulang laptop/komputer sekarang.
     Restart,
     DarkMode {
+        on: bool,
+    },
+    /// Sakelar radio (wifi/bluetooth/hotspot/mode pesawat) ke
+    /// arah pasti. Backend yang tidak bisa menjalankannya gagal
+    /// teknis apa adanya (mis. butuh admin), tidak pernah
+    /// menolak perintahnya.
+    Radio {
+        target: RadioTarget,
         on: bool,
     },
     NoteAppend {
@@ -239,6 +277,12 @@ impl DailyAction {
             DailyAction::Shutdown => "shutdown",
             DailyAction::Restart => "restart",
             DailyAction::DarkMode { .. } => "dark_mode",
+            DailyAction::Radio { target, .. } => match target {
+                RadioTarget::Wifi => "radio_wifi",
+                RadioTarget::Bluetooth => "radio_bluetooth",
+                RadioTarget::Hotspot => "radio_hotspot",
+                RadioTarget::Airplane => "radio_airplane",
+            },
             DailyAction::NoteAppend { .. } => "note_append",
             DailyAction::NoteReadLast => "note_read_last",
             DailyAction::NoteRemoveLast { .. } => "note_remove_last",
@@ -505,6 +549,13 @@ impl DailyAction {
                     "matikan mode gelap (mode terang)".to_string()
                 }
             }
+            DailyAction::Radio { target, on } => {
+                if *on {
+                    format!("nyalakan {}", target.label())
+                } else {
+                    format!("matikan {}", target.label())
+                }
+            }
             DailyAction::NoteAppend { text } => {
                 format!("tambah catatan persis ke catatan.txt:\n{text}")
             }
@@ -620,6 +671,9 @@ impl DailyAction {
             ],
             DailyAction::ReminderCancel { id } => vec![id.to_string()],
             DailyAction::DarkMode { on } => vec![on.to_string()],
+            DailyAction::Radio { target, on } => {
+                vec![target.key().to_string(), on.to_string()]
+            }
             DailyAction::NoteAppend { text } | DailyAction::NoteRemoveLast { text } => {
                 vec![text.clone()]
             }
@@ -695,6 +749,9 @@ impl DailyAction {
             DailyAction::DryRun { command } => {
                 format!("kind=dry_run bytes={}", command.len())
             }
+            DailyAction::Radio { target, on } => {
+                format!("kind={} target={} on={on}", self.kind(), target.key())
+            }
             DailyAction::Memory(memory) => memory.audit_detail(),
             other => format!("kind={}", other.kind()),
         }
@@ -717,6 +774,9 @@ impl DailyAction {
                 format!("kecerahan {percent} persen")
             }
             DailyAction::Media { action } => format!("media {}", action.label()),
+            DailyAction::Radio { target, on } => {
+                format!("{} {}", target.label(), if *on { "nyala" } else { "mati" })
+            }
             DailyAction::AliasCreate { name, .. } | DailyAction::AliasRemove { name } => {
                 format!("alias {}", clean(name))
             }
@@ -1686,6 +1746,38 @@ pub const CATALOG: &[CatalogEntry] = &[
         &["aktifkan", "mode", "dark", "matikan"],
     ),
     entry(
+        "radio_wifi",
+        "Sistem",
+        "nyalakan wifi / matikan wifi / turn on wifi",
+        "SEPELE",
+        "batalkan",
+        &["nyalakan", "matikan", "wifi"],
+    ),
+    entry(
+        "radio_bluetooth",
+        "Sistem",
+        "nyalakan bluetooth / matikan bluetooth / turn off bluetooth",
+        "SEPELE",
+        "batalkan",
+        &["nyalakan", "matikan", "bluetooth"],
+    ),
+    entry(
+        "radio_hotspot",
+        "Sistem",
+        "nyalakan hotspot / matikan hotspot",
+        "SEPELE",
+        "batalkan",
+        &["nyalakan", "matikan", "hotspot"],
+    ),
+    entry(
+        "radio_airplane",
+        "Sistem",
+        "nyalakan mode pesawat / matikan mode pesawat / airplane mode on",
+        "SEPELE",
+        "batalkan",
+        &["nyalakan", "matikan", "mode", "pesawat", "airplane"],
+    ),
+    entry(
         "open_settings",
         "Sistem",
         "pengaturan [halaman]",
@@ -2395,6 +2487,10 @@ mod tests {
             "battery",
             "lock_screen",
             "dark_mode",
+            "radio_wifi",
+            "radio_bluetooth",
+            "radio_hotspot",
+            "radio_airplane",
             "note_append",
             "screenshot_window",
             "screenshot_area",
