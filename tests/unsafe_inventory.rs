@@ -1,23 +1,39 @@
 //! Inventaris unsafe yang disematkan: jumlah blok dan izin per
 //! berkas tidak boleh berubah diam-diam. Unsafe hanya untuk FFI
-//! sistem operasi di empat berkas, tiap blok langsung jalan per-statement
-//! dan berkomentar SAFETY; di tempat lain `deny(unsafe_code)`
-//! berlaku (lib.rs dan lints Cargo). Angka yang sama dinyatakan
-//! terbuka di SECURITY.md.
+//! sistem operasi di sembilan berkas, tiap blok langsung jalan
+//! per-statement dan berkomentar SAFETY; di tempat lain
+//! `deny(unsafe_code)` berlaku (lib.rs dan lints Cargo).
+//! Semua berkas `src/*.rs` terdaftar di sini, termasuk yang
+//! nol, supaya berkas baru tidak bisa membawa unsafe tanpa
+//! terdaftar. Angka yang sama dinyatakan terbuka di
+//! SECURITY.md.
 
 /// (nama berkas, isi, jumlah blok unsafe, jumlah izin)
 const INVENTORY: &[(&str, &str, usize, usize)] = &[
     ("alias.rs", include_str!("../src/alias.rs"), 0, 0),
+    ("apps.rs", include_str!("../src/apps.rs"), 0, 0),
+    ("atspi.rs", include_str!("../src/atspi.rs"), 0, 0),
     (
         "avatar_data.rs",
         include_str!("../src/avatar_data.rs"),
         0,
         0,
     ),
-    ("atspi.rs", include_str!("../src/atspi.rs"), 0, 0),
+    ("bahasa.rs", include_str!("../src/bahasa.rs"), 0, 0),
+    (
+        "bench_harness.rs",
+        include_str!("../src/bench_harness.rs"),
+        0,
+        0,
+    ),
+    ("bestn.rs", include_str!("../src/bestn.rs"), 0, 0),
     ("catalog.rs", include_str!("../src/catalog.rs"), 0, 0),
+    ("cdp.rs", include_str!("../src/cdp.rs"), 0, 0),
     ("command.rs", include_str!("../src/command.rs"), 0, 0),
     ("context.rs", include_str!("../src/context.rs"), 0, 0),
+    ("cropzoom.rs", include_str!("../src/cropzoom.rs"), 0, 0),
+    ("daemon.rs", include_str!("../src/daemon.rs"), 33, 33),
+    ("dag.rs", include_str!("../src/dag.rs"), 0, 0),
     ("desktop.rs", include_str!("../src/desktop.rs"), 51, 51),
     (
         "desktop_state.rs",
@@ -25,48 +41,100 @@ const INVENTORY: &[(&str, &str, usize, usize)] = &[
         0,
         0,
     ),
+    ("distilasi.rs", include_str!("../src/distilasi.rs"), 0, 0),
     ("elements.rs", include_str!("../src/elements.rs"), 0, 0),
     ("engine.rs", include_str!("../src/engine.rs"), 0, 0),
-    ("grounding.rs", include_str!("../src/grounding.rs"), 0, 0),
-    ("lib.rs", include_str!("../src/lib.rs"), 0, 0),
-    ("main.rs", include_str!("../src/main.rs"), 11, 11),
-    ("apps.rs", include_str!("../src/apps.rs"), 0, 0),
-    ("otak.rs", include_str!("../src/otak.rs"), 0, 0),
-    ("mandor.rs", include_str!("../src/mandor.rs"), 0, 0),
-    ("memory.rs", include_str!("../src/memory.rs"), 0, 0),
-    ("observe.rs", include_str!("../src/observe.rs"), 0, 0),
-    (
-        "push_to_talk.rs",
-        include_str!("../src/push_to_talk.rs"),
-        0,
-        0,
-    ),
-    ("routing.rs", include_str!("../src/routing.rs"), 0, 0),
-    ("receipt.rs", include_str!("../src/receipt.rs"), 0, 0),
-    ("sandbox.rs", include_str!("../src/sandbox.rs"), 10, 10),
-    ("server.rs", include_str!("../src/server.rs"), 0, 0),
-    ("sha256.rs", include_str!("../src/sha256.rs"), 1, 1),
-    ("tray.rs", include_str!("../src/tray.rs"), 0, 0),
-    ("uia.rs", include_str!("../src/uia.rs"), 44, 44),
-    ("verify.rs", include_str!("../src/verify.rs"), 0, 0),
-    ("voice.rs", include_str!("../src/voice.rs"), 0, 0),
-    ("voiceprint.rs", include_str!("../src/voiceprint.rs"), 0, 0),
-    ("bestn.rs", include_str!("../src/bestn.rs"), 0, 0),
-    ("cropzoom.rs", include_str!("../src/cropzoom.rs"), 0, 0),
-    ("dag.rs", include_str!("../src/dag.rs"), 0, 0),
+    ("fase4.rs", include_str!("../src/fase4.rs"), 0, 0),
     (
         "ground_router.rs",
         include_str!("../src/ground_router.rs"),
         0,
         0,
     ),
+    ("grounding.rs", include_str!("../src/grounding.rs"), 0, 0),
+    ("hitung.rs", include_str!("../src/hitung.rs"), 0, 0),
     ("interrupt.rs", include_str!("../src/interrupt.rs"), 0, 0),
+    (
+        "kapabilitas.rs",
+        include_str!("../src/kapabilitas.rs"),
+        0,
+        0,
+    ),
+    (
+        "klasifikasi.rs",
+        include_str!("../src/klasifikasi.rs"),
+        0,
+        0,
+    ),
+    (
+        "konsolidasi.rs",
+        include_str!("../src/konsolidasi.rs"),
+        0,
+        0,
+    ),
+    ("layar.rs", include_str!("../src/layar.rs"), 0, 0),
     ("learn.rs", include_str!("../src/learn.rs"), 0, 0),
+    ("lib.rs", include_str!("../src/lib.rs"), 0, 0),
+    ("main.rs", include_str!("../src/main.rs"), 11, 11),
+    ("mandor.rs", include_str!("../src/mandor.rs"), 0, 0),
     ("mcp.rs", include_str!("../src/mcp.rs"), 0, 0),
+    (
+        "mcp_transport.rs",
+        include_str!("../src/mcp_transport.rs"),
+        1,
+        1,
+    ),
+    ("memory.rs", include_str!("../src/memory.rs"), 0, 0),
+    (
+        "memory_temporal.rs",
+        include_str!("../src/memory_temporal.rs"),
+        0,
+        0,
+    ),
+    ("observe.rs", include_str!("../src/observe.rs"), 0, 0),
+    ("otak.rs", include_str!("../src/otak.rs"), 0, 0),
+    ("otak_lokal.rs", include_str!("../src/otak_lokal.rs"), 0, 0),
+    ("pencarian.rs", include_str!("../src/pencarian.rs"), 0, 0),
+    (
+        "pengetahuan.rs",
+        include_str!("../src/pengetahuan.rs"),
+        0,
+        0,
+    ),
+    ("perencana.rs", include_str!("../src/perencana.rs"), 0, 0),
+    ("persist.rs", include_str!("../src/persist.rs"), 0, 0),
+    ("pilar.rs", include_str!("../src/pilar.rs"), 0, 0),
+    ("pola.rs", include_str!("../src/pola.rs"), 0, 0),
     ("proactive.rs", include_str!("../src/proactive.rs"), 0, 0),
+    (
+        "push_to_talk.rs",
+        include_str!("../src/push_to_talk.rs"),
+        0,
+        0,
+    ),
+    ("receipt.rs", include_str!("../src/receipt.rs"), 0, 0),
+    ("routing.rs", include_str!("../src/routing.rs"), 0, 0),
+    ("sandbox.rs", include_str!("../src/sandbox.rs"), 10, 10),
     ("semantic.rs", include_str!("../src/semantic.rs"), 0, 0),
+    ("sembuh.rs", include_str!("../src/sembuh.rs"), 8, 8),
+    ("server.rs", include_str!("../src/server.rs"), 0, 0),
+    ("sha256.rs", include_str!("../src/sha256.rs"), 1, 1),
+    ("transaksi.rs", include_str!("../src/transaksi.rs"), 0, 0),
+    ("tray.rs", include_str!("../src/tray.rs"), 0, 0),
+    ("uia.rs", include_str!("../src/uia.rs"), 44, 44),
+    ("verify.rs", include_str!("../src/verify.rs"), 0, 0),
+    ("visual.rs", include_str!("../src/visual.rs"), 0, 0),
+    ("visual2.rs", include_str!("../src/visual2.rs"), 11, 11),
+    ("voice.rs", include_str!("../src/voice.rs"), 0, 0),
+    (
+        "voice_offline.rs",
+        include_str!("../src/voice_offline.rs"),
+        0,
+        0,
+    ),
+    ("voiceprint.rs", include_str!("../src/voiceprint.rs"), 0, 0),
     ("wake.rs", include_str!("../src/wake.rs"), 0, 0),
-    ("fase4.rs", include_str!("../src/fase4.rs"), 0, 0),
+    ("wave.rs", include_str!("../src/wave.rs"), 0, 0),
 ];
 
 #[test]
@@ -98,8 +166,8 @@ fn inventaris_unsafe_per_berkas_tetap() {
         total_blocks += blocks;
         total_allows += allows;
     }
-    assert_eq!(total_blocks, 117);
-    assert_eq!(total_allows, 117);
+    assert_eq!(total_blocks, 170);
+    assert_eq!(total_allows, 170);
 }
 
 #[test]
@@ -143,7 +211,11 @@ fn deny_unsafe_berlaku_di_luar_berkas_ffi() {
         "`src/sha256.rs` | 1",
         "`src/main.rs` | 11",
         "`src/uia.rs` | 44",
-        "117 blok",
+        "`src/sembuh.rs` | 8",
+        "`src/daemon.rs` | 33",
+        "`src/mcp_transport.rs` | 1",
+        "`src/visual2.rs` | 11",
+        "170 blok",
     ] {
         assert!(security.contains(claim), "SECURITY.md menyebut {claim}");
     }

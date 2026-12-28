@@ -60,7 +60,7 @@ dari jaringan dan tidak butuh berkas pendamping.
 
 ## Unduh
 
-Rilis saat ini **0.9.2**, tersedia di
+Rilis saat ini **0.9.4**, tersedia di
 [halaman rilis GitHub](https://github.com/jacksonsaifudin/semar/releases):
 binary Linux x86_64 (`.tar.gz`) dan pratinjau Windows x86_64
 (`.zip`, hasil cross-compile; uji terbatas di laptop Windows

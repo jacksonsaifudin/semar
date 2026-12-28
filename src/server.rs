@@ -98,6 +98,14 @@ struct MandorState {
     /// ringkasan aman: tanpa nilai kunci, tanpa isi layar/berkas
     /// mentah (receipt disaring `receipt::sanitize_text`).
     panel: LoopPanel,
+    /// Pilar 5: daemon peristiwa + mesin anggaran/persiapan.
+    daemon: Option<crate::daemon::DaemonHandle>,
+    daemon_rx: Option<std::sync::mpsc::Receiver<crate::daemon::PeristiwaDaemon>>,
+    mesin_daemon: crate::daemon::MesinDaemon,
+    /// Pilar 6: manifest kapabilitas tersimpan sesi ini.
+    manifest: Vec<crate::kapabilitas::ManifestKapabilitas>,
+    /// Pilar 6: remote companion LAN/Tailscale berjalan.
+    companion: Option<crate::kapabilitas::CompanionHandle>,
 }
 
 /// Status loop observasi tertutup yang ditampilkan HUD: langkah ke
@@ -236,6 +244,70 @@ fn fase4_rate_route(path: &str) -> Option<&'static str> {
         _ if fase4_mutasi(path) => Some("command"),
         _ => None,
     }
+}
+
+/// Rute pilar 5+6 yang mengubah keadaan. Berhenti daemon/
+/// companion adalah saklar keselamatan: tetap boleh saat
+/// Berhenti Darurat aktif (mematikan tidak pernah dibekukan),
+/// tetapi tetap kena batas laju seperti rute baru lain.
+fn pilar56_mutasi(path: &str) -> bool {
+    matches!(
+        path,
+        "/daemon/mulai"
+            | "/daemon/persiapan/klik"
+            | "/daemon/persiapan/hapus"
+            | "/kapabilitas/manifest/simpan"
+            | "/companion/mulai"
+            | "/companion/pairing"
+    )
+}
+
+fn pilar56_rute(path: &str) -> bool {
+    pilar56_mutasi(path)
+        || matches!(
+            path,
+            "/daemon/berhenti"
+                | "/daemon/status"
+                | "/daemon/persiapan/daftar"
+                | "/kapabilitas/manifest/daftar"
+                | "/kapabilitas/cek"
+                | "/companion/berhenti"
+                | "/companion/status"
+                | "/eval/golden"
+        )
+}
+
+/// Semua rute baru pilar 5+6 kena batas laju: eval golden
+/// (hitung) ember mandor, sisanya ember perintah.
+fn pilar56_rate_route(path: &str) -> Option<&'static str> {
+    match path {
+        "/eval/golden" => Some("mandor"),
+        _ if pilar56_rute(path) => Some("command"),
+        _ => None,
+    }
+}
+
+/// Kuras peristiwa daemon yang antre ke mesin anggaran/
+/// persiapan. Mengembalikan ringkasan yang lolos anggaran
+/// interupsi untuk ditampilkan HUD; sisanya jadi kartu diam.
+fn kuras_daemon(state: &mut MandorState) -> Vec<String> {
+    let mut tampil = Vec::new();
+    let mut antre = Vec::new();
+    if let Some(rx) = &state.daemon_rx {
+        while let Ok(peristiwa) = rx.try_recv() {
+            antre.push(peristiwa);
+            if antre.len() >= 256 {
+                break;
+            }
+        }
+    }
+    for peristiwa in antre {
+        let hasil = state.mesin_daemon.terima(&peristiwa);
+        if hasil.keputusan.mengganggu() {
+            tampil.push(peristiwa.ringkasan.clone());
+        }
+    }
+    tampil
 }
 
 fn panel_json(panel: &LoopPanel) -> String {
@@ -417,6 +489,46 @@ fn panel_from_report(
 
 fn bump_generation(state: &mut MandorState) {
     state.generation = state.generation.wrapping_add(1);
+}
+
+/// Hentikan semua layanan latar yang terikat keadaan panel:
+/// daemon peristiwa dimatikan (drop pegangan menghentikan
+/// thread kolektornya), kanal peristiwanya dikosongkan,
+/// remote companion saklar-mati + semua sesinya dicabut, dan
+/// generasi dinaikkan supaya hasil operasi lama tidak
+/// menimpa panel. Satu-satunya jalur untuk ini: `/stop` dan
+/// `/command` yang berakhir dalam keadaan berhenti darurat
+/// (mis. frasa suara "berhenti") sama-sama memanggilnya,
+/// jadi tidak ada jalur berhenti yang meninggalkan daemon/
+/// companion tetap jalan. Keadaan panel dibersihkan di bawah
+/// satu kunci; pegangan dimatikan sesudah kunci dilepas
+/// supaya join thread tidak menahan kunci panel.
+fn hentikan_layanan_latar(mandor_state: &Mutex<MandorState>) {
+    let (daemon_mati, companion_mati) = {
+        let mut state = mandor_state.lock().unwrap_or_else(|e| e.into_inner());
+        state.daemon_rx = None;
+        bump_generation(&mut state);
+        (state.daemon.take(), state.companion.take())
+    };
+    drop(daemon_mati);
+    if let Some(companion) = companion_mati {
+        companion.saklar.matikan();
+        companion.cabut_semua_sesi();
+        drop(companion);
+    }
+}
+
+/// Ember batas laju per rute POST: `None` = tidak dibatasi
+/// (`/stop`, `/reset`, dan frasa berhenti suara yang persis
+/// tidak pernah tercekik banjir). Mutasi hapus skill/episode
+/// masuk ember perintah yang sama dengan mutasi lain.
+fn rate_route(path: &str, urgent_stop: bool) -> Option<&'static str> {
+    match path {
+        "/command" if urgent_stop => None,
+        "/command" | "/mcp" | "/skill/hapus" | "/episode/hapus" => Some("command"),
+        "/muse" | "/mandor" | "/otak/tes" | "/otak/simpan" | "/pencarian/simpan" => Some("mandor"),
+        _ => fase4_rate_route(path).or_else(|| pilar56_rate_route(path)),
+    }
 }
 
 /// Respons lalu buang sisa permintaan supaya penutupan soket tidak
@@ -1752,7 +1864,7 @@ fn handle_pilar_route(engine: &Engine, path: &str, body: &str) -> (u16, String) 
         "/skill/hapus" => {
             if engine.is_stopped() {
                 return (
-                    200,
+                    403,
                     "{\"ok\":false,\"message\":\"Berhenti darurat aktif; hapus skill dibekukan sampai reset.\"}"
                         .to_string(),
                 );
@@ -1798,7 +1910,7 @@ fn handle_pilar_route(engine: &Engine, path: &str, body: &str) -> (u16, String) 
         "/episode/hapus" => {
             if engine.is_stopped() {
                 return (
-                    200,
+                    403,
                     "{\"ok\":false,\"message\":\"Berhenti darurat aktif; hapus episode dibekukan sampai reset.\"}"
                         .to_string(),
                 );
@@ -1826,7 +1938,12 @@ fn handle_pilar_route(engine: &Engine, path: &str, body: &str) -> (u16, String) 
 /// Rute HUD fase 4: Mode Ajari, watcher, SLM lokal sekali
 /// klik, katalog MCP host, eval Indonesia, barge-in replan.
 /// Token sesi sama seperti rute lain (ditegakkan pemanggil).
-fn handle_fase4_route(engine: &Engine, path: &str, body: &str) -> (u16, String) {
+fn handle_fase4_route(
+    engine: &Engine,
+    mandor_state: &Mutex<MandorState>,
+    path: &str,
+    body: &str,
+) -> (u16, String) {
     // Berhenti Darurat membekukan semua mutasi fase 4
     // (unduh SLM, tambah/hapus watcher, mulai/catat/selesai/
     // putar/hapus ajaran, barge-in); rute baca tetap boleh.
@@ -1898,7 +2015,20 @@ fn handle_fase4_route(engine: &Engine, path: &str, body: &str) -> (u16, String) 
                     }
                 }
             }
-            match engine.ajari_putar(nama.trim(), &nilai) {
+            // Manifest skill terdaftar (pilar 6) ditegakkan
+            // sebelum putaran; tanpa manifest, skill ajaran
+            // Bos jalan seperti biasa.
+            let manifest = mandor_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .manifest
+                .iter()
+                .find(|m| {
+                    m.jenis == crate::kapabilitas::JenisKapabilitas::Skill
+                        && m.nama.eq_ignore_ascii_case(nama.trim())
+                })
+                .cloned();
+            match engine.ajari_putar_manifest(nama.trim(), &nilai, manifest.as_ref()) {
                 Ok(pesan) => ok_pesan(pesan),
                 Err(e) => gagal(e),
             }
@@ -2054,10 +2184,361 @@ fn handle_fase4_route(engine: &Engine, path: &str, body: &str) -> (u16, String) 
     }
 }
 
+/// Rute HUD pilar 5+6: daemon peristiwa + persiapan diam satu
+/// klik, manifest kapabilitas, remote companion, golden eval.
+/// Semua rute ini kena batas laju (pilar56_rate_route) dan
+/// mutasinya dibekukan Berhenti Darurat; rute berhenti/kill
+/// dan rute baca tetap jalan dengan status darurat dilaporkan.
+fn handle_pilar56_route(
+    engine: &Arc<Engine>,
+    mandor_state: &Mutex<MandorState>,
+    path: &str,
+    body: &str,
+) -> (u16, String) {
+    if pilar56_mutasi(path) && engine.is_stopped() {
+        return (
+            403,
+            "{\"ok\":false,\"message\":\"Berhenti darurat aktif; mutasi pilar 5+6 dibekukan sampai reset.\"}"
+                .to_string(),
+        );
+    }
+    let ok_pesan = |pesan: String| {
+        (
+            200,
+            format!("{{\"ok\":true,\"message\":{}}}", escape_json(&pesan)),
+        )
+    };
+    let gagal = |pesan: String| {
+        (
+            200,
+            format!("{{\"ok\":false,\"message\":{}}}", escape_json(&pesan)),
+        )
+    };
+    match path {
+        "/daemon/mulai" => {
+            let direktori_teks = json_string_field(body, "direktori").unwrap_or_default();
+            let direktori: Vec<std::path::PathBuf> = direktori_teks
+                .split(';')
+                .map(|d| d.trim())
+                .filter(|d| !d.is_empty())
+                .map(std::path::PathBuf::from)
+                .collect();
+            let konfig = crate::daemon::KonfigDaemon {
+                direktori,
+                pantau_clipboard: json_bool_field(body, "clipboard").unwrap_or(true),
+                pantau_fokus: json_bool_field(body, "fokus").unwrap_or(true),
+                ..crate::daemon::KonfigDaemon::default()
+            };
+            match crate::daemon::DaemonHandle::mulai(konfig) {
+                Ok((handle, rx)) => {
+                    let mode = handle.mode.label();
+                    let lama = {
+                        let mut state = mandor_state.lock().unwrap_or_else(|e| e.into_inner());
+                        state.daemon_rx = Some(rx);
+                        state.daemon.replace(handle)
+                    };
+                    drop(lama);
+                    ok_pesan(format!(
+                        "Daemon peristiwa jalan ({mode}). Peristiwa biasa disiapkan diam di HUD; interupsi dibatasi anggaran."
+                    ))
+                }
+                Err(e) => gagal(e),
+            }
+        }
+        "/daemon/berhenti" => {
+            let lama = {
+                let mut state = mandor_state.lock().unwrap_or_else(|e| e.into_inner());
+                state.daemon_rx = None;
+                state.daemon.take()
+            };
+            let ada = lama.is_some();
+            drop(lama);
+            ok_pesan(if ada {
+                "Daemon peristiwa berhenti.".to_string()
+            } else {
+                "Daemon peristiwa memang tidak jalan.".to_string()
+            })
+        }
+        "/daemon/status" => {
+            let mut state = mandor_state.lock().unwrap_or_else(|e| e.into_inner());
+            let tampil = kuras_daemon(&mut state);
+            let mode = state
+                .daemon
+                .as_ref()
+                .map(|d| d.mode.clone())
+                .unwrap_or_else(|| crate::daemon::mode_platform(2_000));
+            let jalan = state.daemon.as_ref().is_some_and(|d| d.berjalan());
+            let ringkasan = crate::daemon::ringkasan_status(
+                &mode,
+                &mut state.mesin_daemon,
+                crate::daemon::sekarang_ms(),
+            );
+            (
+                200,
+                format!(
+                    "{{\"ok\":true,\"jalan\":{},\"berhenti_darurat\":{},\"message\":{},\"tampil\":{}}}",
+                    jalan,
+                    engine.is_stopped(),
+                    escape_json(&ringkasan),
+                    escape_json(&tampil.join("\n"))
+                ),
+            )
+        }
+        "/daemon/persiapan/daftar" => {
+            let mut state = mandor_state.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = kuras_daemon(&mut state);
+            let kartu = state
+                .mesin_daemon
+                .persiapan
+                .daftar(crate::daemon::sekarang_ms());
+            let items: Vec<String> = kartu
+                .iter()
+                .map(|k| {
+                    format!(
+                        "{{\"id\":{},\"judul\":{},\"ada_aksi\":{},\"tergabung\":{}}}",
+                        k.id,
+                        escape_json(&k.judul),
+                        k.aksi.is_some(),
+                        k.tergabung
+                    )
+                })
+                .collect();
+            (
+                200,
+                format!("{{\"ok\":true,\"persiapan\":[{}]}}", items.join(",")),
+            )
+        }
+        "/daemon/persiapan/klik" => {
+            let id = json_number_field(body, "id").unwrap_or(0.0);
+            if id < 1.0 || id.fract() != 0.0 {
+                return gagal("id persiapan tidak valid.".to_string());
+            }
+            let kartu = {
+                let mut state = mandor_state.lock().unwrap_or_else(|e| e.into_inner());
+                state
+                    .mesin_daemon
+                    .persiapan
+                    .ambil(id as u64, crate::daemon::sekarang_ms())
+            };
+            match kartu {
+                Some(kartu) => match kartu.aksi {
+                    // Satu klik Bos: aksi persiapan dijalankan
+                    // sebagai perintah SEMAR biasa.
+                    Some(aksi) => {
+                        let outcome =
+                            engine.handle_command_features(&aksi, CommandSource::Text, None);
+                        ok_pesan(format!("{} — {}", kartu.judul, outcome.message))
+                    }
+                    None => ok_pesan(format!("Diakui: {}", kartu.judul)),
+                },
+                None => {
+                    gagal("Persiapan tidak ditemukan/sudah kedaluwarsa/sudah diklik.".to_string())
+                }
+            }
+        }
+        "/daemon/persiapan/hapus" => {
+            let id = json_number_field(body, "id").unwrap_or(0.0);
+            let terhapus = id >= 1.0
+                && id.fract() == 0.0
+                && mandor_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .mesin_daemon
+                    .persiapan
+                    .hapus(id as u64);
+            if terhapus {
+                ok_pesan("Kartu persiapan dihapus.".to_string())
+            } else {
+                gagal("Kartu persiapan tidak ditemukan.".to_string())
+            }
+        }
+        "/kapabilitas/manifest/simpan" => {
+            let teks = json_string_field(body, "teks").unwrap_or_default();
+            match crate::kapabilitas::parse_manifest(&teks) {
+                Ok(manifest) => {
+                    let jumlah = manifest.len();
+                    let ringkasan: Vec<String> = manifest.iter().map(|m| m.ringkasan()).collect();
+                    mandor_state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .manifest = manifest;
+                    ok_pesan(format!(
+                        "{jumlah} manifest kapabilitas tersimpan. {}",
+                        ringkasan.join("\n")
+                    ))
+                }
+                Err(e) => gagal(e),
+            }
+        }
+        "/kapabilitas/manifest/daftar" => {
+            let state = mandor_state.lock().unwrap_or_else(|e| e.into_inner());
+            let items: Vec<String> = state
+                .manifest
+                .iter()
+                .map(|m| {
+                    format!(
+                        "{{\"nama\":{},\"jenis\":{},\"jaringan\":{},\"ringkasan\":{}}}",
+                        escape_json(&m.nama),
+                        escape_json(m.jenis.label()),
+                        m.jaringan,
+                        escape_json(&m.ringkasan())
+                    )
+                })
+                .collect();
+            (
+                200,
+                format!("{{\"ok\":true,\"manifest\":[{}]}}", items.join(",")),
+            )
+        }
+        "/kapabilitas/cek" => {
+            let nama = json_string_field(body, "nama").unwrap_or_default();
+            let state = mandor_state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(manifest) = state.manifest.iter().find(|m| m.nama == nama.trim()) else {
+                return gagal(format!(
+                    "Manifest {nama} tidak ada; bawaan tanpa jaringan/direktori berlaku."
+                ));
+            };
+            let keputusan = if let Some(url) = json_string_field(body, "url") {
+                crate::kapabilitas::cek_url(manifest, &url)
+            } else if let Some(path) = json_string_field(body, "path") {
+                crate::kapabilitas::cek_path(manifest, std::path::Path::new(&path))
+            } else {
+                return gagal("Isi field url atau path untuk dicek.".to_string());
+            };
+            match keputusan {
+                crate::kapabilitas::KeputusanKapabilitas::Izinkan => {
+                    ok_pesan("Diizinkan manifest.".to_string())
+                }
+                crate::kapabilitas::KeputusanKapabilitas::Tolak { alasan } => {
+                    gagal(format!("Ditolak manifest: {alasan}"))
+                }
+            }
+        }
+        "/companion/mulai" => {
+            let alamat_teks = json_string_field(body, "alamat").unwrap_or_default();
+            let alamat: std::net::SocketAddr =
+                match alamat_teks.trim().parse() {
+                    Ok(alamat) => alamat,
+                    Err(_) => return gagal(
+                        "Alamat companion wajib IP:port LAN/Tailscale, contoh 192.168.1.5:8765."
+                            .to_string(),
+                    ),
+                };
+            let engine_perintah = Arc::clone(engine);
+            let perintah: Arc<dyn Fn(String) -> String + Send + Sync> =
+                Arc::new(move |teks: String| {
+                    engine_perintah
+                        .handle_command_features(&teks, CommandSource::Text, None)
+                        .message
+                });
+            let engine_darurat = Arc::clone(engine);
+            let darurat: Arc<dyn Fn() -> bool + Send + Sync> =
+                Arc::new(move || engine_darurat.is_stopped());
+            match crate::kapabilitas::mulai_companion(alamat, perintah, darurat) {
+                Ok((handle, token_pairing)) => {
+                    let alamat_nyata = handle.alamat;
+                    let lama = mandor_state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .companion
+                        .replace(handle);
+                    if let Some(lama) = lama {
+                        lama.saklar.matikan();
+                        drop(lama);
+                    }
+                    (
+                        200,
+                        format!(
+                            "{{\"ok\":true,\"alamat\":{},\"token_pairing\":{},\"message\":{}}}",
+                            escape_json(&alamat_nyata.to_string()),
+                            escape_json(&token_pairing),
+                            escape_json(&format!(
+                                "Companion jalan. Token pairing sekali pakai, tampil sekali ini saja; tukarkan dari perangkat companion dalam 10 menit. {}",
+                                crate::kapabilitas::PERINGATAN_COMPANION_HTTP
+                            ))
+                        ),
+                    )
+                }
+                Err(e) => gagal(e),
+            }
+        }
+        "/companion/pairing" => {
+            let state = mandor_state.lock().unwrap_or_else(|e| e.into_inner());
+            match &state.companion {
+                Some(companion) => {
+                    let token = companion.buat_pairing_baru();
+                    (
+                        200,
+                        format!(
+                            "{{\"ok\":true,\"token_pairing\":{},\"message\":{}}}",
+                            escape_json(&token),
+                            escape_json("Token pairing baru sekali pakai (10 menit).")
+                        ),
+                    )
+                }
+                None => gagal("Companion belum jalan.".to_string()),
+            }
+        }
+        "/companion/berhenti" => {
+            let lama = mandor_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .companion
+                .take();
+            let ada = lama.is_some();
+            if let Some(companion) = lama {
+                companion.saklar.matikan();
+                companion.cabut_semua_sesi();
+                drop(companion);
+            }
+            ok_pesan(if ada {
+                "Companion dimatikan, semua sesi dicabut.".to_string()
+            } else {
+                "Companion memang tidak jalan.".to_string()
+            })
+        }
+        "/companion/status" => {
+            let state = mandor_state.lock().unwrap_or_else(|e| e.into_inner());
+            match &state.companion {
+                Some(companion) => (
+                    200,
+                    format!(
+                        "{{\"ok\":true,\"jalan\":{},\"alamat\":{},\"sesi\":{},\"berhenti_darurat\":{}}}",
+                        !companion.saklar.mati(),
+                        escape_json(&companion.alamat.to_string()),
+                        companion.jumlah_sesi(),
+                        engine.is_stopped()
+                    ),
+                ),
+                None => (
+                    200,
+                    format!(
+                        "{{\"ok\":true,\"jalan\":false,\"berhenti_darurat\":{}}}",
+                        engine.is_stopped()
+                    ),
+                ),
+            }
+        }
+        "/eval/golden" => {
+            let laporan = crate::fase4::jalankan_golden_semar();
+            (
+                200,
+                format!(
+                    "{{\"ok\":{},\"message\":{},\"golden\":{}}}",
+                    laporan.semua_lulus(),
+                    escape_json(&laporan.ringkasan()),
+                    laporan.json()
+                ),
+            )
+        }
+        _ => (404, "{\"error\":\"tidak ditemukan\"}".to_string()),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_connection(
     mut stream: TcpStream,
-    engine: &Engine,
+    engine: &Arc<Engine>,
     brain: &Brain,
     mandor_state: &Mutex<MandorState>,
     token: &[u8],
@@ -2216,12 +2697,7 @@ fn handle_connection(
         && json_string_field(&body, "command")
             .map(|command| is_urgent_voice(&command))
             .unwrap_or(false);
-    let rate_route = match path_only {
-        "/command" if urgent_stop => None,
-        "/command" | "/mcp" => Some("command"),
-        "/muse" | "/mandor" | "/otak/tes" | "/otak/simpan" | "/pencarian/simpan" => Some("mandor"),
-        _ => fase4_rate_route(path_only),
-    };
+    let rate_route = rate_route(path_only, urgent_stop);
     if let Some(route) = rate_route {
         let allowed = {
             let mut state = mandor_state.lock().unwrap_or_else(|e| e.into_inner());
@@ -2347,8 +2823,10 @@ fn handle_connection(
             let outcome = engine.handle_command_features(&command, source, features.as_deref());
             set_fase(mandor_state, crate::pilar::FaseKerja::Selesai);
             if engine.is_stopped() {
-                let mut state = mandor_state.lock().unwrap_or_else(|e| e.into_inner());
-                bump_generation(&mut state);
+                // Berhenti lewat perintah (termasuk frasa suara
+                // darurat) mematikan layanan latar yang sama
+                // persis seperti tombol /stop.
+                hentikan_layanan_latar(mandor_state);
             }
             // Perintah biasa, termasuk follow-up "ulangi" /
             // "batalkan" / "yang tadi" dari tombol HUD: langsung
@@ -2663,10 +3141,14 @@ fn handle_connection(
             if mutasi {
                 set_fase(mandor_state, crate::pilar::FaseKerja::Bertindak);
             }
-            let (code, json) = handle_fase4_route(engine, path_only, &body);
+            let (code, json) = handle_fase4_route(engine, mandor_state, path_only, &body);
             if mutasi {
                 set_fase(mandor_state, crate::pilar::FaseKerja::Selesai);
             }
+            respond(&mut stream, code, "application/json", &json, None)
+        }
+        path if pilar56_rute(path) => {
+            let (code, json) = handle_pilar56_route(engine, mandor_state, path, &body);
             respond(&mut stream, code, "application/json", &json, None)
         }
         "/mcp" => {
@@ -2692,6 +3174,13 @@ fn handle_connection(
                 set_fase(mandor_state, crate::pilar::FaseKerja::Bertindak);
             }
             notes.extend(engine.watcher_poll());
+            // Pilar 5: peristiwa daemon dikuras tiap poll;
+            // hanya yang lolos anggaran interupsi yang
+            // mengganggu HUD, sisanya kartu persiapan diam.
+            {
+                let mut state = mandor_state.lock().unwrap_or_else(|e| e.into_inner());
+                notes.extend(kuras_daemon(&mut state));
+            }
             {
                 let mut state = mandor_state.lock().unwrap_or_else(|e| e.into_inner());
                 state.panel.fase = if fase_sebelum.is_empty()
@@ -2713,9 +3202,12 @@ fn handle_connection(
             respond(&mut stream, 200, "application/json", &json, None)
         }
         "/stop" => {
+            // Pilar 5+6: Berhenti Darurat juga mematikan daemon
+            // peristiwa dan remote companion (kill-switch),
+            // lewat helper tunggal yang sama dengan /command.
+            hentikan_layanan_latar(mandor_state);
             {
                 let mut state = mandor_state.lock().unwrap_or_else(|e| e.into_inner());
-                bump_generation(&mut state);
                 state.panel.status = "berhenti".to_string();
                 state.panel.fase = crate::pilar::FaseKerja::Selesai.label().to_string();
                 state.panel.stop_reason = "berhenti darurat aktif".to_string();
@@ -2857,6 +3349,7 @@ fn hud_page(nonce: &str) -> String {
         .map(|word| format!("'{word}'"))
         .collect::<Vec<_>>()
         .join(",");
+    let versi = env!("CARGO_PKG_VERSION");
     format!(
         r##"<!DOCTYPE html>
 <html lang="id">
@@ -3058,6 +3551,7 @@ fn hud_page(nonce: &str) -> String {
     -webkit-font-smoothing:antialiased; min-height:100svh; }}
   ::selection {{ background:var(--emas); color:#141003; }}
   main {{ max-width:760px; padding:18px 16px 56px; }}
+  .versi-panel {{ text-align:center; font-size:12px; opacity:.75; letter-spacing:.12em; }}
   .judul-besar {{ font-family:Georgia,'Times New Roman',serif; font-weight:700;
     font-size:clamp(64px,15vw,132px); line-height:.92; letter-spacing:.05em;
     margin:2px 0 -6px; position:relative; z-index:1; pointer-events:none;
@@ -3143,7 +3637,7 @@ fn hud_page(nonce: &str) -> String {
       <path d="M45 70 L45 96 M32 84 L58 84" stroke="#c9a86a" stroke-width="2"/>
       <circle cx="45" cy="52" r="3" fill="#e8b84b"/>
     </svg>
-    <div class="judul-besar" aria-hidden="true">SEMAR</div>
+    <div class="judul-besar" aria-hidden="true">SEMAR</div><div class="versi-panel" aria-label="versi SEMAR">v{versi}</div>
     <div class="aksara-judul" aria-hidden="true">ꦱꦼꦩꦂ</div>
     <div id="avatar-stage" data-state="idle" role="img"
          aria-label="Avatar SEMAR cyborg beranimasi">
@@ -3390,6 +3884,36 @@ fn hud_page(nonce: &str) -> String {
     <p class="hint" id="fase4-status"></p>
   </section>
 
+
+  <section class="card" id="pilar56-card">
+    <label for="daemon-direktori">Daemon peristiwa (direktori dipantau, pisah ;)</label>
+    <input type="text" id="daemon-direktori" autocomplete="off"
+      placeholder="Contoh: C:\Users\Bos\Documents;D:\kerja">
+    <div class="row">
+      <button id="daemon-mulai" type="button">Mulai daemon</button>
+      <button id="daemon-berhenti" type="button">Berhenti daemon</button>
+      <button id="daemon-status" type="button">Status daemon</button>
+      <button id="daemon-persiapan" type="button">Persiapan diam</button>
+    </div>
+    <div class="row" id="daemon-persiapan-list"></div>
+    <label for="manifest-teks">Manifest kapabilitas MCP/skill (nama|mcp|direktori|domain|jaringan:tidak)</label>
+    <input type="text" id="manifest-teks" autocomplete="off"
+      placeholder="konektor-saya|mcp|C:\kerja||jaringan:tidak">
+    <div class="row">
+      <button id="manifest-simpan" type="button">Simpan manifest</button>
+      <button id="manifest-daftar" type="button">Daftar manifest</button>
+      <button id="eval-golden" type="button">Golden eval</button>
+    </div>
+    <label for="companion-alamat">Remote companion LAN/Tailscale (IP:port)</label>
+    <input type="text" id="companion-alamat" autocomplete="off"
+      placeholder="192.168.1.5:8765">
+    <div class="row">
+      <button id="companion-mulai" type="button">Mulai companion</button>
+      <button id="companion-pairing" type="button">Token pairing baru</button>
+      <button id="companion-berhenti" type="button">Matikan companion</button>
+    </div>
+    <p class="hint" id="pilar56-status"></p>
+  </section>
   <section class="card">
     <pre id="output" aria-live="polite">Siap, Bos.</pre>
     <p class="hint" id="loop-status"></p>
@@ -3647,6 +4171,75 @@ document.getElementById('eval-ringkas').addEventListener('click', function () {{
 document.getElementById('mcp-katalog').addEventListener('click', function () {{
   fase4Call('/mcp-host/katalog', {{}});
 }});
+function pilar56Call(path, payload) {{
+  var statusEl = document.getElementById('pilar56-status');
+  return post(path, payload).then(function (data) {{
+    if (data && data.message) statusEl.textContent = data.message;
+    else if (data) statusEl.textContent = JSON.stringify(data);
+    if (data && data.token_pairing) {{
+      statusEl.textContent = (data.message || '') +
+        ' Token pairing: ' + data.token_pairing;
+    }}
+    return data;
+  }}).catch(function (err) {{
+    statusEl.textContent = 'Gagal menghubungi SEMAR: ' + err;
+  }});
+}}
+function muatPersiapan() {{
+  var list = document.getElementById('daemon-persiapan-list');
+  return pilar56Call('/daemon/persiapan/daftar', {{}}).then(function (data) {{
+    list.textContent = '';
+    if (!data || !data.persiapan || !data.persiapan.length) {{
+      list.textContent = 'Tidak ada persiapan diam.';
+      return;
+    }}
+    data.persiapan.forEach(function (kartu) {{
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.textContent = (kartu.ada_aksi ? 'Jalankan: ' : 'Akui: ') + kartu.judul +
+        (kartu.tergabung > 1 ? ' (x' + kartu.tergabung + ')' : '');
+      btn.addEventListener('click', function () {{
+        pilar56Call('/daemon/persiapan/klik', {{ id: kartu.id }}).then(muatPersiapan);
+      }});
+      list.appendChild(btn);
+    }});
+  }});
+}}
+document.getElementById('daemon-mulai').addEventListener('click', function () {{
+  pilar56Call('/daemon/mulai', {{
+    direktori: document.getElementById('daemon-direktori').value
+  }});
+}});
+document.getElementById('daemon-berhenti').addEventListener('click', function () {{
+  pilar56Call('/daemon/berhenti', {{}});
+}});
+document.getElementById('daemon-status').addEventListener('click', function () {{
+  pilar56Call('/daemon/status', {{}});
+}});
+document.getElementById('daemon-persiapan').addEventListener('click', muatPersiapan);
+document.getElementById('manifest-simpan').addEventListener('click', function () {{
+  pilar56Call('/kapabilitas/manifest/simpan', {{
+    teks: document.getElementById('manifest-teks').value
+  }});
+}});
+document.getElementById('manifest-daftar').addEventListener('click', function () {{
+  pilar56Call('/kapabilitas/manifest/daftar', {{}});
+}});
+document.getElementById('eval-golden').addEventListener('click', function () {{
+  pilar56Call('/eval/golden', {{}});
+}});
+document.getElementById('companion-mulai').addEventListener('click', function () {{
+  pilar56Call('/companion/mulai', {{
+    alamat: document.getElementById('companion-alamat').value
+  }});
+}});
+document.getElementById('companion-pairing').addEventListener('click', function () {{
+  pilar56Call('/companion/pairing', {{}});
+}});
+document.getElementById('companion-berhenti').addEventListener('click', function () {{
+  pilar56Call('/companion/berhenti', {{}});
+}});
+
 
 function render(data) {{
   // Respons lama dari sebelum Stop/Reset dibuang utuh.
@@ -5853,6 +6446,86 @@ maybeAutoMic();
 #[cfg(test)]
 mod loop_panel_tests {
     use super::*;
+
+    #[test]
+    fn hentikan_layanan_latar_mematikan_daemon_companion_dan_generasi() {
+        let konfig = crate::daemon::KonfigDaemon {
+            pantau_clipboard: false,
+            pantau_fokus: false,
+            ..crate::daemon::KonfigDaemon::default()
+        };
+        let (daemon, rx) = crate::daemon::DaemonHandle::mulai(konfig).unwrap();
+        let perintah: Arc<dyn Fn(String) -> String + Send + Sync> = Arc::new(|teks: String| teks);
+        let darurat: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(|| false);
+        let (companion, _pairing) =
+            crate::kapabilitas::mulai_companion("127.0.0.1:0".parse().unwrap(), perintah, darurat)
+                .unwrap();
+        let saklar = companion.saklar.clone();
+        assert!(!saklar.mati());
+        let mandor_state = Mutex::new(MandorState {
+            generation: 7,
+            daemon: Some(daemon),
+            daemon_rx: Some(rx),
+            companion: Some(companion),
+            ..MandorState::default()
+        });
+        hentikan_layanan_latar(&mandor_state);
+        {
+            let state = mandor_state.lock().unwrap();
+            assert!(state.daemon.is_none(), "daemon wajib mati");
+            assert!(state.daemon_rx.is_none(), "daemon_rx wajib kosong");
+            assert!(state.companion.is_none(), "companion wajib mati");
+            assert_eq!(state.generation, 8, "generasi wajib naik sekali");
+        }
+        assert!(saklar.mati(), "saklar companion wajib mati");
+        // Panggilan kedua (mis. /stop sesudah /command berhenti)
+        // aman dan tetap menaikkan generasi.
+        hentikan_layanan_latar(&mandor_state);
+        assert_eq!(mandor_state.lock().unwrap().generation, 9);
+    }
+
+    #[test]
+    fn rate_route_hapus_skill_episode_masuk_ember_perintah() {
+        assert_eq!(rate_route("/skill/hapus", false), Some("command"));
+        assert_eq!(rate_route("/episode/hapus", false), Some("command"));
+        assert_eq!(rate_route("/skill/daftar", false), None);
+        assert_eq!(rate_route("/episode/daftar", false), None);
+        // Jalur darurat lama tidak berubah.
+        assert_eq!(rate_route("/command", true), None);
+        assert_eq!(rate_route("/command", false), Some("command"));
+        assert_eq!(rate_route("/stop", false), None);
+        assert_eq!(rate_route("/reset", false), None);
+    }
+
+    #[test]
+    fn hapus_skill_episode_403_saat_berhenti_daftar_tetap_boleh() {
+        let dir = std::env::temp_dir().join(format!(
+            "semar-server-hapus-403-{}-{}",
+            std::process::id(),
+            random_hex(4)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = Engine::new(
+            crate::sandbox::Sandbox::open(&dir).unwrap(),
+            std::collections::BTreeMap::new(),
+            Box::new(crate::engine::SystemLauncher),
+        )
+        .unwrap();
+        engine.emergency_stop();
+        for (path, body) in [
+            ("/skill/hapus", r#"{"nama":"apa-pun"}"#),
+            ("/episode/hapus", r#"{"id":1}"#),
+        ] {
+            let (code, json) = handle_pilar_route(&engine, path, body);
+            assert_eq!(code, 403, "{path}: {json}");
+            assert!(json.contains("Berhenti darurat"), "{path}: {json}");
+        }
+        for path in ["/skill/daftar", "/episode/daftar"] {
+            let (code, _) = handle_pilar_route(&engine, path, "{}");
+            assert_eq!(code, 200, "{path}");
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
 
     #[test]
     fn rute_otak_hormati_privasi_dan_berhenti_darurat() {

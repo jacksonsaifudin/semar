@@ -314,7 +314,7 @@ fn receipt_label_baru_intro_leetspeak_dan_sk_live() {
         ("password server saya hunter2x", "hunter2x"),
         ("p4ssw0rd hunter2x", "hunter2x"),
         ("p4ssw0rd=hunter2x", "hunter2x"),
-        ("kunci sk_live_51H7abcXYZ dicatat", "sk_live_51H7abcXYZ"),
+        ("kunci sk_live_51H7abcXYZ dicatat", "sk_live_51H7abcXYZ"), // gitleaks:allow fixture redaksi palsu
         ("session_id=abcdef123456 dicatat", "abcdef123456"),
     ] {
         let out = sanitize_text(raw);

@@ -1,9 +1,10 @@
 //! Regresi pemeriksaan: grounding visual,
 //! aplikasi umum, visual2, crop-zoom, dan router grounding.
 
+#[cfg(not(windows))]
+use semar::apps::search_path_in;
 use semar::apps::{
-    canonical_common_app, scan_shortcuts, search_path_in, windows_candidates, APP_PATHS_HIVES,
-    COMMON_APPS,
+    canonical_common_app, scan_shortcuts, windows_candidates, APP_PATHS_HIVES, COMMON_APPS,
 };
 use semar::cropzoom::{Region, Size, StopReason, ZoomDecision, ZoomSession};
 use semar::ground_router::{
