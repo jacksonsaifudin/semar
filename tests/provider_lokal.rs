@@ -484,7 +484,7 @@ fn mock_tiap_preset_endpoint_format_auth() {
                     spec.body
                 );
             }
-            ApiFormat::OpenAi => {
+            ApiFormat::OpenAi | ApiFormat::Gemini | ApiFormat::Ollama => {
                 assert!(
                     spec.body.contains("\"role\":\"system\""),
                     "{provider:?}: {}",

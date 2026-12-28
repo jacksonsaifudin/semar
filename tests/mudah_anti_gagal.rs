@@ -272,6 +272,23 @@ fn empat_penyedia_format_permintaan_ke_tiruan_lokal() {
                 assert!(plan_req.contains("\"max_tokens\""), "{plan_req}");
                 assert!(!plan_lower.contains("authorization:"), "{plan_req}");
             }
+            Provider::Gemini => {
+                // endpoint_override bukan URL native generateContent,
+                // jadi payload wajib OpenAI-compat, bukan native Gemini.
+                assert!(
+                    plan_lower.contains("authorization: bearer kunci-tiruan-999"),
+                    "{plan_req}"
+                );
+                assert!(plan_req.contains("\"response_format\""), "{plan_req}");
+                assert!(plan_req.contains("\"json_schema\""), "{plan_req}");
+                assert!(!plan_lower.contains("x-goog-api-key:"), "{plan_req}");
+                assert!(!plan_req.contains("systemInstruction"), "{plan_req}");
+            }
+            Provider::Lokal => {
+                // Structured native Ollama /api/chat (pilar 4).
+                assert!(plan_req.contains("\"format\":{"), "{plan_req}");
+                assert!(plan_req.contains(provider.default_model()), "{plan_req}");
+            }
             _ => {
                 assert!(
                     plan_lower.contains("authorization: bearer kunci-tiruan-999"),

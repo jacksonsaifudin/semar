@@ -486,6 +486,7 @@ fn patch_json_tanpa_goal_commands_rules_apps() {
         epoch: 2,
         hash_konteks: "c".repeat(32),
         ack_sesi: "d".repeat(32),
+        konteks: Default::default(),
     };
     let json = patch.to_json();
     for field in ["\"goal\"", "\"commands\"", "\"rules\"", "\"apps\""] {

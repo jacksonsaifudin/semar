@@ -840,6 +840,7 @@ fn permintaan_patch_json_kosakata_tertutup() {
         epoch: 0,
         hash_konteks: "abc123".into(),
         ack_sesi: "def456".into(),
+        konteks: Default::default(),
     };
     let json = request.to_json();
     assert!(json.contains("\"jenis\":\"permintaan_patch\""), "{json}");

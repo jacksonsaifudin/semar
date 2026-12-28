@@ -66,6 +66,7 @@ const INVENTORY: &[(&str, &str, usize, usize)] = &[
     ("proactive.rs", include_str!("../src/proactive.rs"), 0, 0),
     ("semantic.rs", include_str!("../src/semantic.rs"), 0, 0),
     ("wake.rs", include_str!("../src/wake.rs"), 0, 0),
+    ("fase4.rs", include_str!("../src/fase4.rs"), 0, 0),
 ];
 
 #[test]
