@@ -84,6 +84,40 @@ fn sisa_sesudah(teks: &str, pemicu: &[&str]) -> Option<String> {
     None
 }
 
+/// Kupas penanda tujuan "di chrome" di awal dan/atau akhir isi
+/// ketik, tanpa peka huruf besar/kecil: "halo di Chrome" dan
+/// "di chrome halo" sama-sama menjadi "halo". Frasa yang sama di
+/// tengah isi adalah teks sungguhan dan dipertahankan.
+fn kupas_di_chrome(isi: &str) -> String {
+    const PENANDA: &str = "di chrome";
+    let mut sisa = isi.trim();
+    loop {
+        let lower = sisa.to_ascii_lowercase();
+        if lower == PENANDA {
+            return String::new();
+        }
+        if let Some(ekor) = lower.strip_prefix(PENANDA) {
+            if ekor.starts_with(char::is_whitespace) {
+                sisa = sisa[PENANDA.len()..].trim_start();
+                continue;
+            }
+        }
+        // Sufiks boleh diikuti tanda baca akhir kalimat.
+        let tanpa_baca = sisa.trim_end_matches(['.', '!', '?']);
+        let lower_baca = tanpa_baca.to_ascii_lowercase();
+        if lower_baca == PENANDA {
+            return String::new();
+        }
+        if let Some(kepala) = lower_baca.strip_suffix(PENANDA) {
+            if kepala.ends_with(char::is_whitespace) {
+                sisa = tanpa_baca[..tanpa_baca.len() - PENANDA.len()].trim_end();
+                continue;
+            }
+        }
+        return sisa.to_string();
+    }
+}
+
 /// Enkode kueri untuk URL pencarian.
 fn encode_kueri(kueri: &str) -> String {
     let mut out = String::new();
@@ -465,6 +499,34 @@ pub fn tafsir_pola(teks: &str, apps: &BTreeSet<String>) -> Option<TafsirPola> {
         }
     }
 
+    // --- Cari/riset/berita: modul pencarian sendiri, TANPA
+    // membuka Chrome (Chrome hanya bila disebut eksplisit) ---
+    if ada_salah_satu(&["cari", "riset", "berita", "search"])
+        && !ada_salah_satu(&["chrome", "google", "berkas", "file", "dokumen", "youtube"])
+        && !lower.contains("kata sandi")
+        && !ada_salah_satu(&["password", "sandi", "otp", "pin"])
+    {
+        if let Some(kueri) = sisa_sesudah(
+            teks,
+            &[
+                "cari berita terbaru tentang",
+                "berita terbaru tentang",
+                "riset tentang",
+                "cari tentang",
+                "carikan",
+                "cariin",
+                "cari",
+                "riset",
+                "berita",
+            ],
+        ) {
+            let kueri = kueri.trim().to_string();
+            if !kueri.is_empty() {
+                return satu(format!("cari web {kueri}"), 90, "cari_web");
+            }
+        }
+    }
+
     // --- Cari di internet / buka situs ---
     if let Some(url) = cari_url(teks) {
         // Sisa kata tak dikenal sesudah URL (".../a b") berarti
@@ -483,10 +545,11 @@ pub fn tafsir_pola(teks: &str, apps: &BTreeSet<String>) -> Option<TafsirPola> {
             return satu(format!("buka {url}"), 92, "buka_url");
         }
     }
-    if ada("cari") && ada_salah_satu(&["google", "internet", "web", "youtube"]) {
+    if ada("cari") && ada_salah_satu(&["google", "internet", "web", "youtube", "chrome"]) {
         if let Some(kueri) = sisa_sesudah(
             teks,
             &[
+                "cari di chrome",
                 "cari di google",
                 "cari di internet",
                 "cari di web",
@@ -496,6 +559,9 @@ pub fn tafsir_pola(teks: &str, apps: &BTreeSet<String>) -> Option<TafsirPola> {
             ],
         ) {
             let kueri = kueri
+                .trim_end_matches(" di chrome")
+                .trim_end_matches(" di google")
+                .trim_start_matches("di chrome ")
                 .trim_start_matches("di google ")
                 .trim_start_matches("di internet ")
                 .trim_start_matches("di youtube ")
@@ -656,6 +722,38 @@ pub fn tafsir_pola(teks: &str, apps: &BTreeSet<String>) -> Option<TafsirPola> {
         }
     }
 
+    // --- Alarm ---
+    if ada("alarm") && ada_salah_satu(&["daftar", "lihat", "apa"]) {
+        return satu("daftar pengingat".into(), 90, "daftar_alarm");
+    }
+    if ada("alarm") && ada_salah_satu(&["batal", "batalkan", "hapus", "matikan"]) {
+        if let Some(n) = crate::bahasa::cari_angka(teks) {
+            return satu(
+                format!("batalkan pengingat {}", n as u64),
+                90,
+                "batal_alarm",
+            );
+        }
+        return satu("daftar pengingat".into(), 85, "daftar_alarm");
+    }
+    if ada_salah_satu(&["alarm", "bangunkan", "bangunin", "bangun"]) {
+        if let Some((jam, menit)) = slot_jam_indonesia(teks) {
+            return satu(
+                format!("alarm jam {jam:02}.{menit:02} alarm"),
+                92,
+                "alarm_jam",
+            );
+        }
+        if let Some(detik) = cari_durasi_detik(teks) {
+            let menit = (detik / 60).max(1);
+            return satu(
+                format!("ingatkan saya {menit} menit lagi untuk alarm"),
+                90,
+                "alarm_relatif",
+            );
+        }
+    }
+
     // --- Pengingat / timer / alarm ---
     if ada_salah_satu(&["ingatkan", "ingat", "pengingat", "remind"]) {
         if let Some(detik) = cari_durasi_detik(teks) {
@@ -746,6 +844,30 @@ pub fn tafsir_pola(teks: &str, apps: &BTreeSet<String>) -> Option<TafsirPola> {
             || lower.contains("daftar")
             || lower.contains("pesan")
             || lower.contains("chat"));
+    if ada("ketik") && ada("chrome") {
+        // Teks berkutip adalah isi persis: frasa "di chrome" di
+        // dalam kutip tidak dikupas. Tanpa kutip, penanda tujuan
+        // "di chrome" (huruf besar/kecil apa pun) di awal/akhir
+        // sisa perintah bukan bagian teks yang diketik.
+        let isi = match teks_kutip(teks) {
+            Some(kutip) => Some(kutip.trim().to_string()),
+            None => sisa_sesudah(teks, &["ketikkan", "ketik"]).map(|sisa| kupas_di_chrome(&sisa)),
+        };
+        if let Some(isi) = isi {
+            if isi.is_empty() {
+                // "ketik di chrome" tanpa isi: jangan jatuh ke
+                // ketik umum yang mengetik frasa tujuannya.
+                return None;
+            }
+            if isi.len() <= 512 {
+                return hasil(
+                    vec!["fokus chrome".into(), format!("ketik {isi}")],
+                    88,
+                    "ketik_chrome",
+                );
+            }
+        }
+    }
     if ada_salah_satu(&["ketik", "tulis"]) && !minta_draf {
         if let Some(isi) = teks_kutip(teks).or_else(|| {
             sisa_sesudah(
@@ -765,6 +887,46 @@ pub fn tafsir_pola(teks: &str, apps: &BTreeSet<String>) -> Option<TafsirPola> {
         if let Some(combo) = slot_combo(teks) {
             return satu(format!("tekan {combo}"), 90, "tekan");
         }
+    }
+    // Pintasan keyboard umum Bahasa Indonesia.
+    let pintasan: &[(&[&str], &str)] = &[
+        (&["salin", "copy"], "ctrl+c"),
+        (&["tempel", "paste"], "ctrl+v"),
+        (&["potong", "cut"], "ctrl+x"),
+        (&["simpan", "save"], "ctrl+s"),
+        (&["batalkan", "undo"], "ctrl+z"),
+        (&["ulangi", "redo"], "ctrl+y"),
+        (&["pilih", "semua"], "ctrl+a"),
+        (&["cari", "temukan"], "ctrl+f"),
+        (&["cetak", "print"], "ctrl+p"),
+    ];
+    if lower.contains("pilih semua")
+        || ada_salah_satu(&["pintasan", "shortcut", "tombol", "keyboard"])
+        || (ada_salah_satu(&["salin", "tempel", "potong", "simpan"])
+            && !ada_salah_satu(&["catatan", "berkas", "file", "tab", "url", "judul"]))
+    {
+        for (kata, combo) in pintasan {
+            let cocok = if kata[1] == "semua" {
+                lower.contains("pilih semua") || lower.contains("select all")
+            } else {
+                kata.iter().any(|k| ada(k))
+            };
+            if cocok {
+                return satu(format!("tekan {combo}"), 90, "pintasan");
+            }
+        }
+    }
+    // Membaca layar cermat.
+    if ada("layar")
+        && ada_salah_satu(&["baca", "bacakan", "rincian", "rinci", "lihat", "isi", "apa"])
+    {
+        return satu("rincian layar".into(), 92, "rincian_layar");
+    }
+    if ada("browser") && ada_salah_satu(&["kendali", "kontrol", "sambung", "hubungkan"]) {
+        if ada_salah_satu(&["buka", "jalankan", "mode"]) {
+            return satu("buka browser mode kendali".into(), 90, "browser_kendali");
+        }
+        return satu("sambung browser otomatis".into(), 90, "browser_sambung");
     }
     if ada_salah_satu(&["gulir", "scroll"]) {
         if ada_salah_satu(&["bawah", "down", "turun"]) {
@@ -871,6 +1033,91 @@ fn slot_kueri_berkas(teks: &str) -> Option<String> {
     } else {
         Some(sisa.join(" "))
     }
+}
+
+/// Jam Indonesia: "jam 7", "jam 7 pagi/malam", "07.30",
+/// "setengah 8" (=07.30), "jam tujuh". Jam lewat ditangani
+/// katalog (dijadwalkan besok), di sini hanya slot persis.
+fn slot_jam_indonesia(teks: &str) -> Option<(u8, u8)> {
+    let lower = teks.to_ascii_lowercase();
+    let kata: Vec<&str> = lower.split_whitespace().collect();
+    let angka = |w: &str| -> Option<u8> {
+        match w.trim_matches(|c: char| !c.is_alphanumeric()) {
+            "satu" => Some(1),
+            "dua" => Some(2),
+            "tiga" => Some(3),
+            "empat" => Some(4),
+            "lima" => Some(5),
+            "enam" => Some(6),
+            "tujuh" => Some(7),
+            "delapan" => Some(8),
+            "sembilan" => Some(9),
+            "sepuluh" => Some(10),
+            "sebelas" => Some(11),
+            "duabelas" | "dua-belas" => Some(12),
+            lain => lain.parse().ok(),
+        }
+    };
+    let mut jam: Option<u8> = None;
+    let mut menit: u8 = 0;
+    let mut dari_setengah = false;
+    for (i, w) in kata.iter().enumerate() {
+        let bersih = w.trim_matches(|c: char| !c.is_alphanumeric() && c != '.' && c != ':');
+        if let Some((j, m)) = bersih.split_once(['.', ':']) {
+            if let (Ok(j), Ok(m)) = (j.parse::<u8>(), m.parse::<u8>()) {
+                if j < 24 && m < 60 {
+                    jam = Some(j);
+                    menit = m;
+                }
+            }
+        }
+        if bersih == "setengah" {
+            if let Some(j) = kata.get(i + 1).and_then(|n| angka(n)) {
+                if (1..=12).contains(&j) {
+                    jam = Some(j - 1);
+                    menit = 30;
+                    dari_setengah = true;
+                }
+            }
+        }
+        if bersih == "jam" {
+            if let Some(j) = kata.get(i + 1).and_then(|n| angka(n)) {
+                if j < 24 {
+                    jam = Some(j);
+                }
+            }
+        }
+    }
+    let mut jam = jam?;
+    if jam <= 12 {
+        if lower.contains("malam") {
+            // Jam 12 malam = 00, jam 6-11 malam = 18-23, jam
+            // 0-5 malam tetap dini hari (00-05).
+            jam = match jam {
+                12 => 0,
+                6..=11 => jam + 12,
+                lain => lain,
+            };
+        } else if lower.contains("sore") {
+            // Jam 1-11 sore = 13-23; jam 12 sore tetap 12.
+            // "setengah 1 sore" = 12.30, bukan 00.30.
+            if (1..=11).contains(&jam) {
+                jam += 12;
+            } else if jam == 0 && dari_setengah {
+                jam = 12;
+            }
+        } else if lower.contains("siang") {
+            // Hanya jam 1-4 siang yang berarti 13-16; jam 5-12
+            // siang tetap seperti disebut. "setengah 1 siang"
+            // = 12.30, bukan 00.30.
+            if (1..=4).contains(&jam) {
+                jam += 12;
+            } else if jam == 0 && dari_setengah {
+                jam = 12;
+            }
+        }
+    }
+    Some((jam, menit))
 }
 
 /// Label pengingat: teks sesudah durasi / kata "untuk".

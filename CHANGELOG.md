@@ -1,5 +1,31 @@
 # Catatan perubahan
 
+## 0.9.2 — 28 Desember 2026
+
+- Tangan dan mata lebih teliti: fokus/tutup aplikasi Windows
+  mencocokkan nama proses dan potongan judul jendela,
+  clipboard baca/tulis dan kunci layar Windows, status
+  baterai, tombol media, gerakan mouse bertahap dengan
+  verifikasi kursor tiba sebelum klik.
+- Membaca layar cermat: "bacakan layar" menyebut aplikasi
+  aktif, judul jendela, elemen utama, dan teks OCR persis
+  dari yang terbaca; bagian yang tidak terbaca dikatakan
+  apa adanya, rahasia diredaksi.
+- Browser mode kendali: sambung otomatis ke tab Chrome/Edge
+  lewat CDP loopback, cari dan ketik di Chrome dari otak
+  lokal, pintasan keyboard Bahasa Indonesia
+  (salin/tempel/simpan/pilih semua), alarm jam Indonesia
+  termasuk "setengah 8" dan alarm relatif.
+- Penyedia upgrade kepintaran: preset NVIDIA, Gemini,
+  OpenAI, Claude, OpenRouter, Groq, Cerebras, Together,
+  DeepSeek, Mistral, xAI, lokal (Ollama/llama.cpp/LM Studio
+  di 127.0.0.1, tetap jalan saat Mode Privasi), dan kustom
+  OpenAI/Anthropic-compatible dengan base URL sendiri.
+- Pencarian web tanpa membuka Chrome (opsional, kunci
+  TinyFish/Keenable sendiri di panel): "cari/riset/berita"
+  dijawab di panel/suara dengan tautan sumber; Mode Privasi
+  mematikan pencarian keluar.
+
 ## 0.9.1 — 28 Desember 2026
 
 - Anti-gema suara sendiri: mikrofon dijeda selama SEMAR

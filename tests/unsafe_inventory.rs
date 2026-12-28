@@ -18,7 +18,7 @@ const INVENTORY: &[(&str, &str, usize, usize)] = &[
     ("catalog.rs", include_str!("../src/catalog.rs"), 0, 0),
     ("command.rs", include_str!("../src/command.rs"), 0, 0),
     ("context.rs", include_str!("../src/context.rs"), 0, 0),
-    ("desktop.rs", include_str!("../src/desktop.rs"), 30, 30),
+    ("desktop.rs", include_str!("../src/desktop.rs"), 51, 51),
     (
         "desktop_state.rs",
         include_str!("../src/desktop_state.rs"),
@@ -97,8 +97,8 @@ fn inventaris_unsafe_per_berkas_tetap() {
         total_blocks += blocks;
         total_allows += allows;
     }
-    assert_eq!(total_blocks, 96);
-    assert_eq!(total_allows, 96);
+    assert_eq!(total_blocks, 117);
+    assert_eq!(total_allows, 117);
 }
 
 #[test]
@@ -137,12 +137,12 @@ fn deny_unsafe_berlaku_di_luar_berkas_ffi() {
     // SECURITY.md menyatakan inventaris yang sama secara terbuka.
     let security = include_str!("../SECURITY.md");
     for claim in [
-        "`src/desktop.rs` | 30",
+        "`src/desktop.rs` | 51",
         "`src/sandbox.rs` | 10",
         "`src/sha256.rs` | 1",
         "`src/main.rs` | 11",
         "`src/uia.rs` | 44",
-        "96 blok",
+        "117 blok",
     ] {
         assert!(security.contains(claim), "SECURITY.md menyebut {claim}");
     }

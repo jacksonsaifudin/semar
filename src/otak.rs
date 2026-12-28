@@ -9,8 +9,14 @@
 //! curl di Linux) sebagai subprocess; kunci dikirim lewat stdin
 //! (berkas konfigurasi curl), tidak pernah lewat argumen proses.
 //!
-//! Penyedia: NVIDIA, Gemini, dan OpenAI lewat format kompatibel
-//! OpenAI; Claude lewat Anthropic Messages API.
+//! Penyedia preset: NVIDIA, Gemini, OpenAI, OpenRouter, Groq,
+//! Cerebras, Together, DeepSeek, Mistral, dan xAI lewat format
+//! kompatibel OpenAI; Claude lewat Anthropic Messages API; Lokal
+//! (Ollama/llama.cpp/LM Studio di komputer Bos sendiri,
+//! 127.0.0.1:11434) yang tidak wajib API key dan tidak mengirim
+//! apa pun keluar komputer; dan Kustom (base URL + model + kunci
+//! isi Bos sendiri) dalam format kompatibel OpenAI maupun
+//! Anthropic.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -44,6 +50,23 @@ pub enum Provider {
     Gemini,
     OpenAi,
     Claude,
+    OpenRouter,
+    Groq,
+    Cerebras,
+    Together,
+    DeepSeek,
+    Mistral,
+    Xai,
+    /// Base URL + model + kunci isi Bos, format kompatibel OpenAI.
+    KustomOpenAi,
+    /// Base URL + model + kunci isi Bos, format Anthropic
+    /// Messages (x-api-key, system terpisah).
+    KustomAnthropic,
+    /// Server model di komputer Bos sendiri (Ollama bawaan).
+    /// Satu-satunya penyedia yang boleh tanpa API key dan yang
+    /// endpoint-nya loopback, jadi mode privasi boleh meloloskan
+    /// egress-nya (penanda: `is_local_provider`).
+    Lokal,
 }
 
 impl Provider {
@@ -53,6 +76,18 @@ impl Provider {
             "gemini" | "google" | "google gemini" => Some(Self::Gemini),
             "openai" | "chatgpt" => Some(Self::OpenAi),
             "claude" | "anthropic" => Some(Self::Claude),
+            "openrouter" => Some(Self::OpenRouter),
+            "groq" => Some(Self::Groq),
+            "cerebras" => Some(Self::Cerebras),
+            "together" | "together ai" | "togetherai" => Some(Self::Together),
+            "deepseek" => Some(Self::DeepSeek),
+            "mistral" | "mistral ai" => Some(Self::Mistral),
+            "xai" | "x.ai" | "grok" => Some(Self::Xai),
+            "kustom" | "kustom-openai" | "custom" | "custom-openai" => Some(Self::KustomOpenAi),
+            "kustom-anthropic" | "custom-anthropic" => Some(Self::KustomAnthropic),
+            "lokal" | "ollama" | "llama.cpp" | "lm studio" | "lmstudio" | "lm-studio" => {
+                Some(Self::Lokal)
+            }
             _ => None,
         }
     }
@@ -63,6 +98,16 @@ impl Provider {
             Self::Gemini => "gemini",
             Self::OpenAi => "openai",
             Self::Claude => "claude",
+            Self::OpenRouter => "openrouter",
+            Self::Groq => "groq",
+            Self::Cerebras => "cerebras",
+            Self::Together => "together",
+            Self::DeepSeek => "deepseek",
+            Self::Mistral => "mistral",
+            Self::Xai => "xai",
+            Self::KustomOpenAi => "kustom-openai",
+            Self::KustomAnthropic => "kustom-anthropic",
+            Self::Lokal => "lokal",
         }
     }
 
@@ -72,6 +117,16 @@ impl Provider {
             Self::Gemini => "Gemini",
             Self::OpenAi => "OpenAI",
             Self::Claude => "Claude",
+            Self::OpenRouter => "OpenRouter",
+            Self::Groq => "Groq",
+            Self::Cerebras => "Cerebras",
+            Self::Together => "Together",
+            Self::DeepSeek => "DeepSeek",
+            Self::Mistral => "Mistral",
+            Self::Xai => "xAI",
+            Self::KustomOpenAi => "Kustom (OpenAI-compatible)",
+            Self::KustomAnthropic => "Kustom (Anthropic-compatible)",
+            Self::Lokal => "Lokal (Ollama)",
         }
     }
 
@@ -81,6 +136,16 @@ impl Provider {
             Self::Gemini => "gemini-3.5-flash-lite",
             Self::OpenAi => "gpt-6-luna",
             Self::Claude => "claude-sonnet-5-6",
+            Self::OpenRouter => "openrouter/auto",
+            Self::Groq => "llama-3.3-70b-versatile",
+            Self::Cerebras => "llama-3.3-70b",
+            Self::Together => "meta-llama/Llama-3.3-70B-Instruct-Turbo",
+            Self::DeepSeek => "deepseek-chat",
+            Self::Mistral => "mistral-small-latest",
+            Self::Xai => "grok-4",
+            // Kustom tidak punya model bawaan: Bos wajib mengisi.
+            Self::KustomOpenAi | Self::KustomAnthropic => "",
+            Self::Lokal => "llama3.2",
         }
     }
 
@@ -92,17 +157,538 @@ impl Provider {
             }
             Self::OpenAi => "https://api.openai.com/v1/chat/completions",
             Self::Claude => "https://api.anthropic.com/v1/messages",
+            Self::OpenRouter => "https://openrouter.ai/api/v1/chat/completions",
+            Self::Groq => "https://api.groq.com/openai/v1/chat/completions",
+            Self::Cerebras => "https://api.cerebras.ai/v1/chat/completions",
+            Self::Together => "https://api.together.xyz/v1/chat/completions",
+            Self::DeepSeek => "https://api.deepseek.com/v1/chat/completions",
+            Self::Mistral => "https://api.mistral.ai/v1/chat/completions",
+            Self::Xai => "https://api.x.ai/v1/chat/completions",
+            // Kustom: endpoint diturunkan dari base URL Bos
+            // (OtakConfig::endpoint); tidak ada bawaan.
+            Self::KustomOpenAi | Self::KustomAnthropic => "",
+            Self::Lokal => "http://127.0.0.1:11434/v1/chat/completions",
         }
     }
 
-    pub fn all() -> [Provider; 4] {
-        [Self::Nvidia, Self::Gemini, Self::OpenAi, Self::Claude]
+    /// True hanya untuk preset di komputer Bos sendiri.
+    /// Endpoint-nya loopback tetap (bukan dari masukan bebas),
+    /// jadi tidak ada jalan mengubahnya jadi alamat luar.
+    /// Kustom ber-base-URL loopback juga lokal, tetapi itu
+    /// ditentukan konfigurasi, bukan preset: lihat
+    /// `provider_is_local` / `OtakConfig::is_local_provider`.
+    pub fn is_local(self) -> bool {
+        matches!(self, Self::Lokal)
+    }
+
+    pub fn is_custom(self) -> bool {
+        matches!(self, Self::KustomOpenAi | Self::KustomAnthropic)
+    }
+
+    /// Format kabel penyedia: menentukan header auth, bentuk
+    /// badan, dan cara membaca balasan.
+    pub fn format(self) -> ApiFormat {
+        match self {
+            Self::Claude | Self::KustomAnthropic => ApiFormat::Anthropic,
+            _ => ApiFormat::OpenAi,
+        }
+    }
+
+    /// Penyedia cloud wajib API key; lokal boleh kosong
+    /// (Ollama/llama.cpp/LM Studio bawaan tidak memintanya).
+    pub fn requires_api_key(self) -> bool {
+        !self.is_local()
+    }
+
+    /// Semua preset tetap (endpoint + model bawaan diketahui).
+    /// Kustom tidak ikut: ia butuh base URL + model dari Bos,
+    /// jadi tidak bisa dibangun dari preset saja.
+    pub fn all() -> [Provider; 12] {
+        [
+            Self::Nvidia,
+            Self::Gemini,
+            Self::OpenAi,
+            Self::Claude,
+            Self::OpenRouter,
+            Self::Groq,
+            Self::Cerebras,
+            Self::Together,
+            Self::DeepSeek,
+            Self::Mistral,
+            Self::Xai,
+            Self::Lokal,
+        ]
+    }
+
+    /// Preset tetap + dua kustom: daftar pilihan panel.
+    pub fn all_with_custom() -> [Provider; 14] {
+        [
+            Self::Nvidia,
+            Self::Gemini,
+            Self::OpenAi,
+            Self::Claude,
+            Self::OpenRouter,
+            Self::Groq,
+            Self::Cerebras,
+            Self::Together,
+            Self::DeepSeek,
+            Self::Mistral,
+            Self::Xai,
+            Self::Lokal,
+            Self::KustomOpenAi,
+            Self::KustomAnthropic,
+        ]
+    }
+}
+
+/// Format kabel API penyedia.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApiFormat {
+    /// POST /chat/completions, Authorization: Bearer, balasan
+    /// choices[].message.content.
+    OpenAi,
+    /// POST /messages, x-api-key + anthropic-version, system
+    /// terpisah, balasan content[].text.
+    Anthropic,
+}
+
+impl ApiFormat {
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::OpenAi => "openai",
+            Self::Anthropic => "anthropic",
+        }
+    }
+}
+
+/// Penanda publik untuk gerbang mode privasi (engine/mandor):
+/// true bila penyedia ini berjalan di komputer Bos sendiri,
+/// sehingga panggilan ke endpoint-nya bukan egress keluar dan
+/// boleh lolos saat mode privasi nyala. Penyedia cloud selalu
+/// false. Fungsi murni, tanpa membaca konfigurasi/berkas.
+pub fn is_local_provider(provider: Provider) -> bool {
+    provider.is_local()
+}
+
+/// Port debug Chrome (CDP): endpoint kustom loopback tidak
+/// boleh menunjuknya, supaya kunci/permintaan model tidak
+/// dikirim ke antarmuka kendali browser Bos.
+pub const PORT_DEBUG_CHROME: u16 = 9222;
+
+/// Batas ukuran respons penyedia yang diterima curl
+/// (`--max-filesize`). Balasan model yang sah jauh di bawah
+/// ini; yang lebih besar ditolak jujur (curl keluar 63).
+pub const BATAS_RESPONS_CURL_BYTES: usize = 2_097_152;
+
+/// Port HUD yang sedang hidup. HUD bind port acak (bukan
+/// konstanta), jadi server mendaftarkan port nyatanya di sini
+/// saat bind dan mencabutnya saat berhenti; endpoint kustom
+/// loopback ke port itu ditolak seperti port debug Chrome.
+static PORT_HUD_HIDUP: Mutex<Vec<u16>> = Mutex::new(Vec::new());
+
+pub(crate) fn catat_port_hud(port: u16) {
+    if port == 0 {
+        return;
+    }
+    let mut daftar = PORT_HUD_HIDUP.lock().unwrap_or_else(|e| e.into_inner());
+    if !daftar.contains(&port) {
+        daftar.push(port);
+    }
+}
+
+pub(crate) fn lupakan_port_hud(port: u16) {
+    let mut daftar = PORT_HUD_HIDUP.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(posisi) = daftar.iter().position(|&p| p == port) {
+        daftar.remove(posisi);
+    }
+}
+
+pub(crate) fn port_hud_hidup(port: u16) -> bool {
+    PORT_HUD_HIDUP
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&port)
+}
+
+/// Kelas host literal untuk penjagaan SSRF. `NamaHost` adalah
+/// nama DNS biasa (bukan literal IP, bukan localhost): hasil
+/// resolusinya tidak bisa dipastikan tanpa DNS, jadi yang
+/// dijaga keras di sini adalah literal dan nama loopback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KelasHost {
+    /// IP literal global yang boleh dituju lewat https.
+    Publik,
+    /// Loopback persis: 127.0.0.1, [::1], atau localhost
+    /// (yang di-pin ke 127.0.0.1 oleh CurlTransport).
+    Loopback,
+    /// IP privat/link-local/unspecified/multicast/reservasi,
+    /// IPv4-mapped/compatible IPv6, bentuk IPv4 lama
+    /// (heksadesimal/oktal/singkat), atau sub-domain localhost.
+    Terlarang,
+    NamaHost,
+}
+
+fn ipv4_non_global(ip: std::net::Ipv4Addr) -> bool {
+    let o = ip.octets();
+    ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_multicast()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        // 0.0.0.0/8 "host ini", 100.64.0.0/10 CGNAT,
+        // 192.0.0.0/24 + 192.88.99.0/24 khusus IETF,
+        // 198.18.0.0/15 benchmarking, 240.0.0.0/4 reservasi.
+        || o[0] == 0
+        || (o[0] == 100 && (64..=127).contains(&o[1]))
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+        || (o[0] == 192 && o[1] == 88 && o[2] == 99)
+        || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+        || o[0] >= 240
+}
+
+fn ipv6_non_global(ip: std::net::Ipv6Addr) -> bool {
+    let seg = ip.segments();
+    // IPv4-mapped (::ffff:a.b.c.d) dan IPv4-compatible
+    // (::a.b.c.d) selalu ditolak: bentuk samar loopback/privat.
+    let mapped = seg[..5] == [0, 0, 0, 0, 0] && seg[5] == 0xffff;
+    let compatible = seg[..6] == [0, 0, 0, 0, 0, 0] && !ip.is_loopback() && !ip.is_unspecified();
+    if mapped || compatible {
+        return true;
+    }
+    // Di luar global unicast 2000::/3 berarti loopback,
+    // unspecified, unique-local fc00::/7, link-local
+    // fe80::/10, multicast ff00::/8, discard, dan kawan-kawan.
+    if seg[0] & 0xe000 != 0x2000 {
+        return true;
+    }
+    // Khusus di dalam 2000::/3: Teredo 2001::/32, ORCHID dan
+    // registry khusus 2001::/23, benchmarking 2001:2::/48,
+    // dokumentasi 2001:db8::/32.
+    if seg[0] == 0x2001 && (seg[1] < 0x0200 || seg[1] == 0x0db8) {
+        return true;
+    }
+    // 6to4 2002::/16 menanam IPv4 di segmen berikutnya;
+    // yang menanam alamat non-global ikut ditolak.
+    if seg[0] == 0x2002 {
+        let tertanam = std::net::Ipv4Addr::new(
+            (seg[1] >> 8) as u8,
+            seg[1] as u8,
+            (seg[2] >> 8) as u8,
+            seg[2] as u8,
+        );
+        if ipv4_non_global(tertanam) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Bentuk IPv4 lama ala inet_aton yang masih diurai curl:
+/// satu angka (2130706433), heksadesimal (0x7f000001), oktal
+/// (0177.0.0.1), atau singkat (127.1). Mengembalikan alamatnya
+/// bila host memang berbentuk begitu; pemanggil menolaknya
+/// apa pun isinya, karena bentuk baku saja yang diterima.
+fn ipv4_bentuk_lama(host: &str) -> Option<std::net::Ipv4Addr> {
+    let bagian: Vec<&str> = host.split('.').collect();
+    if bagian.is_empty() || bagian.len() > 4 {
+        return None;
+    }
+    let mut nilai: Vec<u64> = Vec::new();
+    for potong in &bagian {
+        if potong.is_empty() {
+            return None;
+        }
+        let angka = if let Some(hex) = potong
+            .strip_prefix("0x")
+            .or_else(|| potong.strip_prefix("0X"))
+        {
+            if hex.is_empty() || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+                return None;
+            }
+            u64::from_str_radix(hex, 16).ok()?
+        } else if potong.len() > 1
+            && potong.starts_with('0')
+            && potong.chars().all(|c| ('0'..='7').contains(&c))
+        {
+            u64::from_str_radix(potong, 8).ok()?
+        } else if potong.chars().all(|c| c.is_ascii_digit()) {
+            potong.parse::<u64>().ok()?
+        } else {
+            return None;
+        };
+        nilai.push(angka);
+    }
+    let oktet = |n: u64| u8::try_from(n).ok();
+    match nilai.as_slice() {
+        [a] => {
+            let n = u32::try_from(*a).ok()?;
+            Some(std::net::Ipv4Addr::from(n))
+        }
+        [a, b] if *b <= 0x00ff_ffff => Some(std::net::Ipv4Addr::new(
+            oktet(*a)?,
+            (*b >> 16) as u8,
+            (*b >> 8) as u8,
+            *b as u8,
+        )),
+        [a, b, c] if *c <= 0xffff => Some(std::net::Ipv4Addr::new(
+            oktet(*a)?,
+            oktet(*b)?,
+            (*c >> 8) as u8,
+            *c as u8,
+        )),
+        [a, b, c, d] => Some(std::net::Ipv4Addr::new(
+            oktet(*a)?,
+            oktet(*b)?,
+            oktet(*c)?,
+            oktet(*d)?,
+        )),
+        _ => None,
+    }
+}
+
+/// Klasifikasikan host (tanpa kurung siku IPv6, tanpa port).
+pub(crate) fn kelas_host(host: &str) -> KelasHost {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    let rendah = host.to_ascii_lowercase();
+    if rendah == "localhost" {
+        return KelasHost::Loopback;
+    }
+    if rendah.ends_with(".localhost") {
+        // Sub-domain localhost ikut terurai ke loopback di
+        // banyak resolver, tetapi tidak ikut ter-pin; tolak.
+        return KelasHost::Terlarang;
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) if v4 == std::net::Ipv4Addr::LOCALHOST => KelasHost::Loopback,
+            std::net::IpAddr::V4(v4) if ipv4_non_global(v4) => KelasHost::Terlarang,
+            std::net::IpAddr::V6(v6) if v6 == std::net::Ipv6Addr::LOCALHOST => KelasHost::Loopback,
+            std::net::IpAddr::V6(v6) if ipv6_non_global(v6) => KelasHost::Terlarang,
+            _ => KelasHost::Publik,
+        };
+    }
+    if ipv4_bentuk_lama(host).is_some() {
+        return KelasHost::Terlarang;
+    }
+    KelasHost::NamaHost
+}
+
+/// Urai URL http/https menjadi (skema huruf kecil, host tanpa
+/// kurung siku, port efektif). Kredensial di URL (userinfo)
+/// dan port tidak sah membuat uraian gagal.
+pub(crate) fn urai_url(url: &str) -> Option<(String, String, u16)> {
+    let (skema, sisa) = url.split_once("://")?;
+    let skema = skema.to_ascii_lowercase();
+    if skema != "http" && skema != "https" {
+        return None;
+    }
+    let otoritas = sisa.split(['/', '?', '#']).next().unwrap_or("");
+    if otoritas.is_empty() || otoritas.contains('@') {
+        return None;
+    }
+    let (host, port) = if let Some(after) = otoritas.strip_prefix('[') {
+        let (host, ekor) = after.split_once(']')?;
+        let port = if ekor.is_empty() {
+            None
+        } else {
+            Some(ekor.strip_prefix(':')?)
+        };
+        (host, port)
+    } else {
+        match otoritas.split_once(':') {
+            Some((host, port)) => {
+                if port.contains(':') {
+                    return None;
+                }
+                (host, Some(port))
+            }
+            None => (otoritas, None),
+        }
+    };
+    if host.is_empty() {
+        return None;
+    }
+    let port = match port {
+        Some(port) => {
+            if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            let n: u32 = port.parse().ok()?;
+            if n == 0 || n > 65535 {
+                return None;
+            }
+            n as u16
+        }
+        None if skema == "https" => 443,
+        None => 80,
+    };
+    Some((skema, host.to_string(), port))
+}
+
+/// True bila URL menunjuk loopback persis (127.0.0.1, [::1],
+/// atau localhost yang di-pin CurlTransport ke 127.0.0.1)
+/// dengan skema http/https dan port sah. Nama mirip
+/// (127.0.0.1.evil.com, localhost.evil.com, sub.localhost),
+/// bentuk IP samar (0x7f000001, 127.1, ::ffff:127.0.0.1),
+/// 127.0.0.2, dan URL berkredensial semuanya false: host
+/// dibandingkan utuh, bukan awalan.
+pub fn endpoint_is_loopback(url: &str) -> bool {
+    match urai_url(url.trim()) {
+        Some((_, host, _)) => kelas_host(&host) == KelasHost::Loopback,
+        None => false,
+    }
+}
+
+/// Penanda privasi tingkat pilihan panel: preset Lokal selalu
+/// lokal; kustom lokal hanya bila base URL-nya loopback persis
+/// (literal 127.0.0.1/[::1], atau localhost yang di-pin
+/// CurlTransport ke 127.0.0.1 lewat --resolve, jadi nama itu
+/// tidak bisa dibelokkan DNS ke alamat lain); preset cloud
+/// tidak pernah lokal walau base URL apa pun ditempel (base
+/// URL preset tetap diabaikan). Fungsi murni.
+pub fn provider_is_local(provider: Provider, base_url: Option<&str>) -> bool {
+    if provider.is_local() {
+        return true;
+    }
+    provider.is_custom()
+        && base_url
+            .map(|base| endpoint_is_loopback(base.trim()))
+            .unwrap_or(false)
+}
+
+/// Validasi base URL kustom dan turunkan endpoint penuhnya.
+/// Aturan: skema https ke host publik/nama DNS, atau http
+/// khusus loopback persis; IP privat/link-local/unspecified/
+/// multicast/reservasi dan IPv4-mapped IPv6 ditolak untuk
+/// http maupun https (anti-SSRF ke jaringan Bos/metadata
+/// cloud), dan loopback ke port debug Chrome/HUD ditolak;
+/// kredensial di URL (user:pass@) ditolak; query/fragment
+/// ditolak; tanpa spasi/kontrol/kutip/backslash. Pesan galat
+/// tidak pernah memantulkan URL yang ditempel (bisa memuat
+/// kredensial). Base boleh berakhiran /v1 (ditambah jalur
+/// format) atau sudah endpoint penuh /chat/completions
+/// (/messages untuk Anthropic), yang dipakai apa adanya.
+pub fn custom_endpoint(format: ApiFormat, base_url: &str) -> Result<String, String> {
+    let base = base_url.trim().trim_end_matches('/');
+    let tolak = |sebab: &str| -> String {
+        format!(
+            "Base URL kustom tidak sah ({sebab}). Isi contoh https://api.contoh.com/v1 atau http://127.0.0.1:8080/v1 untuk server di komputer ini, tanpa nama pengguna/kata sandi di URL."
+        )
+    };
+    if base.is_empty() {
+        return Err(tolak("kosong"));
+    }
+    if base.len() > 512
+        || base
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\\' | '?' | '#'))
+    {
+        return Err(tolak("ada spasi, tanda kutip, query, atau fragment"));
+    }
+    let (scheme, rest) = if let Some(rest) = base.strip_prefix("https://") {
+        ("https", rest)
+    } else if let Some(rest) = base.strip_prefix("http://") {
+        ("http", rest)
+    } else {
+        return Err(tolak("skema wajib https, atau http khusus loopback"));
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    if authority.contains('@') {
+        return Err(tolak("ada kredensial di URL"));
+    }
+    if authority.is_empty() {
+        return Err(tolak("host kosong"));
+    }
+    // Host + port opsional; IPv6 dalam kurung siku.
+    let (host, port) = if let Some(after) = authority.strip_prefix('[') {
+        match after.split_once(']') {
+            Some((host, tail)) => {
+                let port = if tail.is_empty() {
+                    None
+                } else if let Some(port) = tail.strip_prefix(':') {
+                    Some(port)
+                } else {
+                    return Err(tolak("bentuk host tidak dikenal"));
+                };
+                (host, port)
+            }
+            None => return Err(tolak("kurung siku IPv6 tidak tertutup")),
+        }
+    } else {
+        match authority.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        }
+    };
+    if host.is_empty()
+        || !host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | ':'))
+        || host.starts_with(['-', '.'])
+        || host.ends_with(['-', '.'])
+        || host.contains("..")
+    {
+        return Err(tolak("host tidak sah"));
+    }
+    if let Some(port) = port {
+        if port.is_empty()
+            || !port.chars().all(|c| c.is_ascii_digit())
+            || port
+                .parse::<u32>()
+                .map(|n| n == 0 || n > 65535)
+                .unwrap_or(true)
+        {
+            return Err(tolak("port tidak sah"));
+        }
+    }
+    let port_efektif: u16 = match port {
+        Some(port) => port.parse().unwrap_or(0),
+        None if scheme == "https" => 443,
+        None => 80,
+    };
+    let kelas = kelas_host(host);
+    if kelas == KelasHost::Terlarang {
+        return Err(tolak(
+            "alamat IP privat/lokal khusus tidak boleh dituju; pakai https ke penyedia publik atau loopback 127.0.0.1/localhost/[::1] untuk server di komputer ini",
+        ));
+    }
+    if kelas == KelasHost::Loopback
+        && (port_efektif == PORT_DEBUG_CHROME || port_hud_hidup(port_efektif))
+    {
+        return Err(tolak(
+            "port loopback itu milik debug Chrome atau panel SEMAR sendiri, bukan server model",
+        ));
+    }
+    if scheme == "http" && kelas != KelasHost::Loopback {
+        return Err(tolak(
+            "http hanya boleh ke loopback; alamat luar wajib https",
+        ));
+    }
+    if path.contains("..") {
+        return Err(tolak("jalur mengandung .."));
+    }
+    let suffix = match format {
+        ApiFormat::OpenAi => "/chat/completions",
+        ApiFormat::Anthropic => "/messages",
+    };
+    if base.ends_with(suffix) {
+        Ok(base.to_string())
+    } else {
+        Ok(format!("{base}{suffix}"))
     }
 }
 
 pub struct OtakConfig {
     pub provider: Provider,
     pub model: String,
+    /// Base URL kustom isi Bos (sudah tervalidasi); None untuk
+    /// preset tetap. Bukan rahasia: boleh tampil di panel.
+    pub base_url: Option<String>,
     key: Vec<u8>,
     /// Hanya untuk tes penyedia tiruan lokal; tidak pernah
     /// disimpan ke berkas.
@@ -114,6 +700,7 @@ impl Clone for OtakConfig {
         Self {
             provider: self.provider,
             model: self.model.clone(),
+            base_url: self.base_url.clone(),
             key: self.key.clone(),
             endpoint_override: self.endpoint_override.clone(),
         }
@@ -125,6 +712,7 @@ impl std::fmt::Debug for OtakConfig {
         f.debug_struct("OtakConfig")
             .field("provider", &self.provider)
             .field("model", &self.model)
+            .field("base_url", &self.base_url)
             .field("key", &"[REDACTED]")
             .finish()
     }
@@ -138,12 +726,28 @@ impl Drop for OtakConfig {
 
 impl OtakConfig {
     pub fn new(provider: Provider, model: Option<&str>, key: &str) -> Result<Self, String> {
+        Self::new_with_base_url(provider, model, key, None)
+    }
+
+    /// Bangun konfigurasi; `base_url` wajib untuk kustom dan
+    /// diabaikan untuk preset tetap. Kustom juga wajib model
+    /// eksplisit (tidak ada bawaan) dan wajib kunci, termasuk
+    /// kustom loopback (isi kunci apa pun bila server lokal
+    /// tidak memeriksanya; preset Lokal yang tanpa kunci).
+    pub fn new_with_base_url(
+        provider: Provider,
+        model: Option<&str>,
+        key: &str,
+        base_url: Option<&str>,
+    ) -> Result<Self, String> {
         let key = key.trim();
-        if key.is_empty() {
-            return Err(
-                "API key kosong. Tempel kunci dari penyedia AI pilihan Bos, lalu tekan Simpan."
-                    .to_string(),
-            );
+        // Kunci kosong hanya sah untuk penyedia lokal; cloud
+        // tanpa kunci ditolak di sini, bukan gagal di server.
+        if key.is_empty() && provider.requires_api_key() {
+            return Err(format!(
+                "API key {} kosong. Tempel kunci dari penyedia AI pilihan Bos, lalu tekan Simpan. (Penyedia Lokal tidak butuh kunci.)",
+                provider.label()
+            ));
         }
         if key.len() > 512 || key.chars().any(|c| c.is_whitespace() || c.is_control()) {
             return Err(
@@ -151,7 +755,27 @@ impl OtakConfig {
                     .to_string(),
             );
         }
+        let base_url = if provider.is_custom() {
+            let base = base_url.map(str::trim).filter(|b| !b.is_empty());
+            let Some(base) = base else {
+                return Err(format!(
+                    "Base URL {} belum diisi, Bos. Isi contoh https://api.contoh.com/v1, lalu tekan Tes sambungan.",
+                    provider.label()
+                ));
+            };
+            // Validasi sekarang; endpoint diturunkan saat dipakai.
+            custom_endpoint(provider.format(), base)?;
+            Some(base.trim_end_matches('/').to_string())
+        } else {
+            None
+        };
         let model = model.map(str::trim).filter(|m| !m.is_empty());
+        if provider.is_custom() && model.is_none() {
+            return Err(format!(
+                "Nama model {} belum diisi, Bos. Kustom tidak punya model bawaan; isi nama model persis dari penyedianya.",
+                provider.label()
+            ));
+        }
         let model = match model {
             Some(model) => {
                 if model.len() > 128
@@ -159,10 +783,16 @@ impl OtakConfig {
                         c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':')
                     })
                 {
-                    return Err(format!(
-                        "Nama model tidak valid: {model}. Kosongkan saja untuk memakai model bawaan {}.",
-                        provider.label()
-                    ));
+                    return Err(if provider.is_custom() {
+                        format!(
+                            "Nama model tidak valid: {model}. Isi nama model persis dari penyedianya (huruf, angka, - _ . / :)."
+                        )
+                    } else {
+                        format!(
+                            "Nama model tidak valid: {model}. Kosongkan saja untuk memakai model bawaan {}.",
+                            provider.label()
+                        )
+                    });
                 }
                 model.to_string()
             }
@@ -171,6 +801,7 @@ impl OtakConfig {
         Ok(Self {
             provider,
             model,
+            base_url,
             key: key.as_bytes().to_vec(),
             endpoint_override: None,
         })
@@ -183,11 +814,65 @@ impl OtakConfig {
     /// Ganti penyedia/model memakai kunci yang sudah tersimpan
     /// (Bos tidak perlu menempel ulang hanya untuk ganti model).
     pub fn retarget(&self, provider: Provider, model: Option<&str>) -> Result<Self, String> {
-        Self::new(provider, model, self.key_str())
+        self.retarget_with_base_url(provider, model, None)
+    }
+
+    /// Seperti retarget, dengan base URL baru bila diberikan;
+    /// tanpa base URL baru, base URL kustom tersimpan dipakai
+    /// lagi (ganti model saja tidak perlu isi ulang).
+    pub fn retarget_with_base_url(
+        &self,
+        provider: Provider,
+        model: Option<&str>,
+        base_url: Option<&str>,
+    ) -> Result<Self, String> {
+        let base = match base_url.map(str::trim).filter(|b| !b.is_empty()) {
+            Some(base) => Some(base),
+            None if provider.is_custom() && self.provider == provider => self.base_url.as_deref(),
+            None => None,
+        };
+        // Model kustom kosong saat retarget = model tersimpan.
+        let model = match model.map(str::trim).filter(|m| !m.is_empty()) {
+            Some(model) => Some(model),
+            None if provider.is_custom() && self.provider == provider => Some(self.model.as_str()),
+            None => None,
+        };
+        Self::new_with_base_url(provider, model, self.key_str(), base)
     }
 
     pub fn label(&self) -> String {
         format!("{} ({})", self.provider.label(), self.model)
+    }
+
+    /// Endpoint yang benar-benar akan dipanggil: override tes,
+    /// else turunan base URL kustom, else preset tetap.
+    pub fn endpoint(&self) -> String {
+        if let Some(url) = &self.endpoint_override {
+            return url.clone();
+        }
+        if self.provider.is_custom() {
+            if let Some(base) = &self.base_url {
+                if let Ok(url) = custom_endpoint(self.provider.format(), base) {
+                    return url;
+                }
+            }
+            return String::new();
+        }
+        self.provider.endpoint().to_string()
+    }
+
+    /// Penanda mode privasi untuk konfigurasi ini: preset Lokal
+    /// atau kustom loopback, DAN endpoint yang benar-benar akan
+    /// dipanggil loopback persis. Override tes ke alamat luar
+    /// menggugurkannya, jadi gerbang privasi tidak bisa
+    /// diloloskan lewat override.
+    pub fn is_local_provider(&self) -> bool {
+        provider_is_local(self.provider, self.base_url.as_deref())
+            && endpoint_is_loopback(&self.endpoint())
+    }
+
+    pub fn has_key(&self) -> bool {
+        !self.key.is_empty()
     }
 }
 
@@ -195,18 +880,32 @@ impl OtakConfig {
 pub struct OtakStatus {
     pub provider: Option<Provider>,
     pub model: String,
+    /// Upgrade kepintaran terpasang dan siap dipakai. Untuk
+    /// penyedia lokal ini true walau tanpa API key (memang
+    /// tidak dibutuhkan); pemakai lama yang membaca has_key
+    /// sebagai "guru siap" tetap benar.
     pub has_key: bool,
+    /// Penyedia terpasang berjalan di komputer Bos sendiri
+    /// (penanda mode privasi; lihat `is_local_provider`).
+    pub is_local: bool,
+    /// Base URL kustom terpasang (kosong untuk preset tetap).
+    pub base_url: String,
 }
 
 impl OtakStatus {
     pub fn describe(&self) -> String {
         match self.provider {
+            Some(provider) if self.has_key && self.is_local => format!(
+                "Upgrade kepintaran terpasang: {} model {} di komputer ini sendiri, tanpa mengirim apa pun keluar.",
+                provider.label(),
+                self.model
+            ),
             Some(provider) if self.has_key => format!(
                 "Upgrade kepintaran terpasang: {} model {}. Kunci tersimpan aman di komputer ini dan tidak ditampilkan lagi.",
                 provider.label(),
                 self.model
             ),
-            _ => "Upgrade kepintaran (opsional) belum dipasang; otak lokal SEMAR tetap bekerja tanpa kunci. Bila mau, pilih penyedia (NVIDIA/Gemini/OpenAI/Claude), tempel API key sekali, lalu tekan Tes sambungan dan Simpan.".to_string(),
+            _ => "Upgrade kepintaran (opsional) belum dipasang; otak lokal SEMAR tetap bekerja tanpa kunci. Bila mau, pilih penyedia preset lalu tempel API key sekali, pilih Lokal (Ollama di komputer ini, tanpa kunci), atau Kustom dengan base URL sendiri, lalu tekan Tes sambungan dan Simpan.".to_string(),
         }
     }
 }
@@ -278,11 +977,15 @@ impl OtakStore {
                 provider: Some(config.provider),
                 model: config.model.clone(),
                 has_key: true,
+                is_local: config.is_local_provider(),
+                base_url: config.base_url.clone().unwrap_or_default(),
             },
             None => OtakStatus {
                 provider: None,
                 model: String::new(),
                 has_key: false,
+                is_local: false,
+                base_url: String::new(),
             },
         }
     }
@@ -318,8 +1021,12 @@ fn load_config(path: &std::path::Path) -> Option<OtakConfig> {
     let text = std::fs::read_to_string(path).ok()?;
     let provider = Provider::parse(&json_string_after(&text, "provider")?)?;
     let model = json_string_after(&text, "model");
-    let key = json_string_after(&text, "key")?;
-    OtakConfig::new(provider, model.as_deref(), &key).ok()
+    // Kunci boleh tidak ada/kosong khusus penyedia lokal;
+    // untuk cloud OtakConfig::new menolaknya dan konfigurasi
+    // dianggap belum terpasang.
+    let key = json_string_after(&text, "key").unwrap_or_default();
+    let base_url = json_string_after(&text, "base_url");
+    OtakConfig::new_with_base_url(provider, model.as_deref(), &key, base_url.as_deref()).ok()
 }
 
 fn write_config(path: &std::path::Path, config: &OtakConfig) -> Result<(), String> {
@@ -345,10 +1052,11 @@ fn write_config(path: &std::path::Path, config: &OtakConfig) -> Result<(), Strin
         crate::sha256::random_hex(8)
     ));
     let content = format!(
-        "{{\"provider\":{},\"model\":{},\"key\":{}}}\n",
+        "{{\"provider\":{},\"model\":{},\"key\":{},\"base_url\":{}}}\n",
         escape_json(config.provider.id()),
         escape_json(&config.model),
-        escape_json(config.key_str())
+        escape_json(config.key_str()),
+        escape_json(config.base_url.as_deref().unwrap_or(""))
     );
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -465,10 +1173,11 @@ pub struct HttpRequestSpec {
     pub body: String,
 }
 
-/// Bentuk permintaan persis per penyedia. NVIDIA/Gemini/OpenAI
-/// memakai format kompatibel OpenAI (Authorization: Bearer);
-/// Claude memakai Anthropic Messages API (x-api-key +
-/// anthropic-version, system terpisah dari messages).
+/// Bentuk permintaan persis per penyedia. Semua preset selain
+/// Claude dan kustom OpenAI memakai format kompatibel OpenAI
+/// (Authorization: Bearer); Claude dan kustom Anthropic memakai
+/// Anthropic Messages API (x-api-key + anthropic-version,
+/// system terpisah dari messages).
 /// Parameter per penyedia/model yang benar untuk model bawaan
 /// sekarang (diperiksa dari dokumentasi penyedia, Des 2026):
 /// - NVIDIA Qwen/GLM: chat_template_kwargs.enable_thinking=false.
@@ -526,6 +1235,12 @@ fn provider_params(config: &OtakConfig, max_tokens: u32) -> (String, u32) {
                 )
             }
         }
+        Provider::KustomAnthropic => {
+            // Gateway Anthropic-compatible generik: hanya
+            // max_tokens wajib; parameter khas Claude
+            // (output_config) tidak dikirim ke gateway asing.
+            (format!(",\"max_tokens\":{max_tokens}"), max_tokens)
+        }
         Provider::Claude => {
             let room = max_tokens.saturating_add(1500);
             (
@@ -533,6 +1248,14 @@ fn provider_params(config: &OtakConfig, max_tokens: u32) -> (String, u32) {
                 room,
             )
         }
+        // Preset kompatibel OpenAI generik (OpenRouter, Groq,
+        // Cerebras, Together, DeepSeek, Mistral, xAI, Lokal,
+        // kustom OpenAI): max_tokens + temperature 0 diterima
+        // semuanya.
+        _ => (
+            format!(",\"max_tokens\":{max_tokens},\"temperature\":0"),
+            max_tokens,
+        ),
     }
 }
 
@@ -542,12 +1265,9 @@ pub fn build_request(
     user: &str,
     max_tokens: u32,
 ) -> HttpRequestSpec {
-    let url = config
-        .endpoint_override
-        .clone()
-        .unwrap_or_else(|| config.provider.endpoint().to_string());
-    match config.provider {
-        Provider::Claude => HttpRequestSpec {
+    let url = config.endpoint();
+    match config.provider.format() {
+        ApiFormat::Anthropic => HttpRequestSpec {
             method: "POST",
             url,
             headers: vec![
@@ -563,24 +1283,30 @@ pub fn build_request(
                 escape_json(user),
             ),
         },
-        Provider::Nvidia | Provider::Gemini | Provider::OpenAi => HttpRequestSpec {
-            method: "POST",
-            url,
-            headers: vec![
-                (
+        ApiFormat::OpenAi => {
+            // Header auth hanya bila kunci ada: lokal tanpa
+            // kunci tidak mengirim "Bearer " kosong.
+            let mut headers = Vec::new();
+            if config.has_key() {
+                headers.push((
                     "Authorization".to_string(),
                     format!("Bearer {}", config.key_str()),
+                ));
+            }
+            headers.push(("Content-Type".to_string(), "application/json".to_string()));
+            HttpRequestSpec {
+                method: "POST",
+                url,
+                headers,
+                body: format!(
+                    "{{\"model\":{}{},\"messages\":[{{\"role\":\"system\",\"content\":{}}},{{\"role\":\"user\",\"content\":{}}}]}}",
+                    escape_json(&config.model),
+                    provider_params(config, max_tokens).0,
+                    escape_json(system),
+                    escape_json(user),
                 ),
-                ("Content-Type".to_string(), "application/json".to_string()),
-            ],
-            body: format!(
-                "{{\"model\":{}{},\"messages\":[{{\"role\":\"system\",\"content\":{}}},{{\"role\":\"user\",\"content\":{}}}]}}",
-                escape_json(&config.model),
-                provider_params(config, max_tokens).0,
-                escape_json(system),
-                escape_json(user),
-            ),
-        },
+            }
+        }
     }
 }
 
@@ -653,6 +1379,11 @@ impl CurlTransport {
             "5",
             "--max-time",
             "16",
+            // Respons raksasa ditolak curl sendiri (keluar 63),
+            // bukan ditampung utuh ke memori. Nilai ini harus
+            // sama dengan BATAS_RESPONS_CURL_BYTES.
+            "--max-filesize",
+            "2097152",
             "-A",
             "SEMAR/0.9.0",
             "-w",
@@ -660,6 +1391,32 @@ impl CurlTransport {
             "-K",
             "-",
         ]
+    }
+
+    /// Pin --resolve untuk host localhost: nama itu tidak
+    /// pernah diserahkan ke DNS/hosts yang bisa membelokkannya
+    /// ke alamat lain, selalu 127.0.0.1 pada port efektifnya.
+    /// Literal 127.0.0.1 dan [::1] tidak butuh pin.
+    pub fn pin_localhost(url: &str) -> Option<String> {
+        let (_, host, port) = urai_url(url)?;
+        if host.eq_ignore_ascii_case("localhost") {
+            Some(format!("{host}:{port}:127.0.0.1"))
+        } else {
+            None
+        }
+    }
+
+    /// Argumen curl untuk satu permintaan: `args()` plus
+    /// `--resolve localhost:PORT:127.0.0.1` bila tujuannya
+    /// localhost (dipasang sebelum `-K -`).
+    pub fn args_untuk(spec: &HttpRequestSpec) -> Vec<String> {
+        let mut args: Vec<String> = Self::args().into_iter().map(str::to_string).collect();
+        if let Some(pin) = Self::pin_localhost(&spec.url) {
+            let posisi = args.len().saturating_sub(2);
+            args.insert(posisi, "--resolve".to_string());
+            args.insert(posisi + 1, pin);
+        }
+        args
     }
 
     /// Konfigurasi curl yang dikirim lewat stdin: header kunci
@@ -689,6 +1446,87 @@ impl CurlTransport {
             ));
         }
         out
+    }
+}
+
+/// Cuplikan stderr curl yang aman ditampilkan: nilai rahasia
+/// persis (kunci di header) dihapus dulu, pola rahasia lain
+/// diredaksi, karakter kontrol dibuang, dipotong 160 karakter.
+pub(crate) fn cuplikan_stderr_aman(stderr: &[u8], rahasia: &[String]) -> String {
+    let mut teks = String::from_utf8_lossy(stderr).into_owned();
+    for nilai in rahasia {
+        if !nilai.is_empty() {
+            teks = teks.replace(nilai.as_str(), "[direduksi]");
+        }
+    }
+    let bersih = crate::routing::redact_sensitive(&teks);
+    let mut out = String::new();
+    let mut spasi_terakhir = true;
+    for c in bersih.chars() {
+        if c.is_control() || c.is_whitespace() {
+            if !spasi_terakhir {
+                out.push(' ');
+                spasi_terakhir = true;
+            }
+        } else {
+            out.push(c);
+            spasi_terakhir = false;
+        }
+        if out.chars().count() > 160 {
+            break;
+        }
+    }
+    let out = out.trim().to_string();
+    if out.chars().count() > 160 {
+        let potong: String = out.chars().take(160).collect();
+        format!("{}…", potong.trim_end())
+    } else {
+        out
+    }
+}
+
+/// Nilai header yang tidak boleh muncul di galat/stderr:
+/// isi header auth utuh plus token sesudah "Bearer ".
+fn rahasia_header(headers: &[(String, String)]) -> Vec<String> {
+    let mut rahasia = Vec::new();
+    for (nama, nilai) in headers {
+        if nama.eq_ignore_ascii_case("authorization") || nama.eq_ignore_ascii_case("x-api-key") {
+            rahasia.push(nilai.clone());
+            if let Some(token) = nilai.strip_prefix("Bearer ") {
+                rahasia.push(token.to_string());
+            }
+        }
+    }
+    rahasia
+}
+
+/// Penjagaan tujuan sebelum curl jalan (lapis kedua sesudah
+/// validasi konfigurasi): literal IP terlarang dan loopback
+/// ke port debug Chrome/HUD tidak pernah dituju, http hanya
+/// ke loopback. Konfigurasi lama tersimpan atau override yang
+/// lolos dari validasi panel tetap tertahan di sini.
+fn validasi_tujuan_curl(url: &str) -> Result<(), String> {
+    let Some((skema, host, port)) = urai_url(url) else {
+        return Err(
+            "Alamat penyedia AI tidak sah, jadi panggilan tidak dikirim. Periksa base URL di panel Upgrade kepintaran, Bos."
+                .to_string(),
+        );
+    };
+    match kelas_host(&host) {
+        KelasHost::Terlarang => Err(
+            "Alamat penyedia AI menunjuk IP privat/lokal khusus, jadi panggilan tidak dikirim demi keamanan. Pakai https ke penyedia publik atau loopback 127.0.0.1/localhost/[::1], Bos."
+                .to_string(),
+        ),
+        KelasHost::Loopback if port == PORT_DEBUG_CHROME || port_hud_hidup(port) => Err(
+            "Alamat penyedia AI menunjuk port debug Chrome atau panel SEMAR sendiri, jadi panggilan tidak dikirim. Periksa port server model lokal Bos."
+                .to_string(),
+        ),
+        KelasHost::Loopback => Ok(()),
+        _ if skema == "https" => Ok(()),
+        _ => Err(
+            "Alamat penyedia AI memakai http ke alamat luar, jadi panggilan tidak dikirim. Alamat luar wajib https, Bos."
+                .to_string(),
+        ),
     }
 }
 
@@ -736,9 +1574,10 @@ impl CurlTransport {
         spec: &HttpRequestSpec,
         body_file: Option<&std::path::Path>,
     ) -> Result<(u16, String), String> {
+        validasi_tujuan_curl(&spec.url)?;
         let mut command = std::process::Command::new(&self.program);
         command
-            .args(Self::args())
+            .args(Self::args_untuk(spec))
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
@@ -761,11 +1600,30 @@ impl CurlTransport {
         let output = child
             .wait_with_output()
             .map_err(|e| format!("Panggilan ke penyedia AI terputus: {e}. Coba lagi."))?;
+        let exit_awal = output.status.code().unwrap_or(-1);
+        if exit_awal == 63 {
+            // --max-filesize: respons melewati batas dan curl
+            // memutusnya; jujur soal itu, bukan "jaringan gagal".
+            let cuplikan = cuplikan_stderr_aman(&output.stderr, &rahasia_header(&spec.headers));
+            let rincian = if cuplikan.is_empty() {
+                String::new()
+            } else {
+                format!(" Rincian curl: {cuplikan}")
+            };
+            return Err(format!(
+                "Respons penyedia AI terlalu besar (melebihi {BATAS_RESPONS_CURL_BYTES} byte) dan ditolak, Bos. Ini bukan soal kunci; coba lagi, dan bila berulang ganti model/penyedia di panel Upgrade kepintaran.{rincian}"
+            ));
+        }
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         let (body, code) = match stdout.rsplit_once('\n') {
             Some((body, code)) => (body.to_string(), code.trim().parse::<u16>().unwrap_or(0)),
             None => (stdout, 0),
         };
+        if body.len() > BATAS_RESPONS_CURL_BYTES {
+            return Err(format!(
+                "Respons penyedia AI terlalu besar (melebihi {BATAS_RESPONS_CURL_BYTES} byte) dan ditolak, Bos. Ini bukan soal kunci; coba lagi sebentar."
+            ));
+        }
         if code == 0 {
             let exit = output.status.code().unwrap_or(-1);
             let sebab = match exit {
@@ -782,8 +1640,14 @@ impl CurlTransport {
             // supaya pemanggil tidak mengulang sia-sia dan pesan
             // akhirnya jujur soal timeout, bukan jaringan umum.
             let prefix = if exit == 28 { "TIMEOUT:" } else { "" };
+            let cuplikan = cuplikan_stderr_aman(&output.stderr, &rahasia_header(&spec.headers));
+            let rincian = if cuplikan.is_empty() {
+                String::new()
+            } else {
+                format!(" Rincian curl: {cuplikan}")
+            };
             return Err(format!(
-                "{prefix}Penyedia AI tidak terjangkau (curl keluar {exit}: {sebab}). Ini bukan soal kunci. Coba lagi sebentar, Bos; bila berulang, ganti penyedia/model di panel Upgrade kepintaran."
+                "{prefix}Penyedia AI tidak terjangkau (curl keluar {exit}: {sebab}). Ini bukan soal kunci. Coba lagi sebentar, Bos; bila berulang, ganti penyedia/model di panel Upgrade kepintaran.{rincian}"
             ));
         }
         Ok((code, body))
@@ -877,9 +1741,9 @@ pub fn extract_reply(provider: Provider, body: &str) -> Result<String, String> {
 }
 
 fn extract_reply_marked(provider: Provider, body: &str) -> Result<String, String> {
-    let text = match provider {
-        Provider::Claude => json_string_after(body, "text"),
-        Provider::Nvidia | Provider::Gemini | Provider::OpenAi => {
+    let text = match provider.format() {
+        ApiFormat::Anthropic => json_string_after(body, "text"),
+        ApiFormat::OpenAi => {
             json_string_after(body, "content")
                 .filter(|text| !text.trim().is_empty())
                 // Model berpikir kadang hanya mengisi
@@ -892,7 +1756,16 @@ fn extract_reply_marked(provider: Provider, body: &str) -> Result<String, String
     match text {
         Some(text) if !text.trim().is_empty() => Ok(text),
         _ => {
+            // finish_reason dari badan penyedia tidak dipantulkan
+            // mentah (bisa memuat apa saja, termasuk kunci):
+            // hanya bentuk token pendek yang lolos.
             let finish = json_string_after(body, "finish_reason")
+                .filter(|f| {
+                    !f.is_empty()
+                        && f.len() <= 40
+                        && f.chars()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                })
                 .unwrap_or_else(|| "tidak diketahui".to_string());
             Err(format!(
                 "{EMPTY_REPLY_MARKER}Balasan {} kosong (finish_reason={finish}): model kehabisan token untuk berpikir sebelum menjawab. Sudah diminta ulang; bila berulang, ganti model di panel Upgrade kepintaran.",
@@ -928,6 +1801,15 @@ fn http_error_message_body(config: &OtakConfig, code: u16, body: &str) -> String
         })
         .unwrap_or_default();
     let base = match code {
+        401 | 403 if config.is_local_provider() => format!(
+            "Server lokal menolak permintaan (HTTP {code}). Ollama bawaan tidak meminta kunci; periksa apakah server model lokal Bos (Ollama/llama.cpp/LM Studio) berjalan dan tidak mengunci API-nya, lalu tekan Tes sambungan lagi."
+        ),
+        404 if config.is_local_provider() => format!(
+            "Model {} belum ada di server lokal (HTTP 404). Unduh dulu modelnya, contoh untuk Ollama: ollama pull {}, atau kosongkan kolom model untuk memakai bawaan {}, lalu simpan lagi.",
+            config.model,
+            config.model,
+            config.provider.default_model()
+        ),
         401 | 403 => format!(
             "Kunci API {label} ditolak (HTTP {code}). Sebabnya kunci salah/kedaluwarsa. Langkahnya: salin kunci yang benar dari {label}, tempel ulang di panel Upgrade kepintaran, lalu tekan Tes sambungan."
         ),
@@ -968,8 +1850,12 @@ fn send_watchdog(
     match rx.recv_timeout(limit) {
         Ok(result) => result,
         Err(_) => Err(format!(
-            "TIMEOUT:{label} tidak menjawab dalam {} detik, jadi panggilan saya batalkan supaya SEMAR tidak menggantung. Sebabnya biasanya jaringan lambat atau penyedia sedang sibuk. Ucapkan perintahnya lagi untuk coba lagi, Bos.",
-            limit.as_secs().max(1)
+            "TIMEOUT:{label} tidak menjawab dalam {}, jadi panggilan saya batalkan supaya SEMAR tidak menggantung. Sebabnya biasanya jaringan lambat atau penyedia sedang sibuk. Ucapkan perintahnya lagi untuk coba lagi, Bos.",
+            if limit >= Duration::from_secs(1) {
+                format!("{} detik", limit.as_secs())
+            } else {
+                format!("{} ms", limit.as_millis())
+            }
         )),
     }
 }
@@ -1067,7 +1953,8 @@ pub fn test_connection(
     transport: &Arc<dyn Transport>,
 ) -> Result<String, String> {
     let spec = build_test_request(config);
-    let deadline = Instant::now() + TEST_TIMEOUT;
+    let started = Instant::now();
+    let deadline = started + TEST_TIMEOUT;
     let mut last_error = String::new();
     for attempt in 0..1 {
         let _ = attempt;
@@ -1081,12 +1968,38 @@ pub fn test_connection(
             TEST_TIMEOUT.min(remaining),
             config.provider.label(),
         ) {
-            Ok((200..=299, _body)) => {
-                return Ok(format!(
-                    "Sambungan {} berhasil: model {} benar-benar menjawab tes. Tekan Simpan supaya SEMAR memakainya seterusnya.",
-                    config.provider.label(),
-                    config.model
-                ));
+            Ok((code @ 200..=299, body)) => {
+                // HTTP 2xx saja belum bukti model bisa dipakai:
+                // isi balasan wajib terbaca sebagai jawaban model
+                // (extract_reply), bukan badan kosong/bentuk lain
+                // dari gateway yang salah alamat.
+                return match extract_reply(config.provider, &body) {
+                    Ok(_) => Ok(format!(
+                        "Sambungan {} berhasil: model {} benar-benar menjawab tes dalam {} ms. Tekan Simpan supaya SEMAR memakainya seterusnya.",
+                        config.provider.label(),
+                        config.model,
+                        started.elapsed().as_millis()
+                    )),
+                    Err(reason) => {
+                        let reason = reason.replace("Sudah diminta ulang; ", "");
+                        let masked = if config.key_str().is_empty() {
+                            reason
+                        } else {
+                            reason.replace(config.key_str(), "[direduksi]")
+                        };
+                        let bersih: String = crate::routing::redact_sensitive(&masked)
+                            .chars()
+                            .filter(|c| !c.is_control())
+                            .take(200)
+                            .collect();
+                        Err(format!(
+                            "Sambungan {} menjawab HTTP {code} tetapi isi balasannya kosong/tidak sah, jadi model {} belum terbukti bisa dipakai. {} Periksa nama model dan format penyedia di panel, lalu tes lagi, Bos.",
+                            config.provider.label(),
+                            config.model,
+                            bersih.trim()
+                        ))
+                    }
+                };
             }
             Ok((code, body)) => {
                 last_error = http_error_message_body(config, code, &body);
@@ -1191,9 +2104,20 @@ impl OtakPlanner {
         self.store.config().map(|config| config.label())
     }
 
+    /// Penanda mode privasi: true bila guru yang terpasang
+    /// adalah penyedia lokal (endpoint loopback), sehingga
+    /// gerbang egress boleh meloloskannya saat privasi nyala.
+    /// Belum terpasang = false (paling restriktif).
+    pub fn is_local_provider(&self) -> bool {
+        self.store
+            .config()
+            .map(|config| config.is_local_provider())
+            .unwrap_or(false)
+    }
+
     fn config(&self) -> Result<OtakConfig, String> {
         self.store.config().ok_or_else(|| {
-            "Upgrade kepintaran (opsional) belum dipasang, Bos; otak lokal tetap bekerja. Bila mau memasangnya: di panel SEMAR bagian Upgrade kepintaran, pilih penyedia (NVIDIA/Gemini/OpenAI/Claude), tempel API key sekali, tekan Tes sambungan lalu Simpan.".to_string()
+            "Upgrade kepintaran (opsional) belum dipasang, Bos; otak lokal tetap bekerja. Bila mau memasangnya: di panel SEMAR bagian Upgrade kepintaran, pilih penyedia preset lalu tempel API key sekali, pilih Lokal (Ollama, tanpa kunci), atau Kustom dengan base URL sendiri, tekan Tes sambungan lalu Simpan.".to_string()
         })
     }
 }
@@ -1210,6 +2134,10 @@ fn extract_json_object(text: &str) -> &str {
 }
 
 impl Planner for OtakPlanner {
+    fn is_local(&self) -> bool {
+        self.is_local_provider()
+    }
+
     fn plan(&self, request: &PlanRequest) -> Result<Plan, String> {
         let config = self.config()?;
         let user = compact_plan_prompt(request);

@@ -1846,3 +1846,461 @@ pub fn token_report(dom_text: &str, screenshot_png_bytes: usize) -> TokenReport 
         saving_percent,
     }
 }
+
+// ----------------------------------------------------------------
+// Auto-attach: temukan tab aktif Chrome lewat /json/list
+// ----------------------------------------------------------------
+
+/// Port debug CDP baku Chrome (`--remote-debugging-port=9222`).
+pub const CDP_DEBUG_PORT: u16 = 9222;
+/// Batas badan `/json/list`. Daftar target nyata hanya
+/// beberapa KiB; 1 MiB sudah sangat longgar.
+pub const MAX_TARGET_LIST_BYTES: usize = 1_048_576;
+/// Deadline TOTAL ambil daftar target (sambung + kirim +
+/// baca). Auto-attach harus cepat gagal jujur, bukan
+/// menggantung perintah pengguna.
+pub const TARGET_LIST_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Satu target tab dari `/json/list` yang sudah lolos
+/// validasi URL WebSocket loopback persis.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CdpTarget {
+    pub id: String,
+    pub title: String,
+    pub url: String,
+    pub ws_url: String,
+}
+
+/// Validasi URL WebSocket tab persis bentuk Chrome lokal:
+/// `ws://127.0.0.1:9222/devtools/page/<id>`. Host lain
+/// (termasuk `localhost`/`::1` yang sah untuk sambung manual),
+/// port lain, skema `wss`, userinfo, dan path lain ditolak:
+/// daftar target datang dari jaringan lokal dan tidak boleh
+/// mengarahkan SEMAR ke endpoint mana pun selain tab Chrome
+/// di port debug baku.
+pub fn validate_debug_ws_url(url: &str) -> Result<(), String> {
+    let (host, port, path) = parse_ws_url(url)?;
+    if host != "127.0.0.1" || port != CDP_DEBUG_PORT {
+        return Err(format!(
+            "CDP: webSocketDebuggerUrl '{url}' bukan loopback persis \
+             ws://127.0.0.1:{CDP_DEBUG_PORT}/...; ditolak"
+        ));
+    }
+    let id = path.strip_prefix("/devtools/page/").ok_or_else(|| {
+        format!("CDP: webSocketDebuggerUrl '{url}' bukan path /devtools/page/<id>; ditolak")
+    })?;
+    if id.is_empty()
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(format!(
+            "CDP: id target pada webSocketDebuggerUrl '{url}' tidak valid; ditolak"
+        ));
+    }
+    Ok(())
+}
+
+/// Apakah host URL menunjuk loopback (127.0.0.0/8, `::1`,
+/// `localhost`/`*.localhost`, alamat tak tentu 0.0.0.0/`::`).
+/// Nama yang hanya mirip (`127.0.0.1.evil.example`,
+/// `localhost.evil.example`) bukan loopback.
+fn url_host_loopback(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    let Some((_, rest)) = lower.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    // Kredensial userinfo bukan host: host sesudah '@' terakhir.
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(after_bracket) = host_port.strip_prefix('[') {
+        match after_bracket.split_once(']') {
+            Some((host, _)) => host,
+            None => return false,
+        }
+    } else {
+        host_port
+            .rsplit_once(':')
+            .filter(|(_, port)| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
+            .map_or(host_port, |(host, _)| host)
+    };
+    let host = host.strip_suffix('.').unwrap_or(host);
+    if host == "localhost" || host.ends_with(".localhost") {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        return ip.is_loopback() || ip.is_unspecified();
+    }
+    if let Ok(ip) = host.parse::<std::net::Ipv6Addr>() {
+        return ip.is_loopback() || ip.is_unspecified();
+    }
+    false
+}
+
+/// Port eksplisit pada URL, bila ada dan sah.
+fn url_port(url: &str) -> Option<u16> {
+    let (_, rest) = url.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let port = if let Some(after_bracket) = host_port.strip_prefix('[') {
+        after_bracket.split_once(']')?.1.strip_prefix(':')?
+    } else {
+        host_port.rsplit_once(':')?.1
+    };
+    port.parse().ok()
+}
+
+/// Tab HUD SEMAR sendiri: halaman loopback pada port HUD yang
+/// sedang hidup, atau berjudul HUD ("SEMAR", "SEMAR \u{25cf}
+/// Mendengar", "SEMAR \u{25a0} Berhenti"). Tab ini tidak pernah
+/// dipilih untuk dikendalikan; tab loopback lain (dev lokal)
+/// hanya diturunkan peringkatnya, bukan dikecualikan.
+fn tab_hud_semar(url: &str, title: &str) -> bool {
+    if !url_host_loopback(url) {
+        return false;
+    }
+    if url_port(url).is_some_and(crate::otak::port_hud_hidup) {
+        return true;
+    }
+    let judul = title.trim().to_ascii_lowercase();
+    judul == "semar" || judul.starts_with("semar \u{25cf}") || judul.starts_with("semar \u{25a0}")
+}
+
+/// Peringkat tab untuk dipilih (kecil = didahulukan):
+/// 0 halaman web/file biasa dan tab baru aktif
+/// (`chrome://newtab`, `about:blank`) — urutan `/json/list`
+/// dipertahankan di dalam peringkat sama, jadi tab aktif
+/// (pertama) tidak kalah dari tab latar biasa; 1 skema lain;
+/// 2 devtools/kosong; 3 terendah: loopback (termasuk HUD
+/// SEMAR bila lolos saringan judul) dan `chrome-extension://`.
+/// Peringkat terendah tetap dipilih bila hanya itu yang ada.
+fn tab_rank(url: &str) -> u8 {
+    let lower = url.to_ascii_lowercase();
+    if lower.starts_with("chrome-extension://") || url_host_loopback(&lower) {
+        3
+    } else if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("file://")
+        || lower == "about:blank"
+        || lower.starts_with("chrome://newtab")
+    {
+        0
+    } else if lower.is_empty() || lower.starts_with("devtools://") {
+        2
+    } else {
+        1
+    }
+}
+
+/// Parse murni badan `/json/list`: kembalikan semua target
+/// `type=page` yang `webSocketDebuggerUrl`-nya lolos
+/// [`validate_debug_ws_url`], terurut peringkat tab (stabil:
+/// urutan daftar dipertahankan di dalam peringkat sama, jadi
+/// tab pertama/aktif menang atas tab latar berperingkat sama).
+/// Target bukan page dilewati; tab HUD SEMAR sendiri tidak
+/// pernah ikut; page dengan URL WebSocket tidak sah dilewati
+/// juga, tetapi bila tidak ada satu pun yang lolos, galatnya
+/// menyebut alasannya dengan jujur.
+pub fn parse_target_list(body: &str) -> Result<Vec<CdpTarget>, String> {
+    if body.len() > MAX_TARGET_LIST_BYTES {
+        return Err("CDP: daftar target /json/list melewati batas ukuran".into());
+    }
+    let value = json::parse(body)?;
+    let items = match &value {
+        Value::Arr(items) => items,
+        _ => return Err("CDP: /json/list bukan array JSON".into()),
+    };
+    if items.is_empty() {
+        return Err(
+            "CDP: daftar target /json/list kosong; tidak ada tab Chrome yang bisa disambung".into(),
+        );
+    }
+    let mut pages = 0usize;
+    let mut rejected: Option<String> = None;
+    let mut targets: Vec<CdpTarget> = Vec::new();
+    for item in items {
+        if item.get("type").and_then(Value::as_str) != Some("page") {
+            continue;
+        }
+        pages += 1;
+        let ws_url = match item.get("webSocketDebuggerUrl").and_then(Value::as_str) {
+            Some(u) => u.to_string(),
+            None => {
+                rejected.get_or_insert_with(|| {
+                    "CDP: target page tanpa webSocketDebuggerUrl".to_string()
+                });
+                continue;
+            }
+        };
+        if let Err(e) = validate_debug_ws_url(&ws_url) {
+            rejected.get_or_insert(e);
+            continue;
+        }
+        let title = item
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let url = item
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if tab_hud_semar(&url, &title) {
+            // HUD SEMAR sendiri tidak pernah jadi tab kendali,
+            // bahkan bila ia satu-satunya tab: galat jujur di
+            // bawah menyebut alasannya.
+            rejected.get_or_insert_with(|| {
+                "CDP: satu-satunya tab yang terbaca adalah HUD SEMAR sendiri; \
+                 tab itu tidak dikendalikan, buka tab lain dulu"
+                    .to_string()
+            });
+            continue;
+        }
+        targets.push(CdpTarget {
+            id: item
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            title,
+            url,
+            ws_url,
+        });
+    }
+    if targets.is_empty() {
+        if pages == 0 {
+            return Err(
+                "CDP: /json/list tidak memuat target type=page; tidak ada tab yang bisa disambung"
+                    .into(),
+            );
+        }
+        return Err(rejected.unwrap_or_else(|| {
+            "CDP: tidak ada target page dengan webSocketDebuggerUrl yang sah".into()
+        }));
+    }
+    targets.sort_by_key(|t| tab_rank(&t.url));
+    Ok(targets)
+}
+
+/// Pilih URL WebSocket tab aktif dari badan `/json/list`:
+/// tab pertama/aktif berperingkat terbaik, bukan HUD SEMAR,
+/// loopback, atau ekstensi bila ada tab biasa.
+pub fn choose_active_tab_ws_url(body: &str) -> Result<String, String> {
+    Ok(parse_target_list(body)?.remove(0).ws_url)
+}
+
+/// Bongkar satu balasan HTTP `/json/list` (murni, untuk tes):
+/// status wajib 200, `Content-Length` dihormati dan dibatasi,
+/// `Transfer-Encoding: chunked` dibongkar dengan batas sama.
+pub fn parse_target_list_http_response(bytes: &[u8]) -> Result<String, String> {
+    let (head_end, sep_len) = match bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+        Some(i) => (i, 4),
+        None => match bytes.windows(2).position(|w| w == b"\n\n") {
+            Some(i) => (i, 2),
+            None => return Err("CDP: balasan /json/list belum lengkap (kepala HTTP absen)".into()),
+        },
+    };
+    let head = std::str::from_utf8(&bytes[..head_end])
+        .map_err(|_| "CDP: kepala balasan /json/list bukan UTF-8".to_string())?;
+    let mut lines = head.lines();
+    let status = lines.next().unwrap_or("");
+    if !status.starts_with("HTTP/1.1 200") && !status.starts_with("HTTP/1.0 200") {
+        return Err(format!("CDP: /json/list ditolak server: {status}"));
+    }
+    let mut content_length: Option<usize> = None;
+    let mut chunked = false;
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            match name.trim().to_ascii_lowercase().as_str() {
+                "content-length" => {
+                    content_length =
+                        Some(value.trim().parse().map_err(|_| {
+                            "CDP: Content-Length /json/list tidak valid".to_string()
+                        })?);
+                }
+                "transfer-encoding" => {
+                    chunked = value
+                        .split(',')
+                        .any(|t| t.trim().eq_ignore_ascii_case("chunked"));
+                }
+                _ => {}
+            }
+        }
+    }
+    let body = &bytes[head_end + sep_len..];
+    let body: Vec<u8> = if chunked {
+        dechunk(body)?
+    } else if let Some(len) = content_length {
+        if len > MAX_TARGET_LIST_BYTES {
+            return Err("CDP: daftar target /json/list melewati batas ukuran".into());
+        }
+        if body.len() < len {
+            return Err("CDP: badan /json/list terpotong sebelum Content-Length".into());
+        }
+        body[..len].to_vec()
+    } else {
+        if body.len() > MAX_TARGET_LIST_BYTES {
+            return Err("CDP: daftar target /json/list melewati batas ukuran".into());
+        }
+        body.to_vec()
+    };
+    String::from_utf8(body).map_err(|_| "CDP: badan /json/list bukan UTF-8".to_string())
+}
+
+fn dechunk(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut pos = 0usize;
+    loop {
+        let line_end = bytes[pos..]
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .map(|i| pos + i)
+            .ok_or("CDP: chunk /json/list terpotong")?;
+        let size_text = std::str::from_utf8(&bytes[pos..line_end])
+            .map_err(|_| "CDP: ukuran chunk /json/list bukan ASCII".to_string())?;
+        let size = usize::from_str_radix(size_text.split(';').next().unwrap_or("").trim(), 16)
+            .map_err(|_| "CDP: ukuran chunk /json/list tidak valid".to_string())?;
+        pos = line_end + 2;
+        if size == 0 {
+            return Ok(out);
+        }
+        if out.len() + size > MAX_TARGET_LIST_BYTES {
+            return Err("CDP: daftar target /json/list melewati batas ukuran".into());
+        }
+        if pos + size + 2 > bytes.len() || &bytes[pos + size..pos + size + 2] != b"\r\n" {
+            return Err("CDP: chunk /json/list terpotong".into());
+        }
+        out.extend_from_slice(&bytes[pos..pos + size]);
+        pos += size + 2;
+    }
+}
+
+/// Badan balasan sudah utuh menurut kepala HTTP-nya sendiri
+/// (Content-Length terpenuhi atau chunk penutup tiba).
+fn http_response_complete(bytes: &[u8]) -> bool {
+    let Some(head_end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return false;
+    };
+    let Ok(head) = std::str::from_utf8(&bytes[..head_end]) else {
+        return false;
+    };
+    let body_len = bytes.len() - (head_end + 4);
+    for line in head.lines().skip(1) {
+        if let Some((name, value)) = line.split_once(':') {
+            match name.trim().to_ascii_lowercase().as_str() {
+                "content-length" => {
+                    if let Ok(len) = value.trim().parse::<usize>() {
+                        return body_len >= len;
+                    }
+                }
+                "transfer-encoding"
+                    if value
+                        .split(',')
+                        .any(|t| t.trim().eq_ignore_ascii_case("chunked")) =>
+                {
+                    return dechunk(&bytes[head_end + 4..]).is_ok();
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// Ambil badan `/json/list` dari Chrome lokal lewat HTTP
+/// manual di atas `TcpStream` ke alamat IP literal
+/// `127.0.0.1:9222` — tanpa DNS sama sekali, dengan deadline
+/// total [`TARGET_LIST_TIMEOUT`] dan batas ukuran
+/// [`MAX_TARGET_LIST_BYTES`] (+ ruang kepala HTTP).
+pub fn fetch_target_list_body() -> Result<String, String> {
+    let addr: std::net::SocketAddr = (std::net::Ipv4Addr::LOCALHOST, CDP_DEBUG_PORT).into();
+    let deadline = Instant::now() + TARGET_LIST_TIMEOUT;
+    let remaining = |deadline: Instant| {
+        deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| "CDP: deadline total /json/list terlampaui".to_string())
+    };
+    let mut stream = TcpStream::connect_timeout(&addr, remaining(deadline)?).map_err(|e| {
+        format!("CDP: gagal sambung 127.0.0.1:{CDP_DEBUG_PORT} (Chrome debug belum jalan?): {e}")
+    })?;
+    let _ = stream.set_write_timeout(Some(remaining(deadline)?));
+    let request = format!(
+        "GET /json/list HTTP/1.1\r\nHost: 127.0.0.1:{CDP_DEBUG_PORT}\r\n\
+         Accept: application/json\r\nConnection: close\r\n\r\n"
+    );
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|e| format!("CDP: gagal kirim permintaan /json/list: {e}"))?;
+    // Kepala HTTP diberi ruang 16 KiB di atas batas badan;
+    // tetes byte lambat tidak menggeser deadline total.
+    let cap = MAX_TARGET_LIST_BYTES + 16_384;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 16_384];
+    loop {
+        let _ = stream.set_read_timeout(Some(remaining(deadline)?));
+        let n = stream.read(&mut chunk).map_err(|e| {
+            if Instant::now() >= deadline
+                || matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                )
+            {
+                "CDP: deadline total /json/list terlampaui".to_string()
+            } else {
+                format!("CDP: gagal baca /json/list: {e}")
+            }
+        })?;
+        if n == 0 {
+            break;
+        }
+        if buf.len() + n > cap {
+            return Err("CDP: balasan /json/list melewati batas ukuran".into());
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        // Badan utuh menurut Content-Length/chunk akhir:
+        // berhenti tanpa menunggu server menutup koneksi.
+        // Tanpa keduanya, hanya tutup koneksi yang menandai
+        // akhir — badan parsial tidak pernah dianggap utuh.
+        if http_response_complete(&buf) {
+            break;
+        }
+    }
+    if buf.is_empty() {
+        return Err("CDP: /json/list membalas kosong".into());
+    }
+    parse_target_list_http_response(&buf)
+}
+
+/// Auto-attach satu panggilan untuk wiring engine: ambil
+/// `/json/list` dari `127.0.0.1:9222`, pilih tab aktif, dan
+/// kembalikan URL WebSocket-nya yang sudah tervalidasi
+/// loopback persis. Galat jujur bila Chrome debug tidak
+/// jalan, daftar kosong, atau tidak ada tab yang sah.
+pub fn fetch_active_tab_ws_url() -> Result<String, String> {
+    choose_active_tab_ws_url(&fetch_target_list_body()?)
+}
+
+/// Seperti [`fetch_active_tab_ws_url`], langsung tersambung:
+/// klien CDP siap pakai ke tab aktif Chrome lokal.
+pub fn connect_active_tab() -> Result<CdpClient<TcpWsTransport>, String> {
+    let ws_url = fetch_active_tab_ws_url()?;
+    Ok(CdpClient::new(TcpWsTransport::connect(&ws_url)?))
+}
+
+/// Auto-attach untuk wiring engine (`sambung browser
+/// otomatis`): ambil `/json/list`, pilih tab aktif, sambung
+/// WebSocket-nya, kembalikan transport siap
+/// `BrowserSession::new` beserta judul tab (URL bila judul
+/// kosong) untuk dilaporkan ke pengguna.
+pub fn sambung_browser_otomatis() -> Result<(TcpWsTransport, String), String> {
+    let target = parse_target_list(&fetch_target_list_body()?)?.remove(0);
+    let judul = if target.title.trim().is_empty() {
+        target.url.clone()
+    } else {
+        target.title.clone()
+    };
+    let transport = TcpWsTransport::connect(&target.ws_url)?;
+    Ok((transport, judul))
+}
