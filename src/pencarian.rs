@@ -522,7 +522,7 @@ impl CurlPengirim {
             "--max-filesize".to_string(),
             MAX_RESPONS_BYTES.to_string(),
             "-A".to_string(),
-            "SEMAR/0.9.2".to_string(),
+            format!("SEMAR/{}", env!("CARGO_PKG_VERSION")),
             "--dump-header".to_string(),
             berkas_header.to_string_lossy().into_owned(),
             "-w".to_string(),
@@ -1408,8 +1408,9 @@ fn cari_keenable(
         Some(1),
         "initialize",
         format!(
-            "{{\"protocolVersion\":{},\"capabilities\":{{}},\"clientInfo\":{{\"name\":\"SEMAR\",\"version\":\"0.9.2\"}}}}",
-            escape_json(PROTOKOL_MCP)
+            "{{\"protocolVersion\":{},\"capabilities\":{{}},\"clientInfo\":{{\"name\":\"SEMAR\",\"version\":\"{}\"}}}}",
+            escape_json(PROTOKOL_MCP),
+            env!("CARGO_PKG_VERSION")
         ),
     );
     let balasan_init = pengirim.kirim(&permintaan_keenable(config, init, None, PROTOKOL_MCP))?;

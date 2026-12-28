@@ -113,6 +113,10 @@ struct LoopPanel {
     status: String,
     /// belum_dijalankan | lulus | gagal | tidak_terverifikasi
     verification: String,
+    /// Fase kerja streaming: berpikir | bertindak |
+    /// verifikasi | selesai. Teks status saja; wajah avatar
+    /// tidak diubah fase ini.
+    fase: String,
     stop_reason: String,
     /// Ringkasan receipt terakhir, sudah disaring rahasia/isi mentah.
     receipt: String,
@@ -183,10 +187,61 @@ fn panel_snapshot(engine: &Engine, mandor_state: &Mutex<MandorState>) -> LoopPan
     panel
 }
 
+/// Perbarui fase kerja HUD (streaming lewat /poll).
+fn set_fase(mandor_state: &Mutex<MandorState>, fase: crate::pilar::FaseKerja) {
+    mandor_state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .panel
+        .fase = fase.label().to_string();
+}
+
+/// Fase kerja HUD saat ini (label mentah panel).
+fn fase_sekarang(mandor_state: &Mutex<MandorState>) -> String {
+    mandor_state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .panel
+        .fase
+        .clone()
+}
+
+/// Rute fase 4 yang mengubah keadaan (menulis skill/watcher,
+/// menjalankan ajaran, mengunduh SLM, barge-in yang bisa
+/// menghentikan/replan). Rute baca fase 4 (daftar/status/
+/// katalog) bukan mutasi. Mutasi dibekukan Berhenti Darurat
+/// dan wajib masuk batas laju, sama seperti rute mutasi lain.
+fn fase4_mutasi(path: &str) -> bool {
+    matches!(
+        path,
+        "/ajari/mulai"
+            | "/ajari/catat"
+            | "/ajari/selesai"
+            | "/ajari/putar"
+            | "/ajari/hapus"
+            | "/watcher/tambah"
+            | "/watcher/hapus"
+            | "/slm/unduh"
+            | "/barge"
+    )
+}
+
+/// Ember batas laju rute fase 4: unduhan SLM dan putar ajaran
+/// (kerja berat/eksekusi) memakai ember mandor yang lebih
+/// ketat, mutasi lain ember perintah, eval ringkas (hitung
+/// berat) ember mandor. Rute baca ringan tidak dibatasi.
+fn fase4_rate_route(path: &str) -> Option<&'static str> {
+    match path {
+        "/slm/unduh" | "/ajari/putar" | "/eval/ringkas" => Some("mandor"),
+        _ if fase4_mutasi(path) => Some("command"),
+        _ => None,
+    }
+}
+
 fn panel_json(panel: &LoopPanel) -> String {
     format!(
         "\"loop_status\":{{\"step_current\":{},\"step_total\":{},\"status\":{},\
-         \"verification\":{},\"stop_reason\":{}}},\"receipt\":{},\
+         \"verification\":{},\"fase\":{},\"stop_reason\":{}}},\"receipt\":{},\
          \"bridge_auth\":{{\"rejected\":{},\"message\":{}}},\
          \"privacy\":{{\"on\":{},\"epoch\":{}}},\"token_usage\":{},\"memory\":{},\"wave\":{},\"wave_summary\":{}",
         panel.step_current,
@@ -200,6 +255,11 @@ fn panel_json(panel: &LoopPanel) -> String {
             "belum_dijalankan"
         } else {
             &panel.verification
+        }),
+        escape_json(if panel.fase.is_empty() {
+            "selesai"
+        } else {
+            &panel.fase
         }),
         escape_json(&panel.stop_reason),
         escape_json(&panel.receipt),
@@ -343,6 +403,7 @@ fn panel_from_report(
         step_total,
         status,
         verification,
+        fase: crate::pilar::FaseKerja::Selesai.label().to_string(),
         stop_reason: report.halted_reason.clone().unwrap_or_default(),
         receipt: receipt_panel_text(engine, previous),
         bridge_auth_rejected: previous.bridge_auth_rejected,
@@ -1342,7 +1403,8 @@ fn run_plan_panel(
         )
         .with_session(carry.hash_konteks.clone(), carry.ack_sesi.clone())
     });
-    let report = execute_plan_replan(
+    set_fase(mandor_state, crate::pilar::FaseKerja::Bertindak);
+    let report = match execute_plan_replan(
         engine,
         plan,
         carry,
@@ -1350,7 +1412,16 @@ fn run_plan_panel(
         goal,
         hook.as_ref()
             .map(|hook| hook as &dyn crate::engine::ReplanHook),
-    )?;
+    ) {
+        Ok(report) => report,
+        Err(reason) => {
+            // Fase tidak boleh menggantung di bertindak
+            // sesudah run gagal: HUD membaca selesai + galat.
+            set_fase(mandor_state, crate::pilar::FaseKerja::Selesai);
+            return Err(reason);
+        }
+    };
+    set_fase(mandor_state, crate::pilar::FaseKerja::Verifikasi);
     // Diagnosis DAG/Best-of-N atas langkah yang sudah jalan:
     // panel saja, tidak mengulang atau menghentikan aksi.
     let wave_steps: Vec<(String, bool)> = report
@@ -1373,6 +1444,10 @@ fn run_plan_panel(
     if state.generation == generation && seq >= state.panel_seq && !engine.is_stopped() {
         state.panel_seq = seq;
         state.panel = panel_from_report(engine, &report, &state.panel.clone(), step_offset, total);
+    } else {
+        // Hasil basi tidak menimpa panel, tetapi fase run ini
+        // tetap selesai, bukan menggantung di verifikasi.
+        state.panel.fase = crate::pilar::FaseKerja::Selesai.label().to_string();
     }
     Ok(report)
 }
@@ -1643,6 +1718,342 @@ fn handle_pencarian_route_di(
     }
 }
 
+/// Rute HUD pilar 1+5: lihat/hapus skill cache lokal dan
+/// episode episodik. Token sesi sama seperti rute pencarian
+/// (ditegakkan pemanggil sebelum routing). Isi yang tampil
+/// hanya bentuk termasker + meta; rahasia tidak pernah ada
+/// di toko ini karena ditolak saat simpan.
+fn handle_pilar_route(engine: &Engine, path: &str, body: &str) -> (u16, String) {
+    match path {
+        "/skill/daftar" => {
+            let items: Vec<String> = engine
+                .daftar_skill()
+                .into_iter()
+                .take(100)
+                .map(|(nama, meta, langkah)| {
+                    let langkah_json: Vec<String> =
+                        langkah.iter().map(|l| escape_json(l)).collect();
+                    format!(
+                        "{{\"nama\":{},\"intent\":{},\"slots\":{},\"risky\":{},\"reversible\":{},\"langkah\":[{}]}}",
+                        escape_json(&nama),
+                        escape_json(&meta.intent),
+                        escape_json(&meta.slots.join(",")),
+                        meta.risky,
+                        meta.reversible,
+                        langkah_json.join(",")
+                    )
+                })
+                .collect();
+            (
+                200,
+                format!("{{\"ok\":true,\"skills\":[{}]}}", items.join(",")),
+            )
+        }
+        "/skill/hapus" => {
+            if engine.is_stopped() {
+                return (
+                    200,
+                    "{\"ok\":false,\"message\":\"Berhenti darurat aktif; hapus skill dibekukan sampai reset.\"}"
+                        .to_string(),
+                );
+            }
+            let nama = json_string_field(body, "nama").unwrap_or_default();
+            let terhapus = !nama.trim().is_empty() && engine.hapus_skill(nama.trim());
+            (
+                200,
+                format!(
+                    "{{\"ok\":{},\"message\":{}}}",
+                    terhapus,
+                    escape_json(if terhapus {
+                        "Skill cache dihapus fisik."
+                    } else {
+                        "Skill tidak ditemukan."
+                    })
+                ),
+            )
+        }
+        "/episode/daftar" => {
+            let mut episodes = engine.daftar_episode_perintah();
+            episodes.reverse();
+            let items: Vec<String> = episodes
+                .into_iter()
+                .take(100)
+                .map(|e| {
+                    format!(
+                        "{{\"id\":{},\"intent\":{},\"hasil\":{},\"ucapan_termasker\":{},\"langkah_termasker\":{},\"boleh_ke_guru\":{}}}",
+                        e.id,
+                        escape_json(&e.intent),
+                        escape_json(e.outcome.label()),
+                        escape_json(&e.utterance_masked),
+                        escape_json(&e.canonical_steps.join(" lalu ")),
+                        crate::pilar::episode_boleh_ke_guru(&e)
+                    )
+                })
+                .collect();
+            (
+                200,
+                format!("{{\"ok\":true,\"episodes\":[{}]}}", items.join(",")),
+            )
+        }
+        "/episode/hapus" => {
+            if engine.is_stopped() {
+                return (
+                    200,
+                    "{\"ok\":false,\"message\":\"Berhenti darurat aktif; hapus episode dibekukan sampai reset.\"}"
+                        .to_string(),
+                );
+            }
+            let id = json_number_field(body, "id").unwrap_or(0.0);
+            let terhapus =
+                id >= 1.0 && id.fract() == 0.0 && engine.hapus_episode_perintah(id as u64);
+            (
+                200,
+                format!(
+                    "{{\"ok\":{},\"message\":{}}}",
+                    terhapus,
+                    escape_json(if terhapus {
+                        "Episode dihapus fisik."
+                    } else {
+                        "Episode tidak ditemukan."
+                    })
+                ),
+            )
+        }
+        _ => (404, "{\"error\":\"tidak ditemukan\"}".to_string()),
+    }
+}
+
+/// Rute HUD fase 4: Mode Ajari, watcher, SLM lokal sekali
+/// klik, katalog MCP host, eval Indonesia, barge-in replan.
+/// Token sesi sama seperti rute lain (ditegakkan pemanggil).
+fn handle_fase4_route(engine: &Engine, path: &str, body: &str) -> (u16, String) {
+    // Berhenti Darurat membekukan semua mutasi fase 4
+    // (unduh SLM, tambah/hapus watcher, mulai/catat/selesai/
+    // putar/hapus ajaran, barge-in); rute baca tetap boleh.
+    if fase4_mutasi(path) && engine.is_stopped() {
+        return (
+            403,
+            "{\"ok\":false,\"message\":\"Berhenti darurat aktif; mutasi fase 4 dibekukan sampai reset.\"}"
+                .to_string(),
+        );
+    }
+    let ok_pesan = |pesan: String| {
+        (
+            200,
+            format!("{{\"ok\":true,\"message\":{}}}", escape_json(&pesan)),
+        )
+    };
+    let gagal = |pesan: String| {
+        (
+            200,
+            format!("{{\"ok\":false,\"message\":{}}}", escape_json(&pesan)),
+        )
+    };
+    match path {
+        "/ajari/mulai" => {
+            let nama = json_string_field(body, "nama").unwrap_or_default();
+            match engine.ajari_mulai(nama.trim()) {
+                Ok(pesan) => ok_pesan(pesan),
+                Err(e) => gagal(e),
+            }
+        }
+        "/ajari/catat" => {
+            let perintah = json_string_field(body, "perintah").unwrap_or_default();
+            let verifikasi = json_string_field(body, "verifikasi").unwrap_or_default();
+            match engine.ajari_catat(&perintah, &verifikasi) {
+                Ok(pesan) => ok_pesan(pesan),
+                Err(e) => gagal(e),
+            }
+        }
+        "/ajari/selesai" => match engine.ajari_selesai() {
+            Ok(pesan) => ok_pesan(pesan),
+            Err(e) => gagal(e),
+        },
+        "/ajari/daftar" => {
+            let items: Vec<String> = engine
+                .ajari_daftar()
+                .iter()
+                .map(|skill| {
+                    format!(
+                        "{{\"nama\":{},\"langkah\":{},\"parameter\":{}}}",
+                        escape_json(&skill.nama),
+                        skill.langkah.len(),
+                        escape_json(&skill.parameter.join(","))
+                    )
+                })
+                .collect();
+            (
+                200,
+                format!("{{\"ok\":true,\"skills\":[{}]}}", items.join(",")),
+            )
+        }
+        "/ajari/putar" => {
+            let nama = json_string_field(body, "nama").unwrap_or_default();
+            // Nilai parameter bentuk "kunci=nilai;kunci2=nilai2".
+            let mut nilai = std::collections::BTreeMap::new();
+            if let Some(mentah) = json_string_field(body, "nilai") {
+                for pasangan in mentah.split(';') {
+                    if let Some((k, v)) = pasangan.split_once('=') {
+                        nilai.insert(k.trim().to_string(), v.trim().to_string());
+                    }
+                }
+            }
+            match engine.ajari_putar(nama.trim(), &nilai) {
+                Ok(pesan) => ok_pesan(pesan),
+                Err(e) => gagal(e),
+            }
+        }
+        "/ajari/hapus" => {
+            let nama = json_string_field(body, "nama").unwrap_or_default();
+            match engine.ajari_hapus(nama.trim()) {
+                Ok(true) => ok_pesan("Skill ajaran dihapus fisik.".to_string()),
+                Ok(false) => gagal("Skill ajaran tidak ditemukan.".to_string()),
+                Err(e) => gagal(e),
+            }
+        }
+        "/watcher/tambah" => {
+            // Baris watcher sama format berkas: nama|pemicu|aksi.
+            let baris = json_string_field(body, "baris").unwrap_or_default();
+            match crate::fase4::parse_watchers(&baris) {
+                Ok(mut daftar) if daftar.len() == 1 => {
+                    ok_pesan(engine.watcher_tambah(daftar.remove(0)))
+                }
+                Ok(_) => gagal("Watcher wajib tepat satu baris nama|pemicu|aksi.".to_string()),
+                Err(e) => gagal(e),
+            }
+        }
+        "/watcher/daftar" => {
+            let items: Vec<String> = engine
+                .watcher_daftar()
+                .iter()
+                .map(|w| {
+                    format!(
+                        "{{\"nama\":{},\"aksi\":{},\"aktif\":{}}}",
+                        escape_json(&w.nama),
+                        escape_json(&w.aksi),
+                        w.aktif
+                    )
+                })
+                .collect();
+            (
+                200,
+                format!("{{\"ok\":true,\"watchers\":[{}]}}", items.join(",")),
+            )
+        }
+        "/watcher/hapus" => {
+            let nama = json_string_field(body, "nama").unwrap_or_default();
+            if engine.watcher_hapus(nama.trim()) {
+                ok_pesan("Watcher dihapus.".to_string())
+            } else {
+                gagal("Watcher tidak ditemukan.".to_string())
+            }
+        }
+        "/slm/status" => match engine.slm_rencana() {
+            Ok(rencana) => ok_pesan(rencana.ringkasan()),
+            Err(e) => gagal(e),
+        },
+        "/slm/unduh" => {
+            // Sekali klik Bos: unduh semua berkas rencana dan
+            // verifikasi hash pin; gagal satu = berhenti jujur.
+            match engine.slm_rencana() {
+                Ok(rencana) => {
+                    let mut hasil = Vec::new();
+                    for berkas in &rencana.berkas {
+                        match crate::fase4::unduh_berkas_slm(&rencana, berkas) {
+                            Ok(path) => hasil.push(format!(
+                                "{} terpasang+hash cocok: {}",
+                                berkas.nama,
+                                path.display()
+                            )),
+                            Err(e) => return gagal(e),
+                        }
+                    }
+                    ok_pesan(format!(
+                        "SLM lokal siap di luar paket inti. {}. Jalankan llama-server dari folder itu lalu pilih penyedia Lokal.",
+                        hasil.join("; ")
+                    ))
+                }
+                Err(e) => gagal(e),
+            }
+        }
+        "/mcp-host/katalog" => match engine.mcp_katalog() {
+            Ok(katalog) => {
+                let items: Vec<String> = katalog
+                    .iter()
+                    .map(|k| {
+                        let jalur = match &k.jalur {
+                            crate::fase4::JalurMcp::Stdio { program, .. } => {
+                                format!("stdio:{program}")
+                            }
+                            crate::fase4::JalurMcp::Http { url } => url.clone(),
+                        };
+                        format!(
+                            "{{\"nama\":{},\"jalur\":{},\"allowlist\":{},\"budget\":{}}}",
+                            escape_json(&k.nama),
+                            escape_json(&jalur),
+                            escape_json(&k.allowlist.iter().cloned().collect::<Vec<_>>().join(",")),
+                            k.budget
+                        )
+                    })
+                    .collect();
+                (
+                    200,
+                    format!("{{\"ok\":true,\"konektor\":[{}]}}", items.join(",")),
+                )
+            }
+            Err(e) => gagal(e),
+        },
+        "/eval/ringkas" => {
+            let skenario = crate::fase4::skenario_eval_indonesia();
+            let laporan = crate::fase4::jalankan_eval(&skenario);
+            (
+                200,
+                format!(
+                    "{{\"ok\":true,\"message\":{},\"eval\":{}}}",
+                    escape_json(&laporan.ringkasan()),
+                    laporan.json()
+                ),
+            )
+        }
+        "/barge" => {
+            let heard = json_string_field(body, "heard").unwrap_or_default();
+            let speaking = json_string_field(body, "speaking");
+            let confidence = json_number_field(body, "confidence").unwrap_or(0.9) as f32;
+            let at_ms = json_number_field(body, "at_ms").unwrap_or(0.0);
+            let sedang_kerja = json_bool_field(body, "sedang_kerja").unwrap_or(false);
+            let keputusan = engine.barge_dengar(
+                speaking.as_deref(),
+                &heard,
+                confidence,
+                if at_ms.is_finite() && at_ms > 0.0 {
+                    at_ms as u64
+                } else {
+                    0
+                },
+                sedang_kerja,
+            );
+            let label = match &keputusan {
+                crate::fase4::KeputusanBargeIn::AbaikanGema => "gema_diabaikan".to_string(),
+                crate::fase4::KeputusanBargeIn::Lanjutkan { sisa_ucapan } => {
+                    format!("lanjutkan:{sisa_ucapan}")
+                }
+                crate::fase4::KeputusanBargeIn::JedaVerifikasi { sampai_ms } => {
+                    format!("jeda_verifikasi:{sampai_ms}")
+                }
+                crate::fase4::KeputusanBargeIn::Berhenti { .. } => "berhenti".to_string(),
+                crate::fase4::KeputusanBargeIn::Replan { koreksi } => {
+                    format!("replan:{koreksi}")
+                }
+                crate::fase4::KeputusanBargeIn::PerintahBiasa { terdengar } => {
+                    format!("perintah:{terdengar}")
+                }
+            };
+            ok_pesan(label)
+        }
+        _ => (404, "{\"error\":\"tidak ditemukan\"}".to_string()),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_connection(
     mut stream: TcpStream,
@@ -1809,7 +2220,7 @@ fn handle_connection(
         "/command" if urgent_stop => None,
         "/command" | "/mcp" => Some("command"),
         "/muse" | "/mandor" | "/otak/tes" | "/otak/simpan" | "/pencarian/simpan" => Some("mandor"),
-        _ => None,
+        _ => fase4_rate_route(path_only),
     };
     if let Some(route) = rate_route {
         let allowed = {
@@ -1932,7 +2343,9 @@ fn handle_connection(
                 state.last_voice = Some((normalized, Instant::now(), state.voice_seq));
             }
             let _ = voice_reservation;
+            set_fase(mandor_state, crate::pilar::FaseKerja::Bertindak);
             let outcome = engine.handle_command_features(&command, source, features.as_deref());
+            set_fase(mandor_state, crate::pilar::FaseKerja::Selesai);
             if engine.is_stopped() {
                 let mut state = mandor_state.lock().unwrap_or_else(|e| e.into_inner());
                 bump_generation(&mut state);
@@ -2024,7 +2437,9 @@ fn handle_connection(
             // tanpa perlu bridge. Miss yang tidak ditawarkan
             // (memori pribadi/mode privasi) dijawab apa adanya.
             {
+                set_fase(mandor_state, crate::pilar::FaseKerja::Bertindak);
                 let outcome = engine.handle_command(&goal);
+                set_fase(mandor_state, crate::pilar::FaseKerja::Selesai);
                 let local_done = outcome.miss.as_ref().is_none_or(|miss| !miss.offer_bridge);
                 if local_done {
                     let classification = outcome.classification.clone();
@@ -2070,6 +2485,7 @@ fn handle_connection(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .generation;
+            set_fase(mandor_state, crate::pilar::FaseKerja::Berpikir);
             match fetch_plan_routed(engine, planner as &dyn Planner, &goal) {
                 Ok(fetched) => {
                     // Berhenti darurat/privasi yang berubah selama
@@ -2083,6 +2499,7 @@ fn handle_connection(
                         || generation_now != generation
                         || engine.privacy_state().epoch != fetched.epoch
                     {
+                        set_fase(mandor_state, crate::pilar::FaseKerja::Selesai);
                         let json = outcome_json(
                             &goal,
                             "GAGAL",
@@ -2118,10 +2535,12 @@ fn handle_connection(
                         ..LoopCarry::default()
                     };
                     let plan_text = format!(
-                        "{}\nTingkat model: {} (routing {}); payload {} byte.",
+                        "{}\nTingkat model: {} (routing {}, jalur {}: {}); payload {} byte.",
                         plan_display(&fetched.plan, &fetched.validated),
                         fetched.tier.label(),
                         fetched.decision.reason,
+                        fetched.jalur_hybrid,
+                        fetched.alasan_hybrid,
                         fetched.payload_bytes
                     );
                     match run_plan_panel(
@@ -2139,10 +2558,9 @@ fn handle_connection(
                             // Guru mengajari otak lokal: rencana
                             // terverifikasi sukses didistilasi,
                             // kalimat serupa berikutnya lokal.
-                            if report.halted_reason.is_none() {
-                                // Distilasi dari langkah aktual
-                                // yang terverifikasi jalan (termasuk
-                                // hasil replan), bukan rencana awal.
+                            {
+                                // Pilar 1: distilasi hanya dari
+                                // sukses penuh tanpa replan/undo.
                                 let langkah: Vec<String> = report
                                     .steps
                                     .iter()
@@ -2150,7 +2568,17 @@ fn handle_connection(
                                     .map(|s| s.command.clone())
                                     .collect();
                                 if !langkah.is_empty() {
-                                    engine.distilasi_guru(&goal, &langkah);
+                                    engine.distilasi_guru_bukti(
+                                        &goal,
+                                        &langkah,
+                                        &crate::pilar::BuktiSukses {
+                                            total_langkah: report.step_total,
+                                            langkah_terverifikasi: langkah.len(),
+                                            berhenti: report.halted_reason.is_some(),
+                                            replans: report.replans,
+                                            undo_dilakukan: false,
+                                        },
+                                    );
                                 }
                             }
                             let classification = if report.halted_reason.is_some() {
@@ -2194,6 +2622,9 @@ fn handle_connection(
                     }
                 }
                 Err(reason) => {
+                    // Fase berpikir tidak menggantung sesudah
+                    // guru gagal merencanakan.
+                    set_fase(mandor_state, crate::pilar::FaseKerja::Selesai);
                     if is_bridge_auth_rejection(&reason) {
                         record_bridge_auth_rejection(mandor_state);
                     }
@@ -2221,6 +2652,23 @@ fn handle_connection(
             let (code, json) = handle_pencarian_route(engine, path_only, &body);
             respond(&mut stream, code, "application/json", &json, None)
         }
+        "/skill/daftar" | "/skill/hapus" | "/episode/daftar" | "/episode/hapus" => {
+            let (code, json) = handle_pilar_route(engine, path_only, &body);
+            respond(&mut stream, code, "application/json", &json, None)
+        }
+        "/ajari/mulai" | "/ajari/catat" | "/ajari/selesai" | "/ajari/daftar" | "/ajari/putar"
+        | "/ajari/hapus" | "/watcher/tambah" | "/watcher/daftar" | "/watcher/hapus"
+        | "/slm/status" | "/slm/unduh" | "/mcp-host/katalog" | "/eval/ringkas" | "/barge" => {
+            let mutasi = fase4_mutasi(path_only);
+            if mutasi {
+                set_fase(mandor_state, crate::pilar::FaseKerja::Bertindak);
+            }
+            let (code, json) = handle_fase4_route(engine, path_only, &body);
+            if mutasi {
+                set_fase(mandor_state, crate::pilar::FaseKerja::Selesai);
+            }
+            respond(&mut stream, code, "application/json", &json, None)
+        }
         "/mcp" => {
             // Transport MCP JSON-RPC di atas token HUD yang sama:
             // body adalah satu pesan JSON-RPC, balasan apa adanya;
@@ -2233,7 +2681,27 @@ fn handle_connection(
         "/poll" => {
             // Notifikasi jatuh tempo/terlewat untuk HUD terautentikasi.
             // Label pemilik hanya tampil di sini, tidak masuk audit.
-            let notes = engine.drain_notifications();
+            let mut notes = engine.drain_notifications();
+            // Watcher yang bekerja tampil sebagai fase
+            // bertindak selama poll, lalu fase operasi lain
+            // yang sedang berjalan dipulihkan apa adanya
+            // (poll tidak boleh menimpa berpikir/bertindak
+            // run guru yang masih jalan).
+            let fase_sebelum = fase_sekarang(mandor_state);
+            if !engine.watcher_daftar().is_empty() {
+                set_fase(mandor_state, crate::pilar::FaseKerja::Bertindak);
+            }
+            notes.extend(engine.watcher_poll());
+            {
+                let mut state = mandor_state.lock().unwrap_or_else(|e| e.into_inner());
+                state.panel.fase = if fase_sebelum.is_empty()
+                    || fase_sebelum == crate::pilar::FaseKerja::Selesai.label()
+                {
+                    crate::pilar::FaseKerja::Selesai.label().to_string()
+                } else {
+                    fase_sebelum
+                };
+            }
             let items: Vec<String> = notes.iter().map(|note| escape_json(note)).collect();
             // Panel ikut poll: indikator privasi HUD selalu dari
             // state otoritatif engine, tidak basi sesudah saklar
@@ -2249,6 +2717,7 @@ fn handle_connection(
                 let mut state = mandor_state.lock().unwrap_or_else(|e| e.into_inner());
                 bump_generation(&mut state);
                 state.panel.status = "berhenti".to_string();
+                state.panel.fase = crate::pilar::FaseKerja::Selesai.label().to_string();
                 state.panel.stop_reason = "berhenti darurat aktif".to_string();
             }
             engine.emergency_stop();
@@ -2892,6 +3361,35 @@ fn hud_page(nonce: &str) -> String {
     <p class="hint" id="cari-status"></p>
   </section>
 
+  <section class="card" id="fase4-card">
+    <label for="ajari-nama">Mode Ajari SEMAR</label>
+    <input type="text" id="ajari-nama" autocomplete="off"
+      placeholder="Nama skill ajaran, contoh: rutinitas pagi">
+    <input type="text" id="ajari-perintah" autocomplete="off"
+      placeholder="Aksi yang dicatat, contoh: buka {{aplikasi}}">
+    <div class="row">
+      <button id="ajari-mulai" type="button">Mulai rekam</button>
+      <button id="ajari-catat" type="button">Catat aksi</button>
+      <button id="ajari-selesai" type="button">Selesai + simpan</button>
+      <button id="ajari-daftar" type="button">Daftar skill</button>
+    </div>
+    <label for="watcher-baris">Watcher lokal (nama|berkas:/path|aksi, jadwal:07:30, jendela:judul)</label>
+    <input type="text" id="watcher-baris" autocomplete="off"
+      placeholder="pagi|jadwal:07:00|buka chrome">
+    <div class="row">
+      <button id="watcher-tambah" type="button">Tambah watcher</button>
+      <button id="watcher-daftar" type="button">Daftar watcher</button>
+    </div>
+    <label>Model lokal kecil (SLM, di luar paket inti, hanya atas klik)</label>
+    <div class="row">
+      <button id="slm-status" type="button">Cek rencana SLM</button>
+      <button id="slm-unduh" type="button">Unduh SLM sekali klik</button>
+      <button id="eval-ringkas" type="button">Eval Indonesia</button>
+      <button id="mcp-katalog" type="button">Katalog MCP</button>
+    </div>
+    <p class="hint" id="fase4-status"></p>
+  </section>
+
   <section class="card">
     <pre id="output" aria-live="polite">Siap, Bos.</pre>
     <p class="hint" id="loop-status"></p>
@@ -3109,6 +3607,46 @@ document.getElementById('cari-simpan').addEventListener('click', function () {{
   }});
 }});
 if (tokenInput.value.trim()) cariCall('/pencarian/status', {{}});
+function fase4Call(path, payload) {{
+  var statusEl = document.getElementById('fase4-status');
+  return post(path, payload).then(function (data) {{
+    if (data && data.message) statusEl.textContent = data.message;
+    else if (data) statusEl.textContent = JSON.stringify(data);
+    return data;
+  }}).catch(function (err) {{
+    statusEl.textContent = 'Gagal menghubungi SEMAR: ' + err;
+  }});
+}}
+document.getElementById('ajari-mulai').addEventListener('click', function () {{
+  fase4Call('/ajari/mulai', {{ nama: document.getElementById('ajari-nama').value }});
+}});
+document.getElementById('ajari-catat').addEventListener('click', function () {{
+  fase4Call('/ajari/catat', {{ perintah: document.getElementById('ajari-perintah').value, verifikasi: '' }});
+}});
+document.getElementById('ajari-selesai').addEventListener('click', function () {{
+  fase4Call('/ajari/selesai', {{}});
+}});
+document.getElementById('ajari-daftar').addEventListener('click', function () {{
+  fase4Call('/ajari/daftar', {{}});
+}});
+document.getElementById('watcher-tambah').addEventListener('click', function () {{
+  fase4Call('/watcher/tambah', {{ baris: document.getElementById('watcher-baris').value }});
+}});
+document.getElementById('watcher-daftar').addEventListener('click', function () {{
+  fase4Call('/watcher/daftar', {{}});
+}});
+document.getElementById('slm-status').addEventListener('click', function () {{
+  fase4Call('/slm/status', {{}});
+}});
+document.getElementById('slm-unduh').addEventListener('click', function () {{
+  fase4Call('/slm/unduh', {{}});
+}});
+document.getElementById('eval-ringkas').addEventListener('click', function () {{
+  fase4Call('/eval/ringkas', {{}});
+}});
+document.getElementById('mcp-katalog').addEventListener('click', function () {{
+  fase4Call('/mcp-host/katalog', {{}});
+}});
 
 function render(data) {{
   // Respons lama dari sebelum Stop/Reset dibuang utuh.
@@ -3158,7 +3696,7 @@ function pollPanel() {{
     }}
   }}).catch(function () {{}});
 }}
-setInterval(pollPanel, 15000);
+setInterval(pollPanel, 3000);
 pollPanel();
 var pollRetry = setInterval(function () {{
   if (typeof privacyKnown !== 'undefined' && privacyKnown) {{
@@ -3249,6 +3787,7 @@ function renderLoopPanel(data) {{
   var ls = data.loop_status;
   var parts = [];
   if (ls.step_total) parts.push('Langkah ' + ls.step_current + '/' + ls.step_total);
+  if (ls.fase) parts.push('Fase: ' + ls.fase);
   if (ls.status && ls.status !== 'belum_ada') parts.push(ls.status);
   if (data.receipt) parts.push(data.receipt);
   el.textContent = parts.join(' · ');
@@ -5403,6 +5942,68 @@ mod loop_panel_tests {
     }
 
     #[test]
+    fn rute_pilar_skill_episode_dan_fase_panel() {
+        let dir = std::env::temp_dir().join(format!(
+            "semar-server-pilar-{}-{}",
+            std::process::id(),
+            random_hex(4)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = Engine::new(
+            crate::sandbox::Sandbox::open(&dir).unwrap(),
+            std::collections::BTreeMap::new(),
+            Box::new(crate::engine::SystemLauncher),
+        )
+        .unwrap();
+        // Skill cache dari distilasi sukses penuh tampil + hapus.
+        assert!(engine.distilasi_guru_bukti(
+            "siapkan chrome buat rapat",
+            &["buka chrome".to_string()],
+            &crate::pilar::BuktiSukses {
+                total_langkah: 1,
+                langkah_terverifikasi: 1,
+                berhenti: false,
+                replans: 0,
+                undo_dilakukan: false,
+            },
+        ));
+        let (code, json) = handle_pilar_route(&engine, "/skill/daftar", "{}");
+        assert_eq!(code, 200, "{json}");
+        assert!(json.contains("\"risky\":false"), "{json}");
+        assert!(json.contains("buka chrome"), "{json}");
+        let nama = engine.daftar_skill()[0].0.clone();
+        let (code, json) = handle_pilar_route(
+            &engine,
+            "/skill/hapus",
+            &format!("{{\"nama\":{}}}", escape_json(&nama)),
+        );
+        assert_eq!(code, 200, "{json}");
+        assert!(json.contains("\"ok\":true"), "{json}");
+        assert!(engine.daftar_skill().is_empty());
+        // Episode tampil termasker + hapus per id.
+        engine.handle_command("atur volume 40");
+        let (code, json) = handle_pilar_route(&engine, "/episode/daftar", "{}");
+        assert_eq!(code, 200, "{json}");
+        assert!(json.contains("episodes"), "{json}");
+        if let Some(episode) = engine.daftar_episode_perintah().last() {
+            let id = episode.id;
+            let (code, json) =
+                handle_pilar_route(&engine, "/episode/hapus", &format!("{{\"id\":{id}}}"));
+            assert_eq!(code, 200, "{json}");
+            assert!(json.contains("\"ok\":true"), "{json}");
+        }
+        // Fase streaming tampil di panel JSON.
+        let state = Mutex::new(MandorState::default());
+        set_fase(&state, crate::pilar::FaseKerja::Berpikir);
+        let json = panel_json(&panel_snapshot(&engine, &state));
+        assert!(json.contains("\"fase\":\"berpikir\""), "{json}");
+        set_fase(&state, crate::pilar::FaseKerja::Verifikasi);
+        let json = panel_json(&panel_snapshot(&engine, &state));
+        assert!(json.contains("\"fase\":\"verifikasi\""), "{json}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
     fn penolakan_kunci_jujur_tanpa_nilai_kunci() {
         let synthetic = format!("semar_mandor_{}", "ab".repeat(32));
         let reason = format!("kunci tidak cocok untuk {synthetic}");
@@ -5537,6 +6138,7 @@ mod loop_panel_tests {
             step_total: 3,
             status: "berhenti".to_string(),
             verification: "gagal".to_string(),
+            fase: "verifikasi".to_string(),
             stop_reason: "dialog \"aneh\" muncul".to_string(),
             receipt: "Receipt terakhir — langkah 2 dari 3".to_string(),
             bridge_auth_rejected: true,

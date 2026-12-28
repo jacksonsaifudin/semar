@@ -53,6 +53,8 @@ pub const PENGETAHUAN: &[Entri] = &[
     e(&["presiden", "pertama", "indonesia"], "Presiden pertama Indonesia adalah Ir. Soekarno, Bos."),
     e(&["proklamasi", "kemerdekaan"], "Proklamasi kemerdekaan Indonesia dibacakan 17 Agustus 1945, Bos."),
     e(&["pulau", "terbesar", "indonesia"], "Pulau terbesar di Indonesia adalah Kalimantan, Bos."),
+    e(&["jumlah", "pulau", "besar", "indonesia"], "Pulau besar utama di Indonesia ada 5, Bos: Sumatra, Jawa, Kalimantan, Sulawesi, dan Papua."),
+    e(&["berapa", "pulau", "besar", "indonesia"], "Pulau besar utama di Indonesia ada 5, Bos: Sumatra, Jawa, Kalimantan, Sulawesi, dan Papua."),
     e(&["gunung", "tertinggi", "indonesia"], "Gunung tertinggi di Indonesia adalah Puncak Jaya di Papua, Bos."),
     e(&["mata", "uang", "indonesia"], "Mata uang Indonesia adalah rupiah, Bos."),
     e(&["bahasa", "resmi", "indonesia"], "Bahasa resmi Indonesia adalah bahasa Indonesia, Bos."),
@@ -84,6 +86,7 @@ pub const PENGETAHUAN: &[Entri] = &[
     e(&["penemu", "relativitas"], "Teori relativitas umum dikemukakan Albert Einstein, Bos, pada 1915."),
     e(&["penemu", "lampu", "pijar"], "Lampu pijar praktis dikembangkan Thomas Alva Edison, Bos."),
     e(&["penemu", "telepon"], "Telepon dipatenkan Alexander Graham Bell, Bos."),
+    e(&["penemu", "telepon", "genggam"], "Telepon genggam pertama dikembangkan Martin Cooper dari Motorola, Bos, dan dipamerkan pada 1973."),
     e(&["penemu", "gravitasi"], "Hukum gravitasi dirumuskan Isaac Newton, Bos."),
     e(&["planet", "merah"], "Planet merah adalah Mars, Bos."),
     e(&["planet", "cincin"], "Planet bercincin paling terkenal adalah Saturnus, Bos."),
@@ -104,6 +107,12 @@ pub const PENGETAHUAN: &[Entri] = &[
     e(&["matikan", "laptop", "benar"], "Cara mematikan laptop yang benar: simpan dulu pekerjaan Bos, tutup aplikasi, lalu ucapkan 'matikan laptop' ke saya atau pakai menu Start lalu Shut down, Bos."),
     e(&["wifi", "nyambung"], "Kalau Wi-Fi tidak nyambung: matikan lalu nyalakan Wi-Fi di pengaturan, lupakan jaringan lalu sambungkan ulang, dekatkan laptop ke router, dan restart router bila perlu, Bos. Ucapkan 'buka pengaturan' nanti saya bukakan."),
     e(&["wifi", "tidak", "terhubung"], "Kalau Wi-Fi tidak terhubung: matikan lalu nyalakan Wi-Fi di pengaturan, lupakan jaringan lalu sambungkan ulang, dan dekatkan laptop ke router, Bos."),
+    // Kunci "buka"/"tutup" adalah bentuk kanonik
+    // menyalakan/mematikan (lihat SINONIM di bahasa.rs).
+    e(&["cara", "buka", "wifi"], "Cara menyalakan Wi-Fi yang benar: buka Pengaturan, masuk ke Jaringan dan internet, pilih Wi-Fi, lalu aktifkan sakelar Wi-Fi dan pilih jaringannya, Bos. Ucapkan 'pengaturan wifi', nanti saya bukakan halamannya."),
+    e(&["buka", "wifi", "benar"], "Cara menyalakan Wi-Fi yang benar: buka Pengaturan, masuk ke Jaringan dan internet, pilih Wi-Fi, lalu aktifkan sakelar Wi-Fi dan pilih jaringannya, Bos. Ucapkan 'pengaturan wifi', nanti saya bukakan halamannya."),
+    e(&["cara", "tutup", "wifi"], "Cara mematikan Wi-Fi: buka Pengaturan, masuk ke Jaringan dan internet, pilih Wi-Fi, lalu nonaktifkan sakelar Wi-Fi, Bos. Ucapkan 'pengaturan wifi', nanti saya bukakan halamannya."),
+    e(&["mars", "planet"], "Mars adalah planet keempat dari Matahari, Bos, dikenal sebagai planet merah."),
     e(&["internet", "tidak", "nyambung"], "Kalau internet tidak nyambung: periksa Wi-Fi tersambung ke jaringan yang benar, restart router, lalu coba lagi, Bos."),
     e(&["laptop", "panas"], "Laptop panas biasanya karena ventilasi tertutup debu atau aplikasi berat berjalan, Bos. Pakai di permukaan keras yang rata, tutup aplikasi berat, dan bersihkan kipas bila perlu."),
     e(&["layar", "hitam", "laptop"], "Layar hitam tapi laptop menyala: coba naikkan kecerahan, tekan tombol daya sekali sebentar, atau sambungkan ke monitor lain untuk memastikan, Bos."),
@@ -113,6 +122,38 @@ pub const PENGETAHUAN: &[Entri] = &[
     // Kesehatan & keseharian (umum, bukan nasihat medis pribadi)
     e(&["minum", "air", "sehari"], "Umumnya orang dewasa dianjurkan minum sekitar 2 liter air sehari, Bos, menyesuaikan aktivitas dan cuaca."),
     e(&["tidur", "cukup", "jam"], "Orang dewasa umumnya butuh tidur 7 sampai 9 jam semalam, Bos."),
+    // Bantuan antitesis: arah dan bingkai yang sering tertukar
+    e(&["cara", "ganti", "nama", "berkas"], "Ucapkan 'ganti nama laporan.pdf menjadi arsip.pdf', Bos: nama lama dan nama baru dua-duanya disebut persis. Itu berbeda dari menghapus, berkasnya tetap ada."),
+    e(&["cara", "hapus", "berkas"], "Ucapkan 'hapus berkas laporan.pdf', Bos. Berkasnya hilang; bila hanya mau mengganti namanya, ucapkan 'ganti nama ... menjadi ...'."),
+    e(&["beda", "ganti", "nama", "hapus"], "Ganti nama hanya mengubah nama berkas, isinya tetap ada, Bos. Hapus menghilangkan berkasnya. Sebutkan yang Bos mau persis, langsung saya jalankan."),
+    e(&["cara", "naik", "volume"], "Ucapkan 'besarkan volume' atau 'atur volume ke 70 persen', Bos."),
+    e(&["cara", "turun", "volume"], "Ucapkan 'kecilkan volume' atau 'atur volume ke 30 persen', Bos."),
+    e(&["cara", "buka", "privasi"], "Ucapkan 'mode privasi nyala', Bos. Sesudah itu tidak ada yang dikirim keluar laptop; perintah lokal tetap jalan."),
+    e(&["cara", "tutup", "privasi"], "Ucapkan 'mode privasi mati', Bos. Sesudah itu guru kepintaran opsional bisa dipanggil lagi bila Bos memasangnya."),
+    e(&["apa", "jangan", "ganggu"], "Mode jangan ganggu menahan notifikasi selama waktu yang Bos tentukan, Bos. Ucapkan misalnya 'aktifkan jangan ganggu 30 menit'."),
+    e(&["cara", "buat", "pengingat"], "Ucapkan misalnya 'ingatkan saya 10 menit lagi untuk minum obat', Bos. Saya jadwalkan dan bunyikan pada waktunya."),
+    e(&["klasifikasi", "semar"], "Saya punya penafsir intent lokal kecil di laptop ini, Bos. Ia hanya dipakai sesudah pola perintah biasa gagal dan hanya bila sangat yakin; selebihnya saya jawab jujur atau minta guru opsional mengajari."),
+    e(&["memori", "episodik", "semar"], "Saya mencatat perintah Bos yang sudah berhasil dalam bentuk termasker di laptop ini saja, Bos, supaya bisa mengulangi yang tadi dan mengingat kesukaan slot opsional. Isi catatan dan kueri Bos tidak disimpan mentah dan tidak pernah dikirim keluar."),
+    e(&["cara", "lupakan", "episode"], "Ucapkan 'lupakan episode terakhir', Bos, nanti catatan perintah terakhir saya hapus fisik dari memori lokal."),
+    // Ibukota provinsi (fakta stabil)
+    e(&["ibukota", "aceh"], "Ibukota Aceh adalah Banda Aceh, Bos."),
+    e(&["ibukota", "sumatera", "utara"], "Ibukota Sumatera Utara adalah Medan, Bos."),
+    e(&["ibukota", "riau"], "Ibukota Riau adalah Pekanbaru, Bos."),
+    e(&["ibukota", "lampung"], "Ibukota Lampung adalah Bandar Lampung, Bos."),
+    e(&["ibukota", "banten"], "Ibukota Banten adalah Serang, Bos."),
+    e(&["ibukota", "yogyakarta"], "Ibukota Daerah Istimewa Yogyakarta adalah Yogyakarta, Bos."),
+    e(&["ibukota", "kalimantan", "timur"], "Ibukota Kalimantan Timur adalah Samarinda, Bos."),
+    e(&["ibukota", "sulawesi", "selatan"], "Ibukota Sulawesi Selatan adalah Makassar, Bos."),
+    e(&["ibukota", "nusa", "tenggara", "barat"], "Ibukota Nusa Tenggara Barat adalah Mataram, Bos."),
+    e(&["ibukota", "maluku"], "Ibukota Maluku adalah Ambon, Bos."),
+    e(&["ibukota", "papua", "barat"], "Ibukota Papua Barat adalah Manokwari, Bos."),
+    e(&["ibukota", "papua"], "Ibukota Papua adalah Jayapura, Bos."),
+    // Sains dan keseharian stabil
+    e(&["rumus", "luas", "lingkaran"], "Luas lingkaran adalah pi dikali jari-jari kuadrat, Bos."),
+    e(&["rumus", "keliling", "lingkaran"], "Keliling lingkaran adalah dua dikali pi dikali jari-jari, Bos."),
+    e(&["satu", "kilometer", "meter"], "Satu kilometer ada 1.000 meter, Bos."),
+    e(&["satu", "kilogram", "gram"], "Satu kilogram ada 1.000 gram, Bos."),
+    e(&["titik", "beku", "air"], "Air membeku pada 0 derajat Celsius di permukaan laut, Bos."),
     e(&["mata", "lelah", "layar"], "Istirahatkan mata tiap 20 menit dengan melihat jauh sekitar 20 detik, Bos, dan atur kecerahan layar senyaman mungkin."),
 ];
 
@@ -149,10 +190,44 @@ pub fn jawab(pertanyaan: &str) -> Option<String> {
     if tokens.is_empty() {
         return None;
     }
+    // Penjaga konteks: pertanyaan jumlah ("berapa jumlah
+    // pulau besar") tidak dijawab entri superlatif tetangganya
+    // ("pulau terbesar adalah Kalimantan") — stemming membuat
+    // "terbesar" dan "besar" sama, jadi kata kunci mentah
+    // entri yang dinilai. Konteks mustahil/di luar basis
+    // ("penemu telepon genggam pertama di mars") juga tidak
+    // boleh dijawab entri yang tidak menyebut konteks itu.
+    let tanya_jumlah = tokens.iter().any(|t| t == "jumlah" || t == "banyak");
+    let konteks_luar_basis: Vec<&str> = ["mars", "antariksa", "angkasa"]
+        .into_iter()
+        .filter(|k| tokens.iter().any(|t| t == k))
+        .collect();
     let mut peringkat: Vec<(f64, &Entri)> = PENGETAHUAN
         .iter()
+        .filter(|entri| {
+            let kunci_superlatif = entri.kunci.iter().any(|k| k.starts_with("ter"));
+            let kunci_jumlah = entri
+                .kunci
+                .iter()
+                .any(|k| matches!(*k, "jumlah" | "banyak" | "berapa"));
+            if tanya_jumlah && kunci_superlatif && !kunci_jumlah {
+                return false;
+            }
+            konteks_luar_basis.iter().all(|k| entri.kunci.contains(k))
+        })
         .map(|entri| (skor(&tokens, entri), entri))
-        .filter(|(s, _)| *s > 0.0)
+        // Hanya entri yang semua kata kuncinya hadir yang
+        // bersaing: entri tetangga yang kuncinya baru sebagian
+        // hadir ("ibukota papua barat" untuk pertanyaan
+        // "ibukota papua") tidak boleh menggagalkan jawaban
+        // yang persis.
+        .filter(|(s, entri)| {
+            *s > 0.0
+                && entri
+                    .kunci
+                    .iter()
+                    .all(|k| tokens.iter().any(|t| *t == kanonik(k)))
+        })
         .collect();
     peringkat.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
     let (terbaik, entri) = peringkat.first()?;

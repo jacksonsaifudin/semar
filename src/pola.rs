@@ -18,8 +18,8 @@
 use std::collections::BTreeSet;
 
 use crate::bahasa::{
-    cari_aplikasi, cari_durasi_detik, cari_persen, cari_url, kemiripan_token, mengandung,
-    normalisasi, teks_kutip, token, token_kanonik,
+    cari_aplikasi, cari_durasi_detik, cari_persen, cari_url, jarak_edit, kemiripan_token,
+    mengandung, normalisasi, teks_kutip, token, token_kanonik,
 };
 
 /// Hasil tafsir pola: langkah kanonik + keyakinan 0-100.
@@ -236,8 +236,17 @@ pub fn tafsir_pola(teks: &str, apps: &BTreeSet<String>) -> Option<TafsirPola> {
         return None;
     }
     // Negasi perintah: jangan pernah jalankan kebalikannya.
-    // Pengecualian frasa "jangan ganggu" (nama mode).
-    if mengandung(&tokens, "jangan")
+    // Pengecualian frasa "jangan ganggu" (nama mode), idiom
+    // "jangan lupa" (isi catatan/pengingat), dan "jangan" di
+    // dalam teks berkutip (isi ketik/catat, bukan perintah).
+    let tanpa_kutip = match teks_kutip(teks) {
+        Some(isi) => lower.replace(&isi.to_ascii_lowercase(), " "),
+        None => lower.clone(),
+    };
+    if tanpa_kutip
+        .replace("jangan lupa", " ")
+        .split_whitespace()
+        .any(|w| w == "jangan")
         && !lower.contains("jangan ganggu")
         && !lower.contains("diganggu")
     {
@@ -255,6 +264,10 @@ pub fn tafsir_pola(teks: &str, apps: &BTreeSet<String>) -> Option<TafsirPola> {
     // Pertanyaan penjelasan bukan perintah ("apa itu
     // screenshot" dijawab pengetahuan, bukan dieksekusi).
     if lower.contains("apa itu")
+        || lower.contains("apa beda")
+        || lower.contains("apa perbedaan")
+        || lower.contains("bedanya apa")
+        || lower.contains("apa maksud")
         || lower.contains("bagaimana cara")
         || lower.starts_with("kenapa")
         || lower.starts_with("mengapa")
@@ -270,6 +283,137 @@ pub fn tafsir_pola(teks: &str, apps: &BTreeSet<String>) -> Option<TafsirPola> {
     let persen = cari_persen(teks);
     let ada = |kata: &str| mengandung(&tokens, kata);
     let ada_salah_satu = |kata: &[&str]| kata.iter().any(|k| ada(k));
+    // "terakhirku/teraakhirku" (typo ringan) tetap penanda
+    // catatan terakhir, bukan isi catatan baru. Token mentah:
+    // stemming kanonik memotongnya jadi "akhir/aakhir".
+    let mirip_terakhir = token(teks).iter().any(|t| {
+        t.starts_with("terakhir")
+            || jarak_edit(t, "terakhir") <= 2
+            || jarak_edit(t, "terakhirku") <= 2
+    });
+
+    // --- Bingkai isi bebas: teks sesudah ketik/catat dan label
+    // pengingat adalah isi, bukan perintah. Cabang ini wajib
+    // mendahului shutdown/aplikasi supaya `ketik "matikan
+    // laptop"` mengetik frasanya dan "ingatkan saya 5 menit
+    // lagi untuk matikan laptop" memasang pengingat, bukan
+    // mematikan laptop sekarang.
+    // "ketik di chrome ..." jalurnya sendiri di bawah (fokus
+    // chrome dulu); bingkai awal hanya ketik umum berkutip.
+    if ada_salah_satu(&["ketik", "tulis"])
+        && !ada_salah_satu(&["catat", "catatan", "memo", "chrome"])
+    {
+        if let Some(isi) = teks_kutip(teks) {
+            let isi = isi.trim().to_string();
+            if !isi.is_empty() && isi.len() <= 512 && !isi.contains('\n') {
+                return satu(format!("ketik {isi}"), 90, "ketik");
+            }
+        }
+    }
+    if ada_salah_satu(&["catat", "catatan", "memo"]) && !mirip_terakhir {
+        if let Some(isi) = teks_kutip(teks) {
+            let isi = isi.trim().to_string();
+            if !isi.is_empty() && isi.len() <= 512 {
+                return satu(format!("catat {isi}"), 90, "catat");
+            }
+        }
+        // "catat jangan lupa ..." isi catatan utuh sesudah catat.
+        if lower.contains("jangan lupa") {
+            if let Some(isi) = sisa_sesudah(teks, &["catatkan", "catetin", "catat", "memo"]) {
+                let isi = isi.trim().to_string();
+                if !isi.is_empty() && isi.len() <= 512 {
+                    return satu(format!("catat {isi}"), 90, "catat");
+                }
+            }
+        }
+    }
+    if ada_salah_satu(&["ingatkan", "ingat", "remind"]) {
+        if let Some(detik) = cari_durasi_detik(teks) {
+            let label = slot_label_pengingat(teks);
+            let menit = (detik / 60).max(1);
+            let langkah = if detik % 60 == 0 {
+                format!("ingatkan saya {menit} menit lagi untuk {label}")
+            } else {
+                format!("ingatkan saya {detik} detik lagi untuk {label}")
+            };
+            return satu(langkah, 92, "pengingat");
+        }
+    }
+    // Folder bernama: "folder kuliah mau kulihat" membuka folder
+    // kuliah, bukan menebak explorer. Nama satu kata bukan kata
+    // tunjuk/sopan; folder tanpa nama tetap jalur lama.
+    {
+        let kata: Vec<String> = token(teks);
+        if let Some(pos) = kata.iter().position(|t| t == "folder" || t == "foldernya") {
+            let nama = if kata[pos] == "foldernya" {
+                pos.checked_sub(1).map(|i| kata[i].clone())
+            } else {
+                kata.get(pos + 1).cloned()
+            };
+            if let Some(nama) = nama {
+                // "folder unduhannya" nama foldernya "unduhan".
+                let nama = nama
+                    .strip_suffix("nya")
+                    .filter(|n| n.len() >= 3)
+                    .unwrap_or(&nama)
+                    .to_string();
+                let bukan_nama = matches!(
+                    nama.as_str(),
+                    "itu"
+                        | "ini"
+                        | "yang"
+                        | "nya"
+                        | "dong"
+                        | "ya"
+                        | "di"
+                        | "ke"
+                        | "mau"
+                        | "dibuka"
+                        | "buka"
+                        | "lihat"
+                        | "daftar"
+                        | "isi"
+                ) || !nama
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+                if !bukan_nama
+                    && (ada_salah_satu(&["buka", "lihat", "mau"]) || lower.contains("dibuka"))
+                {
+                    return satu(format!("buka folder {nama}"), 90, "buka_folder");
+                }
+            }
+        }
+    }
+
+    // --- Sakelar wifi/bluetooth/hotspot/mode pesawat ---
+    // Bentuk slang -in sudah terkanonik: nyalain/menyalakan ->
+    // "buka", matiin/mematikan -> "tutup", jadi "wifi-nya
+    // nyalain lagi dong" dan "mode pesawatnya matiin aja"
+    // tertangkap di sini. "buka pengaturan wifi" bukan sakelar
+    // (itu membuka halaman pengaturan) dan pertanyaan "cara
+    // menyalakan wifi gimana" sudah ditolak di atas/dijawab
+    // pengetahuan, jadi keduanya dikecualikan.
+    if app.is_none() && !ada_salah_satu(&["pengaturan", "settings", "cara"]) {
+        let objek = if ada("wifi") || lower.contains("wi fi") {
+            Some("wifi")
+        } else if ada("bluetooth") {
+            Some("bluetooth")
+        } else if ada("hotspot") {
+            Some("hotspot")
+        } else if ada("pesawat") {
+            Some("mode pesawat")
+        } else {
+            None
+        };
+        if let Some(objek) = objek {
+            if ada_salah_satu(&["buka", "nyala", "hidup", "aktif"]) {
+                return satu(format!("nyalakan {objek}"), 92, "sakelar_nyala");
+            }
+            if ada_salah_satu(&["tutup", "mati", "nonaktif", "padam"]) {
+                return satu(format!("matikan {objek}"), 92, "sakelar_mati");
+            }
+        }
+    }
 
     // --- Tujuan multi-langkah bertemplat ---
     if let Some(t) = tafsir_tujuan(&lower, &tokens, app.as_deref()) {
@@ -286,13 +430,39 @@ pub fn tafsir_pola(teks: &str, apps: &BTreeSet<String>) -> Option<TafsirPola> {
         "kegedean",
     ]) || ada("bisu")
     {
+        // "mute-nya dilepas" melepas bisu, bukan membisukan.
+        if ada("bisu")
+            && (lower.contains("dilepas")
+                || lower.contains("lepas")
+                || lower.contains("unmute")
+                || lower.contains("bunyi lagi"))
+        {
+            return satu("nyalakan suara".into(), 92, "volume_nyala");
+        }
         if ada_salah_satu(&["bisu", "diam", "senyap"]) || lower.contains("matikan suara") {
             return satu("matikan suara".into(), 92, "volume_bisu");
+        }
+        // Keluhan keadaan arahnya berlawanan kata sifatnya:
+        // "terlalu pelan" minta dibesarkan, "terlalu keras"
+        // minta dikecilkan. Perintah "pelankan/keraskan" sudah
+        // terkanonik turunkan/naikkan dan tidak kena cabang ini.
+        if ada("terlalu") && ada_salah_satu(&["pelan", "kecil", "rendah"]) {
+            return satu("besarkan volume".into(), 90, "volume_naik");
+        }
+        if ada("terlalu") && ada_salah_satu(&["keras", "besar", "kencang"]) {
+            return satu("kecilkan volume".into(), 90, "volume_turun");
         }
         if let Some(p) = persen {
             if ada_salah_satu(&["atur", "jadikan", "ke", "set"]) || lower.contains("persen") {
                 return satu(format!("atur volume ke {p} persen"), 94, "volume_set");
             }
+        }
+        // Campur Inggris: "turn up/down the volume".
+        if lower.contains("turn up") || ada("louder") {
+            return satu("besarkan volume".into(), 90, "volume_naik");
+        }
+        if lower.contains("turn down") || ada("quieter") {
+            return satu("kecilkan volume".into(), 90, "volume_turun");
         }
         if ada_salah_satu(&[
             "kecil",
@@ -351,16 +521,25 @@ pub fn tafsir_pola(teks: &str, apps: &BTreeSet<String>) -> Option<TafsirPola> {
         "terlalugelap",
         "terlalusilau",
     ]) {
+        // "matikan" terkanonik "tutup": "matikan mode gelap"
+        // mematikan mode gelap, bukan mengaktifkannya.
+        let dimatikan = ada_salah_satu(&["tutup", "mati", "nonaktif", "padam"]);
         if lower.contains("mode gelap")
             || lower.contains("tema gelap")
             || (ada("tema") && ada("gelap"))
         {
+            if dimatikan {
+                return satu("matikan mode gelap".into(), 92, "mode_terang");
+            }
             return satu("aktifkan mode gelap".into(), 92, "mode_gelap");
         }
         if lower.contains("mode terang")
             || lower.contains("tema terang")
             || (ada("tema") && ada("terang"))
         {
+            if dimatikan {
+                return satu("aktifkan mode gelap".into(), 92, "mode_gelap");
+            }
             return satu("matikan mode gelap".into(), 92, "mode_terang");
         }
         if let Some(p) = persen {
@@ -373,11 +552,12 @@ pub fn tafsir_pola(teks: &str, apps: &BTreeSet<String>) -> Option<TafsirPola> {
         // Keluhan keadaan ("kegelapan", "terlalu gelap",
         // "kurang terang") arahnya berlawanan kata sifatnya;
         // perintah perubahan ("gelapkan", "turunkan") searah.
+        let penguat_keluhan = ada_salah_satu(&["terlalu", "sekali", "banget", "sangat", "amat"]);
         let keluhan_gelap = ada("terlalugelap")
-            || (ada("terlalu") && ada_salah_satu(&["gelap", "redup"]))
+            || (penguat_keluhan && ada_salah_satu(&["gelap", "redup"]))
             || (ada("kurang") && ada_salah_satu(&["terang", "cerah", "kecerahan"]));
         let keluhan_silau = ada("terlalusilau")
-            || (ada("terlalu") && ada_salah_satu(&["silau", "terang", "cerah"]))
+            || (penguat_keluhan && ada_salah_satu(&["silau", "terang", "cerah"]))
             || (ada("kurang") && ada_salah_satu(&["gelap", "redup"]));
         if keluhan_gelap
             || ada_salah_satu(&["naik", "naikkan", "besar", "besarkan", "cerah", "terang"])
@@ -474,6 +654,13 @@ pub fn tafsir_pola(teks: &str, apps: &BTreeSet<String>) -> Option<TafsirPola> {
         if ada("catatan") && ada_salah_satu(&["terakhir", "baca", "lihat"]) {
             return satu("baca catatan terakhir".into(), 90, "catatan_terakhir");
         }
+        // "memo terakhirku isinya apa" membaca, bukan mencatat.
+        if ada_salah_satu(&["catatan", "memo"])
+            && mirip_terakhir
+            && ada_salah_satu(&["apa", "baca", "lihat", "isi"])
+        {
+            return satu("baca catatan terakhir".into(), 90, "catatan_terakhir");
+        }
     }
     if ada("jendela") && ada("aktif") {
         return satu("jendela aktif".into(), 90, "jendela_aktif");
@@ -521,7 +708,13 @@ pub fn tafsir_pola(teks: &str, apps: &BTreeSet<String>) -> Option<TafsirPola> {
             ],
         ) {
             let kueri = kueri.trim().to_string();
-            if !kueri.is_empty() {
+            // "cari web" tanpa kueri: kata bingkai bukan kueri.
+            if !kueri.is_empty()
+                && !matches!(
+                    kueri.as_str(),
+                    "web" | "internet" | "google" | "youtube" | "chrome" | "berita"
+                )
+            {
                 return satu(format!("cari web {kueri}"), 90, "cari_web");
             }
         }
@@ -567,7 +760,13 @@ pub fn tafsir_pola(teks: &str, apps: &BTreeSet<String>) -> Option<TafsirPola> {
                 .trim_start_matches("di youtube ")
                 .trim()
                 .to_string();
-            if !kueri.is_empty() {
+            // Slot kueri kosong: kata bingkai bukan kueri.
+            if !kueri.is_empty()
+                && !matches!(
+                    kueri.as_str(),
+                    "web" | "internet" | "google" | "youtube" | "chrome"
+                )
+            {
                 let url = if lower.contains("youtube") {
                     format!(
                         "https://www.youtube.com/results?search_query={}",
@@ -695,7 +894,8 @@ pub fn tafsir_pola(teks: &str, apps: &BTreeSet<String>) -> Option<TafsirPola> {
 
     // --- Jangan ganggu / privasi ---
     if lower.contains("jangan ganggu") {
-        if ada_salah_satu(&["mati", "matikan", "nonaktif", "cabut"]) {
+        // "matikan" terkanonik "tutup".
+        if ada_salah_satu(&["mati", "tutup", "nonaktif", "cabut", "padam"]) {
             return satu("matikan jangan ganggu".into(), 92, "dnd_mati");
         }
         if ada("status") {
@@ -711,11 +911,13 @@ pub fn tafsir_pola(teks: &str, apps: &BTreeSet<String>) -> Option<TafsirPola> {
         );
     }
     if ada("privasi") {
-        if ada_salah_satu(&["nyala", "aktif", "hidup"]) {
-            return satu("mode privasi nyala".into(), 92, "privasi_nyala");
-        }
-        if ada_salah_satu(&["mati", "matikan", "nonaktif"]) {
+        // "nyalakan" terkanonik "buka", "matikan" jadi "tutup";
+        // "keluar/masuk mode privasi" bentuk eksplisitnya.
+        if ada_salah_satu(&["tutup", "mati", "nonaktif", "padam", "keluar"]) {
             return satu("mode privasi mati".into(), 92, "privasi_mati");
+        }
+        if ada_salah_satu(&["buka", "nyala", "aktif", "hidup", "masuk"]) {
+            return satu("mode privasi nyala".into(), 92, "privasi_nyala");
         }
         if ada("status") {
             return satu("mode privasi status".into(), 90, "privasi_status");
@@ -776,7 +978,10 @@ pub fn tafsir_pola(teks: &str, apps: &BTreeSet<String>) -> Option<TafsirPola> {
     }
 
     // --- Catat ---
-    if ada_salah_satu(&["catat", "catatan", "memo"]) && !ada("terakhir") {
+    if ada_salah_satu(&["catatan", "memo"]) && mirip_terakhir {
+        return satu("baca catatan terakhir".into(), 90, "catatan_terakhir");
+    }
+    if ada_salah_satu(&["catat", "catatan", "memo"]) && !mirip_terakhir {
         if let Some(isi) = teks_kutip(teks).or_else(|| {
             sisa_sesudah(
                 teks,
@@ -808,8 +1013,37 @@ pub fn tafsir_pola(teks: &str, apps: &BTreeSet<String>) -> Option<TafsirPola> {
     }
 
     // --- Ganti nama / hapus berkas (slot persis wajib) ---
-    if (ada("ganti") && ada("nama")) || ada("rename") {
-        let kata = token(teks);
+    // Antitesis yang paling sering tertukar: bingkai ganti nama
+    // dengan dua path tidak pernah jadi hapus, dan bingkai
+    // hapus dengan satu path tidak pernah jadi ganti nama.
+    // Keduanya wajib slot path persis; tanpa path, pola gagal
+    // dan klasifikasi/guru yang menilai, bukan tebakan.
+    let bingkai_ganti_nama = (ada("ganti") && ada("nama"))
+        || ada("rename")
+        || (ada("ubah") && ada("nama"))
+        || lower.contains("namai ulang")
+        || lower.contains("diganti namanya");
+    if bingkai_ganti_nama {
+        // Bukan token(): normalisasi memecah titik nama berkas.
+        let kata: Vec<String> = teks
+            .split_whitespace()
+            .map(|t| {
+                t.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | '(' | ')'))
+                    .trim_end_matches(['.', '!', '?'])
+                    .to_ascii_lowercase()
+            })
+            .collect();
+        let paths: Vec<&String> = kata
+            .iter()
+            .filter(|t| t.contains('.') && t.len() > 3)
+            .collect();
+        if paths.len() >= 2 && paths[0] != paths[1] {
+            return satu(
+                format!("ganti nama {} menjadi {}", paths[0], paths[1]),
+                90,
+                "ganti_nama",
+            );
+        }
         if let Some(pos) = kata
             .iter()
             .position(|t| t == "menjadi" || t == "jadi" || t == "ke")
@@ -817,19 +1051,28 @@ pub fn tafsir_pola(teks: &str, apps: &BTreeSet<String>) -> Option<TafsirPola> {
             if pos >= 1 && pos + 1 < kata.len() {
                 let dari = &kata[pos - 1];
                 let ke = &kata[pos + 1];
-                if dari.contains('.') || ke.contains('.') {
+                if dari.contains('.') && ke.contains('.') && dari != ke {
                     return satu(format!("ganti nama {dari} menjadi {ke}"), 88, "ganti_nama");
                 }
             }
         }
         return None;
     }
-    if ada("hapus") && ada_salah_satu(&["berkas", "file", "folder"]) {
-        let kata = token(teks);
+    if ada("hapus") && !ada("nama") {
+        let kata: Vec<String> = teks
+            .split_whitespace()
+            .map(|t| {
+                t.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | '(' | ')'))
+                    .trim_end_matches(['.', '!', '?'])
+                    .to_ascii_lowercase()
+            })
+            .collect();
         if let Some(path) = kata.iter().find(|t| t.contains('.') && t.len() > 3) {
             return satu(format!("hapus berkas {path}"), 88, "hapus_berkas");
         }
-        return None;
+        if ada_salah_satu(&["berkas", "file", "folder"]) {
+            return None;
+        }
     }
 
     // --- Ketik / tekan / gulir ---
@@ -968,15 +1211,26 @@ fn tafsir_tujuan(lower: &str, tokens: &[String], app: Option<&str>) -> Option<Ta
             "tujuan_fokus",
         );
     }
-    if lower.contains("mode santai")
-        || lower.contains("mode nonton")
-        || (ada("nonton") && ada("mode"))
-        || (ada("santai")
-            && ada_salah_satu_pub(
-                tokens,
-                &["nonton", "mau", "ingin", "siap", "siapkan", "siapin"],
-            ))
-        || (ada("nonton") && ada_salah_satu_pub(tokens, &["siap", "siapkan", "siapin"]))
+    // Perintah arah eksplisit ("redupkan layar", "kecilkan
+    // volume") menang atas templat santai/tidur: templat tidak
+    // boleh membalik arah atau menambah langkah yang tidak
+    // diminta. Kalimatnya jatuh ke pola kecerahan/volume.
+    let arah_eksplisit = ada_salah_satu_pub(
+        tokens,
+        &[
+            "redup", "gelap", "kecilkan", "besarkan", "turunkan", "naikkan",
+        ],
+    );
+    if !arah_eksplisit
+        && (lower.contains("mode santai")
+            || lower.contains("mode nonton")
+            || (ada("nonton") && ada("mode"))
+            || (ada("santai")
+                && ada_salah_satu_pub(
+                    tokens,
+                    &["nonton", "mau", "ingin", "siap", "siapkan", "siapin"],
+                ))
+            || (ada("nonton") && ada_salah_satu_pub(tokens, &["siap", "siapkan", "siapin"])))
     {
         let aplikasi = app.unwrap_or("chrome");
         return hasil(
@@ -989,7 +1243,10 @@ fn tafsir_tujuan(lower: &str, tokens: &[String], app: Option<&str>) -> Option<Ta
             "tujuan_santai",
         );
     }
-    if ada("tidur") && ada_salah_satu_pub(tokens, &["sebelum", "mau", "siap", "mode"]) {
+    if !arah_eksplisit
+        && ada("tidur")
+        && ada_salah_satu_pub(tokens, &["sebelum", "mau", "siap", "mode"])
+    {
         return hasil(
             vec![
                 "atur kecerahan layar ke 30 persen".into(),
@@ -1018,7 +1275,7 @@ fn ada_salah_satu_pub(tokens: &[String], kata: &[&str]) -> bool {
 
 /// Slot kueri berkas: kata bermakna sesudah pemicu, tanpa kata
 /// umum berkas/folder/dokumen.
-fn slot_kueri_berkas(teks: &str) -> Option<String> {
+pub(crate) fn slot_kueri_berkas(teks: &str) -> Option<String> {
     let tokens = token_kanonik(teks);
     let buang = [
         "cari", "berkas", "file", "dokumen", "folder", "mana", "tolong", "dong", "yang", "di",
@@ -1121,9 +1378,76 @@ fn slot_jam_indonesia(teks: &str) -> Option<(u8, u8)> {
 }
 
 /// Label pengingat: teks sesudah durasi / kata "untuk".
-fn slot_label_pengingat(teks: &str) -> String {
+pub(crate) fn slot_label_pengingat(teks: &str) -> String {
+    // Kata bingkai/sopan bukan bagian label: "tolong ingatkan
+    // ganti galon nih" labelnya "ganti galon".
+    fn bersihkan_label(label: &str) -> String {
+        let mut kata: Vec<&str> = label.split_whitespace().collect();
+        while kata.first().is_some_and(|w| {
+            matches!(
+                w.to_ascii_lowercase()
+                    .trim_end_matches(['.', '!', '?', ',']),
+                "tolong"
+                    | "ingatkan"
+                    | "ingetin"
+                    | "ingat"
+                    | "aku"
+                    | "saya"
+                    | "pengingat"
+                    | "buat"
+                    | "untuk"
+                    | "nanti"
+                    | "deh"
+                    | "dong"
+                    | "ya"
+                    | "nih"
+                    | "plis"
+                    | "bos"
+                    | "semar"
+            )
+        }) {
+            kata.remove(0);
+        }
+        while kata.last().is_some_and(|w| {
+            matches!(
+                w.to_ascii_lowercase()
+                    .trim_end_matches(['.', '!', '?', ',']),
+                "deh" | "dong" | "ya" | "nih" | "plis" | "tolong"
+            )
+        }) {
+            kata.pop();
+        }
+        kata.join(" ")
+            .trim_end_matches(['.', '!', '?'])
+            .trim()
+            .to_string()
+    }
+    // "buat pengingat cek cucian dalam 1 menit": label di
+    // antara kata pengingat dan kata dalam/durasi.
+    {
+        let kata: Vec<&str> = teks.split_whitespace().collect();
+        if let Some(pos) = kata
+            .iter()
+            .position(|w| w.eq_ignore_ascii_case("pengingat"))
+        {
+            let ekor = &kata[pos + 1..];
+            if let Some(akhir) = ekor.iter().position(|w| {
+                matches!(
+                    w.to_ascii_lowercase().as_str(),
+                    "dalam" | "menit" | "detik" | "jam"
+                )
+            }) {
+                if akhir > 0 {
+                    let label = bersihkan_label(&ekor[..akhir].join(" "));
+                    if !label.is_empty() {
+                        return label;
+                    }
+                }
+            }
+        }
+    }
     if let Some(label) = sisa_sesudah(teks, &["untuk", "buat"]) {
-        let label = label.trim().to_string();
+        let label = bersihkan_label(label.trim());
         if !label.is_empty() {
             return label;
         }
@@ -1137,13 +1461,7 @@ fn slot_label_pengingat(teks: &str) -> String {
             mulai = i + 1;
         }
     }
-    let label = kata[mulai..].join(" ");
-    let label = label
-        .trim()
-        .trim_start_matches("untuk ")
-        .trim_end_matches(['.', '!', '?'])
-        .trim()
-        .to_string();
+    let label = bersihkan_label(&kata[mulai..].join(" "));
     if label.is_empty() {
         "pengingat".to_string()
     } else {
@@ -1152,7 +1470,7 @@ fn slot_label_pengingat(teks: &str) -> String {
 }
 
 /// Slot buat berkas: "buat file catatan.txt isinya halo".
-fn slot_buat_berkas(teks: &str) -> Option<(String, String)> {
+pub(crate) fn slot_buat_berkas(teks: &str) -> Option<(String, String)> {
     let kata: Vec<&str> = teks.split_whitespace().collect();
     let pos = kata.iter().position(|w| {
         let w = w.trim_matches(|c: char| matches!(c, '"' | '\'' | ','));
@@ -1162,13 +1480,27 @@ fn slot_buat_berkas(teks: &str) -> Option<(String, String)> {
         .trim_matches(|c: char| matches!(c, '"' | '\'' | ','))
         .to_string();
     let mut isi = kata[pos + 1..].join(" ");
-    for awalan in ["isinya ", "isi ", "dengan isi ", "berisi ", ": "] {
+    for awalan in [
+        "isinya ",
+        "isi ",
+        "dengan isi ",
+        "berisi ",
+        "beisi ",
+        "berisii ",
+        ": ",
+    ] {
         if let Some(rest) = isi.to_ascii_lowercase().strip_prefix(awalan) {
             isi = isi[isi.len() - rest.len()..].to_string();
             break;
         }
     }
-    let isi = isi.trim().trim_end_matches(['.', '!']).trim().to_string();
+    let mut isi = isi.trim().trim_end_matches(['.', '!']).trim().to_string();
+    for akhiran in [" dong", " ya", " deh", " nih"] {
+        if let Some(rest) = isi.to_ascii_lowercase().strip_suffix(akhiran) {
+            isi = isi[..rest.len()].trim().to_string();
+            break;
+        }
+    }
     if isi.is_empty() {
         None
     } else {
@@ -1178,8 +1510,11 @@ fn slot_buat_berkas(teks: &str) -> Option<(String, String)> {
 
 /// Slot combo tombol: "tekan enter", "pencet ctrl c",
 /// "tekan tombol escape".
-fn slot_combo(teks: &str) -> Option<String> {
-    let tokens = token(teks);
+pub(crate) fn slot_combo(teks: &str) -> Option<String> {
+    // Normalisasi memisah "+" jadi token sendiri ("alt+f4" ->
+    // alt, +, f4); "+" bukan tombol dan tidak boleh jadi kunci
+    // combo ("tekan alt++").
+    let tokens: Vec<String> = token(teks).into_iter().filter(|t| t != "+").collect();
     let tombol = [
         "enter",
         "escape",
@@ -1211,7 +1546,13 @@ fn slot_combo(teks: &str) -> Option<String> {
         };
         if let Some(m) = modifier {
             let key = pair[1].as_str();
-            if key.len() == 1 || tombol.contains(&key) {
+            let tombol_f = key.len() >= 2
+                && key.starts_with('f')
+                && key[1..].chars().all(|c| c.is_ascii_digit());
+            if (key.len() == 1 && key.chars().all(|c| c.is_ascii_alphanumeric()))
+                || tombol.contains(&key)
+                || tombol_f
+            {
                 let key = match key {
                     "spasi" => "space",
                     "esc" => "escape",
@@ -1316,6 +1657,31 @@ pub const BANK_CONTOH: &[(&str, &str)] = &[
     ("privasi dimatikan saja", "mode privasi mati"),
     ("tema gelapnya dinyalakan", "aktifkan mode gelap"),
     ("temanya dibuat terang", "matikan mode gelap"),
+    // Antitesis arah: bentuk pasif dan keluhan berlawanan arah
+    // kata sifatnya, supaya naik/turun dan nyala/mati tidak
+    // tertukar oleh kemiripan semantik.
+    ("volumenya diturunkan saja", "kecilkan volume"),
+    ("volumenya dinaikkan saja", "besarkan volume"),
+    ("suaranya dipelankan", "kecilkan volume"),
+    ("suaranya dikeraskan", "besarkan volume"),
+    ("audionya terlalu bising", "kecilkan volume"),
+    ("audionya kurang terdengar", "besarkan volume"),
+    ("layarnya diredupkan", "atur kecerahan layar ke 30 persen"),
+    ("layarnya dicerahkan", "atur kecerahan layar ke 80 persen"),
+    ("cahayanya diturunkan", "atur kecerahan layar ke 30 persen"),
+    ("cahayanya dinaikkan", "atur kecerahan layar ke 80 persen"),
+    ("lagu yang sebelumnya", "lagu sebelumnya"),
+    ("putar track sebelumnya", "lagu sebelumnya"),
+    ("balik ke lagu tadi", "lagu sebelumnya"),
+    ("naik ke atas halaman", "gulir atas"),
+    ("turun ke bawah halaman", "gulir bawah"),
+    ("privasi dihidupkan", "mode privasi nyala"),
+    ("privasi dinonaktifkan", "mode privasi mati"),
+    ("tab yang sebelumnya", "pindah tab sebelumnya"),
+    ("tab yang berikutnya", "pindah tab berikutnya"),
+    ("aplikasinya difokuskan", "fokus {app}"),
+    ("aplikasinya diakhiri saja", "tutup {app}"),
+    ("aplikasinya dijalankan", "buka {app}"),
 ];
 
 /// Nearest-neighbor semantik atas bank contoh.

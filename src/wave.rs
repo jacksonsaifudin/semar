@@ -38,7 +38,10 @@ use crate::ground_router::{
     GroundRoute, RouteEvidence, RouterDecision, TargetHint,
 };
 use crate::interrupt::{InterruptController, InterruptDecision};
-use crate::learn::{Episode, LearnStore, Rule, Skill};
+use crate::learn::{
+    Episode, EpisodePerintah, HasilEpisode, LearnStore, MasukanEpisodePerintah, Rule, Skill,
+    SumberEpisode,
+};
 use crate::mcp::{A2aRegistry, FlowRunner};
 use crate::persist::{PersistStore, Record, StoreKind};
 use crate::proactive::{Level, ProactiveEngine, QuietHours, Trigger};
@@ -58,6 +61,10 @@ pub struct WaveState {
     a2a: A2aRegistry,
     last_plan_diagnosis: String,
     aksi_terakhir: Option<String>,
+    /// Tumpukan aksi sukses sesi (maks 8) untuk referensial.
+    riwayat_aksi: Vec<String>,
+    /// Status pencatatan episode perintah terakhir (panel).
+    episode_status: String,
     last_grounding: String,
     plans_diagnosed: u64,
     learn_store: Option<PersistStore>,
@@ -97,6 +104,8 @@ impl WaveState {
             a2a: A2aRegistry::new(Vec::<String>::new(), 0),
             last_plan_diagnosis: String::new(),
             aksi_terakhir: None,
+            riwayat_aksi: Vec::new(),
+            episode_status: "episode perintah siap dicatat lokal".to_string(),
             last_grounding: String::new(),
             plans_diagnosed: 0,
             learn_store: None,
@@ -166,13 +175,16 @@ impl WaveState {
             PersistStore::open(&canonical, StoreKind::Semantic).map_err(|e| e.to_string())?;
         // Parse + restore utuh dulu; gagal berarti disk dibiarkan
         // apa adanya (toko tidak dipasang, tidak ada yang menimpa).
-        let (episodes, rules, skills, misses, skill_const) =
+        let (episodes, rules, skills, misses, skill_const, episode_perintah) =
             parse_learn_records(learn_store.iter())?;
         let items = parse_semantic_records(semantic_store.iter())?;
         let mut learn = LearnStore::new();
         learn
             .restore(episodes, rules, skills, misses)
             .map_err(|e| format!("snapshot learn tidak sah: {e}"))?;
+        learn
+            .restore_episode_perintah(episode_perintah)
+            .map_err(|e| format!("snapshot episode perintah tidak sah: {e}"))?;
         let mut semantic = SemanticStore::new();
         semantic
             .restore(items)
@@ -265,12 +277,25 @@ impl WaveState {
             }
             return;
         }
-        let learn_records = learn_records(&self.learn, &self.skill_const);
+        // Batas rekaman snapshot: episode sukses tertua tak
+        // terlindungi dibuang lebih dulu, bukan snapshot gagal
+        // simpan diam-diam.
+        let mut records_learn = learn_records(&self.learn, &self.skill_const);
+        if records_learn.len() > crate::persist::MAX_RECORDS {
+            let kelebihan = records_learn.len() - crate::persist::MAX_RECORDS;
+            let terbuang = self.learn.buang_episode_perintah_tertua(kelebihan);
+            if terbuang > 0 {
+                self.episode_status = format!(
+                    "{terbuang} episode perintah sukses tertua dibuang demi batas snapshot"
+                );
+                records_learn = learn_records(&self.learn, &self.skill_const);
+            }
+        }
         let semantic_records = semantic_records(&self.semantic);
         let result = (|| -> Result<(), String> {
             let learn_store = self.learn_store.as_mut().expect("persist aktif");
             learn_store
-                .replace_all(learn_records)
+                .replace_all(records_learn)
                 .map_err(|e| e.to_string())?;
             learn_store.save().map_err(|e| e.to_string())?;
             let semantic_store = self.semantic_store.as_mut().expect("persist aktif");
@@ -340,10 +365,11 @@ impl WaveState {
     pub fn panel_summary(&self) -> String {
         let (false_int, real_int, echoes) = self.interrupt.stats();
         let mut lines = vec![format!(
-            "Gelombang: belajar {} aturan/{} episode, semantik {} entri, \
+            "Gelombang: belajar {} aturan/{} episode koreksi/{} episode perintah, semantik {} entri, \
              rencana terdiagnosis {}, replan terpakai {}/2.",
             self.learn.rules().len(),
             self.learn.episodes().len(),
+            self.learn.episode_perintah().len(),
             self.semantic.len(),
             self.plans_diagnosed,
             self.replan.replans_used(),
@@ -352,6 +378,12 @@ impl WaveState {
             "Suara interruptible: selaan palsu {false_int}, sungguhan {real_int}, gema diabaikan {echoes}."
         ));
         lines.push(format!("Persist learn/semantik: {}.", self.persist_status));
+        lines.push(format!(
+            "Memori episodik: {} episode perintah termasker ({} byte, maks 8192/2 MiB/TTL 90 hari); {}.",
+            self.learn.episode_perintah().len(),
+            self.learn.ukuran_episode_perintah(),
+            self.episode_status
+        ));
         if self.mcp.allowlist.is_empty() && self.a2a.allowlist_len() == 0 {
             lines.push(
                 "MCP/A2A: allowlist belum dikonfigurasi pemilik \
@@ -463,19 +495,34 @@ impl WaveState {
             .into_iter()
             .map(|p| (p.phrase, p.intended))
             .collect();
-        let contoh_negatif = self
+        let mut contoh_negatif: Vec<String> = self
             .learn
             .episodes()
             .iter()
             .filter(|e| e.source == "negatif")
             .map(|e| e.key.clone())
             .collect();
+        // Episode gagal/dikoreksi ikut jadi contoh negatif
+        // (ucapan termasker, bobot meluruh di modul learn;
+        // di sini cukup kehadirannya untuk penurunan skor).
+        for (ucapan, _bobot) in self.learn.contoh_negatif_episode(now_unix) {
+            if !contoh_negatif.contains(&ucapan) {
+                contoh_negatif.push(ucapan);
+            }
+        }
         crate::otak_lokal::BelajarView {
             aturan,
             contoh,
             alias_usulan,
             aksi_terakhir: self.aksi_terakhir.clone(),
             contoh_negatif,
+            riwayat_aksi: self.riwayat_aksi.clone(),
+            preferensi_teramati: self
+                .learn
+                .preferensi_teramati()
+                .into_iter()
+                .map(|(kunci, nilai, _)| (kunci, nilai))
+                .collect(),
         }
     }
 
@@ -483,6 +530,112 @@ impl WaveState {
     /// referensial ("tutup itu", "ulangi").
     pub fn catat_aksi_terakhir(&mut self, langkah: &str) {
         self.aksi_terakhir = Some(langkah.to_string());
+        if self.riwayat_aksi.last().map(String::as_str) != Some(langkah) {
+            self.riwayat_aksi.push(langkah.to_string());
+        }
+        while self.riwayat_aksi.len() > 8 {
+            self.riwayat_aksi.remove(0);
+        }
+    }
+
+    /// Catat satu episode perintah termasker ke memori
+    /// episodik lokal. Ucapan dan langkah dimasker slotnya di
+    /// sini (teks bebas tidak disimpan mentah), rahasia
+    /// ditolak utuh, dan isinya tidak pernah masuk payload
+    /// guru/bridge. Mengembalikan true bila tersimpan.
+    #[allow(clippy::too_many_arguments)]
+    pub fn catat_episode_perintah(
+        &mut self,
+        ucapan: &str,
+        intent: &str,
+        langkah: &[String],
+        outcome: HasilEpisode,
+        source: SumberEpisode,
+        keyakinan: u8,
+        latency_ms: u32,
+        apps: &std::collections::BTreeSet<String>,
+        at_unix: i64,
+    ) -> bool {
+        if crate::learn::contains_secret(ucapan)
+            || langkah.iter().any(|l| crate::learn::contains_secret(l))
+        {
+            self.episode_status =
+                "episode terakhir tidak dicatat: terdeteksi memuat rahasia".to_string();
+            return false;
+        }
+        // Slot opsional tak sensitif dari langkah kanonik,
+        // sebelum langkahnya dimasker.
+        let slot_opsional = langkah.iter().find_map(|l| {
+            let lower = l.to_ascii_lowercase();
+            let angka = crate::bahasa::cari_angka(l).map(|n| format!("{}", n as u64));
+            if lower.starts_with("atur volume ke") {
+                angka.map(|n| ("volume_persen".to_string(), n))
+            } else if lower.starts_with("atur kecerahan") {
+                angka.map(|n| ("kecerahan_persen".to_string(), n))
+            } else if lower.starts_with("aktifkan jangan ganggu") {
+                angka.map(|n| ("dnd_menit".to_string(), n))
+            } else {
+                None
+            }
+        });
+        let masukan = MasukanEpisodePerintah {
+            recorded_at: at_unix,
+            source,
+            utterance_masked: crate::bahasa::masker_slot_intent(ucapan, apps),
+            intent: if intent.is_empty() {
+                "none".to_string()
+            } else {
+                intent.to_string()
+            },
+            // 16 hex cukup untuk membedakan nilai slot dan tidak
+            // menyerupai token rahasia bagi peredaksi persist.
+            slots_hash: crate::sha256::sha256_hex(langkah.join("\n").as_bytes())
+                .chars()
+                .take(16)
+                .collect(),
+            canonical_steps: langkah
+                .iter()
+                .map(|l| crate::bahasa::masker_slot_intent(l, apps))
+                .collect(),
+            outcome,
+            confidence: keyakinan,
+            latency_ms,
+            supersedes: None,
+            slot_opsional,
+            terlindungi: false,
+        };
+        match self.learn.catat_episode_perintah(masukan, at_unix) {
+            Ok(_) => {
+                self.episode_status = "episode perintah dicatat lokal termasker".to_string();
+                self.persist_now();
+                true
+            }
+            Err(reason) => {
+                self.episode_status = format!("episode perintah tidak dicatat: {reason}");
+                false
+            }
+        }
+    }
+
+    /// Lupakan fisik episode perintah terakhir + gosok
+    /// karantina snapshot yang mungkin memuatnya.
+    pub fn lupakan_episode_terakhir(&mut self) -> bool {
+        let terhapus = self.learn.lupakan_episode_perintah_terakhir();
+        if terhapus {
+            self.persist_now();
+            if self.persist_active() {
+                if let Some(store) = self.learn_store.as_ref() {
+                    let _ = store.scrub_quarantines();
+                }
+            }
+            self.episode_status = "episode perintah terakhir dilupakan fisik".to_string();
+        }
+        terhapus
+    }
+
+    /// Jumlah episode perintah tersimpan (panel/tes).
+    pub fn jumlah_episode_perintah(&self) -> usize {
+        self.learn.episode_perintah().len()
     }
 
     /// Catat kegagalan tafsir lokal sebagai contoh negatif:
@@ -561,6 +714,19 @@ impl WaveState {
                 Tier::Recall,
                 at_unix,
             );
+            // Episode perintah sumber guru: langkah termasker
+            // saja, outcome sukses terverifikasi mesin.
+            let _ = self.catat_episode_perintah(
+                tujuan,
+                "guru",
+                langkah,
+                HasilEpisode::SuksesTerverifikasi,
+                SumberEpisode::Guru,
+                90,
+                0,
+                apps,
+                at_unix,
+            );
             self.persist_now();
         }
         tersimpan
@@ -588,6 +754,80 @@ impl WaveState {
             .collect()
     }
 
+    /// Ringkasan episodik relevan ter-ACL untuk prompt guru
+    /// (pilar 5): maks 3 baris/420 byte, termasker, sensitif
+    /// diblokir modul pilar. Kosong = None.
+    pub fn ringkasan_episodik_untuk_guru(&self, goal: &str) -> Option<String> {
+        let ringkasan =
+            crate::pilar::ringkasan_episode_untuk_guru(self.learn.episode_perintah(), goal, 3, 420);
+        if ringkasan.trim().is_empty() {
+            None
+        } else {
+            Some(ringkasan)
+        }
+    }
+
+    /// Daftar skill cache lokal + meta pilarnya (lihat di HUD).
+    pub fn daftar_skill(
+        &self,
+        apps: &std::collections::BTreeSet<String>,
+    ) -> Vec<(String, crate::pilar::SkillMeta, Vec<String>)> {
+        self.learn
+            .skills()
+            .values()
+            .map(|skill| {
+                (
+                    skill.name.clone(),
+                    crate::pilar::meta_skill(&skill.name, &skill.steps, apps),
+                    skill.steps.clone(),
+                )
+            })
+            .collect()
+    }
+
+    /// Hapus fisik satu skill cache + konstanta + cermin
+    /// semantiknya, lalu persist + gosok karantina.
+    pub fn hapus_skill(&mut self, nama: &str) -> bool {
+        let terhapus = self.learn.hapus_skill(nama);
+        if !terhapus {
+            return false;
+        }
+        self.skill_const.remove(&crate::learn::normalize_key(nama));
+        let awalan = format!("contoh {}:", crate::learn::normalize_key(nama));
+        self.semantic
+            .delete_where(|item| item.text.starts_with(&awalan));
+        self.persist_now();
+        if self.persist_active() {
+            if let Some(store) = self.learn_store.as_ref() {
+                let _ = store.scrub_quarantines();
+            }
+            if let Some(store) = self.semantic_store.as_ref() {
+                let _ = store.scrub_quarantines();
+            }
+        }
+        true
+    }
+
+    /// Daftar episode perintah termasker (lihat di HUD).
+    pub fn daftar_episode_perintah(&self) -> Vec<EpisodePerintah> {
+        self.learn.episode_perintah().to_vec()
+    }
+
+    /// Hapus fisik satu episode perintah berdasarkan id.
+    pub fn hapus_episode_perintah(&mut self, id: u64) -> bool {
+        let terhapus = self.learn.lupakan_episode_perintah(id);
+        if terhapus {
+            self.persist_now();
+            if self.persist_active() {
+                if let Some(store) = self.learn_store.as_ref() {
+                    let _ = store.scrub_quarantines();
+                }
+            }
+            self.episode_status = "episode perintah dilupakan fisik".to_string();
+        }
+        terhapus
+    }
+
     /// Cabut cermin semantik + learn satu kunci memori pemilik.
     /// Dipanggil engine pada Forget: recall dan saran kunci mirip
     /// tidak boleh memunculkan lagi yang sudah dilupakan.
@@ -603,6 +843,16 @@ impl WaveState {
         });
         let learn = self.learn.forget_key(key);
         self.skill_const.remove(&wanted);
+        let kunci_lower = key.trim().to_ascii_lowercase();
+        self.riwayat_aksi
+            .retain(|l| !l.to_ascii_lowercase().contains(&kunci_lower));
+        if self
+            .aksi_terakhir
+            .as_ref()
+            .is_some_and(|l| l.to_ascii_lowercase().contains(&kunci_lower))
+        {
+            self.aksi_terakhir = self.riwayat_aksi.last().cloned();
+        }
         // Disk ikut dilupakan: snapshot baru tanpa kunci itu
         // disimpan, lalu karantina lama digosok (mungkin memuat
         // kunci yang sama).
@@ -637,6 +887,8 @@ impl WaveState {
         self.semantic.clear();
         self.learn.clear_all();
         self.skill_const.clear();
+        self.riwayat_aksi.clear();
+        self.aksi_terakhir = None;
         // Disk ikut dihapus menyeluruh: berkas utama, sisa
         // sementara, dan karantina kedua jenis toko. Kegagalan
         // disebut apa adanya di status, tidak diklaim terhapus.
@@ -1334,6 +1586,38 @@ fn learn_records(
             }
         }
     }
+    for episode in learn.episode_perintah() {
+        let key = format!("episode-perintah:{:020}", episode.id);
+        let mut fields = vec![
+            episode.source.label().to_string(),
+            episode.utterance_masked.clone(),
+            episode.intent.clone(),
+            episode.slots_hash.clone(),
+            episode.outcome.label().to_string(),
+            episode.confidence.to_string(),
+            episode.latency_ms.to_string(),
+            episode
+                .supersedes
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "-".to_string()),
+            episode
+                .slot_opsional
+                .as_ref()
+                .map(|(k, v)| format!("{k}={v}"))
+                .unwrap_or_else(|| "-".to_string()),
+            if episode.terlindungi { "1" } else { "0" }.to_string(),
+            episode.canonical_steps.len().to_string(),
+        ];
+        fields.extend(episode.canonical_steps.iter().cloned());
+        records.insert(
+            key.clone(),
+            Record {
+                key,
+                value: join_fields(&fields),
+                updated_at: episode.recorded_at,
+            },
+        );
+    }
     for ((phrase, intended), count) in learn.misses() {
         let key = format!("miss:{}", name_hash(&format!("{phrase}\t{intended}")));
         records.insert(
@@ -1358,6 +1642,7 @@ fn parse_learn_records<'a>(
         BTreeMap<String, Skill>,
         BTreeMap<(String, String), u32>,
         BTreeMap<String, (Option<String>, Option<String>)>,
+        Vec<EpisodePerintah>,
     ),
     String,
 > {
@@ -1368,6 +1653,7 @@ fn parse_learn_records<'a>(
     let mut skill_step_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut misses = BTreeMap::new();
     let mut skill_const: BTreeMap<String, (Option<String>, Option<String>)> = BTreeMap::new();
+    let mut episode_perintah: Vec<EpisodePerintah> = Vec::new();
     for record in records {
         if let Some(id) = record.key.strip_prefix("episode:") {
             let fields = split_fields(&record.value)?;
@@ -1465,6 +1751,48 @@ fn parse_learn_records<'a>(
                     promoted_at: parse_opt_i64(&fields[5])?,
                 },
             );
+        } else if let Some(id) = record.key.strip_prefix("episode-perintah:") {
+            let fields = split_fields(&record.value)?;
+            if fields.len() < 11 {
+                return Err("rekaman episode perintah snapshot tidak lengkap".to_string());
+            }
+            let step_count: usize = fields[10]
+                .parse()
+                .map_err(|_| "jumlah langkah episode perintah tidak sah".to_string())?;
+            if fields.len() != 11 + step_count || step_count > 8 {
+                return Err("langkah episode perintah snapshot tidak lengkap".to_string());
+            }
+            let slot_opsional = if fields[8] == "-" {
+                None
+            } else {
+                let (kunci, nilai) = fields[8]
+                    .split_once('=')
+                    .ok_or("slot opsional episode perintah tidak sah")?;
+                Some((kunci.to_string(), nilai.to_string()))
+            };
+            episode_perintah.push(EpisodePerintah {
+                id: parse_u64(id)?,
+                recorded_at: record.updated_at,
+                source: SumberEpisode::parse(&fields[0])
+                    .ok_or("sumber episode perintah tidak dikenal")?,
+                utterance_masked: fields[1].clone(),
+                intent: fields[2].clone(),
+                slots_hash: fields[3].clone(),
+                canonical_steps: fields[11..].to_vec(),
+                outcome: HasilEpisode::parse(&fields[4])
+                    .ok_or("hasil episode perintah tidak dikenal")?,
+                confidence: parse_u32(&fields[5])?
+                    .try_into()
+                    .map_err(|_| "keyakinan episode perintah tidak sah".to_string())?,
+                latency_ms: parse_u32(&fields[6])?,
+                supersedes: match parse_opt_i64(&fields[7])? {
+                    None => None,
+                    Some(v) if v > 0 => Some(v as u64),
+                    Some(_) => return Err("supersedes episode perintah tidak sah".to_string()),
+                },
+                slot_opsional,
+                terlindungi: fields[9] == "1",
+            });
         } else if record.key.starts_with("miss:") {
             let fields = split_fields(&record.value)?;
             if fields.len() != 3 {
@@ -1499,7 +1827,15 @@ fn parse_learn_records<'a>(
     rules.sort_by_key(|r| r.id);
     // Konstanta hanya untuk skill yang benar-benar ada.
     skill_const.retain(|name, _| skills.contains_key(name));
-    Ok((episodes, rules, skills, misses, skill_const))
+    episode_perintah.sort_by_key(|e| e.id);
+    Ok((
+        episodes,
+        rules,
+        skills,
+        misses,
+        skill_const,
+        episode_perintah,
+    ))
 }
 
 fn semantic_records(semantic: &SemanticStore) -> BTreeMap<String, Record> {

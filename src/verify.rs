@@ -771,6 +771,23 @@ fn verify_daily_invariant(
                 _ => inv_unknown("kecerahan tidak bisa dibaca sesudah atur persen"),
             }
         }
+        DailyAction::Radio { target, on } => match after.setting_value {
+            Some(Some(value)) if (value != 0) == *on => inv_ok(format!(
+                "status {} terbaca {}",
+                target.label(),
+                if *on { "nyala" } else { "mati" }
+            )),
+            Some(Some(value)) => inv_failed(format!(
+                "status {} terbaca {}, bukan {}",
+                target.label(),
+                if value != 0 { "nyala" } else { "mati" },
+                if *on { "nyala" } else { "mati" }
+            )),
+            _ => inv_unknown(format!(
+                "status {} tidak bisa dibaca sesudah sakelar",
+                target.label()
+            )),
+        },
         DailyAction::ActivateWindow { name } => {
             let lowered = name.to_ascii_lowercase();
             match &after.windows {

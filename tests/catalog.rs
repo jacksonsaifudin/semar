@@ -7,8 +7,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use semar::command::{classify_command, classify_command_with_context};
-use semar::desktop::{BatteryInfo, Desktop, MediaAction, MouseButton, SettingsPage, VolumeAction};
+use semar::catalog::RadioTarget;
+use semar::command::{classify_command, classify_command_with_context, parse_command};
+use semar::desktop::{
+    parse_bluetoothctl_powered, parse_netsh_wifi_admin, parse_nmcli_hotspot_active,
+    parse_nmcli_radio, parse_reg_airplane, parse_rfkill_airplane, parse_sc_service_running,
+    BatteryInfo, Desktop, MediaAction, MouseButton, SettingsPage, VolumeAction,
+};
 use semar::desktop_state::{
     crc32, Bounds, ElementIdentity, ElementSnapshot, VolumeStatus, WindowSnapshot,
 };
@@ -24,6 +29,11 @@ struct FakeState {
     brightness: u8,
     dnd: bool,
     dark: bool,
+    wifi: bool,
+    bluetooth: bool,
+    hotspot: bool,
+    airplane: bool,
+    fail_radio: bool,
     media: String,
     track: u32,
     battery: Option<BatteryInfo>,
@@ -75,6 +85,11 @@ impl FakeDesktop {
                 brightness: 80,
                 dnd: false,
                 dark: false,
+                wifi: false,
+                bluetooth: true,
+                hotspot: false,
+                airplane: true,
+                fail_radio: false,
                 media: "Paused".to_string(),
                 track: 1,
                 battery: Some(BatteryInfo {
@@ -301,6 +316,28 @@ impl Desktop for FakeDesktop {
     }
     fn dark_mode_status(&self) -> Result<bool, String> {
         Ok(self.with(|s| s.dark))
+    }
+    fn set_radio(&self, target: RadioTarget, on: bool) -> Result<(), String> {
+        self.with(|s| {
+            if s.fail_radio {
+                return Err("butuh hak admin".to_string());
+            }
+            match target {
+                RadioTarget::Wifi => s.wifi = on,
+                RadioTarget::Bluetooth => s.bluetooth = on,
+                RadioTarget::Hotspot => s.hotspot = on,
+                RadioTarget::Airplane => s.airplane = on,
+            }
+            Ok(())
+        })
+    }
+    fn radio_status(&self, target: RadioTarget) -> Result<bool, String> {
+        Ok(self.with(|s| match target {
+            RadioTarget::Wifi => s.wifi,
+            RadioTarget::Bluetooth => s.bluetooth,
+            RadioTarget::Hotspot => s.hotspot,
+            RadioTarget::Airplane => s.airplane,
+        }))
     }
     fn battery_status(&self) -> Result<BatteryInfo, String> {
         self.with(|s| {
@@ -1985,4 +2022,151 @@ fn adversarial_frasa_titik_akhir_kalimat_dikenali() {
     run_risky(&engine, "catat beli susu.");
     let out = engine.handle_command("catatan terakhir");
     assert!(out.message.contains("beli susu."), "{}", out.message);
+}
+
+// ---- Sakelar radio wifi/bluetooth/hotspot/mode pesawat ----
+
+#[test]
+fn sakelar_radio_frasa_kanonik_lolos_validasi() {
+    // Langkah kanonik penafsir bahasa bebas wajib terurai jadi
+    // aksi katalog (validasi rencana = parse_command per langkah).
+    for phrase in [
+        "nyalakan wifi",
+        "matikan wifi",
+        "nyalakan bluetooth",
+        "matikan bluetooth",
+        "nyalakan hotspot",
+        "matikan hotspot",
+        "nyalakan mode pesawat",
+        "matikan mode pesawat",
+    ] {
+        let action = parse_command(phrase, &apps_set())
+            .unwrap_or_else(|e| panic!("{phrase} ditolak validasi: {e}"));
+        assert!(
+            action.kind().starts_with("radio_"),
+            "{phrase}: {}",
+            action.kind()
+        );
+        let (classification, parsed) = classify_command(phrase, &apps_set());
+        assert_eq!(classification.label(), "SEPELE", "{phrase}");
+        assert!(parsed.is_some(), "{phrase}");
+    }
+}
+
+#[test]
+fn sakelar_radio_jalan_dan_terverifikasi_di_backend_palsu() {
+    let fake = FakeDesktop::new();
+    let (engine, _dir) = engine_with(&fake);
+    // Keadaan awal palsu: wifi mati, bluetooth nyala, hotspot
+    // mati, mode pesawat nyala.
+    let out = engine.handle_command("nyalakan wifi");
+    assert!(out.message.contains("Terverifikasi"), "{}", out.message);
+    assert!(fake.with(|s| s.wifi));
+    let out = engine.handle_command("matikan bluetooth");
+    assert!(out.message.contains("Terverifikasi"), "{}", out.message);
+    assert!(!fake.with(|s| s.bluetooth));
+    let out = engine.handle_command("nyalakan hotspot");
+    assert!(out.message.contains("Terverifikasi"), "{}", out.message);
+    assert!(fake.with(|s| s.hotspot));
+    let out = engine.handle_command("matikan mode pesawat");
+    assert!(out.message.contains("Terverifikasi"), "{}", out.message);
+    assert!(!fake.with(|s| s.airplane));
+}
+
+#[test]
+fn sakelar_radio_gagal_teknis_dilaporkan_apa_adanya() {
+    let fake = FakeDesktop::new();
+    fake.with(|s| s.fail_radio = true);
+    let (engine, _dir) = engine_with(&fake);
+    let out = engine.handle_command("nyalakan wifi");
+    // Gagal teknis (mis. butuh admin) dilaporkan, bukan ditolak
+    // sebagai perintah terlarang dan bukan pura-pura sukses.
+    assert!(out.message.contains("tidak tercapai"), "{}", out.message);
+    assert!(out.message.contains("butuh hak admin"), "{}", out.message);
+    assert!(!fake.with(|s| s.wifi));
+}
+
+#[test]
+fn sakelar_radio_undo_mengembalikan_keadaan_sebelumnya() {
+    let fake = FakeDesktop::new();
+    let (engine, _dir) = engine_with(&fake);
+    engine.handle_command("nyalakan wifi");
+    assert!(fake.with(|s| s.wifi));
+    let out = engine.handle_command("batalkan");
+    assert!(!fake.with(|s| s.wifi), "undo wifi: {}", out.message);
+}
+
+#[test]
+fn pola_sakelar_radio_terpetakan_ke_katalog() {
+    // Kalimat bebas -> langkah kanonik pola -> aksi katalog.
+    for (kalimat, langkah) in [
+        ("nyalakan wifi", "nyalakan wifi"),
+        ("matikan mode pesawat", "matikan mode pesawat"),
+        ("wifi-nya nyalain lagi dong", "nyalakan wifi"),
+        ("mode pesawatnya matiin aja", "matikan mode pesawat"),
+        ("bluetoothnya matikan ya", "matikan bluetooth"),
+        ("hotspotnya nyalakan dong", "nyalakan hotspot"),
+    ] {
+        let tafsir = semar::pola::tafsir_pola(kalimat, &apps_set())
+            .unwrap_or_else(|| panic!("{kalimat} tidak tertafsir pola"));
+        assert_eq!(tafsir.langkah, vec![langkah.to_string()], "{kalimat}");
+        assert!(
+            parse_command(&tafsir.langkah[0], &apps_set()).is_ok(),
+            "{kalimat} langkahnya ditolak validasi"
+        );
+    }
+}
+
+#[test]
+fn pengurai_status_radio_linux_windows() {
+    assert_eq!(parse_nmcli_radio("enabled\n"), Some(true));
+    assert_eq!(parse_nmcli_radio("disabled"), Some(false));
+    assert_eq!(parse_nmcli_radio(""), None);
+    assert_eq!(
+        parse_bluetoothctl_powered("Controller AA:BB\n\tPowered: yes\n"),
+        Some(true)
+    );
+    assert_eq!(parse_bluetoothctl_powered("\tPowered: no\n"), Some(false));
+    assert_eq!(parse_bluetoothctl_powered("tanpa baris powered"), None);
+    assert_eq!(
+        parse_rfkill_airplane(
+            "0: phy0: Wireless LAN\n\tSoft blocked: yes\n1: hci0: Bluetooth\n\tSoft blocked: yes\n"
+        ),
+        Some(true)
+    );
+    assert_eq!(
+        parse_rfkill_airplane("\tSoft blocked: yes\n\tSoft blocked: no\n"),
+        Some(false)
+    );
+    assert_eq!(parse_rfkill_airplane(""), None);
+    assert!(parse_nmcli_hotspot_active("Hotspot\nKabel\n"));
+    assert!(!parse_nmcli_hotspot_active("Kabel\n"));
+    assert_eq!(
+        parse_netsh_wifi_admin("Enabled        Connected      Dedicated        Wi-Fi\n"),
+        Some(true)
+    );
+    assert_eq!(
+        parse_netsh_wifi_admin("Disabled       Disconnected   Dedicated        Wi-Fi\n"),
+        Some(false)
+    );
+    assert_eq!(
+        parse_netsh_wifi_admin("Enabled  Connected  Ethernet\n"),
+        None
+    );
+    assert_eq!(
+        parse_reg_airplane("    SystemRadioState    REG_DWORD    0x1\n"),
+        Some(true)
+    );
+    assert_eq!(
+        parse_reg_airplane("    SystemRadioState    REG_DWORD    0x0\n"),
+        Some(false)
+    );
+    assert_eq!(
+        parse_sc_service_running("        STATE              : 4  RUNNING\n"),
+        Some(true)
+    );
+    assert_eq!(
+        parse_sc_service_running("        STATE              : 1  STOPPED\n"),
+        Some(false)
+    );
 }

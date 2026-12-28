@@ -831,6 +831,228 @@ pub fn encode_png(image: &RgbaImage) -> Result<Vec<u8>, Visual2Error> {
     Ok(out)
 }
 
+struct BitWriter {
+    out: Vec<u8>,
+    acc: u32,
+    bits: u32,
+}
+
+impl BitWriter {
+    fn new() -> Self {
+        Self {
+            out: Vec::new(),
+            acc: 0,
+            bits: 0,
+        }
+    }
+    /// Tulis `count` bit LSB-first (header blok + extra bits).
+    fn write_bits(&mut self, value: u32, count: u32) {
+        self.acc |= value << self.bits;
+        self.bits += count;
+        while self.bits >= 8 {
+            self.out.push((self.acc & 0xff) as u8);
+            self.acc >>= 8;
+            self.bits -= 8;
+        }
+    }
+    /// Tulis kode Huffman (bit paling signifikan duluan).
+    fn write_huffman(&mut self, code: u32, count: u32) {
+        let mut reversed = 0u32;
+        for i in 0..count {
+            reversed |= ((code >> (count - 1 - i)) & 1) << i;
+        }
+        self.write_bits(reversed, count);
+    }
+    fn finish(mut self) -> Vec<u8> {
+        if self.bits > 0 {
+            self.out.push((self.acc & 0xff) as u8);
+        }
+        self.out
+    }
+}
+
+fn fixed_literal_code(symbol: u16) -> (u32, u32) {
+    match symbol {
+        0..=143 => (0x30 + u32::from(symbol), 8),
+        144..=255 => (0x190 + u32::from(symbol - 144), 9),
+        256..=279 => (u32::from(symbol - 256), 7),
+        _ => (0xc0 + u32::from(symbol - 280), 8),
+    }
+}
+
+/// DEFLATE satu blok fixed-Huffman dengan LZ77 rakus (rantai
+/// hash 3-byte, jendela 32 KiB). Deterministik, tanpa tabel
+/// dinamis: cukup untuk screenshot UI yang banyak berulangnya,
+/// dan decoder PNG mana pun membacanya.
+pub fn deflate_fixed(data: &[u8]) -> Vec<u8> {
+    let mut writer = BitWriter::new();
+    writer.write_bits(1, 1); // BFINAL
+    writer.write_bits(1, 2); // BTYPE=fixed
+    const HASH_BITS: u32 = 15;
+    const HASH_SIZE: usize = 1 << HASH_BITS;
+    let hash3 = |i: usize| -> usize {
+        let v = (u32::from(data[i]) << 16) | (u32::from(data[i + 1]) << 8) | u32::from(data[i + 2]);
+        ((v.wrapping_mul(0x9e37_79b1)) >> (32 - HASH_BITS)) as usize & (HASH_SIZE - 1)
+    };
+    let mut head = vec![usize::MAX; HASH_SIZE];
+    let mut prev = vec![usize::MAX; data.len()];
+    let mut i = 0usize;
+    while i < data.len() {
+        let mut best_len = 0usize;
+        let mut best_dist = 0usize;
+        if i + 3 <= data.len() {
+            let mut candidate = head[hash3(i)];
+            let mut chain = 0;
+            while candidate != usize::MAX && chain < 32 && i - candidate <= 32_768 {
+                let max_len = (data.len() - i).min(258);
+                let mut len = 0;
+                while len < max_len && data[candidate + len] == data[i + len] {
+                    len += 1;
+                }
+                if len >= 3 && len > best_len {
+                    best_len = len;
+                    best_dist = i - candidate;
+                    if len >= 258 {
+                        break;
+                    }
+                }
+                candidate = prev[candidate];
+                chain += 1;
+            }
+        }
+        if best_len >= 3 {
+            // Simbol panjang + extra bits (RFC 1951 3.2.5).
+            let (symbol, extra_bits, extra_value) = if best_len == 258 {
+                (285u16, 0u32, 0u32)
+            } else {
+                let mut idx = 0usize;
+                for (j, base) in LENGTH_BASE.iter().enumerate() {
+                    if best_len >= usize::from(*base) {
+                        idx = j;
+                    }
+                }
+                (
+                    257 + idx as u16,
+                    LENGTH_EXTRA[idx],
+                    (best_len - usize::from(LENGTH_BASE[idx])) as u32,
+                )
+            };
+            let (code, count) = fixed_literal_code(symbol);
+            writer.write_huffman(code, count);
+            if extra_bits > 0 {
+                writer.write_bits(extra_value, extra_bits);
+            }
+            let mut dist_idx = 0usize;
+            for (j, base) in DIST_BASE.iter().enumerate() {
+                if best_dist >= usize::from(*base) {
+                    dist_idx = j;
+                }
+            }
+            writer.write_huffman(dist_idx as u32, 5);
+            if DIST_EXTRA[dist_idx] > 0 {
+                writer.write_bits(
+                    (best_dist - usize::from(DIST_BASE[dist_idx])) as u32,
+                    DIST_EXTRA[dist_idx],
+                );
+            }
+            // Indeks posisi yang dilewati match supaya rantai
+            // berikutnya tetap menemukan pola di dalamnya.
+            let end = i + best_len;
+            while i < end {
+                if i + 3 <= data.len() {
+                    let h = hash3(i);
+                    prev[i] = head[h];
+                    head[h] = i;
+                }
+                i += 1;
+            }
+        } else {
+            let (code, count) = fixed_literal_code(u16::from(data[i]));
+            writer.write_huffman(code, count);
+            if i + 3 <= data.len() {
+                let h = hash3(i);
+                prev[i] = head[h];
+                head[h] = i;
+            }
+            i += 1;
+        }
+    }
+    let (code, count) = fixed_literal_code(256);
+    writer.write_huffman(code, count);
+    writer.finish()
+}
+
+/// Bungkus DEFLATE fixed sebagai stream zlib.
+pub fn zlib_deflate_fixed(data: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x78, 0x9c];
+    out.extend_from_slice(&deflate_fixed(data));
+    out.extend_from_slice(&adler32(data).to_be_bytes());
+    out
+}
+
+/// Encode RGBA8 menjadi PNG terkompresi nyata: filter per
+/// baris dipilih dari skor residu terkecil (None/Sub/Up/Avg/
+/// Paeth), lalu DEFLATE fixed-Huffman LZ77. Untuk lampiran
+/// vision ke guru; `encode_png` stored tetap untuk jalur lama.
+pub fn encode_png_terkompresi(image: &RgbaImage) -> Result<Vec<u8>, Visual2Error> {
+    check_dimensions(image.width, image.height)?;
+    if image.pixels.len() != image.width as usize * image.height as usize * 4 {
+        return Err(Visual2Error::InvalidPixelCount {
+            expected: image.width as usize * image.height as usize * 4,
+            actual: image.pixels.len(),
+        });
+    }
+    let row = image.width as usize * 4;
+    let mut raw = Vec::with_capacity((row + 1) * image.height as usize);
+    for y in 0..image.height as usize {
+        let cur = &image.pixels[y * row..(y + 1) * row];
+        let up: &[u8] = if y == 0 {
+            &[]
+        } else {
+            &image.pixels[(y - 1) * row..y * row]
+        };
+        let mut best: Option<(u64, u8, Vec<u8>)> = None;
+        for filter in 0u8..=4 {
+            let mut filtered = Vec::with_capacity(row);
+            let mut score = 0u64;
+            for x in 0..row {
+                let left = if x >= 4 { cur[x - 4] } else { 0 };
+                let above = if up.is_empty() { 0 } else { up[x] };
+                let upper_left = if up.is_empty() || x < 4 { 0 } else { up[x - 4] };
+                let predictor = match filter {
+                    0 => 0,
+                    1 => left,
+                    2 => above,
+                    3 => ((u16::from(left) + u16::from(above)) / 2) as u8,
+                    _ => paeth(i32::from(left), i32::from(above), i32::from(upper_left)),
+                };
+                let value = cur[x].wrapping_sub(predictor);
+                score += u64::from((value as i8).unsigned_abs());
+                filtered.push(value);
+            }
+            if best.as_ref().is_none_or(|(s, _, _)| score < *s) {
+                best = Some((score, filter, filtered));
+            }
+        }
+        let (_, filter, filtered) = best.expect("filter selalu ada");
+        raw.push(filter);
+        raw.extend_from_slice(&filtered);
+    }
+    let compressed = zlib_deflate_fixed(&raw);
+    let mut out = Vec::with_capacity(compressed.len() + 64);
+    out.extend_from_slice(&PNG_SIGNATURE);
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&image.width.to_be_bytes());
+    ihdr.extend_from_slice(&image.height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    write_chunk(&mut out, b"IHDR", &ihdr);
+    for part in compressed.chunks(65_536) {
+        write_chunk(&mut out, b"IDAT", part);
+    }
+    write_chunk(&mut out, b"IEND", &[]);
+    Ok(out)
+}
+
 fn paeth(a: i32, b: i32, c: i32) -> u8 {
     let p = a + b - c;
     let pa = (p - a).abs();

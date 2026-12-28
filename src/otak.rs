@@ -27,6 +27,7 @@ use crate::mandor::{
     escape_json, parse_patch_json, parse_plan_json, PatchRequest, PatchResponse, Plan, PlanRequest,
     Planner,
 };
+use crate::routing::ModelTier;
 
 /// Batas keras anti-menggantung. Uji live 27 Des 2026 (prompt
 /// satu kata): model bawaan NVIDIA qwen/qwen4-35b-a3b menjawab
@@ -43,6 +44,54 @@ pub const PATCH_DEADLINE: Duration = Duration::from_secs(15);
 pub const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 pub const PLAN_MAX_TOKENS: u32 = 500;
 pub const PATCH_MAX_TOKENS: u32 = 400;
+
+/// Hybrid nyata (pilar 4): Otak Cepat (tier kecil) dan Otak
+/// Dalam (tier kuat/replan) memakai konfigurasi panggilan yang
+/// benar-benar berbeda, bukan hanya label audit. Model per
+/// jalur bisa diisi lewat env `SEMAR_MODEL_CEPAT` /
+/// `SEMAR_MODEL_DALAM` (alias `SEMAR_MODEL_KECIL` /
+/// `SEMAR_MODEL_KUAT`); tanpa env itu keduanya jujur memakai
+/// satu model panel yang terkonfigurasi, tetapi batas token,
+/// batas waktu percobaan, dan usaha berpikirnya tetap berbeda
+/// per jalur (lihat `OtakConfig::untuk_tier`).
+pub const PLAN_MAX_TOKENS_CEPAT: u32 = 320;
+pub const PLAN_MAX_TOKENS_DALAM: u32 = 800;
+pub const PATCH_MAX_TOKENS_DALAM: u32 = 600;
+pub const ATTEMPT_TIMEOUT_CEPAT: Duration = Duration::from_secs(10);
+
+/// Batas token rencana per tier hybrid.
+pub fn max_tokens_rencana(tier: ModelTier) -> u32 {
+    match tier {
+        ModelTier::Kecil => PLAN_MAX_TOKENS_CEPAT,
+        ModelTier::Kuat => PLAN_MAX_TOKENS_DALAM,
+    }
+}
+
+/// Usaha berpikir panggilan guru: Cepat = jawaban ringkas
+/// secepatnya, Dalam = ruang berpikir + token lebih besar
+/// untuk majemuk/vision/replan/perencanaan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UsahaOtak {
+    #[default]
+    Cepat,
+    Dalam,
+}
+
+impl UsahaOtak {
+    pub fn label(self) -> &'static str {
+        match self {
+            UsahaOtak::Cepat => "otak_cepat",
+            UsahaOtak::Dalam => "otak_dalam",
+        }
+    }
+
+    pub fn dari_tier(tier: ModelTier) -> Self {
+        match tier {
+            ModelTier::Kecil => UsahaOtak::Cepat,
+            ModelTier::Kuat => UsahaOtak::Dalam,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Provider {
@@ -190,6 +239,8 @@ impl Provider {
     pub fn format(self) -> ApiFormat {
         match self {
             Self::Claude | Self::KustomAnthropic => ApiFormat::Anthropic,
+            Self::Gemini => ApiFormat::Gemini,
+            Self::Lokal => ApiFormat::Ollama,
             _ => ApiFormat::OpenAi,
         }
     }
@@ -245,11 +296,21 @@ impl Provider {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApiFormat {
     /// POST /chat/completions, Authorization: Bearer, balasan
-    /// choices[].message.content.
+    /// choices[].message.content. Structured: response_format
+    /// json_schema.
     OpenAi,
     /// POST /messages, x-api-key + anthropic-version, system
-    /// terpisah, balasan content[].text.
+    /// terpisah, balasan content[].text. Structured: tool
+    /// dengan input_schema + tool_choice.
     Anthropic,
+    /// Gemini native generateContent untuk structured
+    /// (generationConfig.responseSchema); jalur generik/test
+    /// tetap endpoint kompatibel OpenAI yang sudah teruji.
+    Gemini,
+    /// Ollama native /api/chat untuk structured (field
+    /// `format` berisi JSON schema); jalur generik/test tetap
+    /// /v1/chat/completions kompatibel OpenAI.
+    Ollama,
 }
 
 impl ApiFormat {
@@ -257,6 +318,8 @@ impl ApiFormat {
         match self {
             Self::OpenAi => "openai",
             Self::Anthropic => "anthropic",
+            Self::Gemini => "gemini",
+            Self::Ollama => "ollama",
         }
     }
 }
@@ -673,7 +736,7 @@ pub fn custom_endpoint(format: ApiFormat, base_url: &str) -> Result<String, Stri
         return Err(tolak("jalur mengandung .."));
     }
     let suffix = match format {
-        ApiFormat::OpenAi => "/chat/completions",
+        ApiFormat::OpenAi | ApiFormat::Gemini | ApiFormat::Ollama => "/chat/completions",
         ApiFormat::Anthropic => "/messages",
     };
     if base.ends_with(suffix) {
@@ -693,6 +756,11 @@ pub struct OtakConfig {
     /// Hanya untuk tes penyedia tiruan lokal; tidak pernah
     /// disimpan ke berkas.
     pub endpoint_override: Option<String>,
+    /// Jalur hybrid panggilan ini (Cepat/Dalam). Konfigurasi
+    /// panel tersimpan selalu Cepat sebagai dasar; planner
+    /// menurunkannya per tier lewat `untuk_tier` sebelum
+    /// memanggil, jadi nilai ini tidak pernah disimpan.
+    pub usaha: UsahaOtak,
 }
 
 impl Clone for OtakConfig {
@@ -703,6 +771,7 @@ impl Clone for OtakConfig {
             base_url: self.base_url.clone(),
             key: self.key.clone(),
             endpoint_override: self.endpoint_override.clone(),
+            usaha: self.usaha,
         }
     }
 }
@@ -804,6 +873,7 @@ impl OtakConfig {
             base_url,
             key: key.as_bytes().to_vec(),
             endpoint_override: None,
+            usaha: UsahaOtak::Cepat,
         })
     }
 
@@ -874,6 +944,73 @@ impl OtakConfig {
     pub fn has_key(&self) -> bool {
         !self.key.is_empty()
     }
+
+    /// Turunkan konfigurasi panggilan untuk satu tier hybrid:
+    /// model dari env per jalur bila terisi sah, selain itu
+    /// model panel apa adanya (satu model terkonfigurasi
+    /// dipakai jujur oleh kedua jalur), plus penanda usaha
+    /// yang mengubah parameter penyedia + batas token/waktu
+    /// di planner. Kunci, penyedia, base URL, dan override
+    /// tidak berubah: jalur tidak pernah mengganti tujuan
+    /// egress atau kunci Bos.
+    pub fn untuk_tier(&self, tier: ModelTier) -> OtakConfig {
+        let cepat = std::env::var("SEMAR_MODEL_CEPAT")
+            .ok()
+            .or_else(|| std::env::var("SEMAR_MODEL_KECIL").ok());
+        let dalam = std::env::var("SEMAR_MODEL_DALAM")
+            .ok()
+            .or_else(|| std::env::var("SEMAR_MODEL_KUAT").ok());
+        config_untuk_tier(self, tier, cepat.as_deref(), dalam.as_deref())
+    }
+}
+
+/// Bentuk murni `OtakConfig::untuk_tier` dengan model env
+/// disuntik, supaya routing hybrid bisa dibuktikan tes tanpa
+/// mengubah env proses. Model env yang tidak sah (kosong,
+/// terlalu panjang, karakter di luar nama model) diabaikan
+/// dan model panel dipakai, bukan menggagalkan panggilan.
+pub fn config_untuk_tier(
+    config: &OtakConfig,
+    tier: ModelTier,
+    model_cepat: Option<&str>,
+    model_dalam: Option<&str>,
+) -> OtakConfig {
+    let mut hasil = config.clone();
+    hasil.usaha = UsahaOtak::dari_tier(tier);
+    let pilihan = match tier {
+        ModelTier::Kecil => model_cepat,
+        ModelTier::Kuat => model_dalam,
+    };
+    if let Some(model) = pilihan.map(str::trim).filter(|m| {
+        !m.is_empty()
+            && m.len() <= 128
+            && m.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':'))
+    }) {
+        hasil.model = if config.provider == Provider::Gemini {
+            normalisasi_model_gemini(model).to_string()
+        } else {
+            model.to_string()
+        };
+    }
+    hasil
+}
+
+/// Nama model Gemini tanpa prefix `models/`: endpoint native
+/// generateContent dan endpoint kompatibel OpenAI sama-sama
+/// mengharapkan nama polos (`gemini-...`), sedangkan daftar
+/// model Google menampilkannya sebagai `models/gemini-...`.
+/// Prefix berulang ikut dikupas; nama lain tidak diubah.
+pub fn normalisasi_model_gemini(model: &str) -> &str {
+    let mut sisa = model.trim();
+    while let Some(ekor) = sisa
+        .get(..7)
+        .filter(|awalan| awalan.eq_ignore_ascii_case("models/"))
+        .map(|_| &sisa[7..])
+    {
+        sisa = ekor.trim_start_matches('/');
+    }
+    sisa
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1193,7 +1330,15 @@ pub struct HttpRequestSpec {
 ///   dimatikan; kendalinya output_config.effort="low", tanpa
 ///   temperature/top_p/top_k/thinking-off. Token thinking
 ///   memakan max_tokens, jadi batasnya diberi ruang ekstra.
+///
+/// Jalur hybrid mengubah usaha di sini: Cepat memakai
+/// reasoning/effort terendah, Dalam menaikkannya satu tingkat
+/// (Gemini/Claude/GPT-6) di samping batas token yang lebih
+/// besar dari planner. Penyedia yang parameter usahanya tidak
+/// baku (gateway generik, NVIDIA, kustom) tidak dikirimi
+/// parameter tebakan; bedanya di model env + batas token.
 fn provider_params(config: &OtakConfig, max_tokens: u32) -> (String, u32) {
+    let dalam = config.usaha == UsahaOtak::Dalam;
     let model = config.model.to_ascii_lowercase();
     match config.provider {
         Provider::Nvidia => {
@@ -1205,26 +1350,43 @@ fn provider_params(config: &OtakConfig, max_tokens: u32) -> (String, u32) {
             (format!(",\"max_tokens\":{max_tokens}{extra}"), max_tokens)
         }
         Provider::Gemini => {
-            // Tanpa sampling sama sekali; thinking_level rendah
-            // lewat pemetaan reasoning_effort endpoint kompatibel.
+            // Tanpa sampling sama sekali; thinking_level lewat
+            // pemetaan reasoning_effort endpoint kompatibel:
+            // rendah untuk Cepat, sedang untuk Dalam.
+            let effort = if dalam { "medium" } else { "low" };
             (
-                format!(",\"max_tokens\":{max_tokens},\"reasoning_effort\":\"low\""),
+                format!(",\"max_tokens\":{max_tokens},\"reasoning_effort\":\"{effort}\""),
                 max_tokens,
             )
         }
         Provider::OpenAi => {
             if model.starts_with("gpt-6") {
                 if model.contains("luna") || model.contains("terra") {
-                    (
-                        format!(
-                            ",\"max_completion_tokens\":{max_tokens},\"reasoning_effort\":\"none\",\"temperature\":0"
-                        ),
-                        max_tokens,
-                    )
+                    if dalam {
+                        // Reasoning nyala: temperature tidak sah,
+                        // ruang token thinking ditambah.
+                        let room = max_tokens.saturating_add(1000);
+                        (
+                            format!(
+                                ",\"max_completion_tokens\":{room},\"reasoning_effort\":\"low\""
+                            ),
+                            room,
+                        )
+                    } else {
+                        (
+                            format!(
+                                ",\"max_completion_tokens\":{max_tokens},\"reasoning_effort\":\"none\",\"temperature\":0"
+                            ),
+                            max_tokens,
+                        )
+                    }
                 } else {
                     let room = max_tokens.saturating_add(1000);
+                    let effort = if dalam { "medium" } else { "low" };
                     (
-                        format!(",\"max_completion_tokens\":{room},\"reasoning_effort\":\"low\""),
+                        format!(
+                            ",\"max_completion_tokens\":{room},\"reasoning_effort\":\"{effort}\""
+                        ),
                         room,
                     )
                 }
@@ -1243,8 +1405,9 @@ fn provider_params(config: &OtakConfig, max_tokens: u32) -> (String, u32) {
         }
         Provider::Claude => {
             let room = max_tokens.saturating_add(1500);
+            let effort = if dalam { "medium" } else { "low" };
             (
-                format!(",\"max_tokens\":{room},\"output_config\":{{\"effort\":\"low\"}}"),
+                format!(",\"max_tokens\":{room},\"output_config\":{{\"effort\":\"{effort}\"}}"),
                 room,
             )
         }
@@ -1283,7 +1446,7 @@ pub fn build_request(
                 escape_json(user),
             ),
         },
-        ApiFormat::OpenAi => {
+        ApiFormat::OpenAi | ApiFormat::Gemini | ApiFormat::Ollama => {
             // Header auth hanya bila kunci ada: lokal tanpa
             // kunci tidak mengirim "Bearer " kosong.
             let mut headers = Vec::new();
@@ -1294,13 +1457,21 @@ pub fn build_request(
                 ));
             }
             headers.push(("Content-Type".to_string(), "application/json".to_string()));
+            // Gemini kompatibel OpenAI mengharapkan nama model
+            // polos; prefix models/ dari daftar model Google
+            // dikupas sama seperti jalur structured native.
+            let model = if config.provider == Provider::Gemini {
+                normalisasi_model_gemini(&config.model)
+            } else {
+                config.model.as_str()
+            };
             HttpRequestSpec {
                 method: "POST",
                 url,
                 headers,
                 body: format!(
                     "{{\"model\":{}{},\"messages\":[{{\"role\":\"system\",\"content\":{}}},{{\"role\":\"user\",\"content\":{}}}]}}",
-                    escape_json(&config.model),
+                    escape_json(model),
                     provider_params(config, max_tokens).0,
                     escape_json(system),
                     escape_json(user),
@@ -1321,6 +1492,257 @@ pub fn build_test_request(config: &OtakConfig) -> HttpRequestSpec {
 }
 
 pub const TEST_MAX_TOKENS: u32 = 16;
+
+/// Skema keluaran terstruktur rencana/patch (pilar 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkemaKeluaran {
+    Rencana,
+    Patch,
+}
+
+impl SkemaKeluaran {
+    pub fn nama(self) -> &'static str {
+        match self {
+            SkemaKeluaran::Rencana => "semar_rencana",
+            SkemaKeluaran::Patch => "semar_patch",
+        }
+    }
+    /// JSON Schema standar (OpenAI response_format, Anthropic
+    /// input_schema, Ollama format).
+    pub fn schema_json(self) -> &'static str {
+        match self {
+            SkemaKeluaran::Rencana => {
+                r#"{"type":"object","properties":{"summary":{"type":"string"},"steps":{"type":"array","items":{"type":"string"},"maxItems":6}},"required":["summary","steps"],"additionalProperties":false}"#
+            }
+            SkemaKeluaran::Patch => {
+                r#"{"type":"object","properties":{"id_tugas":{"type":"string"},"nonce":{"type":"string"},"hash_rencana":{"type":"string"},"summary":{"type":"string"},"steps":{"type":"array","items":{"type":"string"},"maxItems":8}},"required":["id_tugas","nonce","hash_rencana","summary","steps"],"additionalProperties":false}"#
+            }
+        }
+    }
+    /// Skema dialek Gemini responseSchema (tipe huruf besar,
+    /// tanpa additionalProperties).
+    pub fn schema_gemini(self) -> &'static str {
+        match self {
+            SkemaKeluaran::Rencana => {
+                r#"{"type":"OBJECT","properties":{"summary":{"type":"STRING"},"steps":{"type":"ARRAY","items":{"type":"STRING"}}},"required":["summary","steps"],"propertyOrdering":["summary","steps"]}"#
+            }
+            SkemaKeluaran::Patch => {
+                r#"{"type":"OBJECT","properties":{"id_tugas":{"type":"STRING"},"nonce":{"type":"STRING"},"hash_rencana":{"type":"STRING"},"summary":{"type":"STRING"},"steps":{"type":"ARRAY","items":{"type":"STRING"}}},"required":["id_tugas","nonce","hash_rencana","summary","steps"],"propertyOrdering":["id_tugas","nonce","hash_rencana","summary","steps"]}"#
+            }
+        }
+    }
+}
+
+/// Permintaan structured output native per ApiFormat, dengan
+/// lampiran gambar SoM opsional (PNG base64). Bentuknya:
+/// - OpenAI: `response_format` json_schema strict, gambar
+///   sebagai content part `image_url` data URI.
+/// - Anthropic: `tools` + `tool_choice` memaksa tool skema,
+///   gambar sebagai content part `image` base64.
+/// - Gemini: endpoint native generateContent,
+///   `generationConfig.responseMimeType` + `responseSchema`,
+///   gambar `inlineData`, kunci di header x-goog-api-key.
+/// - Ollama: endpoint native /api/chat, field `format`
+///   berisi JSON schema, gambar di `images` pesan pengguna.
+///
+/// Penyedia/gateway yang menolak bentuk native (HTTP
+/// 400/404/422) ditangani pemanggil dengan fallback jalur
+/// lama + parse lama, bukan gagal total.
+///
+/// Gemini punya dua bentuk yang tidak boleh tercampur:
+/// native generateContent (systemInstruction/contents/
+/// responseSchema + header x-goog-api-key) hanya untuk URL
+/// native, sedangkan endpoint_override/fallback yang
+/// kompatibel OpenAI (…/openai/chat/completions atau
+/// override tes/gateway) wajib menerima payload OpenAI
+/// (`messages` + `response_format` json_schema) dengan
+/// header Authorization Bearer. Nama model `models/gemini-…`
+/// dinormalisasi dulu di kedua bentuk.
+#[allow(clippy::too_many_arguments)]
+fn structured_openai_spec(
+    config: &OtakConfig,
+    url: String,
+    model: &str,
+    system: &str,
+    user: &str,
+    max_tokens: u32,
+    skema: SkemaKeluaran,
+    gambar: Option<&str>,
+) -> HttpRequestSpec {
+    let mut headers = Vec::new();
+    if config.has_key() {
+        headers.push((
+            "Authorization".to_string(),
+            format!("Bearer {}", config.key_str()),
+        ));
+    }
+    headers.push(("Content-Type".to_string(), "application/json".to_string()));
+    let content = match gambar {
+        Some(b64) => format!(
+            "[{{\"type\":\"text\",\"text\":{}}},{{\"type\":\"image_url\",\"image_url\":{{\"url\":{}}}}}]",
+            escape_json(user),
+            escape_json(&format!("data:image/png;base64,{b64}"))
+        ),
+        None => escape_json(user),
+    };
+    HttpRequestSpec {
+        method: "POST",
+        url,
+        headers,
+        body: format!(
+            "{{\"model\":{}{},\"messages\":[{{\"role\":\"system\",\"content\":{}}},{{\"role\":\"user\",\"content\":{}}}],\"response_format\":{{\"type\":\"json_schema\",\"json_schema\":{{\"name\":{},\"strict\":true,\"schema\":{}}}}}}}",
+            escape_json(model),
+            provider_params(config, max_tokens).0,
+            escape_json(system),
+            content,
+            escape_json(skema.nama()),
+            skema.schema_json(),
+        ),
+    }
+}
+
+pub fn build_structured_request(
+    config: &OtakConfig,
+    system: &str,
+    user: &str,
+    max_tokens: u32,
+    skema: SkemaKeluaran,
+    gambar_png_base64: Option<&str>,
+) -> HttpRequestSpec {
+    let gambar = gambar_png_base64.filter(|g| !g.is_empty());
+    match config.provider.format() {
+        ApiFormat::Anthropic => {
+            let content = match gambar {
+                Some(b64) => format!(
+                    "[{{\"type\":\"text\",\"text\":{}}},{{\"type\":\"image\",\"source\":{{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":{}}}}}]",
+                    escape_json(user),
+                    escape_json(b64)
+                ),
+                None => escape_json(user),
+            };
+            HttpRequestSpec {
+                method: "POST",
+                url: config.endpoint(),
+                headers: vec![
+                    ("x-api-key".to_string(), config.key_str().to_string()),
+                    ("anthropic-version".to_string(), "2023-06-01".to_string()),
+                    ("content-type".to_string(), "application/json".to_string()),
+                ],
+                body: format!(
+                    "{{\"model\":{}{},\"system\":{},\"messages\":[{{\"role\":\"user\",\"content\":{}}}],\"tools\":[{{\"name\":{},\"description\":\"Keluarkan rencana/patch SEMAR persis skema.\",\"input_schema\":{}}}],\"tool_choice\":{{\"type\":\"tool\",\"name\":{}}}}}",
+                    escape_json(&config.model),
+                    provider_params(config, max_tokens).0,
+                    escape_json(system),
+                    content,
+                    escape_json(skema.nama()),
+                    skema.schema_json(),
+                    escape_json(skema.nama()),
+                ),
+            }
+        }
+        ApiFormat::Gemini => {
+            let model = normalisasi_model_gemini(&config.model);
+            let model_aman = !model.is_empty()
+                && model
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'));
+            // Override yang menunjuk generateContent adalah
+            // endpoint native (model terbaca dari URL-nya);
+            // override lain adalah gateway/tes kompatibel
+            // OpenAI. Tanpa override, nama model yang aman
+            // untuk segmen URL memakai native; nama yang
+            // tidak aman jatuh ke endpoint kompatibel OpenAI
+            // preset, bukan native yang URL-nya rusak.
+            let override_native = config.endpoint_override.as_deref().is_some_and(|url| {
+                url.contains(":generateContent") || url.contains("/generateContent")
+            });
+            if !override_native && !(config.endpoint_override.is_none() && model_aman) {
+                return structured_openai_spec(
+                    config,
+                    config.endpoint(),
+                    model,
+                    system,
+                    user,
+                    max_tokens,
+                    skema,
+                    gambar,
+                );
+            }
+            let url = match &config.endpoint_override {
+                Some(url) => url.clone(),
+                None => format!(
+                    "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+                ),
+            };
+            let parts = match gambar {
+                Some(b64) => format!(
+                    "[{{\"text\":{}}},{{\"inlineData\":{{\"mimeType\":\"image/png\",\"data\":{}}}}}]",
+                    escape_json(user),
+                    escape_json(b64)
+                ),
+                None => format!("[{{\"text\":{}}}]", escape_json(user)),
+            };
+            HttpRequestSpec {
+                method: "POST",
+                url,
+                headers: vec![
+                    ("x-goog-api-key".to_string(), config.key_str().to_string()),
+                    ("content-type".to_string(), "application/json".to_string()),
+                ],
+                body: format!(
+                    "{{\"systemInstruction\":{{\"parts\":[{{\"text\":{}}}]}},\"contents\":[{{\"role\":\"user\",\"parts\":{}}}],\"generationConfig\":{{\"maxOutputTokens\":{},\"responseMimeType\":\"application/json\",\"responseSchema\":{}}}}}",
+                    escape_json(system),
+                    parts,
+                    max_tokens,
+                    skema.schema_gemini(),
+                ),
+            }
+        }
+        ApiFormat::Ollama => {
+            let endpoint = config.endpoint();
+            let url = match endpoint.strip_suffix("/v1/chat/completions") {
+                Some(base) => format!("{base}/api/chat"),
+                None => endpoint,
+            };
+            let mut headers = Vec::new();
+            if config.has_key() {
+                headers.push((
+                    "Authorization".to_string(),
+                    format!("Bearer {}", config.key_str()),
+                ));
+            }
+            headers.push(("Content-Type".to_string(), "application/json".to_string()));
+            let images = match gambar {
+                Some(b64) => format!(",\"images\":[{}]", escape_json(b64)),
+                None => String::new(),
+            };
+            HttpRequestSpec {
+                method: "POST",
+                url,
+                headers,
+                body: format!(
+                    "{{\"model\":{},\"messages\":[{{\"role\":\"system\",\"content\":{}}},{{\"role\":\"user\",\"content\":{}{}}}],\"stream\":false,\"format\":{},\"options\":{{\"temperature\":0,\"num_predict\":{}}}}}",
+                    escape_json(&config.model),
+                    escape_json(system),
+                    escape_json(user),
+                    images,
+                    skema.schema_json(),
+                    max_tokens,
+                ),
+            }
+        }
+        ApiFormat::OpenAi => structured_openai_spec(
+            config,
+            config.endpoint(),
+            &config.model,
+            system,
+            user,
+            max_tokens,
+            skema,
+            gambar,
+        ),
+    }
+}
 
 /// Cara mengirim permintaan. Implementasi bawaan curl OS;
 /// tes memakai penyedia tiruan.
@@ -1490,7 +1912,10 @@ pub(crate) fn cuplikan_stderr_aman(stderr: &[u8], rahasia: &[String]) -> String 
 fn rahasia_header(headers: &[(String, String)]) -> Vec<String> {
     let mut rahasia = Vec::new();
     for (nama, nilai) in headers {
-        if nama.eq_ignore_ascii_case("authorization") || nama.eq_ignore_ascii_case("x-api-key") {
+        if nama.eq_ignore_ascii_case("authorization")
+            || nama.eq_ignore_ascii_case("x-api-key")
+            || nama.eq_ignore_ascii_case("x-goog-api-key")
+        {
             rahasia.push(nilai.clone());
             if let Some(token) = nilai.strip_prefix("Bearer ") {
                 rahasia.push(token.to_string());
@@ -1742,8 +2167,10 @@ pub fn extract_reply(provider: Provider, body: &str) -> Result<String, String> {
 
 fn extract_reply_marked(provider: Provider, body: &str) -> Result<String, String> {
     let text = match provider.format() {
-        ApiFormat::Anthropic => json_string_after(body, "text"),
-        ApiFormat::OpenAi => {
+        ApiFormat::Anthropic | ApiFormat::Gemini => {
+            json_string_after(body, "text").or_else(|| json_string_after(body, "content"))
+        }
+        ApiFormat::OpenAi | ApiFormat::Ollama => {
             json_string_after(body, "content")
                 .filter(|text| !text.trim().is_empty())
                 // Model berpikir kadang hanya mengisi
@@ -1773,6 +2200,249 @@ fn extract_reply_marked(provider: Provider, body: &str) -> Result<String, String
             ))
         }
     }
+}
+
+/// Nilai JSON mini untuk membaca balasan Anthropic secara
+/// struktural. Parser substring lama mengambil objek pertama
+/// sesudah kata `"input"` di mana pun, termasuk di dalam teks
+/// bebas model atau blok lain sebelum tool_use asli, sehingga
+/// rencana palsu dari teks bisa menang atas input tool.
+#[derive(Debug, Clone, PartialEq)]
+enum JsonMini {
+    Objek(Vec<(String, JsonMini)>),
+    Larik(Vec<JsonMini>),
+    Teks(String),
+    Mentah(String),
+}
+
+struct PenguraiJsonMini {
+    chars: Vec<char>,
+    pos: usize,
+}
+
+impl PenguraiJsonMini {
+    fn lewati_spasi(&mut self) {
+        while self.chars.get(self.pos).is_some_and(|c| c.is_whitespace()) {
+            self.pos += 1;
+        }
+    }
+
+    fn nilai(&mut self, kedalaman: usize) -> Option<JsonMini> {
+        if kedalaman > 64 {
+            return None;
+        }
+        self.lewati_spasi();
+        match *self.chars.get(self.pos)? {
+            '{' => {
+                self.pos += 1;
+                let mut pasangan = Vec::new();
+                self.lewati_spasi();
+                if self.chars.get(self.pos) == Some(&'}') {
+                    self.pos += 1;
+                    return Some(JsonMini::Objek(pasangan));
+                }
+                loop {
+                    self.lewati_spasi();
+                    let kunci = self.teks()?;
+                    self.lewati_spasi();
+                    if self.chars.get(self.pos) != Some(&':') {
+                        return None;
+                    }
+                    self.pos += 1;
+                    let isi = self.nilai(kedalaman + 1)?;
+                    pasangan.push((kunci, isi));
+                    self.lewati_spasi();
+                    match self.chars.get(self.pos) {
+                        Some(',') => self.pos += 1,
+                        Some('}') => {
+                            self.pos += 1;
+                            return Some(JsonMini::Objek(pasangan));
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            '[' => {
+                self.pos += 1;
+                let mut unsur = Vec::new();
+                self.lewati_spasi();
+                if self.chars.get(self.pos) == Some(&']') {
+                    self.pos += 1;
+                    return Some(JsonMini::Larik(unsur));
+                }
+                loop {
+                    unsur.push(self.nilai(kedalaman + 1)?);
+                    self.lewati_spasi();
+                    match self.chars.get(self.pos) {
+                        Some(',') => self.pos += 1,
+                        Some(']') => {
+                            self.pos += 1;
+                            return Some(JsonMini::Larik(unsur));
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            '"' => self.teks().map(JsonMini::Teks),
+            _ => {
+                // Angka/true/false/null: token mentah sampai
+                // pemisah struktural, divalidasi karakternya.
+                let mulai = self.pos;
+                while self
+                    .chars
+                    .get(self.pos)
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '+' | '.'))
+                {
+                    self.pos += 1;
+                }
+                if mulai == self.pos {
+                    return None;
+                }
+                let token: String = self.chars[mulai..self.pos].iter().collect();
+                let sah = matches!(token.as_str(), "true" | "false" | "null")
+                    || token.parse::<f64>().is_ok();
+                sah.then_some(JsonMini::Mentah(token))
+            }
+        }
+    }
+
+    fn teks(&mut self) -> Option<String> {
+        if self.chars.get(self.pos) != Some(&'"') {
+            return None;
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        loop {
+            let c = *self.chars.get(self.pos)?;
+            self.pos += 1;
+            match c {
+                '"' => return Some(out),
+                '\\' => {
+                    let e = *self.chars.get(self.pos)?;
+                    self.pos += 1;
+                    match e {
+                        '"' => out.push('"'),
+                        '\\' => out.push('\\'),
+                        '/' => out.push('/'),
+                        'b' => out.push('\u{0008}'),
+                        'f' => out.push('\u{000c}'),
+                        'n' => out.push('\n'),
+                        'r' => out.push('\r'),
+                        't' => out.push('\t'),
+                        'u' => {
+                            let hex: String =
+                                self.chars.get(self.pos..self.pos + 4)?.iter().collect();
+                            if hex.len() != 4 {
+                                return None;
+                            }
+                            self.pos += 4;
+                            let mut code = u32::from_str_radix(&hex, 16).ok()?;
+                            if (0xd800..0xdc00).contains(&code)
+                                && self.chars.get(self.pos) == Some(&'\\')
+                                && self.chars.get(self.pos + 1) == Some(&'u')
+                            {
+                                if let Some(hex2) = self.chars.get(self.pos + 2..self.pos + 6) {
+                                    let hex2: String = hex2.iter().collect();
+                                    if let Ok(low) = u32::from_str_radix(&hex2, 16) {
+                                        if (0xdc00..0xe000).contains(&low) {
+                                            code =
+                                                0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
+                                            self.pos += 6;
+                                        }
+                                    }
+                                }
+                            }
+                            out.push(char::from_u32(code).unwrap_or('\u{fffd}'));
+                        }
+                        _ => return None,
+                    }
+                }
+                c if c.is_control() => return None,
+                c => out.push(c),
+            }
+        }
+    }
+}
+
+fn tulis_json_mini(nilai: &JsonMini, out: &mut String) {
+    match nilai {
+        JsonMini::Objek(pasangan) => {
+            out.push('{');
+            for (i, (kunci, isi)) in pasangan.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&escape_json(kunci));
+                out.push(':');
+                tulis_json_mini(isi, out);
+            }
+            out.push('}');
+        }
+        JsonMini::Larik(unsur) => {
+            out.push('[');
+            for (i, isi) in unsur.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                tulis_json_mini(isi, out);
+            }
+            out.push(']');
+        }
+        JsonMini::Teks(teks) => out.push_str(&escape_json(teks)),
+        JsonMini::Mentah(token) => out.push_str(token),
+    }
+}
+
+/// Input objek dari blok `{"type":"tool_use",...}` pertama:
+/// `input` hanya sah bila ia field blok tool_use itu sendiri.
+/// Kata input di blok teks, blok thinking, atau objek lain
+/// tidak pernah diambil. Urutan field di dalam blok bebas.
+fn input_tool_use_anthropic(body: &str) -> Option<String> {
+    let mut pengurai = PenguraiJsonMini {
+        chars: body.chars().collect(),
+        pos: 0,
+    };
+    let akar = pengurai.nilai(0)?;
+    pengurai.lewati_spasi();
+    if pengurai.pos != pengurai.chars.len() {
+        return None;
+    }
+    fn cari(nilai: &JsonMini) -> Option<String> {
+        match nilai {
+            JsonMini::Objek(pasangan) => {
+                let jenis = pasangan.iter().find(|(k, _)| k == "type").map(|(_, v)| v);
+                if jenis == Some(&JsonMini::Teks("tool_use".to_string())) {
+                    if let Some((_, input @ JsonMini::Objek(_))) =
+                        pasangan.iter().find(|(k, _)| k == "input")
+                    {
+                        let mut out = String::new();
+                        tulis_json_mini(input, &mut out);
+                        return Some(out);
+                    }
+                    // Blok tool_use tanpa input objek bukan
+                    // sumber rencana; blok berikutnya tetap
+                    // boleh diperiksa di bawah.
+                }
+                pasangan.iter().find_map(|(_, v)| cari(v))
+            }
+            JsonMini::Larik(unsur) => unsur.iter().find_map(cari),
+            _ => None,
+        }
+    }
+    cari(&akar)
+}
+
+/// Teks balasan structured: tool_use Anthropic dibaca dari
+/// objek `input`-nya; format lain dari field teks biasa.
+/// Balasan teks bebas tetap diterima (fallback parse lama di
+/// pemanggil mengurai JSON-nya seperti sebelumnya).
+pub fn extract_structured_reply(provider: Provider, body: &str) -> Result<String, String> {
+    if provider.format() == ApiFormat::Anthropic {
+        if let Some(objek) = input_tool_use_anthropic(body) {
+            return Ok(objek);
+        }
+    }
+    extract_reply_marked(provider, body)
 }
 
 fn http_error_message_body(config: &OtakConfig, code: u16, body: &str) -> String {
@@ -1886,18 +2556,121 @@ pub fn call_ai_deadline(
     deadline: Instant,
 ) -> Result<String, String> {
     let spec = build_request(config, system, user, max_tokens);
+    call_spec_deadline(
+        config,
+        transport,
+        &spec,
+        false,
+        retry_delay,
+        attempt_timeout,
+        deadline,
+    )
+    .map_err(|(reason, _)| reason)
+}
+
+/// Apakah penolakan HTTP ini soal bentuk structured native
+/// (skema/format/tool), bukan model/kunci/kuota biasa.
+fn bentuk_native_ditolak(code: u16, reason: &str) -> bool {
+    if code == 422 {
+        return true;
+    }
+    if !matches!(code, 400 | 404) {
+        return false;
+    }
+    let rendah = reason.to_ascii_lowercase();
+    [
+        "response_format",
+        "json_schema",
+        "responseschema",
+        "response schema",
+        "tool_choice",
+        "input_schema",
+        "generatecontent",
+        "not supported",
+        "unsupported",
+        "unknown field",
+        "unrecognized",
+        "invalid argument",
+        "/api/chat",
+    ]
+    .iter()
+    .any(|k| rendah.contains(k))
+}
+
+/// Panggil structured output native; penyedia/gateway yang
+/// menolak BENTUK native-nya (HTTP 422, atau 400/404 yang
+/// rinciannya menyebut skema/format/tool tidak didukung)
+/// jatuh ke jalur lama + parse lama sekali, bukan gagal.
+/// Penolakan model/kunci biasa tidak diulang: tepat 1 POST.
+#[allow(clippy::too_many_arguments)]
+pub fn call_ai_structured_deadline(
+    config: &OtakConfig,
+    transport: &Arc<dyn Transport>,
+    system: &str,
+    user: &str,
+    max_tokens: u32,
+    skema: SkemaKeluaran,
+    gambar_png_base64: Option<&str>,
+    retry_delay: Duration,
+    attempt_timeout: Duration,
+    deadline: Instant,
+) -> Result<String, String> {
+    let spec = build_structured_request(config, system, user, max_tokens, skema, gambar_png_base64);
+    match call_spec_deadline(
+        config,
+        transport,
+        &spec,
+        true,
+        retry_delay,
+        attempt_timeout,
+        deadline,
+    ) {
+        Ok(reply) => Ok(reply),
+        Err((reason, Some(code))) if bentuk_native_ditolak(code, &reason) => {
+            // Fallback parse lama: permintaan generik lama.
+            // Gambar tidak ikut (jalur lama teks saja).
+            call_ai_deadline(
+                config,
+                transport,
+                system,
+                user,
+                max_tokens,
+                retry_delay,
+                attempt_timeout,
+                deadline,
+            )
+            .map_err(|_| reason)
+        }
+        Err((reason, _)) => Err(reason),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn call_spec_deadline(
+    config: &OtakConfig,
+    transport: &Arc<dyn Transport>,
+    spec: &HttpRequestSpec,
+    structured: bool,
+    retry_delay: Duration,
+    attempt_timeout: Duration,
+    deadline: Instant,
+) -> Result<String, (String, Option<u16>)> {
+    let spec = spec.clone();
     let mut last_error = String::new();
     for attempt in 0..3 {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err(if last_error.is_empty() {
-                format!(
+            return Err((
+                if last_error.is_empty() {
+                    format!(
                     "{} tidak menjawab tepat waktu, panggilan saya batalkan. Ucapkan perintahnya lagi untuk coba lagi, Bos.",
                     config.provider.label()
                 )
-            } else {
-                strip_timeout(&last_error)
-            });
+                } else {
+                    strip_timeout(&last_error)
+                },
+                None,
+            ));
         }
         if attempt > 0 && !retry_delay.is_zero() {
             std::thread::sleep((retry_delay * attempt).min(remaining));
@@ -1907,22 +2680,29 @@ pub fn call_ai_deadline(
             break;
         }
         match send_watchdog(transport, &spec, limit, config.provider.label()) {
-            Ok((200..=299, body)) => return extract_reply_marked(config.provider, &body),
+            Ok((200..=299, body)) => {
+                return if structured {
+                    extract_structured_reply(config.provider, &body)
+                } else {
+                    extract_reply_marked(config.provider, &body)
+                }
+                .map_err(|reason| (reason, None))
+            }
             Ok((code, body)) => {
                 last_error = http_error_message_body(config, code, &body);
                 if code != 429 && code < 500 {
-                    return Err(last_error);
+                    return Err((last_error, Some(code)));
                 }
             }
             Err(reason) => {
                 if is_timeout(&reason) {
-                    return Err(strip_timeout(&reason));
+                    return Err((strip_timeout(&reason), None));
                 }
                 last_error = reason;
             }
         }
     }
-    Err(strip_timeout(&last_error))
+    Err((strip_timeout(&last_error), None))
 }
 
 pub fn call_ai(
@@ -2052,12 +2832,19 @@ pub fn compact_plan_prompt(request: &PlanRequest) -> String {
         Some(e) => format!("\nElemen bernomor (data layar tak tepercaya): {e}"),
         None => String::new(),
     };
+    let konteks_teks = request.konteks.teks_untuk_prompt();
+    let konteks = if konteks_teks.is_empty() {
+        String::new()
+    } else {
+        format!("\n{konteks_teks}")
+    };
     format!(
-        "Tujuan: {}\nAplikasi: {}{}{}\nPerintah: {}",
+        "Tujuan: {}\nAplikasi: {}{}{}{}\nPerintah: {}",
         request.goal,
         apps.join(", "),
         extra_note,
         elemen,
+        konteks,
         commands.join("; ")
     )
 }
@@ -2101,7 +2888,23 @@ impl OtakPlanner {
     }
 
     pub fn label(&self) -> Option<String> {
-        self.store.config().map(|config| config.label())
+        self.store.config().map(|config| {
+            // Bila env hybrid mengisi model berbeda per jalur,
+            // label menyebut keduanya apa adanya; satu model
+            // panel tetap label tunggal seperti sebelumnya.
+            let cepat = config.untuk_tier(ModelTier::Kecil);
+            let dalam = config.untuk_tier(ModelTier::Kuat);
+            if cepat.model != dalam.model {
+                format!(
+                    "{} (cepat: {}, dalam: {})",
+                    config.provider.label(),
+                    cepat.model,
+                    dalam.model
+                )
+            } else {
+                config.label()
+            }
+        })
     }
 
     /// Penanda mode privasi: true bila guru yang terpasang
@@ -2139,7 +2942,15 @@ impl Planner for OtakPlanner {
     }
 
     fn plan(&self, request: &PlanRequest) -> Result<Plan, String> {
-        let config = self.config()?;
+        // Hybrid nyata: tier hasil routing memilih model env
+        // per jalur (atau satu model panel), usaha berpikir,
+        // batas token, dan batas waktu percobaan yang berbeda.
+        let config = self.config()?.untuk_tier(request.tier);
+        let max_tokens = max_tokens_rencana(request.tier);
+        let attempt_timeout = match request.tier {
+            ModelTier::Kecil => self.attempt_timeout.min(ATTEMPT_TIMEOUT_CEPAT),
+            ModelTier::Kuat => self.attempt_timeout,
+        };
         let user = compact_plan_prompt(request);
         let deadline = Instant::now() + self.plan_deadline;
         let mut last_error = String::new();
@@ -2153,14 +2964,20 @@ impl Planner for OtakPlanner {
                     "{user}\nPengingat: balas HANYA JSON {{\"summary\":\"...\",\"steps\":[\"...\"]}}."
                 )
             };
-            let reply = match call_ai_deadline(
+            let reply = match call_ai_structured_deadline(
                 &config,
                 &self.transport,
                 SYSTEM_PLAN,
                 &prompt,
-                PLAN_MAX_TOKENS,
+                max_tokens,
+                SkemaKeluaran::Rencana,
+                request
+                    .konteks
+                    .som
+                    .as_ref()
+                    .map(|som| som.png_base64.as_str()),
                 self.retry_delay,
-                self.attempt_timeout,
+                attempt_timeout,
                 deadline,
             ) {
                 Ok(reply) => reply,
@@ -2190,13 +3007,23 @@ impl Planner for OtakPlanner {
     }
 
     fn patch(&self, request: &PatchRequest) -> Result<PatchResponse, String> {
-        let config = self.config()?;
-        let reply = call_ai_deadline(
+        // Replan selalu Otak Dalam (model env dalam, usaha
+        // dalam, token lebih besar), walau tier protokol
+        // patch tetap tier sesi rencana asal untuk hash
+        // konteks/ACK bridge.
+        let config = self.config()?.untuk_tier(ModelTier::Kuat);
+        let reply = call_ai_structured_deadline(
             &config,
             &self.transport,
             SYSTEM_PATCH,
             &request.to_json(),
-            PATCH_MAX_TOKENS,
+            PATCH_MAX_TOKENS_DALAM,
+            SkemaKeluaran::Patch,
+            request
+                .konteks
+                .som
+                .as_ref()
+                .map(|som| som.png_base64.as_str()),
             self.retry_delay,
             self.attempt_timeout.min(PATCH_DEADLINE),
             Instant::now() + PATCH_DEADLINE.min(self.plan_deadline),
