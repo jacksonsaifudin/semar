@@ -439,7 +439,11 @@ pub mod json {
         }
         pub fn as_i64(&self) -> Option<i64> {
             match self {
-                Value::Num(n) if n.fract() == 0.0 && *n >= -9.0e15 && *n <= 9.0e15 => {
+                Value::Num(n)
+                    if n.fract() == 0.0
+                        && *n >= -9_007_199_254_740_992.0
+                        && *n <= 9_007_199_254_740_992.0 =>
+                {
                     Some(*n as i64)
                 }
                 _ => None,
@@ -465,7 +469,7 @@ pub mod json {
                 Value::Bool(true) => out.push_str("true"),
                 Value::Bool(false) => out.push_str("false"),
                 Value::Num(n) => {
-                    if n.fract() == 0.0 && n.abs() <= 9.0e15 {
+                    if n.fract() == 0.0 && n.abs() <= 9_007_199_254_740_992.0 {
                         out.push_str(&format!("{}", *n as i64));
                     } else {
                         out.push_str(&format!("{n}"));
@@ -2329,4 +2333,224 @@ pub fn sambung_browser_otomatis() -> Result<(TcpWsTransport, String), String> {
     };
     let transport = TcpWsTransport::connect(&target.ws_url)?;
     Ok((transport, judul))
+}
+
+// ----------------------------------------------------------------
+// Konteks terisolasi latar (pilar fokus-bebas v0.9.4)
+// ----------------------------------------------------------------
+
+/// Apakah URL boleh dibuka di konteks latar terisolasi.
+/// Aturan yang sama dengan shadow workspace: hanya
+/// http/https publik atau `about:blank`; loopback, privat,
+/// link-local, metadata (literal maupun nama), bentuk IP
+/// lama/samar, kredensial di URL, port debug Chrome 9222,
+/// dan port HUD yang sedang hidup ditolak, supaya kerja
+/// latar tidak berubah jadi pembaca layanan lokal pemilik
+/// (SSRF lewat tab latar). Nama DNS biasa boleh; resolusi
+/// DNS nama itu di luar kendali modul ini (residu yang sama
+/// dengan shadow workspace, dinyatakan apa adanya).
+pub fn url_latar_boleh(url: &str) -> bool {
+    let url = url.trim();
+    if url.eq_ignore_ascii_case("about:blank") {
+        return true;
+    }
+    if url.len() > 2048 || url.chars().any(|c| c.is_control() || c == ' ' || c == '\\') {
+        return false;
+    }
+    let Some((_, host, port)) = crate::otak::urai_url(url) else {
+        return false;
+    };
+    let rendah = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if matches!(
+        rendah.as_str(),
+        "metadata.google.internal" | "metadata" | "instance-data" | "instance-data-compute"
+    ) {
+        return false;
+    }
+    if port == crate::otak::PORT_DEBUG_CHROME || crate::otak::port_hud_hidup(port) {
+        return false;
+    }
+    matches!(
+        crate::otak::kelas_host(&host),
+        crate::otak::KelasHost::Publik | crate::otak::KelasHost::NamaHost
+    )
+}
+
+fn id_cdp_sah(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 256 && !id.chars().any(|c| c.is_control() || c == ' ')
+}
+
+/// Konteks browser terisolasi di latar: browser context
+/// CDP tersendiri (`Target.createBrowserContext` dengan
+/// `disposeOnDetach`) + target latar di dalamnya
+/// (`background:true`) + sesi flatten tersendiri. Cookie,
+/// storage, dan cache konteks ini terpisah dari profil/tab
+/// pemilik, targetnya tidak pernah diaktifkan
+/// (`Target.activateTarget`/`Page.bringToFront` tidak
+/// pernah dikirim), dan navigasinya dipagar
+/// `url_latar_boleh` di setiap perpindahan, bukan hanya
+/// saat dibuka. Kegagalan di tengah pembukaan membersihkan
+/// konteks/target yang sudah terlanjur dibuat supaya tidak
+/// ada konteks yatim yang tertinggal di Chrome pemilik.
+pub struct KonteksTerisolasi<T: WsTransport> {
+    client: CdpClient<T>,
+    pub browser_context_id: String,
+    pub target_id: String,
+    pub session_id: String,
+    pub navigasi_dilakukan: u64,
+    pub navigasi_ditolak: u64,
+}
+
+impl<T: WsTransport> KonteksTerisolasi<T> {
+    pub fn buka(mut client: CdpClient<T>, url: &str) -> Result<Self, String> {
+        if !url_latar_boleh(url) {
+            return Err(format!(
+                "konteks terisolasi hanya membuka http/https publik atau about:blank (loopback/privat/metadata/HUD/CDP ditolak), bukan {url:?}"
+            ));
+        }
+        let hasil = client.call(
+            "Target.createBrowserContext",
+            Value::obj(vec![("disposeOnDetach", Value::Bool(true))]),
+        )?;
+        let browser_context_id = hasil
+            .get("browserContextId")
+            .and_then(Value::as_str)
+            .filter(|id| id_cdp_sah(id))
+            .ok_or_else(|| "Target.createBrowserContext tanpa browserContextId sah".to_string())?
+            .to_string();
+        // Dari sini konteks sudah hidup di Chrome: setiap
+        // kegagalan wajib membuangnya sebelum kembali.
+        let target_id = match client.call(
+            "Target.createTarget",
+            Value::obj(vec![
+                ("url", Value::Str(url.to_string())),
+                ("background", Value::Bool(true)),
+                ("browserContextId", Value::Str(browser_context_id.clone())),
+            ]),
+        ) {
+            Ok(hasil) => match hasil
+                .get("targetId")
+                .and_then(Value::as_str)
+                .filter(|id| id_cdp_sah(id))
+            {
+                Some(id) => id.to_string(),
+                None => {
+                    let _ = buang_konteks(&mut client, &browser_context_id);
+                    return Err("Target.createTarget tanpa targetId sah".to_string());
+                }
+            },
+            Err(alasan) => {
+                let _ = buang_konteks(&mut client, &browser_context_id);
+                return Err(alasan);
+            }
+        };
+        let session_id = match client.call(
+            "Target.attachToTarget",
+            Value::obj(vec![
+                ("targetId", Value::Str(target_id.clone())),
+                ("flatten", Value::Bool(true)),
+            ]),
+        ) {
+            Ok(hasil) => match hasil
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .filter(|id| id_cdp_sah(id))
+            {
+                Some(id) => id.to_string(),
+                None => {
+                    let _ = tutup_target(&mut client, &target_id);
+                    let _ = buang_konteks(&mut client, &browser_context_id);
+                    return Err("Target.attachToTarget tanpa sessionId sah".to_string());
+                }
+            },
+            Err(alasan) => {
+                let _ = tutup_target(&mut client, &target_id);
+                let _ = buang_konteks(&mut client, &browser_context_id);
+                return Err(alasan);
+            }
+        };
+        client.session_id = Some(session_id.clone());
+        Ok(Self {
+            client,
+            browser_context_id,
+            target_id,
+            session_id,
+            navigasi_dilakukan: 0,
+            navigasi_ditolak: 0,
+        })
+    }
+
+    /// Navigasi target latar; URL diperiksa ulang setiap
+    /// kali, penolakan dihitung dan tidak mengirim apa pun.
+    pub fn navigasi(&mut self, url: &str) -> Result<String, String> {
+        if !url_latar_boleh(url) {
+            self.navigasi_ditolak += 1;
+            return Err(format!(
+                "konteks terisolasi hanya menavigasi http/https publik atau about:blank (loopback/privat/metadata/HUD/CDP ditolak), bukan {url:?}"
+            ));
+        }
+        let hasil = self.client.navigate(url)?;
+        self.navigasi_dilakukan += 1;
+        Ok(hasil)
+    }
+
+    pub fn evaluate(&mut self, ekspresi: &str) -> Result<Value, String> {
+        self.client.evaluate(ekspresi)
+    }
+
+    /// Teks halaman target latar, terpotong batas pemanggil.
+    pub fn teks_halaman(&mut self, maks_karakter: usize) -> Result<String, String> {
+        let nilai = self.client.evaluate(&format!(
+            "(document.body ? document.body.innerText : '').slice(0, {})",
+            maks_karakter.max(1)
+        ))?;
+        Ok(nilai.as_str().unwrap_or("").to_string())
+    }
+
+    /// Snapshot DOM terindeks target latar (indeks yang sama
+    /// dengan jalur tab aktif, tanpa menyentuh tab pemilik).
+    pub fn snapshot_dom(&mut self) -> Result<DomSnapshot, String> {
+        let value = self.client.evaluate(DOM_INDEX_JS)?;
+        parse_dom_snapshot(&value)
+    }
+
+    /// Tutup target lalu buang konteksnya. Keduanya dicoba
+    /// walau yang pertama gagal; galat digabung apa adanya.
+    pub fn tutup(mut self) -> Result<(), String> {
+        self.client.session_id = None;
+        let tutup = tutup_target(&mut self.client, &self.target_id);
+        let buang = buang_konteks(&mut self.client, &self.browser_context_id);
+        match (tutup, buang) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(a), Ok(())) => Err(a),
+            (Ok(()), Err(b)) => Err(b),
+            (Err(a), Err(b)) => Err(format!("{a}; {b}")),
+        }
+    }
+
+    pub fn transport(&self) -> &T {
+        &self.client.transport
+    }
+}
+
+fn tutup_target<T: WsTransport>(client: &mut CdpClient<T>, target_id: &str) -> Result<(), String> {
+    client.call(
+        "Target.closeTarget",
+        Value::obj(vec![("targetId", Value::Str(target_id.to_string()))]),
+    )?;
+    Ok(())
+}
+
+fn buang_konteks<T: WsTransport>(
+    client: &mut CdpClient<T>,
+    browser_context_id: &str,
+) -> Result<(), String> {
+    client.call(
+        "Target.disposeBrowserContext",
+        Value::obj(vec![(
+            "browserContextId",
+            Value::Str(browser_context_id.to_string()),
+        )]),
+    )?;
+    Ok(())
 }

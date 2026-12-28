@@ -15,7 +15,7 @@ Yang sudah diketahui dan dinyatakan terbuka di README (bagian
 "Residu dan batas jujur") bukan temuan baru, tetapi laporan yang
 memperluas atau membuktikan dampaknya tetap diterima.
 
-Versi yang didukung: rilis terbaru saja (saat ini 0.9.1).
+Versi yang didukung: rilis terbaru saja (saat ini 0.9.4).
 
 ## Model ancaman singkat
 
@@ -211,19 +211,25 @@ sampai tulisan atau hapus menyeluruh berikutnya. Batas kunci
 
 `deny(unsafe_code)` berlaku untuk seluruh crate (atribut di
 `src/lib.rs` dan lints di `Cargo.toml`). Pengecualiannya hanya
-FFI sistem operasi yang terisolasi di lima berkas, total 117 blok,
+FFI sistem operasi yang terisolasi di sembilan berkas, total 170 blok,
 masing-masing per-statement dan berkomentar SAFETY;
 jumlahnya disematkan tes statis supaya tidak berubah diam-diam.
 
 | Berkas | Blok | Isi |
 | --- | ---: | --- |
-| `src/desktop.rs` | 51 | FFI Windows user32/kernel32/advapi32: SendInput, jendela foreground/di bawah kursor, proses dan integritasnya |
+| `src/desktop.rs` | 51 | FFI Windows user32/kernel32/advapi32: SendInput, jendela foreground/di bawah kursor, proses dan integritasnya, clipboard CF_UNICODETEXT (salin/baca aktif) |
 | `src/sandbox.rs` | 10 | FFI Unix `open`/`openat`/`close` per komponen path sandbox, `kill` grup proses shell, dan FFI Windows informasi berkas/path akhir dari handle |
 | `src/sha256.rs` | 1 | FFI Windows `BCryptGenRandom` untuk byte acak sistem |
 | `src/main.rs` | 11 | FFI keadaan proses Windows/Unix untuk kunci instans dan penangan Ctrl+C/SIGTERM |
 | `src/uia.rs` | 44 | FFI COM UI Automation Windows (ole32/oleaut32/user32): CoInitializeEx/CoCreateInstance, vtable IUIAutomation/Element/TreeWalker/pattern, BSTR/SAFEARRAY, jendela foreground |
+| `src/sembuh.rs` | 8 | FFI COM IVirtualDesktopManager Windows baca-saja: CoInitializeEx/CoCreateInstance, IsWindowOnCurrentVirtualDesktop, GetWindowDesktopId, Release/CoUninitialize berpasangan |
+| `src/daemon.rs` | 33 | FFI Windows daemon peristiwa: jendela pesan clipboard (RegisterClassExW/GetMessageW/AddClipboardFormatListener), GetForegroundWindow/GetWindowTextW, GetLastInputInfo/GetTickCount, event + overlapped I/O pemantauan direktori |
+| `src/mcp_transport.rs` | 1 | FFI Windows BCryptGenRandom untuk byte acak sesi MCP |
+| `src/visual2.rs` | 11 | FFI Windows GDI tangkap layar (GetDC/CreateCompatibleDC/Bitmap/SelectObject dan pelepasannya) |
 
-Di luar lima berkas itu tidak ada blok unsafe sama sekali.
+Di luar sembilan berkas itu tidak ada blok unsafe sama
+sekali; tes inventaris mendaftarkan semua berkas
+`src/*.rs` termasuk yang nol.
 Pohon elemen semantik fase 4 (`src/fase4.rs`) menyusun elemen
 datar hasil UIA/AT-SPI menjadi pohon berdasarkan kurungan
 bounds tanpa unsafe baru dan tanpa menampilkan nilai kolom
@@ -284,8 +290,18 @@ ulang jendela foreground tepat sebelum SendInput.
 - Clipboard hanya atas perintah eksplisit berisiko; URL tab
   hanya dari judul yang terbaca (termasuk lokal/berkredensial),
   bilah alamat tidak pernah dipanen, isi
-  clipboard tidak masuk audit/receipt/log. Windows clipboard
-  gagal jujur tanpa FFI baru.
+  clipboard tidak masuk audit/receipt/log. Clipboard Windows
+  aktif lewat FFI user32/kernel32 di `src/desktop.rs`
+  (OpenClipboard/SetClipboardData/GetClipboardData,
+  CF_UNICODETEXT) untuk salin dan baca atas perintah
+  eksplisit itu; bukan lagi gagal jujur.
+- Remote companion adalah HTTP teks terang tanpa TLS: token
+  pairing/sesi dan perintah yang dikirim bisa disadap siapa
+  pun yang bisa melihat lalu lintas jaringan itu. Karena itu
+  companion wajib dipakai hanya lewat loopback, Tailscale,
+  atau terowongan SSH — jangan bind ke LAN/Wi-Fi biasa yang
+  dipakai bersama perangkat lain, walaupun bind LAN privat
+  diterima kode.
 - Folder `--allow-dir` hanya-baca, identitas di-pin saat
   start, pencarian metadata terbatas tanpa symlink dan tanpa
   membaca isi. Rename hanya sandbox, tidak menimpa,

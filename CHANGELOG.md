@@ -1,6 +1,42 @@
 # Catatan perubahan
 
-## 0.9.3 — dalam pengembangan (belum dirilis)
+## 0.9.4 — 28 Desember 2026
+
+- Pilar fokus-bebas + penyembuhan diri: aktivasi/ketik
+  elemen pattern-first tanpa mencuri fokus (Invoke/
+  SelectionItem/Toggle, ValuePattern), cadangan jalur
+  biasa hanya untuk galat pra-aksi terbukti (kegagalan
+  ambigu tidak pernah diulang jadi aksi ganda), saran
+  perbaikan selector dari snapshot segar + Set-of-Marks
+  saat ikatan elemen gagal (tidak dijalankan otomatis),
+  skill berselector berkeyakinan meluruh yang tersimpan
+  lokal, konteks browser terisolasi di tab latar dengan
+  pagar URL publik, dan probe desktop virtual Windows
+  baca-saja.
+- Pilar transaksional + konsolidasi: checkpoint ringan
+  sebelum aksi mengubah keadaan, verifikasi
+  post-condition, "batalkan langkah terakhir" dengan
+  rencana pulih terverifikasi, serta konsolidasi memori
+  idle (preferensi/kebiasaan dari episode terverifikasi,
+  indeks hybrid) yang tidak menimpa titipan pemilik.
+- Pilar daemon + kapabilitas + companion: daemon
+  peristiwa dengan anggaran interupsi dan kartu
+  persiapan diam, manifest kapabilitas MCP/skill yang
+  ditegakkan sebelum panggilan/putaran (manifest skill
+  terdaftar membatalkan putaran ajaran sebelum langkah
+  pertama bila token URL/path di luar manifest), remote
+  companion LAN/Tailscale berpairing, dan golden eval
+  routing/UIA/CDP/injeksi.
+- Hitung majemuk Bahasa Indonesia: akar sebagai awalan
+  unari berderajat, pecahan kata ("tiga perempat"),
+  postfiks kuadrat, konversi satuan berpecahan; "per
+  hari/per orang" tidak jadi pecahan palsu.
+- Residu jujur: enumerasi UIA masih jendela foreground,
+  konteks terisolasi dan desktop virtual belum teruji
+  di Chrome/laptop pemilik, ValuePattern masih meminta
+  SetFocus di jendela yang sama.
+
+## 0.9.3 — 28 Desember 2026
 
 - Delapan lompatan fase 4: (1) pohon elemen semantik UIA
   Windows dari elemen datar COM yang sudah ada; (2) shadow

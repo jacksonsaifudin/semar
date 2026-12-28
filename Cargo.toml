@@ -1,6 +1,6 @@
 [package]
 name = "semar"
-version = "0.9.3"
+version = "0.9.4"
 edition = "2021"
 description = "SEMAR: asisten kontrol komputer lokal tanpa izin, semua perintah persis langsung jalan"
 license = "Apache-2.0"

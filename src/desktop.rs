@@ -22,6 +22,16 @@
 //! di Windows atas jendela foreground, AT-SPI lewat soket D-Bus
 //! manual nol dependensi di Linux. Bus/provider yang tidak ada
 //! gagal jujur terstruktur, tidak pernah daftar karangan.
+//!
+//! Pilar fokus-bebas (v0.9.4, logika di `sembuh`): aktivasi
+//! dan ketik elemen dicoba lewat pola aksesibilitas semantik
+//! (Invoke/SelectionItem/Toggle/Value) sebelum input sintetis
+//! apa pun; varian `*_tanpa_fokus` tidak pernah jatuh ke
+//! SendInput dan melaporkan jalur yang benar-benar dipakai.
+//! Selector yang gagal diperbaiki dari snapshot segar + tanda
+//! Set-of-Marks lewat `sembuhkan_selector`, dan keadaan
+//! desktop virtual jendela dibaca apa adanya tanpa pernah
+//! berpindah desktop atau memindahkan jendela.
 
 use crate::catalog::RadioTarget;
 use crate::desktop_state::{ElementIdentity, ElementSnapshot, VolumeStatus, WindowSnapshot};
@@ -236,6 +246,64 @@ pub trait Desktop: Send + Sync {
         )
         .to_string())
     }
+    /// Aktifkan elemen tanpa mencuri fokus/kursor: hanya pola
+    /// aksesibilitas semantik (Invoke, lalu SelectionItem,
+    /// lalu Toggle), tanpa cadangan SendInput/klik koordinat.
+    /// Mengembalikan jalur yang dipakai untuk audit. Bawaan
+    /// gagal jujur; backend yang bisa menyatakan sendiri.
+    fn activate_element_tanpa_fokus(
+        &self,
+        _identity: &ElementIdentity,
+    ) -> Result<crate::sembuh::JalurAksi, String> {
+        Err(crate::elements::ElementBackendError::unavailable(
+            "backend desktop ini",
+            "aktivasi elemen tanpa fokus belum tersedia",
+        )
+        .to_string())
+    }
+    /// Ketik di kolom tanpa input sintetis: hanya ValuePattern
+    /// SetValue. Kolom tanpa pola Value gagal jujur di jalur
+    /// ini; pemanggil yang mengizinkan pencurian fokus memakai
+    /// `type_in_element` biasa secara eksplisit.
+    fn type_in_element_tanpa_fokus(
+        &self,
+        _identity: &ElementIdentity,
+        _text: &str,
+    ) -> Result<crate::sembuh::JalurAksi, String> {
+        Err(crate::elements::ElementBackendError::unavailable(
+            "backend desktop ini",
+            "ketik di kolom tanpa fokus belum tersedia",
+        )
+        .to_string())
+    }
+    /// Putaran perbaikan selector yang gagal dari snapshot
+    /// elemen segar backend ini digabung tanda Set-of-Marks
+    /// visual pemanggil. Patch hanya lahir melewati ambang +
+    /// margin `sembuh::repair_pass`; ambigu/di bawah ambang
+    /// adalah galat jujur, bukan tebakan.
+    fn sembuhkan_selector(
+        &self,
+        indeks_langkah: usize,
+        gagal: &crate::sembuh::Selector,
+        tanda: &[crate::visual2::Mark],
+    ) -> Result<crate::sembuh::PatchSelector, String> {
+        let elements = self.elements()?;
+        crate::sembuh::repair_pass(indeks_langkah, gagal, &elements, tanda)
+            .map_err(|alasan| alasan.to_string())
+    }
+    /// Baca keadaan desktop virtual jendela ber-id ini
+    /// (Windows: `hwnd:<angka>`). Hanya membaca; tidak pernah
+    /// berpindah desktop atau memindahkan jendela. Bawaan
+    /// gagal jujur di platform tanpa desktop virtual Windows.
+    fn periksa_desktop_virtual(
+        &self,
+        _window_id: &str,
+    ) -> Result<crate::sembuh::KemampuanDesktopVirtual, String> {
+        Err(
+            "desktop virtual Windows tidak tersedia di backend desktop ini; worker pola-saja yang berlaku"
+                .to_string(),
+        )
+    }
     /// Byte PNG tangkapan layar penuh. Pemanggil wajib memvalidasi
     /// PNG dan menyimpannya hanya di sandbox.
     fn screenshot_png(&self) -> Result<Vec<u8>, String> {
@@ -354,6 +422,15 @@ pub trait Desktop: Send + Sync {
     fn notify_local(&self, _title: &str) -> Result<(), String> {
         Err("notifikasi sistem belum tersedia di backend desktop ini".to_string())
     }
+}
+
+/// Elemen snapshot segar boleh diaksi pola tanpa fokus hanya
+/// bila aktif DAN terlihat. Elemen nonaktif/tersembunyi tidak
+/// pernah di-Invoke/SetValue diam-diam: keadaan yang tidak
+/// bisa dilihat/dipakai pemilik di layar tidak diubah dari
+/// belakang. Dipakai aktivasi dan ketik tanpa fokus.
+pub fn elemen_siap_tanpa_fokus(element: &ElementSnapshot) -> bool {
+    element.enabled && element.visible
 }
 
 pub struct SystemDesktop;
@@ -3668,6 +3745,113 @@ impl Desktop for SystemDesktop {
     }
     fn type_in_element(&self, identity: &ElementIdentity, text: &str) -> Result<(), String> {
         crate::uia::type_in(identity, text).map_err(|e| e.to_string())
+    }
+    fn activate_element_tanpa_fokus(
+        &self,
+        identity: &ElementIdentity,
+    ) -> Result<crate::sembuh::JalurAksi, String> {
+        // Pattern-first tanpa cadangan: pola dibaca dari
+        // snapshot segar elemen beridentitas persis ini,
+        // rencana tanpa SendInput, lalu aktivasi UIA yang
+        // sendiri meng-enumerasi ulang dan hanya memanggil
+        // Invoke/SelectionItem/Toggle (tidak pernah klik
+        // koordinat). Elemen tanpa pola gagal jujur di sini,
+        // bukan jatuh ke input sintetis pencuri fokus.
+        let elements = crate::uia::elements().map_err(|e| e.to_string())?;
+        let cocok: Vec<&ElementSnapshot> =
+            elements.iter().filter(|e| identity.matches(e)).collect();
+        let element = match cocok.len() {
+            1 => cocok[0],
+            0 => {
+                return Err(
+                    "elemen UIA beridentitas persis tidak ditemukan di snapshot segar; aktivasi tanpa fokus batal"
+                        .to_string(),
+                )
+            }
+            n => {
+                return Err(format!(
+                    "ada {n} elemen UIA beridentitas sama; aktivasi tanpa fokus batal, sebutkan pembedanya"
+                ))
+            }
+        };
+        if !elemen_siap_tanpa_fokus(element) {
+            return Err(
+                "elemen UIA nonaktif/tersembunyi di snapshot segar; aktivasi tanpa fokus batal"
+                    .to_string(),
+            );
+        }
+        let rencana = crate::sembuh::rencana_jalur(
+            crate::sembuh::PolaTersedia::dari_elemen(element),
+            crate::sembuh::MaksudAksi::Aktivasi,
+            false,
+        );
+        let Some(jalur) = rencana.first().copied() else {
+            return Err(
+                "elemen UIA tidak menyediakan Invoke/SelectionItem/Toggle; aktivasi tanpa fokus gagal jujur tanpa SendInput"
+                    .to_string(),
+            );
+        };
+        crate::uia::activate(identity).map_err(|e| e.to_string())?;
+        Ok(jalur)
+    }
+    fn type_in_element_tanpa_fokus(
+        &self,
+        identity: &ElementIdentity,
+        text: &str,
+    ) -> Result<crate::sembuh::JalurAksi, String> {
+        // Hanya ValuePattern: kolom yang di snapshot segar
+        // tidak menawarkan set_text tidak diketik lewat
+        // jalur ini, karena cadangan UIA-nya adalah
+        // SetFocus + SendInput. Residu jujur: SetValue UIA
+        // saat ini masih meminta SetFocus di dalam jendela
+        // foreground yang sama sebelum menulis (lihat
+        // uia.rs); yang dijamin jalur ini adalah tanpa
+        // input sintetis dan tanpa pindah jendela.
+        let elements = crate::uia::elements().map_err(|e| e.to_string())?;
+        let cocok: Vec<&ElementSnapshot> =
+            elements.iter().filter(|e| identity.matches(e)).collect();
+        let element = match cocok.len() {
+            1 => cocok[0],
+            0 => {
+                return Err(
+                    "kolom UIA beridentitas persis tidak ditemukan di snapshot segar; ketik tanpa fokus batal"
+                        .to_string(),
+                )
+            }
+            n => {
+                return Err(format!(
+                    "ada {n} kolom UIA beridentitas sama; ketik tanpa fokus batal, sebutkan pembedanya"
+                ))
+            }
+        };
+        // Sama seperti aktivasi: kolom nonaktif/tersembunyi di
+        // snapshot segar tidak di-SetValue dari belakang.
+        if !elemen_siap_tanpa_fokus(element) {
+            return Err(
+                "kolom UIA nonaktif/tersembunyi di snapshot segar; ketik tanpa fokus batal"
+                    .to_string(),
+            );
+        }
+        let rencana = crate::sembuh::rencana_jalur(
+            crate::sembuh::PolaTersedia::dari_elemen(element),
+            crate::sembuh::MaksudAksi::Ketik,
+            false,
+        );
+        if rencana.is_empty() {
+            return Err(
+                "kolom UIA tidak menyediakan ValuePattern bisa-tulis; ketik tanpa fokus gagal jujur tanpa SendInput"
+                    .to_string(),
+            );
+        }
+        crate::uia::type_in(identity, text).map_err(|e| e.to_string())?;
+        Ok(crate::sembuh::JalurAksi::Value)
+    }
+    fn periksa_desktop_virtual(
+        &self,
+        window_id: &str,
+    ) -> Result<crate::sembuh::KemampuanDesktopVirtual, String> {
+        let hwnd = crate::sembuh::hwnd_dari_id_jendela(window_id)?;
+        crate::sembuh::periksa_desktop_virtual(hwnd)
     }
     fn copy_to_clipboard(&self, text: &str) -> Result<(), String> {
         windows_impl::copy_to_clipboard(text)
