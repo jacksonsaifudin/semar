@@ -485,6 +485,10 @@ impl Server {
     ) -> std::io::Result<Self> {
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
         let port = listener.local_addr()?.port();
+        // Port HUD acak ini didaftarkan supaya endpoint kustom
+        // loopback tidak bisa menunjuk panel SEMAR sendiri
+        // (lihat otak::catat_port_hud); dicabut saat Server drop.
+        crate::otak::catat_port_hud(port);
         Ok(Self {
             listener,
             port,
@@ -649,6 +653,12 @@ impl Server {
                 }
             }
         }
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        crate::otak::lupakan_port_hud(self.port);
     }
 }
 
@@ -1379,24 +1389,30 @@ fn handle_otak_route(engine: &Engine, brain: &Brain, path: &str, body: &str) -> 
     };
     let status_json = |ok: bool, message: &str| -> String {
         let status = store.status();
-        let providers: Vec<String> = Provider::all()
+        let providers: Vec<String> = Provider::all_with_custom()
             .iter()
             .map(|p| {
                 format!(
-                    "{{\"id\":{},\"label\":{},\"model\":{}}}",
+                    "{{\"id\":{},\"label\":{},\"model\":{},\"local\":{},\"requires_key\":{},\"custom\":{},\"format\":{}}}",
                     escape_json(p.id()),
                     escape_json(p.label()),
-                    escape_json(p.default_model())
+                    escape_json(p.default_model()),
+                    p.is_local(),
+                    p.requires_api_key(),
+                    p.is_custom(),
+                    escape_json(p.format().id())
                 )
             })
             .collect();
         format!(
-            "{{\"ok\":{},\"message\":{},\"provider\":{},\"model\":{},\"has_key\":{},\"bridge_locked\":{},\"providers\":[{}]}}",
+            "{{\"ok\":{},\"message\":{},\"provider\":{},\"model\":{},\"has_key\":{},\"is_local\":{},\"base_url\":{},\"bridge_locked\":{},\"providers\":[{}]}}",
             ok,
             escape_json(message),
             escape_json(status.provider.map(|p| p.id()).unwrap_or("")),
             escape_json(&status.model),
             status.has_key,
+            status.is_local,
+            escape_json(&status.base_url),
             brain.bridge_locked,
             providers.join(",")
         )
@@ -1412,11 +1428,6 @@ fn handle_otak_route(engine: &Engine, brain: &Brain, path: &str, body: &str) -> 
                 "Berhenti darurat aktif; pengaturan upgrade kepintaran dibekukan sampai reset.",
             ),
         );
-    }
-    if path == "/otak/tes" {
-        if let Err(reason) = engine.check_egress(None) {
-            return (200, status_json(false, &reason));
-        }
     }
     match path {
         "/otak/status" => (200, status_json(true, &store.status().describe())),
@@ -1442,7 +1453,7 @@ fn handle_otak_route(engine: &Engine, brain: &Brain, path: &str, body: &str) -> 
                     200,
                     status_json(
                         false,
-                        "Pilih penyedia dulu: NVIDIA, Gemini, OpenAI, atau Claude.",
+                        "Pilih penyedia dulu dari daftar preset, Lokal (Ollama), atau Kustom.",
                     ),
                 );
             };
@@ -1453,10 +1464,34 @@ fn handle_otak_route(engine: &Engine, brain: &Brain, path: &str, body: &str) -> 
             } else {
                 Some(model.as_str())
             };
-            let config = if key.trim().is_empty() {
+            let base_url = json_string_field(body, "base_url").unwrap_or_default();
+            let base_opt = if base_url.trim().is_empty() {
+                None
+            } else {
+                Some(base_url.as_str())
+            };
+            // Mode Privasi menahan egress tes ke penyedia cloud;
+            // lokal/kustom-loopback bukan egress keluar, jadi
+            // tesnya tetap boleh saat privasi nyala. Base URL
+            // tersimpan ikut dihitung bila kolom dikosongkan.
+            let base_tersimpan = store
+                .config()
+                .filter(|existing| existing.provider == provider)
+                .and_then(|existing| existing.base_url.clone());
+            let base_efektif = base_opt.or(base_tersimpan.as_deref());
+            if path == "/otak/tes" && !crate::otak::provider_is_local(provider, base_efektif) {
+                if let Err(reason) = engine.check_egress(None) {
+                    return (200, status_json(false, &reason));
+                }
+            }
+            let config = if key.trim().is_empty() && provider.is_local() {
+                // Lokal tidak wajib kunci: kosong berarti memang
+                // tanpa kunci, bukan memakai kunci tersimpan.
+                OtakConfig::new(provider, model_opt, "")
+            } else if key.trim().is_empty() {
                 match store.config() {
                     Some(existing) if existing.provider == provider => {
-                        existing.retarget(provider, model_opt)
+                        existing.retarget_with_base_url(provider, model_opt, base_opt)
                     }
                     _ => Err(format!(
                         "Tempel API key {} dulu, Bos, lalu tekan Tes sambungan.",
@@ -1464,7 +1499,7 @@ fn handle_otak_route(engine: &Engine, brain: &Brain, path: &str, body: &str) -> 
                     )),
                 }
             } else {
-                OtakConfig::new(provider, model_opt, &key)
+                OtakConfig::new_with_base_url(provider, model_opt, &key, base_opt)
             };
             let config = match config {
                 Ok(config) => config,
@@ -1512,6 +1547,96 @@ fn handle_otak_route(engine: &Engine, brain: &Brain, path: &str, body: &str) -> 
                     }
                 }
                 Err(reason) => (200, status_json(false, &reason)),
+            }
+        }
+        _ => (404, "{\"error\":\"tidak ditemukan\"}".to_string()),
+    }
+}
+
+/// Rute panel pencarian web (TinyFish/Keenable): terpisah dari
+/// rute otak dan tidak bergantung pada brain.otak, jadi tetap
+/// bekerja saat SEMAR memakai bridge lama. Status hanya
+/// membaca ringkasan (tanpa isi kunci) dan boleh saat Berhenti
+/// Darurat; simpan mengubah berkas kunci dan dibekukan saat
+/// berhenti darurat, seperti pengaturan otak.
+fn handle_pencarian_route(engine: &Engine, path: &str, body: &str) -> (u16, String) {
+    handle_pencarian_route_di(
+        engine,
+        path,
+        body,
+        &crate::pencarian::PencarianConfig::jalur_bawaan(),
+    )
+}
+
+fn handle_pencarian_route_di(
+    engine: &Engine,
+    path: &str,
+    body: &str,
+    jalur: &std::path::Path,
+) -> (u16, String) {
+    let status_json =
+        |ok: bool, message: &str, config: &crate::pencarian::PencarianConfig| -> String {
+            format!(
+                "{{\"ok\":{},\"message\":{},\"ada_tinyfish\":{},\"ada_keenable\":{}}}",
+                ok,
+                escape_json(message),
+                config.ada_tinyfish(),
+                config.ada_keenable()
+            )
+        };
+    match path {
+        "/pencarian/status" => {
+            let config = crate::pencarian::PencarianConfig::muat(jalur);
+            (200, status_json(true, &config.ringkasan(), &config))
+        }
+        "/pencarian/simpan" => {
+            let lama = crate::pencarian::PencarianConfig::muat(jalur);
+            if engine.is_stopped() {
+                return (
+                    403,
+                    status_json(
+                        false,
+                        "Berhenti darurat aktif; pengaturan pencarian dibekukan sampai reset.",
+                        &lama,
+                    ),
+                );
+            }
+            let tinyfish = json_string_field(body, "tinyfish_key").unwrap_or_default();
+            let keenable = json_string_field(body, "keenable_key").unwrap_or_default();
+            // Kolom kosong = kunci lama dipertahankan, kecuali
+            // keduanya dikosongkan bersama tombol hapus.
+            let hapus = json_string_field(body, "hapus").as_deref() == Some("ya");
+            let config = if hapus {
+                crate::pencarian::PencarianConfig::kosong()
+            } else {
+                match crate::pencarian::PencarianConfig::new(
+                    if tinyfish.trim().is_empty() && lama.ada_tinyfish() {
+                        None
+                    } else {
+                        Some(tinyfish.as_str())
+                    },
+                    if keenable.trim().is_empty() && lama.ada_keenable() {
+                        None
+                    } else {
+                        Some(keenable.as_str())
+                    },
+                ) {
+                    Ok(mut baru) => {
+                        // Pertahankan kunci lama yang kolomnya kosong.
+                        if tinyfish.trim().is_empty() && lama.ada_tinyfish() {
+                            baru = baru.dengan_tinyfish_dari(&lama);
+                        }
+                        if keenable.trim().is_empty() && lama.ada_keenable() {
+                            baru = baru.dengan_keenable_dari(&lama);
+                        }
+                        baru
+                    }
+                    Err(reason) => return (200, status_json(false, &reason, &lama)),
+                }
+            };
+            match config.simpan(jalur) {
+                Ok(()) => (200, status_json(true, &config.ringkasan(), &config)),
+                Err(reason) => (200, status_json(false, &reason, &lama)),
             }
         }
         _ => (404, "{\"error\":\"tidak ditemukan\"}".to_string()),
@@ -1683,7 +1808,7 @@ fn handle_connection(
     let rate_route = match path_only {
         "/command" if urgent_stop => None,
         "/command" | "/mcp" => Some("command"),
-        "/muse" | "/mandor" | "/otak/tes" | "/otak/simpan" => Some("mandor"),
+        "/muse" | "/mandor" | "/otak/tes" | "/otak/simpan" | "/pencarian/simpan" => Some("mandor"),
         _ => None,
     };
     if let Some(route) = rate_route {
@@ -2090,6 +2215,10 @@ fn handle_connection(
         }
         "/otak/status" | "/otak/tes" | "/otak/simpan" | "/otak/hapus" => {
             let (code, json) = handle_otak_route(engine, brain, path_only, &body);
+            respond(&mut stream, code, "application/json", &json, None)
+        }
+        "/pencarian/status" | "/pencarian/simpan" => {
+            let (code, json) = handle_pencarian_route(engine, path_only, &body);
             respond(&mut stream, code, "application/json", &json, None)
         }
         "/mcp" => {
@@ -2729,9 +2858,21 @@ fn hud_page(nonce: &str) -> String {
       <option value="gemini">Gemini</option>
       <option value="openai">OpenAI</option>
       <option value="claude">Claude</option>
+      <option value="openrouter">OpenRouter</option>
+      <option value="groq">Groq</option>
+      <option value="cerebras">Cerebras</option>
+      <option value="together">Together</option>
+      <option value="deepseek">DeepSeek</option>
+      <option value="mistral">Mistral</option>
+      <option value="xai">xAI</option>
+      <option value="lokal">Lokal (Ollama, tanpa kunci)</option>
+      <option value="kustom-openai">Kustom (OpenAI-compatible)</option>
+      <option value="kustom-anthropic">Kustom (Anthropic-compatible)</option>
     </select>
+    <input type="text" id="otak-base-url" autocomplete="off"
+      placeholder="Base URL (khusus Kustom, contoh https://api.contoh.com/v1)">
     <input type="password" id="otak-key" autocomplete="off"
-      placeholder="Tempel API key">
+      placeholder="Tempel API key (Lokal: kosongkan)">
     <input type="text" id="otak-model" autocomplete="off"
       placeholder="Model (kosong = bawaan)">
     <div class="row">
@@ -2740,6 +2881,15 @@ fn hud_page(nonce: &str) -> String {
       <button id="otak-hapus" type="button">Hapus kunci</button>
     </div>
     <p class="hint" id="otak-status"></p>
+    <label for="cari-tinyfish">Pencarian web tanpa Chrome (opsional)</label>
+    <input type="password" id="cari-tinyfish" autocomplete="off"
+      placeholder="API key TinyFish (opsional)">
+    <input type="password" id="cari-keenable" autocomplete="off"
+      placeholder="API key Keenable (opsional)">
+    <div class="row">
+      <button id="cari-simpan" type="button">Simpan kunci pencarian</button>
+    </div>
+    <p class="hint" id="cari-status"></p>
   </section>
 
   <section class="card">
@@ -2870,7 +3020,7 @@ function post(path, payload) {{
 
 // Panel upgrade kepintaran: pilih penyedia, tempel kunci sekali, tes, simpan.
 // Kunci tidak pernah diminta balik dari server.
-var otakDefaults = {{ nvidia: 'qwen/qwen4-35b-a3b', gemini: 'gemini-3.5-flash-lite', openai: 'gpt-6-luna', claude: 'claude-sonnet-5-6' }};
+var otakDefaults = {{ nvidia: 'qwen/qwen4-35b-a3b', gemini: 'gemini-3.5-flash-lite', openai: 'gpt-6-luna', claude: 'claude-sonnet-5-6', openrouter: 'openrouter/auto', groq: 'llama-3.3-70b-versatile', cerebras: 'llama-3.3-70b', together: 'meta-llama/Llama-3.3-70B-Instruct-Turbo', deepseek: 'deepseek-chat', mistral: 'mistral-small-latest', xai: 'grok-4', lokal: 'llama3.2', 'kustom-openai': 'nama model dari penyedia', 'kustom-anthropic': 'nama model dari penyedia' }};
 function otakShow(text) {{
   var el = document.getElementById('otak-status');
   if (el) el.textContent = text;
@@ -2879,14 +3029,22 @@ function otakPayload() {{
   return {{
     provider: document.getElementById('otak-provider').value,
     key: document.getElementById('otak-key').value,
-    model: document.getElementById('otak-model').value
+    model: document.getElementById('otak-model').value,
+    base_url: document.getElementById('otak-base-url').value
   }};
 }}
 function otakCall(path, payload, busyText) {{
   if (busyText) otakShow(busyText);
   return post(path, payload).then(function (data) {{
     if (data.message) otakShow(data.message);
-    if (data.provider) document.getElementById('otak-provider').value = data.provider;
+    if (data.provider) {{
+      document.getElementById('otak-provider').value = data.provider;
+      document.getElementById('otak-key').placeholder = data.is_local
+        ? 'Tanpa API key (Ollama di komputer ini)'
+        : 'Tempel API key (Lokal: kosongkan)';
+      if (data.base_url) document.getElementById('otak-base-url').value = data.base_url;
+      if (data.model) document.getElementById('otak-model').placeholder = data.model;
+    }}
     if (data.has_key && data.model) {{
       document.getElementById('otak-model').placeholder = data.model;
     }}
@@ -2896,6 +3054,13 @@ function otakCall(path, payload, busyText) {{
 document.getElementById('otak-provider').addEventListener('change', function () {{
   var provider = document.getElementById('otak-provider').value;
   document.getElementById('otak-model').placeholder = otakDefaults[provider] || 'model bawaan';
+  document.getElementById('otak-key').placeholder = provider === 'lokal'
+    ? 'Tanpa API key (Ollama di komputer ini)'
+    : 'Tempel API key (Lokal: kosongkan)';
+  document.getElementById('otak-base-url').placeholder =
+    provider.indexOf('kustom') === 0
+      ? 'Base URL wajib, contoh https://api.contoh.com/v1'
+      : 'Base URL (khusus Kustom, contoh https://api.contoh.com/v1)';
 }});
 document.getElementById('otak-tes').addEventListener('click', function () {{
   otakCall('/otak/tes', otakPayload(), 'Mengetes sambungan ke penyedia AI…');
@@ -2911,6 +3076,39 @@ document.getElementById('otak-hapus').addEventListener('click', function () {{
   }});
 }});
 if (tokenInput.value.trim()) otakCall('/otak/status', {{}}, null);
+function cariCall(path, payload) {{
+  var statusEl = document.getElementById('cari-status');
+  return fetch(path, {{
+    method: 'POST',
+    headers: {{ 'Content-Type': 'application/json',
+      'X-Semar-Token': tokenInput.value.trim() }},
+    body: JSON.stringify(payload)
+  }}).then(function (r) {{
+    return r.json().catch(function () {{ return {{}}; }}).then(function (data) {{
+      data = data || {{}};
+      if (!r.ok) {{
+        statusEl.textContent = data.message || data.error || ('HTTP ' + r.status);
+      }} else if (data.message) {{
+        statusEl.textContent = data.message;
+      }}
+      return data;
+    }});
+  }}).catch(function (err) {{
+    statusEl.textContent = 'Gagal menghubungi SEMAR: ' + err;
+  }});
+}}
+document.getElementById('cari-simpan').addEventListener('click', function () {{
+  cariCall('/pencarian/simpan', {{
+    tinyfish_key: document.getElementById('cari-tinyfish').value,
+    keenable_key: document.getElementById('cari-keenable').value
+  }}).then(function (data) {{
+    if (data && data.ok) {{
+      document.getElementById('cari-tinyfish').value = '';
+      document.getElementById('cari-keenable').value = '';
+    }}
+  }});
+}});
+if (tokenInput.value.trim()) cariCall('/pencarian/status', {{}});
 
 function render(data) {{
   // Respons lama dari sebelum Stop/Reset dibuang utuh.
@@ -5155,6 +5353,52 @@ mod loop_panel_tests {
         }
         let (code, _) = handle_otak_route(&engine, &brain, "/otak/status", "");
         assert_eq!(code, 200);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn rute_pencarian_tanpa_otak_status_boleh_saat_berhenti_simpan_beku() {
+        let dir = std::env::temp_dir().join(format!(
+            "semar-server-pencarian-{}-{}",
+            std::process::id(),
+            random_hex(4)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = Engine::new(
+            crate::sandbox::Sandbox::open(&dir).unwrap(),
+            std::collections::BTreeMap::new(),
+            Box::new(crate::engine::SystemLauncher),
+        )
+        .unwrap();
+        let jalur = dir.join("pencarian-uji.json");
+        // Simpan + status bekerja tanpa brain.otak sama sekali.
+        let (code, json) = handle_pencarian_route_di(
+            &engine,
+            "/pencarian/simpan",
+            r#"{"tinyfish_key":"tf-uji-123","keenable_key":""}"#,
+            &jalur,
+        );
+        assert_eq!(code, 200, "{json}");
+        assert!(json.contains("\"ok\":true"), "{json}");
+        assert!(json.contains("\"ada_tinyfish\":true"), "{json}");
+        assert!(!json.contains("tf-uji-123"), "kunci bocor: {json}");
+        // Berhenti Darurat: status read-only tetap boleh,
+        // simpan dibekukan dan berkas tidak berubah.
+        engine.emergency_stop();
+        let (code, json) = handle_pencarian_route_di(&engine, "/pencarian/status", "{}", &jalur);
+        assert_eq!(code, 200, "{json}");
+        assert!(json.contains("\"ok\":true"), "{json}");
+        let (code, json) = handle_pencarian_route_di(
+            &engine,
+            "/pencarian/simpan",
+            r#"{"tinyfish_key":"tf-baru-456","keenable_key":"kn-baru-789"}"#,
+            &jalur,
+        );
+        assert_eq!(code, 403, "{json}");
+        assert!(json.contains("Berhenti darurat"), "{json}");
+        let tersimpan = std::fs::read_to_string(&jalur).unwrap();
+        assert!(tersimpan.contains("tf-uji-123"), "{tersimpan}");
+        assert!(!tersimpan.contains("tf-baru-456"), "{tersimpan}");
         std::fs::remove_dir_all(dir).ok();
     }
 

@@ -1012,6 +1012,12 @@ pub struct Plan {
 pub trait Planner: Sync {
     fn plan(&self, request: &PlanRequest) -> Result<Plan, String>;
 
+    /// Planner lokal loopback (Ollama/llama.cpp/LM Studio):
+    /// Mode Privasi tidak menutupnya karena nol data keluar.
+    fn is_local(&self) -> bool {
+        false
+    }
+
     /// Seperti `plan`, dengan cek egress yang dijalankan tepat
     /// sebelum badan permintaan ditulis ke soket (sesudah hello):
     /// saklar privasi yang berubah selama hello/reservasi tetap
@@ -2858,7 +2864,7 @@ pub fn fetch_plan_routed(
     // diteruskan ke guru kepintaran; rencananya divalidasi lokal lalu
     // langsung dijalankan. Mode privasi yang Bos nyalakan sendiri
     // tetap menutup egress (check_egress).
-    let epoch = engine.check_egress(None)?;
+    let epoch = engine.check_egress_for(None, planner.is_local())?;
     let tier = match decision.route {
         Route::LokalKatalog | Route::LokalFollowUp => {
             return Err("perintah lokal dijalankan langsung tanpa Otak AI, Bos".into())
@@ -2878,8 +2884,12 @@ pub fn fetch_plan_routed(
     // planner HTTP tepat sebelum badan ditulis (sesudah hello):
     // saklar yang berubah di antara reservasi/hello dan kirim
     // membatalkan panggilan sebelum badan egress.
-    engine.check_egress(Some(epoch))?;
-    let plan = planner.plan_checked(&request, &|| engine.check_egress(Some(epoch)).map(|_| ()))?;
+    engine.check_egress_for(Some(epoch), planner.is_local())?;
+    let plan = planner.plan_checked(&request, &|| {
+        engine
+            .check_egress_for(Some(epoch), planner.is_local())
+            .map(|_| ())
+    })?;
     let validated = validate_plan_subset(&plan, &engine.app_names(), goal)?;
     Ok(FetchedPlan {
         plan,

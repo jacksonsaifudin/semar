@@ -34,7 +34,9 @@ use crate::context::{
     compare_snapshot, AppRef, Candidate, CandidateIntent, CandidateKind, ContextState, FileRef,
     NumericRef, SnapshotCompare,
 };
-use crate::desktop::{Desktop, MediaAction, SystemDesktop, VolumeAction};
+use crate::desktop::{
+    window_match_score, Desktop, MediaAction, SystemDesktop, VolumeAction, WindowCandidate,
+};
 use crate::desktop_state::{
     desktop_snapshot_digest, re_resolve_element, resolve_element, validate_png, ElementIntent,
     ElementRole, MAX_SCREENSHOT_BYTES,
@@ -595,6 +597,123 @@ pub(crate) fn sanitize_line(text: &str) -> String {
         .replace('\t', "\\t")
 }
 
+/// Apakah URL boleh dibuka saat Mode Privasi nyala: hanya
+/// tujuan yang tidak keluar laptop — http/https loopback
+/// (127.0.0.0/8, `::1`, `localhost`/`*.localhost`), berkas
+/// lokal `file://` tanpa host jauh, dan `about:blank`. Host
+/// dinilai sesudah '@' terakhir, jadi
+/// `http://127.0.0.1@jahat.example` tetap ditolak; nama mirip
+/// loopback (`127.0.0.1.evil.example`) juga ditolak. Bentuk
+/// tanpa skema (navigasi browser) dinilai dari host pertamanya.
+pub fn url_boleh_mode_privasi(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    if lower == "about:blank" {
+        return true;
+    }
+    let (scheme, rest) = match lower.split_once("://") {
+        Some((scheme, rest)) => (scheme, rest),
+        None => ("", lower.as_str()),
+    };
+    if scheme == "file" {
+        // file:///path dan file://localhost/path lokal;
+        // file://host-jauh/path bukan.
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+        return authority.is_empty() || host_loopback(authority);
+    }
+    if !matches!(scheme, "" | "http" | "https") {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    host_loopback(host_port)
+}
+
+/// Host (boleh berport/berkurung IPv6) adalah loopback persis.
+fn host_loopback(host_port: &str) -> bool {
+    let host = if let Some(after_bracket) = host_port.strip_prefix('[') {
+        match after_bracket.split_once(']') {
+            Some((host, _)) => host,
+            None => return false,
+        }
+    } else {
+        host_port
+            .rsplit_once(':')
+            .filter(|(_, port)| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
+            .map_or(host_port, |(host, _)| host)
+    };
+    let host = host.strip_suffix('.').unwrap_or(host);
+    if host == "localhost" || host.ends_with(".localhost") {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        return ip.is_loopback();
+    }
+    if let Ok(ip) = host.parse::<std::net::Ipv6Addr>() {
+        return ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback());
+    }
+    false
+}
+
+/// Pesan hasil "baca teks layar"/"ocr layar": teks OCR diredaksi
+/// pola sensitif sebelum kembali ke pemanggil, supaya sandi/
+/// token yang terlihat di layar tidak ikut terbaca keluar.
+pub fn format_hasil_ocr_layar(
+    width: u32,
+    height: u32,
+    score_milli: u16,
+    jumlah_kata: usize,
+    teks: &str,
+) -> String {
+    if teks.trim().is_empty() {
+        format!("Tidak ada teks terbaca di layar {width}x{height} (skor OCR {score_milli}).")
+    } else {
+        format!(
+            "Teks layar (skor OCR {score_milli}, {jumlah_kata} kata):\n{}",
+            crate::routing::redact_sensitive(teks)
+        )
+    }
+}
+
+/// Skor cocok jendela untuk fokus Chrome proses pada ketik
+/// majemuk: nama proses/kelas aplikasi dinilai sebagai citra
+/// proses (`window_match_score`), dengan nama kelas Chrome yang
+/// dikenal backend disamakan ke proses `chrome` (kelas Windows
+/// `Chrome_WidgetWin_*`, kelas X11 `google-chrome`). Judul yang
+/// hanya mengandung "chrome" berskor 50 dan tidak pernah cukup.
+pub fn skor_proses_chrome(app: &str, title: &str) -> Option<u8> {
+    let lowered = app.trim().to_ascii_lowercase();
+    let process = if lowered == "google-chrome"
+        || lowered == "google-chrome-stable"
+        || lowered.starts_with("chrome_widgetwin")
+    {
+        "chrome".to_string()
+    } else {
+        app.to_string()
+    };
+    let base = process
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(&process)
+        .trim()
+        .to_ascii_lowercase();
+    let process_exact = base.strip_suffix(".exe").unwrap_or(&base) == "chrome";
+    let score = window_match_score(
+        "chrome",
+        &WindowCandidate {
+            title: title.to_string(),
+            process_image: process,
+        },
+    )?;
+    // Syaratnya skor PROSES: proses Chrome persis mencapai 90,
+    // sedangkan judul saja (termasuk judul persis "chrome" dari
+    // aplikasi lain) tidak pernah mencapai syarat itu.
+    Some(if process_exact {
+        score.max(90)
+    } else {
+        score.min(89)
+    })
+}
+
 /// Label aplikasi yang aman untuk audit. Nama aplikasi dari backend
 /// tidak dipercaya: ia bisa mengandung spasi, baris baru, teks mirip
 /// field audit lain, atau isi sensitif. Hanya bentuk aman
@@ -703,6 +822,10 @@ fn fingerprint_app(path: &Path) -> Option<PinIdentity> {
 /// modul yang menjalankannya. Katalog, bantuan CLI, dan tes
 /// smoke membaca daftar ini; handler-nya `handle_module_command`.
 pub const MODULE_ROUTES: &[(&str, &str)] = &[
+    ("cari web <kueri>", "pencarian"),
+    ("rincian layar", "layar"),
+    ("sambung browser otomatis", "cdp"),
+    ("buka browser mode kendali", "cdp"),
     ("baca teks layar", "visual2"),
     ("cari teks layar <teks>", "visual2"),
     ("tandai layar", "visual2"),
@@ -1966,6 +2089,45 @@ fn load_reminders(
     (active, next_id, None)
 }
 
+/// Buka Chrome/Edge dengan port debug loopback dan profil
+/// terpisah khusus kendali SEMAR (profil harian Bos tidak
+/// disentuh). Argumen tetap, tanpa shell.
+fn buka_browser_mode_kendali() -> Result<String, String> {
+    for nama in ["chrome", "edge"] {
+        let Some(common) = crate::apps::COMMON_APPS
+            .iter()
+            .find(|a| a.canonical == nama)
+        else {
+            continue;
+        };
+        let Some((path, mut args)) = crate::apps::discover_common_app(common) else {
+            continue;
+        };
+        // Shortcut explorer tidak bisa menerima argumen debug.
+        if path
+            .file_name()
+            .is_some_and(|f| f.to_string_lossy().eq_ignore_ascii_case("explorer.exe"))
+        {
+            continue;
+        }
+        let profil = std::env::temp_dir().join("semar-browser-kendali");
+        let _ = std::fs::create_dir_all(&profil);
+        args.push("--remote-debugging-address=127.0.0.1".to_string());
+        args.push("--remote-debugging-port=9222".to_string());
+        args.push(format!("--user-data-dir={}", profil.display()));
+        args.push("--no-first-run".to_string());
+        Command::new(&path)
+            .args(&args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| format!("membuka {nama} mode kendali gagal: {e}"))?;
+        return Ok(if nama == "chrome" { "Chrome" } else { "Edge" }.to_string());
+    }
+    Err("Chrome/Edge tidak ditemukan untuk mode kendali".to_string())
+}
+
 impl Engine {
     pub fn new(
         sandbox: Sandbox,
@@ -2582,8 +2744,19 @@ impl Engine {
     /// sejak artefak dibuat = tolak sebelum apa pun dikirim.
     /// Mengembalikan epoch berlaku untuk diikat artefak baru.
     pub fn check_egress(&self, expected_epoch: Option<u64>) -> Result<u64, String> {
+        self.check_egress_for(expected_epoch, false)
+    }
+
+    /// Seperti check_egress, tetapi tujuan lokal loopback
+    /// (provider Ollama/llama.cpp/LM Studio) tetap jalan saat
+    /// Mode Privasi nyala: nol data keluar laptop.
+    pub fn check_egress_for(
+        &self,
+        expected_epoch: Option<u64>,
+        tujuan_lokal: bool,
+    ) -> Result<u64, String> {
         let state = self.privacy_state();
-        if state.on {
+        if state.on && !tujuan_lokal {
             return Err(
                 "mode privasi lokal nyala: tujuan tidak dikirim ke bridge.                  Perintah lokal tetap jalan; matikan mode privasi bila                  mau memakai Otak AI."
                     .to_string(),
@@ -3408,6 +3581,56 @@ impl Engine {
         self.check_dnd_expiry();
         if let Some(outcome) = self.handle_module_command(&transcript, &effective, source) {
             return outcome;
+        }
+
+        // "ketik <teks> di chrome" / "ketik di chrome <teks>"
+        // wajib lewat langkah majemuk fokus-proses + ketik, bukan
+        // TypeText katalog yang mengetik frasa tujuannya ke
+        // jendela fokus apa pun. Pola yang sama dengan otak lokal
+        // yang menentukan langkahnya; teks berkutip tanpa
+        // penanda tujuan di akhir tetap ketik biasa.
+        if pre_resolved.is_none() {
+            let norm_ketik = crate::command::strip_wake_call(effective.trim())
+                .trim()
+                .trim_end_matches(['.', '!', '?'])
+                .to_ascii_lowercase();
+            if matches!(
+                norm_ketik.as_str(),
+                "ketik di chrome" | "ketikkan di chrome"
+            ) {
+                return Outcome::new(
+                    transcript,
+                    "GAGAL".to_string(),
+                    "Gagal: teks yang diketik di Chrome belum disebut, Bos.".to_string(),
+                );
+            }
+            if let Some(langkah) = self.langkah_ketik_chrome(&effective) {
+                self.audit_best_effort(
+                    "command_guess",
+                    &format!("code=ketik_chrome source={}", source.label()),
+                );
+                let (messages, any_risky, failure) = self.run_compound_segments(&langkah, source);
+                if failure.is_none() {
+                    self.set_last_repeat_plan(&langkah);
+                }
+                let classification = if failure.is_some() {
+                    "GAGAL"
+                } else if any_risky {
+                    "BERISIKO"
+                } else {
+                    "SEPELE"
+                };
+                let mut message = messages.join("\n");
+                if let Some(failure) = failure {
+                    if !message.is_empty() {
+                        message.push('\n');
+                    }
+                    message.push_str(&failure);
+                }
+                let mut outcome = Outcome::new(transcript, classification.to_string(), message);
+                outcome.sumber = Some("lokal".to_string());
+                return outcome;
+            }
         }
 
         // Alias + majemuk pemilik: hanya bila perintah utuh tidak
@@ -4257,7 +4480,18 @@ impl Engine {
                             verdict.is_verified()
                         ),
                     );
-                    format!("Fokus aplikasi {name}. {}", verdict.describe())
+                    if verdict.is_verified() {
+                        format!("Fokus aplikasi {name}. {}", verdict.describe())
+                    } else {
+                        // Fokus yang tidak terbukti adalah kegagalan,
+                        // bukan sukses lemah: perintah majemuk wajib
+                        // berhenti di sini sebelum langkah berikutnya
+                        // (mis. ketik) mendarat di jendela lain.
+                        format!(
+                            "Gagal: fokus aplikasi {name} tidak terverifikasi. {}",
+                            verdict.describe()
+                        )
+                    }
                 }
                 Err(reason) => format!("Gagal: {reason}"),
             },
@@ -5255,6 +5489,16 @@ impl Engine {
             Action::OpenUrl { url } => {
                 // URL lokal/privat/file sah langsung jalan persisnya.
                 validate_url(url)?;
+                // Mode Privasi adalah gerbang keluar yang sudah
+                // ada: URL non-loopback tidak dibuka selama nyala,
+                // supaya membuka tautan tidak menggerakkan data
+                // keluar laptop. Loopback/file lokal tetap jalan.
+                if self.privacy_state().on && !url_boleh_mode_privasi(url) {
+                    return Err("Mode Privasi nyala, Bos: URL non-loopback tidak dibuka. \
+                         Matikan Mode Privasi bila mau membuka URL itu, atau buka \
+                         alamat loopback/lokal saja."
+                        .to_string());
+                }
                 if self.is_stopped() {
                     return Err("SEMAR sedang berhenti darurat; URL tidak dibuka".to_string());
                 }
@@ -6626,7 +6870,32 @@ impl Engine {
         let mut any_risky = false;
         for (index, segment) in segments.iter().enumerate() {
             let expanded = self.expand_alias_segment(segment);
-            let outcome = {
+            // Fokus Chrome yang langsung diikuti ketik adalah
+            // jalur ketik_chrome: fokusnya wajib terbukti proses
+            // Chrome (skor proses >= 90), bukan jendela yang
+            // judulnya mengandung "chrome". Langkah khusus
+            // "fokus chrome proses" memakai jalur ketat yang
+            // sama; "fokus chrome" biasa di luar konteks ketik
+            // tidak berubah.
+            let norm = crate::command::strip_wake_call(expanded.trim())
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_ascii_lowercase();
+            let next_is_ketik = segments.get(index + 1).is_some_and(|next| {
+                let next = self.expand_alias_segment(next);
+                let next_norm = crate::command::strip_wake_call(next.trim())
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .to_ascii_lowercase();
+                next_norm == "ketik" || next_norm.starts_with("ketik ")
+            });
+            let strict_chrome_focus = norm == "fokus chrome proses"
+                || ((norm == "fokus chrome" || norm == "focus chrome") && next_is_ketik);
+            let outcome = if strict_chrome_focus {
+                self.fokus_chrome_proses(&expanded)
+            } else {
                 let _guard = FlagGuard::set(&ALIAS_EXPANDED, expanded != *segment);
                 self.handle_command_locked(&expanded, source, None, None, true)
             };
@@ -6654,6 +6923,115 @@ impl Engine {
             ));
         }
         (messages, any_risky, None)
+    }
+
+    /// Langkah majemuk ketik_chrome dari pola otak lokal, bila
+    /// perintah ini memang ketik bertujuan Chrome. Teks berkutip
+    /// yang hanya menyebut chrome di dalam kutip bukan penanda
+    /// tujuan, kecuali penanda "di chrome" juga ada di akhir
+    /// perintah di luar kutip.
+    fn langkah_ketik_chrome(&self, effective: &str) -> Option<Vec<String>> {
+        let tafsiran = crate::pola::tafsir_pola(effective, &self.app_names())?;
+        if tafsiran.pola != "ketik_chrome" {
+            return None;
+        }
+        if effective.contains('"') {
+            // Penanda tujuan harus di luar kutip: sebelum kutip
+            // pembuka ("ketik di chrome \"halo\"") atau sesudah
+            // kutip penutup ("ketik \"halo\" di chrome"). Frasa
+            // yang hanya ada di dalam isi kutip bukan penanda.
+            let lower = effective.trim().to_ascii_lowercase();
+            let sebelum_kutip = lower.split('"').next().unwrap_or("");
+            let sesudah_kutip = lower.rsplit('"').next().unwrap_or("");
+            let penanda_awal = sebelum_kutip
+                .trim_end()
+                .trim_end_matches(['.', '!', '?'])
+                .ends_with("di chrome");
+            let penanda_akhir = sesudah_kutip
+                .trim()
+                .trim_end_matches(['.', '!', '?'])
+                .ends_with("di chrome");
+            if !penanda_awal && !penanda_akhir {
+                return None;
+            }
+        }
+        Some(tafsiran.langkah)
+    }
+
+    /// Fokus Chrome ketat untuk ketik majemuk: sebelum fokus
+    /// digerakkan, daftar jendela wajib memuat proses Chrome
+    /// persis (skor proses >= 90); sesudah fokus, jendela
+    /// berfokus wajib tetap proses itu. Gagal di titik mana pun
+    /// adalah "Gagal: ..." supaya run_compound_segments berhenti
+    /// sebelum teks diketik ke jendela lain.
+    fn fokus_chrome_proses(&self, transcript: &str) -> Outcome {
+        let gagal = |message: String| {
+            self.audit_best_effort("focus_app", "app=chrome verified=false strict=proses");
+            Outcome::new(transcript.to_string(), "GAGAL".to_string(), message)
+        };
+        if self.is_stopped() {
+            return gagal(
+                "Gagal: SEMAR sedang berhenti darurat; fokus Chrome dibatalkan.".to_string(),
+            );
+        }
+        let action = Action::FocusApp {
+            name: "chrome".to_string(),
+        };
+        let before = self.capture_state(&action);
+        let windows = match self.desktop.windows() {
+            Ok(windows) => windows,
+            Err(reason) => {
+                return gagal(format!(
+                    "Gagal: daftar jendela tidak terbaca ({reason}); proses Chrome tidak terbukti, teks tidak diketik."
+                ));
+            }
+        };
+        let best = windows
+            .iter()
+            .filter_map(|w| skor_proses_chrome(&w.app, &w.title))
+            .max();
+        if best.is_none_or(|score| score < 90) {
+            return gagal(format!(
+                "Gagal: proses Chrome tidak ditemukan (skor proses terbaik {}, syarat >= 90); jendela berjudul mengandung chrome tidak dipakai dan teks tidak diketik.",
+                best.map_or_else(|| "tidak ada".to_string(), |score| score.to_string())
+            ));
+        }
+        if let Err(reason) = self.desktop.focus_app("chrome") {
+            return gagal(format!("Gagal: {reason}"));
+        }
+        let after = match self.desktop.windows() {
+            Ok(windows) => windows,
+            Err(reason) => {
+                return gagal(format!(
+                    "Gagal: fokus Chrome tidak terverifikasi, daftar jendela sesudah fokus tidak terbaca ({reason}); teks tidak diketik."
+                ));
+            }
+        };
+        let focused: Vec<_> = after.iter().filter(|w| w.focused).collect();
+        let focused_score = match focused.as_slice() {
+            [window] => skor_proses_chrome(&window.app, &window.title),
+            _ => None,
+        };
+        match focused_score {
+            Some(score) if score >= 90 => {
+                self.audit_best_effort(
+                    "focus_app",
+                    &format!("app=chrome verified=true strict=proses score={score}"),
+                );
+                self.record_single_action(&action, "terverifikasi", now_ms(), Some(&before));
+                Outcome::new(
+                    transcript.to_string(),
+                    "SEPELE".to_string(),
+                    format!(
+                        "Fokus aplikasi chrome. Terverifikasi: proses Chrome berfokus (skor proses {score})."
+                    ),
+                )
+            }
+            _ => gagal(
+                "Gagal: fokus Chrome tidak terverifikasi, jendela berfokus bukan proses Chrome (skor proses < 90); teks tidak diketik."
+                    .to_string(),
+            ),
+        }
     }
 
     // ----------------------------------------------------------
@@ -6794,25 +7172,95 @@ impl Engine {
         };
         let is = |phrases: &[&str]| phrases.contains(&lower.as_str());
 
+        // --- pencarian web sendiri, tanpa membuka Chrome ---
+        if let Some(kueri) = arg_after("cari web ") {
+            let result = if self.privacy_state().on {
+                Err("Mode Privasi nyala, Bos: pencarian web keluar dimatikan. Matikan Mode Privasi bila mau mencari, atau minta buka Chrome.".to_string())
+            } else {
+                crate::pencarian::cari(&kueri)
+                    .map(|hasil| crate::pencarian::format_jawaban(&kueri, &hasil))
+            };
+            return Some(self.module_outcome(transcript, "cari_web", result));
+        }
+
+        // --- layar: rincian persis dari bukti terbaca ---
+        if is(&["rincian layar", "bacakan layar", "apa yang ada di layar"]) {
+            let mut galat: Vec<String> = Vec::new();
+            let windows = match self.desktop.windows() {
+                Ok(w) => w,
+                Err(e) => {
+                    galat.push(format!("daftar jendela: {e}"));
+                    Vec::new()
+                }
+            };
+            let elements = match self.desktop.elements() {
+                Ok(e) => e,
+                Err(e) => {
+                    galat.push(format!("elemen aksesibilitas: {e}"));
+                    Vec::new()
+                }
+            };
+            let ocr = match crate::visual2::capture_screen() {
+                Ok(image) => {
+                    let hasil = crate::visual2::recognize_text2(&image);
+                    if hasil.text.trim().is_empty() {
+                        None
+                    } else {
+                        Some(hasil.text)
+                    }
+                }
+                Err(e) => {
+                    galat.push(format!("tangkap layar OCR: {e}"));
+                    None
+                }
+            };
+            let pesan = crate::layar::rincian_layar(&windows, &elements, ocr.as_deref(), &galat);
+            return Some(self.module_outcome(transcript, "rincian_layar", Ok(pesan)));
+        }
+        if is(&["sambung browser otomatis"]) {
+            let result = crate::cdp::sambung_browser_otomatis().map(|(transport, judul)| {
+                let mut slot = self.browser.lock().unwrap_or_else(|e| e.into_inner());
+                *slot = Some(crate::cdp::BrowserSession::new(transport));
+                format!("Browser tersambung otomatis lewat CDP loopback, tab aktif: {judul}")
+            });
+            return Some(self.module_outcome(transcript, "cdp_attach", result));
+        }
+        if is(&["buka browser mode kendali"]) {
+            let result = buka_browser_mode_kendali().and_then(|nama| {
+                // Beri browser waktu membuka port debug, lalu sambung.
+                for _ in 0..20 {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    if let Ok((transport, judul)) = crate::cdp::sambung_browser_otomatis() {
+                        let mut slot =
+                            self.browser.lock().unwrap_or_else(|e| e.into_inner());
+                        *slot = Some(crate::cdp::BrowserSession::new(transport));
+                        return Ok(format!(
+                            "{nama} dibuka mode kendali dan tersambung, tab aktif: {judul}"
+                        ));
+                    }
+                }
+                Err(format!(
+                    "{nama} dibuka mode kendali tetapi port debug 9222 belum menjawab; coba 'sambung browser otomatis'"
+                ))
+            });
+            return Some(self.module_outcome(transcript, "cdp_launch", result));
+        }
+
         // --- visual2: OCR + grounding layar nyata ---
         if is(&["baca teks layar", "ocr layar", "read screen text"]) {
             let result = crate::visual2::capture_screen()
                 .map_err(|e| e.to_string())
                 .map(|image| {
                     let ocr = crate::visual2::recognize_text2(&image);
-                    if ocr.text.trim().is_empty() {
-                        format!(
-                            "Tidak ada teks terbaca di layar {}x{} (skor OCR {}).",
-                            image.width, image.height, ocr.score_milli
-                        )
-                    } else {
-                        format!(
-                            "Teks layar (skor OCR {}, {} kata):\n{}",
-                            ocr.score_milli,
-                            ocr.words.len(),
-                            ocr.text
-                        )
-                    }
+                    // Teks OCR diredaksi pola sensitif di dalam
+                    // format_hasil_ocr_layar sebelum kembali.
+                    format_hasil_ocr_layar(
+                        image.width,
+                        image.height,
+                        ocr.score_milli,
+                        ocr.words.len(),
+                        &ocr.text,
+                    )
                 });
             return Some(self.module_outcome(transcript, "visual_ocr", result));
         }
@@ -6834,7 +7282,7 @@ impl Engine {
                             let plan = crate::visual2::plan_click(mark, &image);
                             Ok(format!(
                                 "Ketemu {:?} tanda [{}] di ({},{}) ukuran {}x{}, titik klik layar ({},{}).",
-                                mark.label,
+                                crate::routing::redact_sensitive(&mark.label),
                                 mark.id,
                                 mark.rect.x,
                                 mark.rect.y,
@@ -6874,7 +7322,12 @@ impl Engine {
                     for mark in marks.iter().take(64) {
                         out.push_str(&format!(
                             "[{}] {:?} ({},{} {}x{})\n",
-                            mark.id, mark.label, mark.rect.x, mark.rect.y, mark.rect.w, mark.rect.h
+                            mark.id,
+                            crate::routing::redact_sensitive(&mark.label),
+                            mark.rect.x,
+                            mark.rect.y,
+                            mark.rect.w,
+                            mark.rect.h
                         ));
                     }
                     out
@@ -6966,7 +7419,17 @@ impl Engine {
             return Some(self.module_outcome(transcript, "cdp_type", result));
         }
         if let Some(url) = arg_after("navigasi browser ") {
-            let result = {
+            // Gerbang Mode Privasi yang sama seperti OpenUrl:
+            // navigasi non-loopback tidak dikirim ke browser
+            // selama privasi nyala.
+            let result = if self.privacy_state().on && !url_boleh_mode_privasi(url.trim()) {
+                Err(
+                    "Mode Privasi nyala, Bos: navigasi browser ke URL non-loopback \
+                     tidak dijalankan. Matikan Mode Privasi bila mau ke alamat itu, \
+                     atau navigasi ke alamat loopback/lokal saja."
+                        .to_string(),
+                )
+            } else {
                 let mut slot = self.browser.lock().unwrap_or_else(|e| e.into_inner());
                 match slot.as_mut() {
                     Some(session) => session.navigate(url.trim()),
@@ -7833,16 +8296,20 @@ impl Engine {
                         let target = matches[0].clone();
                         self.desktop.activate_window(&target.id)?;
                         let focused = self.active_window_info().ok();
-                        Ok(match focused {
-                            Some(window) if window.id == target.id => format!(
+                        match focused {
+                            Some(window) if window.id == target.id => Ok(format!(
                                 "Selesai: jendela {} diaktifkan. Terverifikasi: jendela itu berfokus.",
                                 target.app
-                            ),
-                            _ => format!(
-                                "Dijalankan tetapi tidak terverifikasi: mengaktifkan jendela {} (fokus tidak terbaca cocok).",
+                            )),
+                            // Sama seperti FocusApp: aktivasi yang
+                            // tidak terbukti berfokus adalah
+                            // kegagalan, supaya langkah majemuk
+                            // berikutnya tidak jalan di jendela lain.
+                            _ => Err(format!(
+                                "mengaktifkan jendela {} tidak terverifikasi (fokus tidak terbaca cocok); langkah berikutnya tidak dijalankan",
                                 target.app
-                            ),
-                        })
+                            )),
+                        }
                     }
                     count => Err(format!(
                         "jendela '{name}' ambigu: {count} kandidat; sebutkan nama aplikasi/judul yang lebih persis"

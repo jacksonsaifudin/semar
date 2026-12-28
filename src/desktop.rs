@@ -269,6 +269,12 @@ pub trait Desktop: Send + Sync {
     fn copy_to_clipboard(&self, _text: &str) -> Result<(), String> {
         Err("salin ke clipboard belum tersedia di backend desktop ini".to_string())
     }
+    /// Baca teks clipboard saat ini atas permintaan eksplisit.
+    /// Isi tidak pernah masuk audit/receipt/log pemanggil; backend
+    /// tanpa jalur baca gagal jujur, tidak pernah mengarang isi.
+    fn read_clipboard(&self) -> Result<String, String> {
+        Err("baca clipboard belum tersedia di backend desktop ini".to_string())
+    }
     /// Aktifkan jendela ber-id persis ini.
     fn activate_window(&self, _id: &str) -> Result<(), String> {
         Err("aktifkan jendela belum tersedia di backend desktop ini".to_string())
@@ -395,6 +401,288 @@ where
         }
     }
     Ok(())
+}
+
+// ---- Logika murni tangan Windows (teruji di semua platform) ----
+//
+// Pencocokan jendela, interpolasi gerakan kursor, pengkodean
+// clipboard, penafsiran baterai, dan kode tombol media dipisah
+// dari FFI Windows agar bisa diuji regresi di Linux. Backend
+// Windows hanya mengumpulkan data mentah lalu memakai putusan
+// fungsi-fungsi ini; tidak ada aturan tersembunyi di jalur FFI.
+
+/// Satu jendela kandidat hasil enumerasi: judul terbaca dan citra
+/// proses pemiliknya (boleh kosong bila proses tidak terbaca).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowCandidate {
+    pub title: String,
+    pub process_image: String,
+}
+
+/// Normalisasi nama untuk pencocokan: huruf kecil, spasi tepi
+/// dibuang, akhiran `.exe` dibuang. Nama proses diambil dari
+/// komponen terakhir path citra proses (pemisah `\` atau `/`).
+fn normalize_window_name(raw: &str) -> String {
+    let base = raw.rsplit(['\\', '/']).next().unwrap_or(raw);
+    let lower = base.trim().to_lowercase();
+    lower
+        .strip_suffix(".exe")
+        .map(str::to_string)
+        .unwrap_or(lower)
+}
+
+/// Skor cocok query ke satu jendela; `None` = tidak cocok.
+/// Urutan kekuatan: judul persis > nama proses persis > judul
+/// diawali > proses diawali > judul mengandung > proses
+/// mengandung. Query kosong tidak pernah cocok (tidak boleh
+/// menangkap jendela pertama secara acak).
+pub fn window_match_score(query: &str, candidate: &WindowCandidate) -> Option<u8> {
+    let query = normalize_window_name(query);
+    if query.is_empty() {
+        return None;
+    }
+    let title = candidate.title.trim().to_lowercase();
+    let process = normalize_window_name(&candidate.process_image);
+    if title == query {
+        Some(100)
+    } else if !process.is_empty() && process == query {
+        Some(90)
+    } else if title.starts_with(&query) {
+        Some(70)
+    } else if !process.is_empty() && process.starts_with(&query) {
+        Some(60)
+    } else if title.contains(&query) {
+        Some(50)
+    } else if !process.is_empty() && process.contains(&query) {
+        Some(40)
+    } else {
+        None
+    }
+}
+
+/// Indeks kandidat terbaik untuk difokuskan: skor tertinggi,
+/// seri dimenangkan urutan enumerasi pertama (EnumWindows
+/// mengembalikan urutan z dari yang teratas).
+pub fn pick_window_match(query: &str, candidates: &[WindowCandidate]) -> Option<usize> {
+    let mut best: Option<(usize, u8)> = None;
+    for (index, candidate) in candidates.iter().enumerate() {
+        if let Some(score) = window_match_score(query, candidate) {
+            if best.is_none_or(|(_, best_score)| score > best_score) {
+                best = Some((index, score));
+            }
+        }
+    }
+    best.map(|(index, _)| index)
+}
+
+/// Indeks jendela yang diminta tutup untuk query ini. Kecocokan
+/// kuat (judul/proses persis, skor >= 90) menutup semua jendela
+/// sekuat itu — "tutup chrome" menutup semua jendela Chrome.
+/// Kecocokan lemah (substring) hanya menutup satu yang terbaik,
+/// agar substring umum tidak menyapu banyak jendela sekaligus.
+pub fn close_window_matches(query: &str, candidates: &[WindowCandidate]) -> Vec<usize> {
+    let scored: Vec<(usize, u8)> = candidates
+        .iter()
+        .enumerate()
+        .filter_map(|(index, candidate)| {
+            window_match_score(query, candidate).map(|score| (index, score))
+        })
+        .collect();
+    let Some(best) = scored.iter().map(|(_, score)| *score).max() else {
+        return Vec::new();
+    };
+    if best >= 90 {
+        scored
+            .into_iter()
+            .filter(|(_, score)| *score >= 90)
+            .map(|(index, _)| index)
+            .collect()
+    } else {
+        scored
+            .into_iter()
+            .find(|(_, score)| *score == best)
+            .map(|(index, _)| vec![index])
+            .unwrap_or_default()
+    }
+}
+
+/// Unit UTF-16 maksimum per batch SendInput saat mengetik di
+/// Windows sebelum identitas jendela fokus diperiksa ulang.
+/// Batch kecil membatasi teks yang bisa terbelah ke jendela lain
+/// bila fokus berpindah di tengah ketikan; pemeriksaan guard
+/// antar-batch tetap wajib. Batas dicek sesudah satu karakter
+/// utuh, jadi pasangan surrogate tidak pernah terbelah dan satu
+/// batch bisa berisi satu unit di atas batas ini.
+pub const WINDOWS_TYPE_BATCH_UNITS: usize = 6;
+
+/// Apakah jendela hasil enumerasi masih milik proses yang sama
+/// saat diperiksa ulang sesaat sebelum difokuskan/ditutup.
+/// Pid wajib sama persis dan bukan nol; citra proses segar wajib
+/// sama dengan citra snapshot (path penuh, tidak peka huruf
+/// besar/kecil dan pemisah `/`/`\` — nama berkas sama dari
+/// folder lain bukan proses yang sama). Citra yang dulu tidak
+/// terbaca hanya cocok bila sekarang juga tidak terbaca: citra
+/// yang baru terbaca tidak bisa dibuktikan sama dengan snapshot
+/// kosong, dan citra snapshot yang sekarang tidak terbaca tidak
+/// bisa diverifikasi; keduanya menolak (fail-closed), pemanggil
+/// mengulang enumerasi untuk snapshot segar. Judul tetap dicek
+/// terpisah oleh pemanggil dengan citra segar, bukan snapshot.
+pub fn window_snapshot_still_matches(
+    snapshot_process_id: u32,
+    snapshot_image: &str,
+    current_process_id: u32,
+    current_image: Option<&str>,
+) -> bool {
+    if snapshot_process_id == 0
+        || current_process_id == 0
+        || snapshot_process_id != current_process_id
+    {
+        return false;
+    }
+    fn normalize_image(raw: &str) -> String {
+        raw.trim().replace('/', "\\").to_lowercase()
+    }
+    let snapshot = normalize_image(snapshot_image);
+    let current = current_image.map(normalize_image).unwrap_or_default();
+    snapshot == current
+}
+
+/// Langkah-langkah gerakan kursor halus dari `from` ke `to`
+/// (tidak termasuk `from`, selalu berakhir persis di `to`).
+/// Jumlah langkah sebanding jarak dan dibatasi, dengan kurva
+/// smoothstep agar berangkat dan tiba perlahan. Jarak nol atau
+/// sangat dekat cukup satu langkah langsung ke tujuan.
+pub fn mouse_path(from: (i32, i32), to: (i32, i32)) -> Vec<(i32, i32)> {
+    let dx = i64::from(to.0) - i64::from(from.0);
+    let dy = i64::from(to.1) - i64::from(from.1);
+    let distance = ((dx * dx + dy * dy) as f64).sqrt();
+    if distance < 24.0 {
+        return vec![to];
+    }
+    let steps = ((distance / 24.0).ceil() as usize).clamp(2, 40);
+    let mut path = Vec::with_capacity(steps);
+    for step in 1..=steps {
+        let t = step as f64 / steps as f64;
+        let eased = t * t * (3.0 - 2.0 * t);
+        let x = f64::from(from.0) + dx as f64 * eased;
+        let y = f64::from(from.1) + dy as f64 * eased;
+        let point = (x.round() as i32, y.round() as i32);
+        if path.last() != Some(&point) {
+            path.push(point);
+        }
+    }
+    if path.last() != Some(&to) {
+        path.push(to);
+    }
+    path
+}
+
+/// Apakah kursor benar-benar tiba di koordinat klik (toleransi
+/// kecil untuk pembulatan penskalaan layar). Klik berkoordinat
+/// wajib memeriksa ini sebelum menekan: kursor yang terjepit
+/// tepi layar atau digeser pengguna tidak boleh mengklik tempat
+/// lain diam-diam.
+pub fn cursor_arrived(actual: (i32, i32), target: (i32, i32)) -> bool {
+    (i64::from(actual.0) - i64::from(target.0)).abs() <= 2
+        && (i64::from(actual.1) - i64::from(target.1)).abs() <= 2
+}
+
+/// Batas unit UTF-16 clipboard (2 MiB teks): cukup untuk teks
+/// harian, menolak alokasi raksasa dari clipboard pihak lain.
+pub const MAX_CLIPBOARD_UNITS: usize = 1_048_576;
+
+/// Enkode teks ke unit UTF-16 berterminator NUL untuk
+/// CF_UNICODETEXT. Teks ber-NUL di tengah ditolak jujur karena
+/// akan terpotong diam-diam saat dibaca kembali; teks melewati
+/// batas juga ditolak, tidak dipotong.
+pub fn clipboard_utf16_units(text: &str) -> Result<Vec<u16>, String> {
+    if text.contains('\0') {
+        return Err("teks clipboard mengandung karakter NUL; ditolak agar tidak terpotong".into());
+    }
+    let mut units: Vec<u16> = text.encode_utf16().collect();
+    if units.len() > MAX_CLIPBOARD_UNITS {
+        return Err("teks clipboard melewati batas ukuran; ditolak".into());
+    }
+    units.push(0);
+    Ok(units)
+}
+
+/// Dekode unit UTF-16 clipboard: berhenti di NUL pertama,
+/// menolak surrogate tak berpasangan dan isi melewati batas
+/// (gagal jujur, tidak mengganti karakter diam-diam).
+pub fn clipboard_text_from_utf16(units: &[u16]) -> Result<String, String> {
+    let end = units
+        .iter()
+        .position(|unit| *unit == 0)
+        .unwrap_or(units.len());
+    if end > MAX_CLIPBOARD_UNITS {
+        return Err("isi clipboard melewati batas ukuran; ditolak".into());
+    }
+    String::from_utf16(&units[..end])
+        .map_err(|_| "isi clipboard bukan teks UTF-16 yang sah".to_string())
+}
+
+/// Tafsirkan SYSTEM_POWER_STATUS mentah. Persen 255 atau flag
+/// "tidak ada baterai" (128) adalah galat jujur, bukan angka
+/// karangan. Flag: 1 tinggi, 2 rendah, 4 kritis, 8 mengisi.
+pub fn battery_info_from_power_status(
+    ac_line_status: u8,
+    battery_flag: u8,
+    battery_life_percent: u8,
+) -> Result<BatteryInfo, String> {
+    if battery_flag == 128 {
+        return Err("tidak ada baterai di mesin ini".to_string());
+    }
+    if battery_life_percent > 100 {
+        return Err("persen baterai tidak diketahui dari sistem".to_string());
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    if battery_flag & 8 != 0 {
+        parts.push("mengisi daya");
+    } else if ac_line_status == 1 {
+        parts.push(if battery_life_percent == 100 {
+            "penuh, tercolok listrik"
+        } else {
+            "tercolok listrik"
+        });
+    } else if ac_line_status == 0 {
+        parts.push("memakai baterai");
+    } else {
+        parts.push("status daya tidak diketahui");
+    }
+    if battery_flag & 4 != 0 {
+        parts.push("baterai kritis");
+    } else if battery_flag & 2 != 0 {
+        parts.push("baterai lemah");
+    }
+    Ok(BatteryInfo {
+        percent: battery_life_percent,
+        status: parts.join(", "),
+    })
+}
+
+/// Kode tombol virtual media Windows (VK_MEDIA_*). Windows tidak
+/// punya tombol putar dan jeda terpisah, jadi Play/Pause/
+/// PlayPause sama-sama VK_MEDIA_PLAY_PAUSE — batas sistem,
+/// dinyatakan apa adanya, bukan ditebak arahnya.
+pub fn media_vk(action: MediaAction) -> u16 {
+    match action {
+        MediaAction::Play | MediaAction::Pause | MediaAction::PlayPause => 0xB3,
+        MediaAction::Next => 0xB0,
+        MediaAction::Previous => 0xB1,
+    }
+}
+
+/// Kode tombol virtual volume Windows; `None` untuk bisu/nyala
+/// pasti karena tombolnya hanya membalik keadaan dan keadaan
+/// sekarang tidak terbaca dari jalur ini.
+pub fn volume_vk(action: VolumeAction) -> Option<u16> {
+    match action {
+        VolumeAction::Up => Some(0xAF),
+        VolumeAction::Down => Some(0xAE),
+        VolumeAction::MuteToggle => Some(0xAD),
+        VolumeAction::Mute | VolumeAction::Unmute => None,
+    }
 }
 
 /// Batas tunggu program bantu: proses macet tidak boleh menahan gerbang
@@ -1749,7 +2037,9 @@ pub(crate) fn windows_type_text(text: &str) -> Result<(), crate::elements::Eleme
 
 #[cfg(windows)]
 mod windows_impl {
-    use super::{MouseButton, SettingsPage, VolumeAction};
+    use super::{
+        BatteryInfo, MediaAction, MouseButton, SettingsPage, VolumeAction, WindowCandidate,
+    };
     use std::ffi::c_void;
 
     const INPUT_MOUSE: u32 = 0;
@@ -1768,6 +2058,11 @@ mod windows_impl {
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     const TOKEN_QUERY: u32 = 0x0008;
     const TOKEN_INTEGRITY_LEVEL: u32 = 25;
+    const CF_UNICODETEXT: u32 = 13;
+    const GMEM_MOVEABLE: u32 = 0x0002;
+    const SW_RESTORE: i32 = 9;
+    /// Jeda antar-langkah gerakan kursor halus.
+    const MOUSE_STEP_DELAY: std::time::Duration = std::time::Duration::from_millis(8);
 
     #[repr(C)]
     #[derive(Default)]
@@ -1867,12 +2162,38 @@ mod windows_impl {
     #[cfg(target_pointer_width = "32")]
     const _: () = assert!(std::mem::size_of::<Input>() == 28);
 
+    /// SYSTEM_POWER_STATUS persis tata letak Win32.
+    #[repr(C)]
+    #[derive(Default)]
+    struct SystemPowerStatus {
+        ac_line_status: u8,
+        battery_flag: u8,
+        battery_life_percent: u8,
+        system_status_flag: u8,
+        battery_life_time: u32,
+        battery_full_life_time: u32,
+    }
+
+    const _: () = assert!(std::mem::size_of::<SystemPowerStatus>() == 12);
+
     #[link(name = "user32")]
     extern "system" {
         fn SendInput(count: u32, inputs: *const Input, size: i32) -> u32;
         fn SetCursorPos(x: i32, y: i32) -> i32;
-        fn FindWindowW(class: *const u16, title: *const u16) -> *mut c_void;
+        fn EnumWindows(
+            callback: extern "system" fn(*mut c_void, isize) -> i32,
+            param: isize,
+        ) -> i32;
+        fn IsWindowVisible(window: *mut c_void) -> i32;
+        fn IsIconic(window: *mut c_void) -> i32;
+        fn ShowWindow(window: *mut c_void, command: i32) -> i32;
         fn SetForegroundWindow(window: *mut c_void) -> i32;
+        fn LockWorkStation() -> i32;
+        fn OpenClipboard(owner: *mut c_void) -> i32;
+        fn CloseClipboard() -> i32;
+        fn EmptyClipboard() -> i32;
+        fn SetClipboardData(format: u32, memory: *mut c_void) -> *mut c_void;
+        fn GetClipboardData(format: u32) -> *mut c_void;
         fn PostMessageW(window: *mut c_void, msg: u32, w: usize, l: isize) -> i32;
         fn GetForegroundWindow() -> *mut c_void;
         fn GetCursorPos(point: *mut Point) -> i32;
@@ -1899,6 +2220,12 @@ mod windows_impl {
         fn GetCurrentProcessId() -> u32;
         fn GetLastError() -> u32;
         fn SetLastError(code: u32);
+        fn GlobalAlloc(flags: u32, bytes: usize) -> *mut c_void;
+        fn GlobalLock(memory: *mut c_void) -> *mut c_void;
+        fn GlobalUnlock(memory: *mut c_void) -> i32;
+        fn GlobalFree(memory: *mut c_void) -> *mut c_void;
+        fn GlobalSize(memory: *mut c_void) -> usize;
+        fn GetSystemPowerStatus(status: *mut SystemPowerStatus) -> i32;
     }
 
     #[link(name = "advapi32")]
@@ -2335,7 +2662,7 @@ mod windows_impl {
                 batch.push(key_event(0, *unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
                 batch_units += 1;
             }
-            if batch_units >= 16 {
+            if batch_units >= super::WINDOWS_TYPE_BATCH_UNITS {
                 if keyboard_guard_identity()? != expected {
                     return Err("fokus berpindah saat mengetik; sisa teks dibatalkan".to_string());
                 }
@@ -2430,7 +2757,22 @@ mod windows_impl {
         aborted()?;
         let x = i32::try_from(x).map_err(|_| "koordinat kursor di luar jangkauan".to_string())?;
         let y = i32::try_from(y).map_err(|_| "koordinat kursor di luar jangkauan".to_string())?;
-        set_cursor_pos(x, y)
+        // Gerakan halus bertahap mengikuti interpolasi murni
+        // `mouse_path`; berhenti darurat dicek tiap langkah.
+        // Posisi awal tak terbaca: lompat langsung, jangan gagal.
+        let Ok(from) = cursor_pos() else {
+            return set_cursor_pos(x, y);
+        };
+        let path = super::mouse_path(from, (x, y));
+        let last = path.len().saturating_sub(1);
+        for (index, (step_x, step_y)) in path.into_iter().enumerate() {
+            aborted()?;
+            set_cursor_pos(step_x, step_y)?;
+            if index < last {
+                std::thread::sleep(MOUSE_STEP_DELAY);
+            }
+        }
+        Ok(())
     }
 
     fn set_cursor_pos(x: i32, y: i32) -> Result<(), String> {
@@ -2456,14 +2798,34 @@ mod windows_impl {
             MouseButton::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
         };
         // Berkoordinat: posisi lama disimpan sebelum pindah dan
-        // dipulihkan bila pemeriksaan di tujuan menolak.
+        // dipulihkan bila pemeriksaan di tujuan menolak. Sebelum
+        // tiap klik kursor wajib terbukti tiba di koordinat tujuan
+        // (terjepit tepi layar / digeser pengguna = klik batal,
+        // posisi lama dipulihkan oleh urutan bersama).
         super::click_with_cursor_restore(
             at,
             count,
             cursor_pos,
             move_mouse,
             set_cursor_pos,
-            pointer_guard,
+            || {
+                if let Some((x, y)) = at {
+                    let target = (
+                        i32::try_from(x)
+                            .map_err(|_| "koordinat kursor di luar jangkauan".to_string())?,
+                        i32::try_from(y)
+                            .map_err(|_| "koordinat kursor di luar jangkauan".to_string())?,
+                    );
+                    let actual = cursor_pos()?;
+                    if !super::cursor_arrived(actual, target) {
+                        return Err(format!(
+                            "kursor tidak tiba di koordinat klik ({}, {}); klik dibatalkan",
+                            target.0, target.1
+                        ));
+                    }
+                }
+                pointer_guard()
+            },
             || {
                 aborted()?;
                 send(&[mouse_event(down, 0), mouse_event(up, 0)])
@@ -2479,60 +2841,423 @@ mod windows_impl {
         send(&[mouse_event(MOUSEEVENTF_WHEEL, data)])
     }
 
-    fn find_window(title: &str) -> Result<*mut c_void, String> {
-        let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
-        // SAFETY: kelas null berarti cocok judul apa pun kelasnya;
-        // `wide` string UTF-16 ber-NUL yang hidup selama panggilan.
+    /// Jendela terenumerasi beserta kandidat pencocokannya dan
+    /// pid pemilik saat enumerasi, untuk dicocokkan ulang dengan
+    /// pid + citra proses segar sebelum handle dipakai.
+    struct FoundWindow {
+        handle: usize,
+        process_id: u32,
+        candidate: WindowCandidate,
+    }
+
+    /// Konteks callback EnumWindows; hidup di stack pemanggil
+    /// selama enumerasi dan hanya disentuh callback itu.
+    struct EnumContext {
+        own_process_id: u32,
+        found: Vec<FoundWindow>,
+    }
+
+    extern "system" fn enum_windows_callback(window: *mut c_void, param: isize) -> i32 {
+        // SAFETY: `param` adalah penunjuk EnumContext yang dibuat
+        // enumerate_windows dan hidup selama EnumWindows berjalan;
+        // callback hanya berjalan sinkron di thread pemanggil.
         #[allow(unsafe_code)]
-        let window = unsafe { FindWindowW(std::ptr::null(), wide.as_ptr()) };
-        if window.is_null() {
-            Err(format!("jendela berjudul persis '{title}' tidak ditemukan"))
-        } else {
-            Ok(window)
+        let context = unsafe { &mut *(param as *mut EnumContext) };
+        if context.found.len() >= 512 {
+            return 0;
         }
+        // SAFETY: `window` handle dari EnumWindows; API penilaian
+        // ini aman untuk handle basi (mengembalikan 0).
+        #[allow(unsafe_code)]
+        let visible = unsafe { IsWindowVisible(window) };
+        if visible == 0 {
+            return 1;
+        }
+        let mut process_id = 0u32;
+        // SAFETY: `window` dari EnumWindows dan `process_id`
+        // tempat tulis yang hidup selama panggilan.
+        #[allow(unsafe_code)]
+        let thread_id = unsafe { GetWindowThreadProcessId(window, &mut process_id) };
+        if thread_id == 0 || process_id == 0 || process_id == context.own_process_id {
+            // Jendela sendiri (HUD) tidak pernah jadi target
+            // fokus/tutup aplikasi.
+            return 1;
+        }
+        let Some(title) = window_title(window) else {
+            return 1;
+        };
+        if title.trim().is_empty() {
+            return 1;
+        }
+        let process_image = identify_process(process_id)
+            .map(|identity| identity.image)
+            .unwrap_or_default();
+        context.found.push(FoundWindow {
+            handle: window as usize,
+            process_id,
+            candidate: WindowCandidate {
+                title,
+                process_image,
+            },
+        });
+        1
+    }
+
+    /// Semua jendela terlihat milik proses lain, urutan z dari
+    /// teratas, dengan judul dan citra proses untuk pencocokan
+    /// murni `window_match_score` (nama proses / substring judul,
+    /// bukan lagi judul persis FindWindowW).
+    fn enumerate_windows() -> Result<Vec<FoundWindow>, String> {
+        aborted()?;
+        // SAFETY: GetCurrentProcessId tanpa argumen.
+        #[allow(unsafe_code)]
+        let own_process_id = unsafe { GetCurrentProcessId() };
+        let mut context = EnumContext {
+            own_process_id,
+            found: Vec::new(),
+        };
+        // SAFETY: callback ber-ABI system yang cocok dan `context`
+        // hidup di stack sampai EnumWindows kembali; penunjuknya
+        // hanya dipakai callback selama panggilan sinkron ini.
+        #[allow(unsafe_code)]
+        let ok = unsafe {
+            EnumWindows(
+                enum_windows_callback,
+                &mut context as *mut EnumContext as isize,
+            )
+        };
+        if ok == 0 && context.found.is_empty() {
+            return Err("daftar jendela Windows tidak bisa dibaca".to_string());
+        }
+        Ok(context.found)
+    }
+
+    /// Pastikan handle hasil enumerasi masih jendela yang sama:
+    /// masih sah, pid + citra proses segarnya sama dengan
+    /// snapshot enumerasi, dan judulnya masih cocok dengan query
+    /// dinilai dari citra segar itu — bukan citra snapshot yang
+    /// bisa basi. Handle yang dipakai ulang jendela/proses lain
+    /// (termasuk pid yang dipakai ulang citra lain) tidak boleh
+    /// difokuskan/ditutup; ketidakcocokan adalah galat jujur.
+    fn revalidate_window(name: &str, found: &FoundWindow) -> Result<*mut c_void, String> {
+        let window = found.handle as *mut c_void;
+        // SAFETY: `window` handle hasil enumerasi; IsWindow aman
+        // menilai handle basi dan mengembalikan 0 untuknya.
+        #[allow(unsafe_code)]
+        let is_window = unsafe { IsWindow(window) };
+        if is_window == 0 {
+            return Err(format!("jendela '{name}' sudah tertutup"));
+        }
+        let mut process_id = 0u32;
+        // SAFETY: `window` jendela sah menurut IsWindow dan
+        // `process_id` tempat tulis yang hidup selama panggilan.
+        #[allow(unsafe_code)]
+        let thread_id = unsafe { GetWindowThreadProcessId(window, &mut process_id) };
+        if thread_id == 0 || process_id == 0 {
+            return Err(format!("jendela '{name}' tidak bisa dikenali lagi"));
+        }
+        let current_image = identify_process(process_id).map(|identity| identity.image);
+        if !super::window_snapshot_still_matches(
+            found.process_id,
+            &found.candidate.process_image,
+            process_id,
+            current_image.as_deref(),
+        ) {
+            return Err(format!(
+                "identitas proses jendela '{name}' tidak sama lagi dengan hasil enumerasi; dibatalkan"
+            ));
+        }
+        let title = window_title(window)
+            .ok_or_else(|| format!("jendela '{name}' tidak bisa dikenali lagi"))?;
+        let current = WindowCandidate {
+            title,
+            process_image: current_image.unwrap_or_default(),
+        };
+        if super::window_match_score(name, &current).is_none() {
+            return Err(format!("jendela '{name}' sudah berganti; dibatalkan"));
+        }
+        Ok(window)
     }
 
     pub fn focus_app(name: &str) -> Result<(), String> {
-        let window = find_window(name)?;
-        // SAFETY: `window` handle bukan null dari FindWindowW.
+        let found = enumerate_windows()?;
+        let candidates: Vec<WindowCandidate> = found
+            .iter()
+            .map(|window| window.candidate.clone())
+            .collect();
+        let index = super::pick_window_match(name, &candidates).ok_or_else(|| {
+            format!("aplikasi/jendela '{name}' tidak ditemukan (nama proses/judul)")
+        })?;
+        let window = revalidate_window(name, &found[index])?;
+        aborted()?;
+        // SAFETY: `window` terverifikasi ulang sebagai jendela
+        // sah; IsIconic/ShowWindow/SetForegroundWindow hanya
+        // menilai/mengatur keadaan jendela itu.
         #[allow(unsafe_code)]
-        let ok = unsafe { SetForegroundWindow(window) };
+        let ok = unsafe {
+            if IsIconic(window) != 0 {
+                ShowWindow(window, SW_RESTORE);
+            }
+            SetForegroundWindow(window)
+        };
         if ok != 0 {
             Ok(())
         } else {
-            Err("SetForegroundWindow gagal".to_string())
+            Err("SetForegroundWindow gagal (Windows menolak memindah fokus)".to_string())
         }
     }
 
     pub fn close_app(name: &str) -> Result<(), String> {
-        let window = find_window(name)?;
-        // SAFETY: `window` handle bukan null dari FindWindowW;
-        // WM_CLOSE tanpa parameter adalah permintaan tutup biasa.
-        #[allow(unsafe_code)]
-        let ok = unsafe { PostMessageW(window, WM_CLOSE, 0, 0) };
-        if ok != 0 {
-            Ok(())
-        } else {
-            Err("PostMessage WM_CLOSE gagal".to_string())
+        let found = enumerate_windows()?;
+        let candidates: Vec<WindowCandidate> = found
+            .iter()
+            .map(|window| window.candidate.clone())
+            .collect();
+        let indexes = super::close_window_matches(name, &candidates);
+        if indexes.is_empty() {
+            return Err(format!(
+                "aplikasi/jendela '{name}' tidak ditemukan (nama proses/judul)"
+            ));
         }
+        // WM_CLOSE adalah permintaan tutup biasa: aplikasi masih
+        // bisa menampilkan dialog simpan, proses tidak dibunuh.
+        let mut closed = 0usize;
+        let mut last_err = None;
+        for index in indexes {
+            aborted()?;
+            match revalidate_window(name, &found[index]) {
+                Ok(window) => {
+                    // SAFETY: `window` terverifikasi ulang sebagai
+                    // jendela sah; WM_CLOSE tanpa parameter adalah
+                    // permintaan tutup biasa.
+                    #[allow(unsafe_code)]
+                    let ok = unsafe { PostMessageW(window, WM_CLOSE, 0, 0) };
+                    if ok != 0 {
+                        closed += 1;
+                    } else {
+                        last_err = Some("PostMessage WM_CLOSE gagal".to_string());
+                    }
+                }
+                Err(reason) => last_err = Some(reason),
+            }
+        }
+        if closed == 0 {
+            return Err(last_err.unwrap_or_else(|| format!("jendela '{name}' tidak ditemukan")));
+        }
+        Ok(())
     }
 
     pub fn volume(action: VolumeAction) -> Result<(), String> {
         // Tombol media Windows hanya bisa membalik keadaan bisu dan
         // keadaan sekarang tidak bisa dibaca di sini, jadi perintah
         // bisu/nyala yang pasti arahnya ditolak daripada menebak.
-        let vk =
-            match action {
-                VolumeAction::Up => 0xAF,
-                VolumeAction::Down => 0xAE,
-                VolumeAction::MuteToggle => 0xAD,
-                VolumeAction::Mute | VolumeAction::Unmute => return Err(
-                    "volume bisu/nyala pasti belum didukung di Windows; pakai bisu/nyala (toggle)"
-                        .to_string(),
-                ),
-            };
+        let vk = super::volume_vk(action).ok_or_else(|| {
+            "volume bisu/nyala pasti belum didukung di Windows; pakai bisu/nyala (toggle)"
+                .to_string()
+        })?;
         aborted()?;
         send(&[key_event(vk, 0, 0), key_event(vk, 0, KEYEVENTF_KEYUP)])
+    }
+
+    pub fn media_control(action: MediaAction) -> Result<(), String> {
+        let vk = super::media_vk(action);
+        aborted()?;
+        send(&[key_event(vk, 0, 0), key_event(vk, 0, KEYEVENTF_KEYUP)])
+    }
+
+    pub fn lock_screen() -> Result<(), String> {
+        aborted()?;
+        // SAFETY: LockWorkStation tanpa argumen; hasilnya 0 bila
+        // gagal, bukan nol bila layar terkunci.
+        #[allow(unsafe_code)]
+        let ok = unsafe { LockWorkStation() };
+        if ok != 0 {
+            Ok(())
+        } else {
+            Err("LockWorkStation gagal mengunci layar".to_string())
+        }
+    }
+
+    pub fn battery_status() -> Result<BatteryInfo, String> {
+        let mut status = SystemPowerStatus::default();
+        // SAFETY: `status` struktur repr(C) seukuran
+        // SYSTEM_POWER_STATUS yang hidup selama panggilan dan
+        // hanya ditulis API ini.
+        #[allow(unsafe_code)]
+        let ok = unsafe { GetSystemPowerStatus(&mut status) };
+        if ok == 0 {
+            return Err("keadaan baterai tidak bisa dibaca dari Windows".to_string());
+        }
+        super::battery_info_from_power_status(
+            status.ac_line_status,
+            status.battery_flag,
+            status.battery_life_percent,
+        )
+    }
+
+    /// Penjaga clipboard terbuka: CloseClipboard selalu jalan
+    /// saat jatuh dari cakupan, termasuk jalur galat.
+    struct ClipboardGuard;
+
+    impl Drop for ClipboardGuard {
+        fn drop(&mut self) {
+            // SAFETY: penjaga ini hanya dibuat sesudah
+            // OpenClipboard berhasil di thread ini, dan clipboard
+            // belum ditutup sebelum drop ini.
+            #[allow(unsafe_code)]
+            unsafe {
+                CloseClipboard();
+            }
+        }
+    }
+
+    /// Memori global clipboard yang belum diserahkan ke sistem;
+    /// dibebaskan saat drop kecuali `disown` dipanggil sesudah
+    /// SetClipboardData berhasil (sistem jadi pemiliknya).
+    struct GlobalMemory(*mut c_void);
+
+    impl GlobalMemory {
+        fn disown(&mut self) {
+            self.0 = std::ptr::null_mut();
+        }
+    }
+
+    impl Drop for GlobalMemory {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: handle GlobalAlloc milik struktur ini dan
+                // belum diserahkan ke clipboard (disown mengosongkan
+                // penunjuk sesudah penyerahan berhasil).
+                #[allow(unsafe_code)]
+                unsafe {
+                    GlobalFree(self.0);
+                }
+            }
+        }
+    }
+
+    fn open_clipboard() -> Result<ClipboardGuard, String> {
+        // Clipboard bisa sedang dipegang aplikasi lain sesaat:
+        // coba beberapa kali berjeda kecil, berhenti darurat
+        // tetap dihormati.
+        for attempt in 0..5 {
+            aborted()?;
+            // SAFETY: pemilik null berarti clipboard dikaitkan ke
+            // tugas ini; hasilnya dinilai sebelum penjaga dibuat.
+            #[allow(unsafe_code)]
+            let ok = unsafe { OpenClipboard(std::ptr::null_mut()) };
+            if ok != 0 {
+                return Ok(ClipboardGuard);
+            }
+            if attempt < 4 {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        Err("clipboard sedang dipakai aplikasi lain; coba lagi".to_string())
+    }
+
+    pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
+        let units = super::clipboard_utf16_units(text)?;
+        let bytes = units.len() * std::mem::size_of::<u16>();
+        let _clipboard = open_clipboard()?;
+        // SAFETY: clipboard terbuka milik thread ini lewat
+        // penjaga di atas; GlobalAlloc hanya menerima flag dan
+        // ukuran byte yang sudah dibatasi logika murni.
+        #[allow(unsafe_code)]
+        let (emptied, raw) = unsafe { (EmptyClipboard(), GlobalAlloc(GMEM_MOVEABLE, bytes)) };
+        // RAII dipasang sebelum pemeriksaan apa pun: bila
+        // EmptyClipboard gagal, handle alokasi dibebaskan drop
+        // GlobalMemory, tidak bocor; handle null juga aman.
+        let mut memory = GlobalMemory(raw);
+        if emptied == 0 {
+            return Err("clipboard tidak bisa dikosongkan".to_string());
+        }
+        if memory.0.is_null() {
+            return Err(
+                "memori clipboard tidak bisa dialokasikan (clipboard lama sudah dikosongkan)"
+                    .to_string(),
+            );
+        }
+        // SAFETY: `memory` handle GlobalAlloc yang masih dimiliki
+        // struktur ini; penunjuk hasil kunci dinilai null sebelum
+        // dipakai, dan ukurannya persis `bytes` di atas.
+        #[allow(unsafe_code)]
+        let locked = unsafe { GlobalLock(memory.0) };
+        if locked.is_null() {
+            return Err(
+                "memori clipboard tidak bisa dikunci (clipboard lama sudah dikosongkan)"
+                    .to_string(),
+            );
+        }
+        // SAFETY: `locked` menunjuk alokasi `bytes` byte yang
+        // terkunci; `units` hidup dan panjangnya persis alokasi
+        // itu, jadi salinan tidak melewati batas mana pun.
+        #[allow(unsafe_code)]
+        unsafe {
+            std::ptr::copy_nonoverlapping(units.as_ptr(), locked as *mut u16, units.len());
+        }
+        // SAFETY: alokasi yang sama baru saja dikunci di atas dan
+        // belum dibuka; sesudah ini penunjuk kunci tidak dipakai.
+        #[allow(unsafe_code)]
+        unsafe {
+            GlobalUnlock(memory.0);
+        }
+        // SAFETY: clipboard masih terbuka milik thread ini dan
+        // `memory` berisi CF_UNICODETEXT berterminator NUL;
+        // keberhasilan menyerahkan kepemilikan ke sistem.
+        #[allow(unsafe_code)]
+        let handed = unsafe { SetClipboardData(CF_UNICODETEXT, memory.0) };
+        if handed.is_null() {
+            return Err(
+                "teks gagal diserahkan ke clipboard (clipboard lama sudah dikosongkan)".to_string(),
+            );
+        }
+        memory.disown();
+        Ok(())
+    }
+
+    pub fn read_clipboard() -> Result<String, String> {
+        let _clipboard = open_clipboard()?;
+        // SAFETY: clipboard terbuka milik thread ini lewat
+        // penjaga di atas; hasil null berarti tidak ada teks.
+        #[allow(unsafe_code)]
+        let raw = unsafe { GetClipboardData(CF_UNICODETEXT) };
+        if raw.is_null() {
+            return Err("clipboard tidak berisi teks".to_string());
+        }
+        // Handle milik sistem: hanya dikunci untuk dibaca, tidak
+        // pernah dibebaskan atau disimpan melewati penjaga.
+        // SAFETY: `raw` handle clipboard dari GetClipboardData
+        // selagi clipboard terbuka; GlobalSize/GlobalLock hanya
+        // menilai/mengunci handle itu.
+        #[allow(unsafe_code)]
+        let (size, locked) = unsafe { (GlobalSize(raw), GlobalLock(raw)) };
+        if locked.is_null() || size < std::mem::size_of::<u16>() {
+            if !locked.is_null() {
+                // SAFETY: handle yang sama baru saja dikunci di
+                // atas dan belum dibuka.
+                #[allow(unsafe_code)]
+                unsafe {
+                    GlobalUnlock(raw);
+                }
+            }
+            return Err("isi clipboard tidak bisa dibaca".to_string());
+        }
+        let unit_count = (size / std::mem::size_of::<u16>()).min(super::MAX_CLIPBOARD_UNITS + 1);
+        // SAFETY: `locked` menunjuk alokasi clipboard terkunci
+        // sebesar `size` byte; irisan dibatasi `unit_count` unit
+        // yang tidak melewati ukuran itu, dan disalin keluar
+        // sebelum kunci dibuka.
+        #[allow(unsafe_code)]
+        let units: Vec<u16> =
+            unsafe { std::slice::from_raw_parts(locked as *const u16, unit_count).to_vec() };
+        // SAFETY: handle yang sama dikunci di atas dan belum
+        // dibuka; sesudah ini penunjuk kunci tidak dipakai.
+        #[allow(unsafe_code)]
+        unsafe {
+            GlobalUnlock(raw);
+        }
+        super::clipboard_text_from_utf16(&units)
     }
 
     pub fn open_settings(page: SettingsPage) -> Result<(), String> {
@@ -2632,16 +3357,20 @@ impl Desktop for SystemDesktop {
     fn type_in_element(&self, identity: &ElementIdentity, text: &str) -> Result<(), String> {
         crate::uia::type_in(identity, text).map_err(|e| e.to_string())
     }
-    // Clipboard dan kunci layar Windows gagal tertutup jujur,
-    // tidak pura-pura jalan.
-    fn copy_to_clipboard(&self, _text: &str) -> Result<(), String> {
-        Err(
-            "salin ke clipboard belum tersedia di Windows pada SEMAR ini (gagal tertutup)"
-                .to_string(),
-        )
+    fn copy_to_clipboard(&self, text: &str) -> Result<(), String> {
+        windows_impl::copy_to_clipboard(text)
+    }
+    fn read_clipboard(&self) -> Result<String, String> {
+        windows_impl::read_clipboard()
+    }
+    fn media_control(&self, action: MediaAction) -> Result<(), String> {
+        windows_impl::media_control(action)
     }
     fn lock_screen(&self) -> Result<(), String> {
-        Err("kunci layar belum tersedia di Windows pada SEMAR ini (gagal tertutup)".to_string())
+        windows_impl::lock_screen()
+    }
+    fn battery_status(&self) -> Result<BatteryInfo, String> {
+        windows_impl::battery_status()
     }
     fn shutdown(&self) -> Result<(), String> {
         windows_impl::shutdown(false)
