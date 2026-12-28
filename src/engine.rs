@@ -1116,6 +1116,97 @@ pub struct Engine {
     mcp_snapshot: Mutex<Option<crate::mcp_transport::Snapshot>>,
     /// Server MCP transport (endpoint HUD /mcp + CLI stdio).
     mcp_server: Mutex<crate::mcp_transport::McpTransportServer<EngineMcpBackend>>,
+    /// Observasi pencarian/DOM terakhir (data tak tepercaya
+    /// berlabel taint, RAM saja, segar <=5 menit) untuk loop
+    /// Observe->Think->Act replan berikutnya.
+    observasi_terakhir: Mutex<Option<(crate::pilar::ObservasiTakTepercaya, u64)>>,
+    /// State delapan lompatan fase 4: perekam Mode Ajari,
+    /// mesin watcher lokal, jembatan barge-in replan.
+    fase4: Mutex<Fase4State>,
+}
+
+/// State fase 4 yang hidup selama engine berjalan.
+pub struct Fase4State {
+    pub perekam: crate::fase4::PerekamAjari,
+    pub watchers: crate::fase4::MesinWatcher,
+    pub barge: crate::fase4::BargeIn,
+}
+
+impl Default for Fase4State {
+    fn default() -> Self {
+        Self {
+            perekam: crate::fase4::PerekamAjari::new(),
+            watchers: crate::fase4::MesinWatcher::default(),
+            barge: crate::fase4::BargeIn::new(),
+        }
+    }
+}
+
+/// Hasil kanonikalisasi aksi watcher otonom: teks bebas watcher
+/// diterjemahkan resolver lokal (perintah persis katalog,
+/// alias terdaftar, majemuk, pola/otak lokal + aturan belajar)
+/// menjadi langkah konkret yang masing-masing ter-parse persis
+/// sebagai `Action`, lalu risiko dinilai pada Action hasil
+/// resolusi itu — bukan pada kata-kata mentahnya. Sinonim
+/// seperti "tutup laptop", "nyalakan ulang laptop",
+/// "matikan pc", "poweroff", "reboot", "tuliskan halo", dan
+/// "tekan ctrl+w" karena itu teresolusi ke shutdown/restart/
+/// ketik/tekan yang berisiko dan tidak pernah dieksekusi
+/// otonom. Yang tidak teresolusi tidak dijalankan sama sekali:
+/// watcher hanya menjadi notifikasi aman untuk Bos. Ini pagar
+/// aksi otonom bukan-Bos; perintah langsung Bos tetap langsung
+/// jalan tanpa izin seperti biasa.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolusiWatcher {
+    /// Langkah konkret ter-parse persis (kosong bila tidak
+    /// teresolusi atau hanya jawaban/notifikasi).
+    pub langkah: Vec<String>,
+    /// Jenis Action tiap langkah, sejajar `langkah`.
+    pub jenis: Vec<&'static str>,
+    /// Semua langkah teresolusi ke Action konkret.
+    pub teresolusi: bool,
+    /// Ada langkah berisiko/permanen untuk eksekusi otonom.
+    pub berisiko: bool,
+    /// Alasan stabil untuk kabar/audit (tanpa isi aksi mentah
+    /// selain jenisnya).
+    pub alasan: String,
+}
+
+impl ResolusiWatcher {
+    /// Boleh dieksekusi watcher otonom sekarang juga.
+    pub fn boleh_jalan_otonom(&self) -> bool {
+        self.teresolusi && !self.berisiko && !self.langkah.is_empty()
+    }
+}
+
+/// Risiko eksekusi otonom satu Action hasil resolusi:
+/// klasifikasi katalog BERISIKO, ditambah aksi yang kelas
+/// pemiliknya sepele tetapi tidak boleh terjadi tanpa Bos
+/// hadir (berhenti/reset, kunci layar, saklar privasi,
+/// memori/alias pemilik, injeksi gerak/gulir kursor).
+fn aksi_berisiko_otonom(action: &Action) -> bool {
+    if classify_action(action) == Classification::Risky {
+        return true;
+    }
+    match action {
+        Action::Stop | Action::Reset | Action::MoveMouse { .. } | Action::ScrollMouse { .. } => {
+            true
+        }
+        Action::Daily(daily) => {
+            daily.is_risky()
+                || daily.is_privacy_toggle()
+                || daily.is_memory()
+                || matches!(
+                    daily,
+                    DailyAction::LockScreen
+                        | DailyAction::AliasList
+                        | DailyAction::PrivacyStatus
+                        | DailyAction::Shutdown
+                        | DailyAction::Restart
+                )
+        }
+        _ => false,
+    }
 }
 
 /// Satu timer/alarm/pengingat deklaratif: hanya notifikasi lokal
@@ -2232,6 +2323,8 @@ impl Engine {
             browser: Mutex::new(None),
             mcp_snapshot: Mutex::new(None),
             mcp_server: Mutex::new(mcp_server),
+            observasi_terakhir: Mutex::new(None),
+            fase4: Mutex::new(Fase4State::default()),
         };
         let scheduled: Vec<ReminderEntry> = engine
             .reminders
@@ -3095,10 +3188,27 @@ impl Engine {
         let decision = route_classify(goal, LocalMatch::Miss);
         // Miss dicatat untuk pembelajaran (learn/semantic hidup
         // di jalur perintah); rahasia ditolak modul semantik.
-        self.wave
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .catat_miss_belum(goal, now_unix() as i64);
+        {
+            let mut wave = self.wave.lock().unwrap_or_else(|e| e.into_inner());
+            wave.catat_miss_belum(goal, now_unix() as i64);
+            // Episode buntu termasker: bahan belajar lokal,
+            // tidak pernah masuk payload guru.
+            wave.catat_episode_perintah(
+                goal,
+                "none",
+                &[],
+                crate::learn::HasilEpisode::Buntu,
+                match source {
+                    CommandSource::Voice => crate::learn::SumberEpisode::Suara,
+                    CommandSource::AiPlan => crate::learn::SumberEpisode::Guru,
+                    CommandSource::Text => crate::learn::SumberEpisode::Ketik,
+                },
+                0,
+                0,
+                &self.app_names(),
+                now_unix() as i64,
+            );
+        }
         self.audit_best_effort(
             "klarifikasi",
             &format!(
@@ -3180,12 +3290,58 @@ impl Engine {
         if flag_get(&ALIAS_EXPANDED) {
             return None;
         }
-        let belajar = self
+        let mulai = std::time::Instant::now();
+        let mut belajar = self
             .wave
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .belajar_view(now_unix() as i64);
-        let mut tafsiran = crate::otak_lokal::tafsir(effective, &self.app_names(), &belajar)?;
+        // Preferensi titipan Bos menang atas preferensi
+        // teramati: nilai titipan (angka pertama pada nilai
+        // preferensi yang kuncinya menyebut slot itu) mengganti
+        // nilai teramati untuk slot opsional yang sama.
+        {
+            let titipan: Vec<(String, String)> = self
+                .memory
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .list(now_unix(), Some(MemoryLayer::Preference))
+                .unwrap_or_default()
+                .into_iter()
+                .map(|entry| (entry.key, entry.value))
+                .collect();
+            for (slot, kata_kunci) in [
+                ("volume_persen", &["volume", "suara"][..]),
+                (
+                    "kecerahan_persen",
+                    &["kecerahan", "brightness", "layar"][..],
+                ),
+                ("dnd_menit", &["jangan ganggu", "dnd", "senyap"][..]),
+            ] {
+                if let Some((_, nilai)) = titipan.iter().find(|(kunci, _)| {
+                    let kunci = kunci.to_ascii_lowercase();
+                    kata_kunci.iter().any(|k| kunci.contains(k))
+                }) {
+                    belajar
+                        .preferensi_teramati
+                        .retain(|(kunci, _)| kunci != slot);
+                    if let Some(angka) = crate::bahasa::cari_angka(nilai) {
+                        belajar
+                            .preferensi_teramati
+                            .push((slot.to_string(), format!("{}", angka as u64)));
+                    }
+                }
+            }
+        }
+        // Keputusan klasifikasi utas ini dibersihkan dulu,
+        // lalu yang lahir dari tafsir ini ditulis ke audit log
+        // (diterima maupun ditolak gerbang), tanpa isi perintah.
+        let _ = crate::klasifikasi::ambil_keputusan();
+        let hasil_tafsir = crate::otak_lokal::tafsir(effective, &self.app_names(), &belajar);
+        for keputusan in crate::klasifikasi::ambil_keputusan() {
+            self.audit_best_effort("klasifikasi_lokal", &keputusan.baris_audit());
+        }
+        let mut tafsiran = hasil_tafsir?;
         if let Some((pemicu, maksud)) = &tafsiran.simpan_aturan {
             let tersimpan = self
                 .wave
@@ -3202,20 +3358,60 @@ impl Engine {
                 );
             }
         }
+        if tafsiran.lupakan_episode_terakhir {
+            let terhapus = self
+                .wave
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .lupakan_episode_terakhir();
+            if !terhapus {
+                tafsiran.jawaban =
+                    Some("Belum ada episode perintah tersimpan untuk dilupakan, Bos.".to_string());
+            }
+            self.audit_best_effort(
+                "episode_perintah",
+                &format!("aksi=lupakan_terakhir terhapus={terhapus}"),
+            );
+        }
         self.audit_best_effort(
             "otak_lokal",
             &format!(
-                "source={} bytes={} langkah={} keyakinan={}",
+                "source={} bytes={} langkah={} keyakinan={} sumber={} intent={}",
                 source.label(),
                 effective.len(),
                 tafsiran.langkah.len(),
-                tafsiran.keyakinan
+                tafsiran.keyakinan,
+                tafsiran.sumber,
+                tafsiran.intent.as_deref().unwrap_or("none")
             ),
         );
         if tafsiran.langkah.is_empty() {
+            // Negasi Bos dicatat sebagai episode negasi
+            // termasker; jawaban pengetahuan/hitung/obrolan
+            // bukan episode perintah.
+            if tafsiran.intent.as_deref() == Some("negasi") {
+                self.wave
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .catat_episode_perintah(
+                        effective,
+                        "negasi",
+                        &[],
+                        crate::learn::HasilEpisode::Negasi,
+                        match source {
+                            CommandSource::Voice => crate::learn::SumberEpisode::Suara,
+                            CommandSource::AiPlan => crate::learn::SumberEpisode::Guru,
+                            CommandSource::Text => crate::learn::SumberEpisode::Ketik,
+                        },
+                        tafsiran.keyakinan,
+                        mulai.elapsed().as_millis().min(u128::from(u32::MAX)) as u32,
+                        &self.app_names(),
+                        now_unix() as i64,
+                    );
+            }
             let jawaban = tafsiran.jawaban?;
             let mut outcome = Outcome::new(transcript.to_string(), "SEPELE".to_string(), jawaban);
-            outcome.sumber = Some("lokal".to_string());
+            outcome.sumber = Some(tafsiran.sumber.to_string());
             return Some(outcome);
         }
         // Validasi rencana LOKAL, terpisah dari subset provenance
@@ -3245,14 +3441,41 @@ impl Engine {
         {
             let mut wave = self.wave.lock().unwrap_or_else(|e| e.into_inner());
             if failure.is_none() {
-                if let Some(terakhir) = tafsiran.langkah.last() {
-                    wave.catat_aksi_terakhir(terakhir);
+                for langkah in &tafsiran.langkah {
+                    wave.catat_aksi_terakhir(langkah);
                 }
             } else {
                 // Kegagalan jadi contoh negatif: tafsir serupa
                 // berikutnya mencoba jalur alternatif.
                 wave.catat_gagal_lokal(effective, now_unix() as i64);
             }
+            // Episode perintah termasker + outcome terverifikasi
+            // mesin. Isinya tidak pernah masuk payload guru.
+            wave.catat_episode_perintah(
+                effective,
+                tafsiran.intent.as_deref().unwrap_or("none"),
+                &tafsiran.langkah,
+                if failure.is_some() {
+                    crate::learn::HasilEpisode::GagalEksekusi
+                } else if effective.to_ascii_lowercase().starts_with("bukan")
+                    || effective.to_ascii_lowercase().contains("maksudku")
+                {
+                    // Koreksi Bos: mereset preferensi teramati
+                    // intent itu, bukan menambah hitungannya.
+                    crate::learn::HasilEpisode::DikoreksiBos
+                } else {
+                    crate::learn::HasilEpisode::SuksesTerverifikasi
+                },
+                match source {
+                    CommandSource::Voice => crate::learn::SumberEpisode::Suara,
+                    CommandSource::AiPlan => crate::learn::SumberEpisode::Guru,
+                    CommandSource::Text => crate::learn::SumberEpisode::Ketik,
+                },
+                tafsiran.keyakinan,
+                mulai.elapsed().as_millis().min(u128::from(u32::MAX)) as u32,
+                &self.app_names(),
+                now_unix() as i64,
+            );
         }
         if failure.is_none() && tafsiran.langkah.len() > 1 {
             // "ulangi yang tadi" sesudah tujuan multi-langkah
@@ -3285,17 +3508,194 @@ impl Engine {
             message = "Siap, Bos, sudah saya jalankan.".to_string();
         }
         let mut outcome = Outcome::new(transcript.to_string(), classification.to_string(), message);
-        outcome.sumber = Some("lokal".to_string());
+        outcome.sumber = Some(tafsiran.sumber.to_string());
         Some(outcome)
     }
 
     /// Distilasi keberhasilan guru upgrade kepintaran ke otak
     /// lokal: sesudah ini kalimat serupa diselesaikan lokal.
+    /// Bentuk lama ini menganggap langkah yang diberikan sudah
+    /// terverifikasi penuh; pemanggil produksi memakai
+    /// `distilasi_guru_bukti` dengan bukti run sebenarnya.
     pub fn distilasi_guru(&self, tujuan: &str, langkah: &[String]) -> bool {
+        self.distilasi_guru_bukti(
+            tujuan,
+            langkah,
+            &crate::pilar::BuktiSukses {
+                total_langkah: langkah.len(),
+                langkah_terverifikasi: langkah.len(),
+                berhenti: false,
+                replans: 0,
+                undo_dilakukan: false,
+            },
+        )
+    }
+
+    /// Distilasi pilar 1: skill cache lokal hanya disimpan
+    /// dari sukses penuh tanpa replan/undo (lihat
+    /// `pilar::layak_distilasi`). Run yang tidak layak tetap
+    /// sudah jalan; ia hanya tidak diajarkan ke otak lokal.
+    pub fn distilasi_guru_bukti(
+        &self,
+        tujuan: &str,
+        langkah: &[String],
+        bukti: &crate::pilar::BuktiSukses,
+    ) -> bool {
+        if !crate::pilar::layak_distilasi(bukti) || langkah.len() != bukti.total_langkah {
+            self.audit_best_effort(
+                "distilasi_dilewati",
+                &format!(
+                    "total={} terverifikasi={} berhenti={} replans={} undo={}",
+                    bukti.total_langkah,
+                    bukti.langkah_terverifikasi,
+                    u8::from(bukti.berhenti),
+                    bukti.replans,
+                    u8::from(bukti.undo_dilakukan)
+                ),
+            );
+            return false;
+        }
+        let tersimpan = self
+            .wave
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .distilasi_guru(tujuan, langkah, &self.app_names(), now_unix() as i64);
+        if tersimpan {
+            let meta = crate::pilar::meta_skill(tujuan, langkah, &self.app_names());
+            self.audit_best_effort("distilasi_skill", &meta.label());
+        }
+        tersimpan
+    }
+
+    /// Catat observasi pencarian/DOM sebagai data tak
+    /// tepercaya untuk loop replan (pilar 3). Audit hanya
+    /// label sumber + taint, bukan isinya.
+    pub fn catat_observasi(&self, observasi: crate::pilar::ObservasiTakTepercaya) {
+        self.audit_best_effort(
+            "observasi_taint",
+            &format!(
+                "sumber={} byte={} instruksi_mencurigakan={}",
+                observasi.sumber.label(),
+                observasi.teks.len(),
+                u8::from(observasi.ada_instruksi_mencurigakan)
+            ),
+        );
+        *self
+            .observasi_terakhir
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((observasi, now_ms()));
+    }
+
+    /// Observasi terakhir yang masih segar (<=5 menit).
+    pub fn observasi_terakhir(&self) -> Option<crate::pilar::ObservasiTakTepercaya> {
+        let slot = self
+            .observasi_terakhir
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match &*slot {
+            Some((observasi, at_ms)) if now_ms().saturating_sub(*at_ms) <= 300_000 => {
+                Some(observasi.clone())
+            }
+            _ => None,
+        }
+    }
+
+    /// Ringkasan episodik relevan ter-ACL untuk prompt guru.
+    pub fn ringkasan_episodik_untuk_guru(&self, goal: &str) -> Option<String> {
         self.wave
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .distilasi_guru(tujuan, langkah, &self.app_names(), now_unix() as i64)
+            .ringkasan_episodik_untuk_guru(goal)
+    }
+
+    /// Daftar skill cache lokal + meta (HUD lihat/hapus).
+    pub fn daftar_skill(&self) -> Vec<(String, crate::pilar::SkillMeta, Vec<String>)> {
+        self.wave
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .daftar_skill(&self.app_names())
+    }
+
+    pub fn hapus_skill(&self, nama: &str) -> bool {
+        let terhapus = self
+            .wave
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .hapus_skill(nama);
+        self.audit_best_effort(
+            "skill_cache",
+            &format!("aksi=hapus terhapus={}", u8::from(terhapus)),
+        );
+        terhapus
+    }
+
+    /// Daftar episode perintah termasker (HUD lihat/hapus).
+    pub fn daftar_episode_perintah(&self) -> Vec<crate::learn::EpisodePerintah> {
+        self.wave
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .daftar_episode_perintah()
+    }
+
+    pub fn hapus_episode_perintah(&self, id: u64) -> bool {
+        let terhapus = self
+            .wave
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .hapus_episode_perintah(id);
+        self.audit_best_effort(
+            "episode_perintah",
+            &format!("aksi=hapus id={id} terhapus={}", u8::from(terhapus)),
+        );
+        terhapus
+    }
+
+    /// Keputusan hybrid tercatat audit (pilar 4): jalur, tier,
+    /// kode alasan, rute asal. Tanpa isi tujuan.
+    pub fn audit_hybrid(&self, keputusan: &crate::pilar::KeputusanHybrid, route_label: &str) {
+        self.audit_best_effort(
+            "hybrid_routing",
+            &format!(
+                "jalur={} tier={} alasan={} route={}",
+                keputusan.jalur.label(),
+                keputusan.tier.label(),
+                keputusan.alasan,
+                route_label
+            ),
+        );
+    }
+
+    /// Paket SoM untuk guru saat grounding struktural gagal
+    /// (pilar 2): tangkap layar, OCR+blob, fusi tanda, overlay
+    /// angka, redaksi sensitif, PNG terkompresi. Mode Privasi
+    /// nyala dan planner bukan lokal = None (nol gambar
+    /// keluar). Platform tanpa capture = None jujur.
+    pub fn paket_som_untuk_guru(&self, planner_lokal: bool) -> Option<crate::pilar::PaketSom> {
+        let privasi = self.privacy_state().on;
+        if privasi && !planner_lokal {
+            return None;
+        }
+        let image = crate::visual2::capture_screen().ok()?;
+        let ocr = crate::visual2::recognize_text2(&image);
+        let mut candidates = crate::visual2::candidates_from_ocr(&ocr.words);
+        candidates.extend(crate::visual2::detect_blobs(&image));
+        let marks = crate::visual2::fuse_candidates(
+            candidates,
+            image.width,
+            image.height,
+            &crate::visual2::FuseConfig::default(),
+        );
+        let paket = crate::pilar::buat_paket_som(&image, &marks, privasi && !planner_lokal)?;
+        self.audit_best_effort(
+            "vision_som",
+            &format!(
+                "tanda={} png_byte={} planner_lokal={}",
+                paket.jumlah_tanda,
+                paket.png_bytes,
+                u8::from(planner_lokal)
+            ),
+        );
+        Some(paket)
     }
 
     /// Usaha lokal terakhir sebelum perintah pemilik diteruskan
@@ -4071,6 +4471,7 @@ impl Engine {
                     DailyAction::VolumeSet { .. }
                         | DailyAction::BrightnessSet { .. }
                         | DailyAction::DarkMode { .. }
+                        | DailyAction::Radio { .. }
                         | DailyAction::Media { .. }
                         | DailyAction::ActivateWindow { .. }
                 )
@@ -6866,9 +7267,24 @@ impl Engine {
         segments: &[String],
         source: CommandSource,
     ) -> (Vec<String>, bool, Option<String>) {
-        let mut messages = Vec::new();
+        // Perencana multi-langkah: tiap langkah dijalankan lalu
+        // diverifikasi mesin (handle_command_locked membaca
+        // ulang keadaan), kegagalan satu langkah menghentikan
+        // rencana di situ dengan laporan jujur.
+        let Some(rencana) = crate::perencana::susun_rencana(segments) else {
+            return (
+                Vec::new(),
+                false,
+                Some("Rencana kosong atau melebihi 8 langkah, tidak dijalankan.".to_string()),
+            );
+        };
+        let total = rencana.langkah.len();
         let mut any_risky = false;
-        for (index, segment) in segments.iter().enumerate() {
+        let mut indeks = 0usize;
+        let hasil = crate::perencana::jalankan_rencana(&rencana, |langkah| {
+            let index = indeks;
+            indeks += 1;
+            let segment = &langkah.perintah;
             let expanded = self.expand_alias_segment(segment);
             // Fokus Chrome yang langsung diikuti ketik adalah
             // jalur ketik_chrome: fokusnya wajib terbukti proses
@@ -6904,25 +7320,17 @@ impl Engine {
                 || outcome.classification == "DITERUSKAN"
                 || outcome.message.starts_with("Gagal:")
             {
-                return (
-                    messages,
-                    any_risky,
-                    Some(format!(
-                        "Berhenti di langkah {}/{}: {} Langkah sebelumnya yang sudah jalan tidak digulung otomatis.",
-                        index + 1,
-                        segments.len(),
-                        outcome.message
-                    )),
-                );
+                return Err(outcome.message);
             }
-            messages.push(format!(
+            Ok(format!(
                 "Langkah {}/{}: {}",
                 index + 1,
-                segments.len(),
+                total,
                 outcome.message
-            ));
-        }
-        (messages, any_risky, None)
+            ))
+        });
+        let failure = hasil.ringkasan_gagal(total);
+        (hasil.selesai, any_risky, failure)
     }
 
     /// Langkah majemuk ketik_chrome dari pola otak lokal, bila
@@ -7177,8 +7585,23 @@ impl Engine {
             let result = if self.privacy_state().on {
                 Err("Mode Privasi nyala, Bos: pencarian web keluar dimatikan. Matikan Mode Privasi bila mau mencari, atau minta buka Chrome.".to_string())
             } else {
-                crate::pencarian::cari(&kueri)
-                    .map(|hasil| crate::pencarian::format_jawaban(&kueri, &hasil))
+                crate::pencarian::cari(&kueri).map(|hasil| {
+                    // Pilar 3: hasil pencarian jadi observasi
+                    // tak tepercaya untuk replan berikutnya.
+                    let ringkasan = hasil
+                        .iter()
+                        .take(5)
+                        .map(|h| format!("{} — {}", h.judul, h.cuplikan))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    if let Some(observasi) = crate::pilar::buat_observasi(
+                        crate::pilar::SumberObservasi::PencarianWeb,
+                        &ringkasan,
+                    ) {
+                        self.catat_observasi(observasi);
+                    }
+                    crate::pencarian::format_jawaban(&kueri, &hasil)
+                })
             };
             return Some(self.module_outcome(transcript, "cari_web", result));
         }
@@ -7380,7 +7803,17 @@ impl Engine {
         if is(&["dom browser", "elemen browser", "browser dom"]) {
             let mut slot = self.browser.lock().unwrap_or_else(|e| e.into_inner());
             let result = match slot.as_mut() {
-                Some(session) => session.snapshot_dom().map(|snap| snap.render_text()),
+                Some(session) => session.snapshot_dom().map(|snap| {
+                    // Pilar 3: ringkasan DOM jadi observasi
+                    // tak tepercaya untuk replan berikutnya.
+                    if let Some(observasi) = crate::pilar::buat_observasi(
+                        crate::pilar::SumberObservasi::DomCdp,
+                        &snap.ringkasan_observasi(40),
+                    ) {
+                        self.catat_observasi(observasi);
+                    }
+                    snap.render_text()
+                }),
                 None => Err(
                     "browser belum tersambung; sambung dulu: sambung browser ws://127.0.0.1:9222/devtools/page/<id>"
                         .to_string(),
@@ -7442,7 +7875,14 @@ impl Engine {
             let result = {
                 let mut slot = self.browser.lock().unwrap_or_else(|e| e.into_inner());
                 match slot.as_mut() {
-                    Some(session) => session.page_text(4_000),
+                    Some(session) => session.page_text(4_000).inspect(|teks| {
+                        if let Some(observasi) = crate::pilar::buat_observasi(
+                            crate::pilar::SumberObservasi::DomCdp,
+                            teks,
+                        ) {
+                            self.catat_observasi(observasi);
+                        }
+                    }),
                     None => Err("browser belum tersambung; sambung browser dulu".into()),
                 }
             };
@@ -7745,6 +8185,431 @@ impl Engine {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .diagnose_plan(steps)
+    }
+
+    // ---- Fase 4: Mode Ajari / watcher / barge-in / SLM / MCP host / eval ----
+
+    pub fn ajari_mulai(&self, nama: &str) -> Result<String, String> {
+        self.fase4
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .perekam
+            .mulai(nama)?;
+        Ok(format!(
+            "Mode Ajari mulai merekam skill {nama:?}. Lakukan aksinya, Bos, lalu tekan Selesai."
+        ))
+    }
+
+    pub fn ajari_catat(&self, perintah: &str, verifikasi: &str) -> Result<String, String> {
+        let jumlah = self
+            .fase4
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .perekam
+            .catat(perintah, verifikasi)?;
+        Ok(format!("Aksi ke-{jumlah} tercatat di rekaman ajaran."))
+    }
+
+    pub fn ajari_selesai(&self) -> Result<String, String> {
+        let skill = self
+            .fase4
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .perekam
+            .selesai()?;
+        let toko = crate::fase4::TokoAjaran::baru(self.sandbox.root());
+        toko.simpan(&skill)?;
+        Ok(format!(
+            "Skill ajaran {:?} tersimpan lokal: {} langkah, parameter [{}].",
+            skill.nama,
+            skill.langkah.len(),
+            skill.parameter.join(", ")
+        ))
+    }
+
+    pub fn ajari_daftar(&self) -> Vec<crate::fase4::SkillAjaran> {
+        crate::fase4::TokoAjaran::baru(self.sandbox.root()).daftar()
+    }
+
+    pub fn ajari_hapus(&self, nama: &str) -> Result<bool, String> {
+        crate::fase4::TokoAjaran::baru(self.sandbox.root()).hapus(nama)
+    }
+
+    /// Putar ulang skill ajaran lewat jalur perintah biasa
+    /// (tanpa BLOCK/izin baru), berhenti di langkah gagal.
+    pub fn ajari_putar(
+        &self,
+        nama: &str,
+        nilai: &std::collections::BTreeMap<String, String>,
+    ) -> Result<String, String> {
+        let skill = self
+            .ajari_daftar()
+            .into_iter()
+            .find(|s| s.nama.eq_ignore_ascii_case(nama))
+            .ok_or_else(|| format!("skill ajaran {nama:?} tidak ditemukan"))?;
+        let pesan_terakhir = std::cell::RefCell::new(String::new());
+        let laporan = crate::fase4::putar_ulang_ajaran(
+            &skill,
+            nilai,
+            |perintah| {
+                let outcome = self.handle_command(perintah);
+                *pesan_terakhir.borrow_mut() = outcome.message.clone();
+                if outcome.failed {
+                    Err(outcome.message)
+                } else {
+                    Ok(outcome.message)
+                }
+            },
+            |langkah| {
+                pesan_terakhir
+                    .borrow()
+                    .to_lowercase()
+                    .contains(&langkah.verifikasi.to_lowercase())
+            },
+        );
+        if laporan.gagal_di.is_some() {
+            Err(laporan.pesan)
+        } else {
+            Ok(laporan.pesan)
+        }
+    }
+
+    pub fn watcher_tambah(&self, watcher: crate::fase4::Watcher) -> String {
+        let mut state = self.fase4.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .watchers
+            .watchers
+            .retain(|w| !w.nama.eq_ignore_ascii_case(&watcher.nama));
+        let nama = watcher.nama.clone();
+        state.watchers.watchers.push(watcher);
+        format!("Watcher {nama:?} aktif.")
+    }
+
+    pub fn watcher_daftar(&self) -> Vec<crate::fase4::Watcher> {
+        self.fase4
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .watchers
+            .watchers
+            .clone()
+    }
+
+    pub fn watcher_hapus(&self, nama: &str) -> bool {
+        let mut state = self.fase4.lock().unwrap_or_else(|e| e.into_inner());
+        let sebelum = state.watchers.watchers.len();
+        state
+            .watchers
+            .watchers
+            .retain(|w| !w.nama.eq_ignore_ascii_case(nama));
+        state.watchers.watchers.len() != sebelum
+    }
+
+    /// Kanonikalisasi aksi watcher menjadi langkah konkret +
+    /// penilaian risiko pada Action hasil resolusi. Murni
+    /// membaca (tidak menjalankan apa pun, tidak menyimpan
+    /// aturan belajar, tidak memanggil guru): resolver lokal
+    /// yang sama dengan jalur perintah Bos, yaitu perintah
+    /// persis katalog, alias terdaftar, perintah majemuk,
+    /// lalu pola/otak lokal termasuk aturan hasil belajar.
+    pub fn resolusi_aksi_watcher(&self, aksi: &str) -> ResolusiWatcher {
+        match self.resolusi_watcher_dalam(aksi, 0) {
+            Some((langkah, actions)) => {
+                let jenis: Vec<&'static str> = actions.iter().map(|a| a.kind()).collect();
+                // Dua lapis penilaian pada hasil resolusi yang
+                // sama: klasifikasi Action katalog di engine
+                // dan helper risiko kanonik fase4 (daftar jenis
+                // aman dikenal; di luar itu berisiko default).
+                // Yang lebih ketat menang.
+                let berisiko = actions.iter().any(aksi_berisiko_otonom)
+                    || crate::fase4::langkah_watcher_berisiko(Some(&jenis));
+                ResolusiWatcher {
+                    langkah,
+                    alasan: if berisiko {
+                        format!(
+                            "hasil resolusi lokal berisiko/permanen untuk otonom: {}",
+                            jenis.join(",")
+                        )
+                    } else {
+                        format!("hasil resolusi lokal aman: {}", jenis.join(","))
+                    },
+                    jenis,
+                    teresolusi: true,
+                    berisiko,
+                }
+            }
+            None => ResolusiWatcher {
+                langkah: Vec::new(),
+                jenis: Vec::new(),
+                teresolusi: false,
+                // Tidak teresolusi = berisiko default untuk
+                // otonom (kontrak helper kanonik fase4):
+                // hanya notifikasi aman, tidak dieksekusi.
+                berisiko: true,
+                alasan: "tidak teresolusi resolver lokal menjadi aksi konkret".to_string(),
+            },
+        }
+    }
+
+    /// Rekursi resolusi watcher. `Some` hanya bila SETIAP
+    /// langkah akhir ter-parse persis sebagai Action; satu
+    /// langkah saja yang kabur menggagalkan seluruhnya, jadi
+    /// tidak ada eksekusi sebagian dari majemuk yang campur
+    /// aman + tidak dikenal.
+    fn resolusi_watcher_dalam(
+        &self,
+        teks: &str,
+        kedalaman: usize,
+    ) -> Option<(Vec<String>, Vec<Action>)> {
+        if kedalaman > 6 {
+            return None;
+        }
+        let teks = crate::command::strip_wake_call(teks.trim()).trim();
+        if teks.is_empty()
+            || teks.len() > crate::command::MAX_COMMAND_BYTES
+            || teks
+                .chars()
+                .any(|c| c.is_control() || crate::command::is_invisible_format(c))
+        {
+            return None;
+        }
+        let apps = self.app_names();
+        // 1) Perintah persis katalog. Folder baca yang belum
+        // terdaftar operator bukan resolusi sah (sama seperti
+        // classify_command_with_context).
+        if let Ok(action) = parse_command(teks, &apps) {
+            if let Action::Daily(daily) = &action {
+                let dir = match daily {
+                    DailyAction::ListDir { name } => Some(name.clone()),
+                    DailyAction::SearchFiles { dir, .. } => dir.clone(),
+                    _ => None,
+                };
+                if let Some(name) = dir {
+                    if !self.allow_dir_names().contains(&name) {
+                        return None;
+                    }
+                }
+            }
+            return Some((vec![teks.to_string()], vec![action]));
+        }
+        // 2) Alias terdaftar persis: ekspansinya yang dinilai,
+        // bukan nama aliasnya yang tampak polos.
+        {
+            let aliases = self.aliases.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(expansion) = aliases.get(&teks.to_ascii_lowercase()) {
+                let expansion = expansion.clone();
+                drop(aliases);
+                return self.resolusi_watcher_dalam(&expansion, kedalaman + 1);
+            }
+        }
+        // 3) Majemuk: semua segmen wajib teresolusi.
+        if let Some(segments) = split_compound(teks) {
+            if segments.len() > 1 && segments.len() <= 4 {
+                let mut langkah = Vec::new();
+                let mut actions = Vec::new();
+                for segment in &segments {
+                    let (l, a) = self.resolusi_watcher_dalam(segment, kedalaman + 1)?;
+                    langkah.extend(l);
+                    actions.extend(a);
+                }
+                if langkah.len() <= 8 {
+                    return Some((langkah, actions));
+                }
+                return None;
+            }
+        }
+        // 4) Pola/otak lokal (termasuk aturan hasil belajar
+        // Bos): langkah kanoniknya direkursi sampai Action
+        // konkret. Jawaban murni, ajaran baru, lupakan
+        // episode, dan tafsir berkeyakinan rendah bukan
+        // resolusi eksekusi: watcher hanya memberi notifikasi.
+        let belajar = self
+            .wave
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .belajar_view(now_unix() as i64);
+        let tafsiran = crate::otak_lokal::tafsir(teks, &apps, &belajar)?;
+        if tafsiran.langkah.is_empty()
+            || tafsiran.langkah.len() > 8
+            || tafsiran.keyakinan < 80
+            || tafsiran.simpan_aturan.is_some()
+            || tafsiran.lupakan_episode_terakhir
+        {
+            return None;
+        }
+        let mut langkah = Vec::new();
+        let mut actions = Vec::new();
+        for langkah_kanonik in &tafsiran.langkah {
+            // Langkah yang sama persis dengan teks asal tanpa
+            // kemajuan resolusi adalah lingkaran: berhenti.
+            if langkah_kanonik.trim().eq_ignore_ascii_case(teks) {
+                return None;
+            }
+            let (l, a) = self.resolusi_watcher_dalam(langkah_kanonik, kedalaman + 1)?;
+            langkah.extend(l);
+            actions.extend(a);
+        }
+        if langkah.is_empty() || langkah.len() > 8 {
+            return None;
+        }
+        Some((langkah, actions))
+    }
+
+    /// Poll watcher sekali (dipanggil HUD /poll). Keputusan
+    /// mesin watcher (fase4) hanya gerbang pertama: aksi
+    /// "Jalankan" tetap dikanonikalisasi di sini dan risiko
+    /// dinilai pada Action hasil resolusinya. Yang berisiko
+    /// atau tidak teresolusi tidak dieksekusi otonom — hanya
+    /// notifikasi aman untuk Bos, yang bisa menjalankannya
+    /// manual sebagai perintah langsung. Yang aman dijalankan
+    /// sebagai langkah konkret hasil resolusi, bukan teks
+    /// mentah watcher, jadi tidak ada tafsir ulang/fuzzy/guru
+    /// di jalur otonom.
+    pub fn watcher_poll(&self) -> Vec<String> {
+        let paths: Vec<PathBuf> = self
+            .watcher_daftar()
+            .iter()
+            .filter_map(|w| match &w.pemicu {
+                crate::fase4::PemicuWatcher::Berkas { path } => Some(path.clone()),
+                _ => None,
+            })
+            .collect();
+        let judul: Vec<String> = self
+            .desktop
+            .windows()
+            .map(|ws| ws.into_iter().map(|w| w.title).collect())
+            .unwrap_or_default();
+        let lokal = now_unix() as i64 + self.tz_offset_minutes() as i64 * 60;
+        let keadaan = crate::fase4::KeadaanWatcher {
+            berkas: crate::fase4::keadaan_berkas_nyata(&paths),
+            judul_jendela: judul,
+            menit_lokal: ((lokal.rem_euclid(86_400)) / 60) as u32,
+            hari_lokal: lokal.div_euclid(86_400),
+        };
+        let keputusan = self
+            .fase4
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .watchers
+            .poll(&keadaan);
+        let mut kabar = Vec::new();
+        for k in keputusan {
+            match k {
+                crate::fase4::KeputusanWatcher::Jalankan { nama, aksi } => {
+                    if self.is_stopped() {
+                        kabar.push(format!(
+                            "Watcher {nama}: berhenti darurat aktif, aksi {aksi:?} tidak dijalankan."
+                        ));
+                        continue;
+                    }
+                    let resolusi = self.resolusi_aksi_watcher(&aksi);
+                    self.audit_best_effort(
+                        "watcher_otonom",
+                        &format!(
+                            "teresolusi={} berisiko={} jenis={}",
+                            resolusi.teresolusi,
+                            resolusi.berisiko,
+                            resolusi.jenis.join(",")
+                        ),
+                    );
+                    if !resolusi.boleh_jalan_otonom() {
+                        // Berisiko hasil resolusi atau tidak
+                        // teresolusi: hanya baca/notifikasi aman
+                        // untuk Bos, tidak ada eksekusi otonom.
+                        kabar.push(format!(
+                            "Watcher {nama} terpicu tetapi aksi {aksi:?} tidak dijalankan otonom ({}); jalankan manual bila memang mau, Bos.",
+                            resolusi.alasan
+                        ));
+                        continue;
+                    }
+                    let mut pesan = Vec::new();
+                    for langkah in &resolusi.langkah {
+                        // Berhenti darurat yang menyala di tengah
+                        // langkah menghentikan sisanya.
+                        if self.is_stopped() {
+                            pesan.push(
+                                "berhenti darurat aktif, langkah watcher sisanya tidak dijalankan"
+                                    .to_string(),
+                            );
+                            break;
+                        }
+                        let outcome = self.handle_command(langkah);
+                        pesan.push(outcome.message);
+                        if outcome.failed {
+                            break;
+                        }
+                    }
+                    kabar.push(format!("Watcher {nama}: {}", pesan.join(" ")));
+                }
+                crate::fase4::KeputusanWatcher::TahanUntukBos { nama, aksi, alasan } => {
+                    kabar.push(format!(
+                        "Watcher {nama} terpicu tetapi {alasan} Aksinya: {aksi:?}"
+                    ));
+                }
+            }
+        }
+        kabar
+    }
+
+    /// Barge-in suara ke loop replan; stop tembus menghentikan
+    /// engine, koreksi dikembalikan untuk dijalankan pemanggil
+    /// sebagai perintah baru (replan).
+    pub fn barge_dengar(
+        &self,
+        speaking: Option<&str>,
+        heard: &str,
+        confidence: f32,
+        at_ms: u64,
+        sedang_kerja: bool,
+    ) -> crate::fase4::KeputusanBargeIn {
+        let keputusan = {
+            let mut state = self.fase4.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(teks) = speaking {
+                if !teks.is_empty() {
+                    state.barge.mulai_bicara(teks);
+                }
+            }
+            if sedang_kerja {
+                state.barge.mulai_kerja();
+            } else {
+                state.barge.selesai_kerja();
+            }
+            state.barge.dengar(heard, confidence, at_ms)
+        };
+        if matches!(keputusan, crate::fase4::KeputusanBargeIn::Berhenti { .. }) {
+            self.emergency_stop();
+        }
+        keputusan
+    }
+
+    /// Rencana SLM dari katalog terpin di sandbox
+    /// (slm-katalog.txt). Tanpa katalog: galat jujur berisi
+    /// formatnya, tidak ada unduhan yang dipaksakan.
+    pub fn slm_rencana(&self) -> Result<crate::fase4::RencanaSlm, String> {
+        let katalog_path = self.sandbox.root().join("slm-katalog.txt");
+        let teks = std::fs::read_to_string(&katalog_path).map_err(|_| {
+            format!(
+                "katalog SLM belum ada di {}. Buat berkas itu berisi baris: jenis|nama|url-https|sha256|ukuran_mb (jenis llama.cpp dan model, hash terpin dari sumber resmi), lalu klik lagi. Tidak ada unduhan tanpa katalog terpin.",
+                katalog_path.display()
+            )
+        })?;
+        let berkas = crate::fase4::parse_katalog_slm(&teks)?;
+        Ok(crate::fase4::rencana_slm(
+            crate::fase4::deteksi_mesin(),
+            berkas,
+            self.sandbox.root().join("slm"),
+        ))
+    }
+
+    /// Katalog konektor MCP host dari sandbox/mcp-katalog.txt.
+    pub fn mcp_katalog(&self) -> Result<Vec<crate::fase4::KonektorMcp>, String> {
+        let path = self.sandbox.root().join("mcp-katalog.txt");
+        let teks = std::fs::read_to_string(&path).map_err(|_| {
+            format!(
+                "katalog MCP belum ada di {}. Format per baris: nama|stdio:program arg|tool1,tool2|budget atau nama|http://127.0.0.1:port/mcp|tool1|budget",
+                path.display()
+            )
+        })?;
+        crate::fase4::parse_katalog_mcp(&teks)
     }
 
     /// Keputusan selaan suara untuk HUD/lapisan suara eksternal.
@@ -8761,6 +9626,30 @@ impl Engine {
                     ),
                 })
             }
+            DailyAction::Radio { target, on } => {
+                self.desktop.set_radio(*target, *on).map_err(|reason| {
+                    format!(
+                        "{} {} tidak tercapai: {reason}",
+                        target.label(),
+                        if *on { "nyala" } else { "mati" }
+                    )
+                })?;
+                let status = self.desktop.radio_status(*target).ok();
+                Ok(match status {
+                    Some(value) if value == *on => format!(
+                        "Selesai: {} {}. Terverifikasi: status {} terbaca {}.",
+                        target.label(),
+                        if *on { "dinyalakan" } else { "dimatikan" },
+                        target.label(),
+                        if *on { "nyala" } else { "mati" }
+                    ),
+                    _ => format!(
+                        "Dijalankan tetapi tidak terverifikasi: {} {} (status tidak terbaca cocok).",
+                        target.label(),
+                        if *on { "dinyalakan" } else { "dimatikan" }
+                    ),
+                })
+            }
             DailyAction::NoteAppend { text } => {
                 self.sandbox.append_line(Path::new("catatan.txt"), text)?;
                 let last = self.sandbox.last_line(Path::new("catatan.txt"))?;
@@ -9400,6 +10289,13 @@ fn daily_fields(daily: &DailyAction, f: &mut ActionFields) {
                 "dark_mode:mati".to_string()
             };
         }
+        DailyAction::Radio { target, on } => {
+            f.subkind = format!(
+                "radio_{}:{}",
+                target.key(),
+                if *on { "nyala" } else { "mati" }
+            );
+        }
         DailyAction::NoteAppend { text } | DailyAction::NoteRemoveLast { text } => {
             f.texts.push(text.clone());
         }
@@ -9645,6 +10541,7 @@ pub fn reversibility_of(action: &Action) -> Reversibility {
             DailyAction::VolumeSet { .. }
             | DailyAction::BrightnessSet { .. }
             | DailyAction::DarkMode { .. }
+            | DailyAction::Radio { .. }
             | DailyAction::DoNotDisturb { .. }
             | DailyAction::Media {
                 action: MediaAction::Play | MediaAction::Pause | MediaAction::PlayPause,
@@ -9715,6 +10612,17 @@ pub fn inverse_action(action: &Action, before: &ObservedState) -> Option<Action>
                     Some(Some(value)) if (value != 0) != *on => {
                         DailyAction::DarkMode { on: value != 0 }
                     }
+                    _ => return None,
+                }
+            }
+            DailyAction::Radio { target, on } => {
+                // Seperti mode gelap: undo hanya bila keadaan
+                // sebelumnya terbaca dan berbeda.
+                match before.setting_value {
+                    Some(Some(value)) if (value != 0) != *on => DailyAction::Radio {
+                        target: *target,
+                        on: value != 0,
+                    },
                     _ => return None,
                 }
             }
@@ -11591,6 +12499,8 @@ impl Engine {
             Some(self.desktop.brightness_percent().ok().map(i64::from))
         } else if matches!(action, Action::Daily(DailyAction::DarkMode { .. })) {
             Some(self.desktop.dark_mode_status().ok().map(i64::from))
+        } else if let Action::Daily(DailyAction::Radio { target, .. }) = action {
+            Some(self.desktop.radio_status(*target).ok().map(i64::from))
         } else {
             volume.map(|v| Some(v.percent as i64))
         };
@@ -13222,6 +14132,7 @@ impl Engine {
                                 DailyAction::VolumeSet { .. }
                                     | DailyAction::BrightnessSet { .. }
                                     | DailyAction::DarkMode { .. }
+                                    | DailyAction::Radio { .. }
                                     | DailyAction::Media { .. }
                                     | DailyAction::SwitchTab { .. }
                             )

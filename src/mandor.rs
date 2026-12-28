@@ -693,6 +693,9 @@ pub struct PlanRequest {
     /// nama terpotong/teredaksi, aplikasi, keadaan. Tanpa
     /// koordinat, batas, nilai kolom, atau id platform.
     pub elemen_bernombor: Option<String>,
+    /// Konteks pilar: ringkasan episodik ter-ACL, observasi
+    /// tak tepercaya, paket SoM (PNG hanya planner tertanam).
+    pub konteks: crate::pilar::KonteksPilar,
 }
 
 impl PlanRequest {
@@ -860,6 +863,7 @@ impl PlanRequest {
             ack_sesi: crate::sha256::random_hex(16),
             garam_konteks: crate::sha256::random_hex(16),
             elemen_bernombor: None,
+            konteks: crate::pilar::KonteksPilar::default(),
         })
     }
 
@@ -915,6 +919,32 @@ impl PlanRequest {
         self
     }
 
+    /// Lampirkan konteks pilar berbatas. Ringkasan episodik
+    /// dipotong 600 byte, daftar tanda SoM 1600 byte, PNG SoM
+    /// yang melebihi batas dibuang (daftar tandanya tetap).
+    pub fn with_konteks(mut self, mut konteks: crate::pilar::KonteksPilar) -> Self {
+        if let Some(episodik) = &mut konteks.ringkasan_episodik {
+            if episodik.len() > 600 || episodik.chars().any(|c| c.is_control() && c != '\n') {
+                konteks.ringkasan_episodik = None;
+            }
+        }
+        if let Some(som) = &mut konteks.som {
+            if som.daftar_tanda.len() > 1600 {
+                som.daftar_tanda.truncate(1600);
+                while !som.daftar_tanda.is_char_boundary(som.daftar_tanda.len()) {
+                    som.daftar_tanda.pop();
+                }
+            }
+            if som.png_bytes > crate::pilar::MAKS_BYTE_PNG_SOM
+                || som.png_base64.len() > crate::pilar::MAKS_BYTE_PNG_SOM * 4 / 3 + 8
+            {
+                konteks.som = None;
+            }
+        }
+        self.konteks = konteks;
+        self
+    }
+
     /// Hash konteks sesi permintaan ini (untuk patch berikutnya).
     pub fn hash_konteks(&self) -> String {
         let base = context_hash(
@@ -924,12 +954,18 @@ impl PlanRequest {
             self.epoch,
             &self.garam_konteks,
         );
-        match &self.elemen_bernombor {
-            None => base,
-            Some(elemen) => {
-                crate::sha256::sha256_hex(format!("{base}\n{elemen}").as_bytes())[..32].to_string()
-            }
+        let mut gabung = base;
+        if let Some(elemen) = &self.elemen_bernombor {
+            gabung = crate::sha256::sha256_hex(format!("{gabung}\n{elemen}").as_bytes())[..32]
+                .to_string();
         }
+        let konteks_teks = self.konteks.teks_untuk_prompt();
+        if !konteks_teks.is_empty() {
+            gabung = crate::sha256::sha256_hex(format!("{gabung}\n{konteks_teks}").as_bytes())
+                [..32]
+                .to_string();
+        }
+        gabung
     }
 
     /// Badan JSON rencana ke bridge: versi protokol, id tugas,
@@ -955,6 +991,14 @@ impl PlanRequest {
             Some(e) => format!(",\"elemen_bernombor\":{}", escape_json(e)),
             None => String::new(),
         };
+        let konteks = if self.konteks.kosong() {
+            String::new()
+        } else {
+            format!(
+                ",\"konteks_pilar\":{}",
+                escape_json(&self.konteks.teks_untuk_prompt())
+            )
+        };
         let ringkasan = match &self.ringkasan_kegagalan {
             Some(r) => format!(",\"ringkasan_kegagalan\":{}", r.to_json()),
             None => String::new(),
@@ -964,7 +1008,7 @@ impl PlanRequest {
              \"tingkat_model\":{},\"epoch_privasi\":{},\"hash_konteks\":{},\
              \"ack_sesi\":{},\"garam_konteks\":{},\
              \"anggaran\":{},\"goal\":{},\"apps\":[{}],\"commands\":[{}],\
-             \"max_steps\":{},\"rules\":{}{ringkasan}{elemen}}}",
+             \"max_steps\":{},\"rules\":{}{ringkasan}{elemen}{konteks}}}",
             escape_json(&self.id_tugas),
             escape_json(self.tier.label()),
             self.epoch,
@@ -1069,6 +1113,8 @@ pub struct PatchRequest {
     pub epoch: u64,
     pub hash_konteks: String,
     pub ack_sesi: String,
+    /// Konteks pilar replan: observasi tak tepercaya + SoM.
+    pub konteks: crate::pilar::KonteksPilar,
 }
 
 impl PatchRequest {
@@ -1082,13 +1128,21 @@ impl PatchRequest {
             .ringkasan
             .to_json()
             .replace("laporan_kegagalan_bukan_replan", "permintaan_patch_replan");
+        let konteks = if self.konteks.kosong() {
+            String::new()
+        } else {
+            format!(
+                ",\"konteks_pilar\":{}",
+                escape_json(&self.konteks.teks_untuk_prompt())
+            )
+        };
         format!(
             "{{\"versi_protokol\":{PROTOCOL_VERSION},\"jenis\":\"permintaan_patch\",\
              \"id_tugas\":{},\"nonce\":{},\"hash_rencana\":{},\
              \"tingkat_model\":{},\"epoch_privasi\":{},\
              \"hash_konteks\":{},\"ack_sesi\":{},\
              \"anggaran\":{},\"ringkasan_kegagalan\":{},\"jenis_gagal\":{},\
-             \"jenis_sufiks\":[{}],\"jenis_amplop\":[{}]}}",
+             \"jenis_sufiks\":[{}],\"jenis_amplop\":[{}]{konteks}}}",
             escape_json(&self.id_tugas),
             escape_json(&self.nonce),
             escape_json(&self.hash_rencana),
@@ -1303,6 +1357,32 @@ impl crate::engine::ReplanHook for MandorReplanHook<'_> {
             }
             allocated.ok_or("nonce patch tidak bisa dibuat unik; patch dihentikan aman")?
         };
+        // Pilar 3: batas putaran Observe->Think->Act.
+        let mut loop_observe = crate::pilar::LoopObserve {
+            putaran: request.replans_done,
+            ..crate::pilar::LoopObserve::default()
+        };
+        if !loop_observe.ambil_putaran() {
+            return Err(
+                "batas putaran replan tercapai; run berhenti jujur tanpa patch berikutnya".into(),
+            );
+        }
+        // Hybrid replan = Otak Dalam, tercatat audit. Tier
+        // patch tetap tier sesi rencana asal (hash konteks).
+        let hybrid = crate::pilar::putuskan_hybrid(&request.goal, Some(self.tier), false, true);
+        self.engine.audit_hybrid(&hybrid, "replan");
+        let visual_gagal = ["element", "ground", "click", "activate", "visual", "klik"]
+            .iter()
+            .any(|k| request.failed_kind.contains(k));
+        let konteks = crate::pilar::KonteksPilar {
+            ringkasan_episodik: None,
+            observasi: self.engine.observasi_terakhir(),
+            som: if visual_gagal {
+                self.engine.paket_som_untuk_guru(self.planner.is_local())
+            } else {
+                None
+            },
+        };
         let apps: Vec<String> = self.apps.iter().cloned().collect();
         let hash_konteks = self
             .hash_konteks
@@ -1329,6 +1409,7 @@ impl crate::engine::ReplanHook for MandorReplanHook<'_> {
                 .clone()
                 .unwrap_or_else(|| session_ack(&request.task_id, &hash_konteks, self.epoch)),
             hash_konteks,
+            konteks: konteks.clone(),
         };
         // Reservasi anggaran tugas yang sama (tidak reset) sebelum
         // panggilan; habis = berhenti jujur, bagian lokal aman
@@ -1353,6 +1434,23 @@ impl crate::engine::ReplanHook for MandorReplanHook<'_> {
         };
         validate_plan_subset(&plan, &self.apps, &request.goal)
             .map_err(|reason| format!("patch belum sah menurut validasi rencana: {reason}"))?;
+        // Pagar anti prompt-injection: langkah berisiko yang
+        // hanya berasal dari observasi tak tepercaya ditolak.
+        if let Some(observasi) = &konteks.observasi {
+            if response.steps.iter().any(|langkah| {
+                crate::pilar::langkah_dari_observasi_ditolak(
+                    langkah,
+                    &request.goal,
+                    observasi,
+                    &self.apps,
+                )
+            }) {
+                return Err(
+                    "patch ditolak: langkah berisiko berasal dari instruksi observasi tak tepercaya, bukan tujuan Bos"
+                        .into(),
+                );
+            }
+        }
         Ok(crate::engine::ReplanPatch {
             steps: response.steps,
             elapsed_ms,
@@ -2843,6 +2941,13 @@ pub struct FetchedPlan {
     pub payload_bytes: usize,
     pub hash_konteks: String,
     pub ack_sesi: String,
+    /// Jalur hybrid yang benar-benar dipakai panggilan ini
+    /// (otak_cepat/otak_dalam) + kode alasannya, untuk status
+    /// HUD. Tier di atas yang memilih model/konfigurasi di
+    /// planner tertanam; jalur ini tidak pernah menurunkan
+    /// tier sensitif yang sudah kuat.
+    pub jalur_hybrid: &'static str,
+    pub alasan_hybrid: &'static str,
 }
 
 /// Minta rencana ke Otak AI dan validasi bentuknya. Routing dulu:
@@ -2865,7 +2970,7 @@ pub fn fetch_plan_routed(
     // langsung dijalankan. Mode privasi yang Bos nyalakan sendiri
     // tetap menutup egress (check_egress).
     let epoch = engine.check_egress_for(None, planner.is_local())?;
-    let tier = match decision.route {
+    let tier_awal = match decision.route {
         Route::LokalKatalog | Route::LokalFollowUp => {
             return Err("perintah lokal dijalankan langsung tanpa Otak AI, Bos".into())
         }
@@ -2874,10 +2979,45 @@ pub fn fetch_plan_routed(
         Route::Klarifikasi | Route::ModelKecil => ModelTier::Kecil,
         Route::LokalSensitif | Route::ModelKuat => ModelTier::Kuat,
     };
-    let request = PlanRequest::new(goal, &engine.app_names())?
+    let elemen = engine.numbered_elements_for_bridge(goal);
+    let goal_lower = goal.to_ascii_lowercase();
+    let visual = elemen.is_none()
+        && [
+            "elemen", "tombol", "layar", "klik", "ikon", "menu", "tab", "kolom",
+        ]
+        .iter()
+        .any(|k| goal_lower.contains(k));
+    // Pilar 4 hybrid: majemuk/vision/perencanaan naik Otak
+    // Dalam (model kuat); sisanya Otak Cepat. Tercatat audit.
+    let hybrid = crate::pilar::putuskan_hybrid(goal, Some(tier_awal), visual, false);
+    engine.audit_hybrid(&hybrid, decision.route.label());
+    let tier = hybrid.tier;
+    let konteks = crate::pilar::KonteksPilar {
+        ringkasan_episodik: engine.ringkasan_episodik_untuk_guru(goal),
+        observasi: engine.observasi_terakhir(),
+        som: if visual {
+            engine.paket_som_untuk_guru(planner.is_local())
+        } else {
+            None
+        },
+    };
+    let mut request = PlanRequest::new(goal, &engine.app_names())?
         .with_tier(tier)
         .with_epoch(epoch)
-        .with_elemen_bernombor(engine.numbered_elements_for_bridge(goal));
+        .with_elemen_bernombor(elemen)
+        .with_konteks(konteks);
+    // Konteks pilar tidak boleh menggagalkan rencana karena
+    // payload: observasi lalu episodik dilepas lebih dulu
+    // bila melebihi batas tier (tujuan Bos tetap terkirim).
+    while request.to_json().len() > tier.max_payload_bytes() && request.konteks.observasi.is_some()
+    {
+        request.konteks.observasi = None;
+    }
+    while request.to_json().len() > tier.max_payload_bytes()
+        && request.konteks.ringkasan_episodik.is_some()
+    {
+        request.konteks.ringkasan_episodik = None;
+    }
     let payload_bytes = request.to_json().len();
     engine.reserve_bridge_call(&request.id_tugas, tier, CallKind::Plan, payload_bytes)?;
     // Cek epoch sekali lagi tepat sebelum kirim, dan di dalam
@@ -2891,6 +3031,21 @@ pub fn fetch_plan_routed(
             .map(|_| ())
     })?;
     let validated = validate_plan_subset(&plan, &engine.app_names(), goal)?;
+    if let Some(observasi) = &request.konteks.observasi {
+        if plan.steps.iter().any(|langkah| {
+            crate::pilar::langkah_dari_observasi_ditolak(
+                langkah,
+                goal,
+                observasi,
+                &engine.app_names(),
+            )
+        }) {
+            return Err(
+                "rencana ditolak: langkah berisiko berasal dari instruksi observasi tak tepercaya, bukan tujuan Bos"
+                    .into(),
+            );
+        }
+    }
     Ok(FetchedPlan {
         plan,
         validated,
@@ -2901,6 +3056,8 @@ pub fn fetch_plan_routed(
         payload_bytes,
         hash_konteks: request.hash_konteks(),
         ack_sesi: request.ack_sesi.clone(),
+        jalur_hybrid: hybrid.jalur.label(),
+        alasan_hybrid: hybrid.alasan,
     })
 }
 

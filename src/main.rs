@@ -63,6 +63,7 @@ fn print_help() {
          \x20        SEMAR_SUARA=normal mengubah bawaannya)\n\
          \x20 semar voice-check                (cek kesiapan suara)\n\
          \x20 semar benchmark [jumlah]         (benchmark + red-team deterministik)\n\
+         \x20 semar eval-indonesia [--jsonl BERKAS]  (eval ratusan skenario Indonesia headless)\n\
          \x20 semar mcp --sandbox DIR          (server MCP JSON-RPC stdio)\n\
          \x20 semar ocr-layar                  (baca teks layar, OCR lokal)\n\
          \x20 semar transkrip-offline <wav>    (transkrip suara lokal)\n\
@@ -1791,16 +1792,28 @@ fn cmd_mandor(args: &[String]) -> Result<(), String> {
         Some(&hook),
     )?;
     println!("{}", report.display());
-    if report.halted_reason.is_none() {
-        // Guru mengajari otak lokal dari langkah aktual yang
-        // terverifikasi, sama seperti panel.
+    {
+        // Pilar 1: distilasi hanya sukses penuh tanpa
+        // replan/undo, sama seperti panel.
         let langkah_aktual: Vec<String> = report
             .steps
             .iter()
             .filter(|s| s.verification == "terverifikasi")
             .map(|s| s.command.clone())
             .collect();
-        engine.distilasi_guru(&goal, &langkah_aktual);
+        if !langkah_aktual.is_empty() {
+            engine.distilasi_guru_bukti(
+                &goal,
+                &langkah_aktual,
+                &semar::pilar::BuktiSukses {
+                    total_langkah: report.step_total,
+                    langkah_terverifikasi: langkah_aktual.len(),
+                    berhenti: report.halted_reason.is_some(),
+                    replans: report.replans,
+                    undo_dilakukan: false,
+                },
+            );
+        }
     }
     Ok(())
 }
@@ -2095,6 +2108,7 @@ fn cmd_routing(args: &[String]) -> Result<(), String> {
                 epoch: 0,
                 hash_konteks: "0".repeat(32),
                 ack_sesi: "0".repeat(32),
+                konteks: Default::default(),
             };
             (
                 tier.label(),
@@ -2444,6 +2458,40 @@ fn is_broken_pipe_stdout_payload(payload: Option<&str>) -> bool {
     )
 }
 
+fn cmd_eval_indonesia(args: &[String]) -> Result<(), String> {
+    let mut jsonl: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--jsonl" => {
+                i += 1;
+                jsonl = Some(args.get(i).ok_or("--jsonl butuh path berkas")?.clone());
+            }
+            other => return Err(format!("argumen eval-indonesia tidak dikenal: {other}")),
+        }
+        i += 1;
+    }
+    let skenario = semar::fase4::skenario_eval_indonesia();
+    if let Some(path) = &jsonl {
+        std::fs::write(path, semar::fase4::skenario_jsonl(&skenario))
+            .map_err(|e| format!("tulis berkas eval {path} gagal: {e}"))?;
+        println!("Berkas eval {} skenario ditulis ke {path}", skenario.len());
+    }
+    let laporan = semar::fase4::jalankan_eval(&skenario);
+    println!("{}", laporan.ringkasan());
+    println!("{}", laporan.json());
+    for gagal in &laporan.gagal {
+        println!("GAGAL {gagal}");
+    }
+    if laporan.bocor_privasi > 0 {
+        return Err(format!(
+            "eval menemukan {} bocor privasi",
+            laporan.bocor_privasi
+        ));
+    }
+    Ok(())
+}
+
 fn cmd_benchmark(args: &[String]) -> Result<(), String> {
     let count = match args {
         [] => 200usize,
@@ -2624,6 +2672,7 @@ fn main() -> ExitCode {
                 | "stop"
                 | "reset"
                 | "benchmark"
+                | "eval-indonesia"
                 | "mcp"
                 | "ocr-layar"
                 | "transkrip-offline"
@@ -2705,6 +2754,7 @@ fn main() -> ExitCode {
             Ok(ExitCode::from(0))
         }
         Some("benchmark") => cmd_benchmark(&args[1..]).map(|_| ExitCode::from(0)),
+        Some("eval-indonesia") => cmd_eval_indonesia(&args[1..]).map(|_| ExitCode::from(0)),
         Some("mcp") => cmd_mcp(&args[1..]).map(|_| ExitCode::from(0)),
         Some("ocr-layar") => cmd_ocr_layar(&args[1..]).map(|_| ExitCode::from(0)),
         Some("transkrip-offline") => cmd_transkrip_offline(&args[1..]).map(|_| ExitCode::from(0)),

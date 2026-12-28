@@ -279,6 +279,8 @@ pub struct AliasProposal {
 #[derive(Debug, Default)]
 pub struct LearnStore {
     episodes: Vec<Episode>,
+    /// Episode perintah harian termasker (memori episodik).
+    episode_perintah: Vec<EpisodePerintah>,
     rules: Vec<Rule>,
     skills: BTreeMap<String, Skill>,
     misses: BTreeMap<(String, String), u32>,
@@ -499,20 +501,36 @@ impl LearnStore {
         if key.is_empty() {
             return 0;
         }
-        let before = self.episodes.len() + self.rules.len() + self.skills.len() + self.misses.len();
+        let before = self.episodes.len()
+            + self.rules.len()
+            + self.skills.len()
+            + self.misses.len()
+            + self.episode_perintah.len();
         self.episodes.retain(|e| e.key != key);
+        // Episode perintah ikut dilupakan: yang ucapannya atau
+        // intent-nya persis kunci itu tidak boleh muncul lagi
+        // lewat retrieval/preferensi.
+        self.episode_perintah.retain(|e| {
+            normalize_key(&e.utterance_masked) != key && normalize_key(&e.intent) != key
+        });
         self.rules.retain(|r| r.key != key);
         self.skills.retain(|name, _| *name != key);
         self.misses.retain(|(phrase, intended), _| {
             normalize_key(phrase) != key && normalize_key(intended) != key
         });
-        before - (self.episodes.len() + self.rules.len() + self.skills.len() + self.misses.len())
+        before
+            - (self.episodes.len()
+                + self.rules.len()
+                + self.skills.len()
+                + self.misses.len()
+                + self.episode_perintah.len())
     }
 
     /// Kosongkan seluruh jejak belajar (hapus menyeluruh
     /// pemilik). `next_id` tetap monoton.
     pub fn clear_all(&mut self) {
         self.episodes.clear();
+        self.episode_perintah.clear();
         self.rules.clear();
         self.skills.clear();
         self.misses.clear();
@@ -596,6 +614,11 @@ impl LearnStore {
         self.skills.get(&normalize_key(name))
     }
 
+    /// Hapus fisik satu skill cache berdasarkan nama/kunci.
+    pub fn hapus_skill(&mut self, name: &str) -> bool {
+        self.skills.remove(&normalize_key(name)).is_some()
+    }
+
     /// Catat frasa yang tidak dikenali lalu dikoreksi pemilik
     /// ke maksud tertentu. Mengembalikan hitungan miss pasangan
     /// (frasa, maksud) ini.
@@ -632,5 +655,411 @@ impl LearnStore {
             .collect();
         out.sort_by(|a, b| b.misses.cmp(&a.misses).then(a.phrase.cmp(&b.phrase)));
         out
+    }
+}
+
+// ---------------------------------------------------------------------
+// Memori episodik: episode perintah harian termasker
+// ---------------------------------------------------------------------
+
+/// Batas keras episode perintah: jumlah, ukuran serial, umur.
+pub const MAX_EPISODE_PERINTAH: usize = 8192;
+pub const MAX_EPISODE_PERINTAH_BYTES: usize = 2 * 1024 * 1024;
+pub const TTL_EPISODE_PERINTAH_DETIK: i64 = 90 * 24 * 3600;
+/// Keberhasilan terverifikasi minimum sebelum nilai slot
+/// opsional dianggap preferensi teramati Bos.
+pub const PREFERENSI_TERAMATI_MIN_SUKSES: u32 = 5;
+
+/// Asal satu episode perintah.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SumberEpisode {
+    Suara,
+    Ketik,
+    Panel,
+    Guru,
+    Sistem,
+}
+
+impl SumberEpisode {
+    pub fn label(self) -> &'static str {
+        match self {
+            SumberEpisode::Suara => "suara",
+            SumberEpisode::Ketik => "ketik",
+            SumberEpisode::Panel => "panel",
+            SumberEpisode::Guru => "guru",
+            SumberEpisode::Sistem => "sistem",
+        }
+    }
+
+    pub fn parse(label: &str) -> Option<Self> {
+        Some(match label {
+            "suara" => SumberEpisode::Suara,
+            "ketik" => SumberEpisode::Ketik,
+            "panel" => SumberEpisode::Panel,
+            "guru" => SumberEpisode::Guru,
+            "sistem" => SumberEpisode::Sistem,
+            _ => return None,
+        })
+    }
+}
+
+/// Hasil akhir satu episode perintah, dari verifikasi mesin
+/// (bukan laporan diri penafsir).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HasilEpisode {
+    SuksesTerverifikasi,
+    GagalEksekusi,
+    Buntu,
+    DikoreksiBos,
+    Negasi,
+    DibatalkanDarurat,
+}
+
+impl HasilEpisode {
+    pub fn label(self) -> &'static str {
+        match self {
+            HasilEpisode::SuksesTerverifikasi => "sukses",
+            HasilEpisode::GagalEksekusi => "gagal",
+            HasilEpisode::Buntu => "buntu",
+            HasilEpisode::DikoreksiBos => "dikoreksi",
+            HasilEpisode::Negasi => "negasi",
+            HasilEpisode::DibatalkanDarurat => "darurat",
+        }
+    }
+
+    pub fn parse(label: &str) -> Option<Self> {
+        Some(match label {
+            "sukses" => HasilEpisode::SuksesTerverifikasi,
+            "gagal" => HasilEpisode::GagalEksekusi,
+            "buntu" => HasilEpisode::Buntu,
+            "dikoreksi" => HasilEpisode::DikoreksiBos,
+            "negasi" => HasilEpisode::Negasi,
+            "darurat" => HasilEpisode::DibatalkanDarurat,
+            _ => return None,
+        })
+    }
+}
+
+/// Satu episode perintah Bos yang sudah termasker slotnya.
+/// Teks bebas (catatan/kueri/label) tidak pernah disimpan
+/// mentah: ucapannya bentuk slotteks/slotkueri dan nilai slot
+/// bebas hanya hash-nya. Satu-satunya nilai slot yang boleh
+/// utuh adalah slot opsional tak sensitif daftar putih
+/// (persen volume/kecerahan, menit jangan ganggu) untuk
+/// preferensi teramati; itu pun hanya mengisi slot opsional,
+/// tidak pernah slot wajib yang tidak disebut Bos.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EpisodePerintah {
+    pub id: u64,
+    pub recorded_at: i64,
+    pub source: SumberEpisode,
+    pub utterance_masked: String,
+    pub intent: String,
+    pub slots_hash: String,
+    /// Langkah kanonik termasker, maks 8.
+    pub canonical_steps: Vec<String>,
+    pub outcome: HasilEpisode,
+    pub confidence: u8,
+    pub latency_ms: u32,
+    pub supersedes: Option<u64>,
+    pub slot_opsional: Option<(String, String)>,
+    /// Provenans aturan/skill aktif: tidak dibuang diam-diam
+    /// saat toko penuh.
+    pub terlindungi: bool,
+}
+
+/// Masukan pencatatan episode perintah (id dialokasikan toko).
+#[derive(Debug, Clone)]
+pub struct MasukanEpisodePerintah {
+    pub recorded_at: i64,
+    pub source: SumberEpisode,
+    pub utterance_masked: String,
+    pub intent: String,
+    pub slots_hash: String,
+    pub canonical_steps: Vec<String>,
+    pub outcome: HasilEpisode,
+    pub confidence: u8,
+    pub latency_ms: u32,
+    pub supersedes: Option<u64>,
+    pub slot_opsional: Option<(String, String)>,
+    pub terlindungi: bool,
+}
+
+/// Kunci slot opsional yang boleh disimpan utuh (tak sensitif).
+const SLOT_OPSIONAL_IZIN: &[&str] = &["volume_persen", "kecerahan_persen", "dnd_menit"];
+
+fn ukuran_episode(episode: &EpisodePerintah) -> usize {
+    // Perkiraan atas ukuran serialnya (field + pemisah +
+    // kunci rekaman), supaya batas 2 MiB benar-benar menahan
+    // berkasnya, bukan hanya hitungan di memori.
+    96 + episode.utterance_masked.len()
+        + episode.intent.len()
+        + episode.slots_hash.len()
+        + episode
+            .canonical_steps
+            .iter()
+            .map(|s| s.len() + 1)
+            .sum::<usize>()
+        + episode
+            .slot_opsional
+            .as_ref()
+            .map_or(0, |(k, v)| k.len() + v.len() + 1)
+}
+
+fn validasi_episode_perintah(episode: &EpisodePerintah) -> Result<(), LearnError> {
+    if episode.utterance_masked.trim().is_empty()
+        || episode.utterance_masked.len() > MAX_TEXT_BYTES
+        || episode.intent.is_empty()
+        || episode.intent.len() > 64
+        || episode.canonical_steps.len() > 8
+        || episode
+            .canonical_steps
+            .iter()
+            .any(|s| s.trim().is_empty() || s.len() > MAX_TEXT_BYTES)
+        || episode.confidence > 100
+        || episode.slots_hash.len() > 64
+        || !episode.slots_hash.chars().all(|c| c.is_ascii_hexdigit())
+    {
+        return Err(LearnError::InvalidText);
+    }
+    if let Some((kunci, nilai)) = &episode.slot_opsional {
+        if !SLOT_OPSIONAL_IZIN.contains(&kunci.as_str())
+            || nilai.is_empty()
+            || nilai.len() > 32
+            || !nilai.chars().all(|c| c.is_ascii_digit())
+        {
+            return Err(LearnError::InvalidText);
+        }
+    }
+    // Rahasia ditolak utuh, bukan diredaksi sebagian: episode
+    // yang terdeteksi memuat rahasia tidak disimpan sama sekali.
+    if contains_secret(&episode.utterance_masked)
+        || contains_secret(&episode.intent)
+        || episode.canonical_steps.iter().any(|s| contains_secret(s))
+    {
+        return Err(LearnError::SecretRefused);
+    }
+    Ok(())
+}
+
+impl LearnStore {
+    pub fn episode_perintah(&self) -> &[EpisodePerintah] {
+        &self.episode_perintah
+    }
+
+    /// Ukuran serial perkiraan seluruh episode perintah.
+    pub fn ukuran_episode_perintah(&self) -> usize {
+        self.episode_perintah.iter().map(ukuran_episode).sum()
+    }
+
+    /// Buang fisik episode perintah yang melewati TTL 90 hari.
+    /// Mengembalikan jumlah terbuang.
+    pub fn pangkas_episode_perintah_kedaluwarsa(&mut self, now_unix: i64) -> usize {
+        let sebelum = self.episode_perintah.len();
+        self.episode_perintah
+            .retain(|e| now_unix.saturating_sub(e.recorded_at) <= TTL_EPISODE_PERINTAH_DETIK);
+        sebelum - self.episode_perintah.len()
+    }
+
+    /// Catat satu episode perintah termasker. Penuh berarti
+    /// episode sukses tertua yang tidak terlindungi dibuang;
+    /// bila semua terlindungi, pencatatan berhenti jujur
+    /// (StoreFull) dan pemanggil melaporkannya, bukan gagal
+    /// diam-diam.
+    pub fn catat_episode_perintah(
+        &mut self,
+        masukan: MasukanEpisodePerintah,
+        now_unix: i64,
+    ) -> Result<u64, LearnError> {
+        self.pangkas_episode_perintah_kedaluwarsa(now_unix);
+        let mut episode = EpisodePerintah {
+            id: 0,
+            recorded_at: masukan.recorded_at,
+            source: masukan.source,
+            utterance_masked: masukan.utterance_masked.trim().to_string(),
+            intent: masukan.intent.trim().to_string(),
+            slots_hash: masukan.slots_hash,
+            canonical_steps: masukan.canonical_steps,
+            outcome: masukan.outcome,
+            confidence: masukan.confidence,
+            latency_ms: masukan.latency_ms,
+            supersedes: masukan.supersedes,
+            slot_opsional: masukan.slot_opsional,
+            terlindungi: masukan.terlindungi,
+        };
+        validasi_episode_perintah(&episode)?;
+        let ukuran_baru = ukuran_episode(&episode);
+        while self.episode_perintah.len() >= MAX_EPISODE_PERINTAH
+            || self.ukuran_episode_perintah() + ukuran_baru > MAX_EPISODE_PERINTAH_BYTES
+        {
+            let Some(pos) = self
+                .episode_perintah
+                .iter()
+                .position(|e| e.outcome == HasilEpisode::SuksesTerverifikasi && !e.terlindungi)
+            else {
+                return Err(LearnError::StoreFull);
+            };
+            self.episode_perintah.remove(pos);
+        }
+        episode.id = self.alloc_id();
+        let id = episode.id;
+        self.episode_perintah.push(episode);
+        Ok(id)
+    }
+
+    /// Pulihkan episode perintah dari snapshot. Divalidasi
+    /// ulang utuh (rahasia, batas, id unik); snapshot tidak
+    /// lolos ditolak tanpa mengubah keadaan lama.
+    pub fn restore_episode_perintah(
+        &mut self,
+        mut episodes: Vec<EpisodePerintah>,
+    ) -> Result<(), LearnError> {
+        if episodes.len() > MAX_EPISODE_PERINTAH {
+            return Err(LearnError::StoreFull);
+        }
+        let mut ids = std::collections::BTreeSet::new();
+        let mut total = 0usize;
+        for episode in &episodes {
+            if episode.id == 0 || !ids.insert(episode.id) {
+                return Err(LearnError::InvalidText);
+            }
+            validasi_episode_perintah(episode)?;
+            total += ukuran_episode(episode);
+            if total > MAX_EPISODE_PERINTAH_BYTES {
+                return Err(LearnError::StoreFull);
+            }
+        }
+        episodes.sort_by_key(|e| e.id);
+        self.next_id = ids.into_iter().max().unwrap_or(0).max(self.next_id);
+        self.episode_perintah = episodes;
+        Ok(())
+    }
+
+    /// Lupakan fisik episode perintah terakhir ("lupakan
+    /// episode terakhir"). True bila ada yang terhapus.
+    pub fn lupakan_episode_perintah_terakhir(&mut self) -> bool {
+        self.episode_perintah.pop().is_some()
+    }
+
+    /// Lupakan fisik satu episode perintah berdasarkan id.
+    pub fn lupakan_episode_perintah(&mut self, id: u64) -> bool {
+        let sebelum = self.episode_perintah.len();
+        self.episode_perintah.retain(|e| e.id != id);
+        self.episode_perintah.len() != sebelum
+    }
+
+    /// Buang sampai `n` episode sukses tertua tak terlindungi
+    /// (untuk batas rekaman snapshot persist). Mengembalikan
+    /// jumlah terbuang.
+    pub fn buang_episode_perintah_tertua(&mut self, n: usize) -> usize {
+        let mut terbuang = 0usize;
+        while terbuang < n {
+            let Some(pos) = self
+                .episode_perintah
+                .iter()
+                .position(|e| e.outcome == HasilEpisode::SuksesTerverifikasi && !e.terlindungi)
+            else {
+                break;
+            };
+            self.episode_perintah.remove(pos);
+            terbuang += 1;
+        }
+        terbuang
+    }
+
+    /// Preferensi teramati: nilai slot opsional yang sama pada
+    /// minimal 5 keberhasilan terverifikasi tanpa koreksi Bos di
+    /// antaranya untuk intent itu. Urut hitungan menurun.
+    /// Preferensi titipan Bos selalu menang atas ini; pemanggil
+    /// yang menyaringnya.
+    pub fn preferensi_teramati(&self) -> Vec<(String, String, u32)> {
+        let mut hitungan: BTreeMap<(String, String, String), u32> = BTreeMap::new();
+        for episode in &self.episode_perintah {
+            match episode.outcome {
+                HasilEpisode::DikoreksiBos => {
+                    hitungan.retain(|(intent, _, _), _| intent != &episode.intent);
+                }
+                HasilEpisode::SuksesTerverifikasi => {
+                    if let Some((kunci, nilai)) = &episode.slot_opsional {
+                        *hitungan
+                            .entry((episode.intent.clone(), kunci.clone(), nilai.clone()))
+                            .or_insert(0) += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out: Vec<(String, String, u32)> = hitungan
+            .into_iter()
+            .filter(|(_, n)| *n >= PREFERENSI_TERAMATI_MIN_SUKSES)
+            .map(|((_, kunci, nilai), n)| (kunci, nilai, n))
+            .collect();
+        // Satu nilai per kunci: yang paling sering menang.
+        out.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)).then(a.1.cmp(&b.1)));
+        let mut kunci_terlihat = std::collections::BTreeSet::new();
+        out.retain(|(kunci, _, _)| kunci_terlihat.insert(kunci.clone()));
+        out
+    }
+
+    /// Contoh negatif dari episode gagal/dikoreksi dengan bobot
+    /// meluruh: umur <= 30 hari bobot penuh, 30-90 hari
+    /// separuh, sesudah itu hilang bersama TTL.
+    pub fn contoh_negatif_episode(&self, now_unix: i64) -> Vec<(String, f64)> {
+        self.episode_perintah
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e.outcome,
+                    HasilEpisode::GagalEksekusi | HasilEpisode::DikoreksiBos
+                )
+            })
+            .filter_map(|e| {
+                let umur = now_unix.saturating_sub(e.recorded_at);
+                if umur > TTL_EPISODE_PERINTAH_DETIK {
+                    None
+                } else if umur > 30 * 24 * 3600 {
+                    Some((e.utterance_masked.clone(), 0.5))
+                } else {
+                    Some((e.utterance_masked.clone(), 1.0))
+                }
+            })
+            .collect()
+    }
+
+    /// Episode serupa secara leksikal atas ucapan termasker
+    /// (tumpang tindih token), untuk usulan alias dan bahan
+    /// latih masa depan. Deterministik, tanpa model.
+    pub fn episode_serupa(&self, utterance_masked: &str, batas: usize) -> Vec<&EpisodePerintah> {
+        let kueri: std::collections::BTreeSet<String> = normalize_key(utterance_masked)
+            .split_whitespace()
+            .map(str::to_string)
+            .collect();
+        if kueri.is_empty() {
+            return Vec::new();
+        }
+        let mut peringkat: Vec<(usize, &EpisodePerintah)> = self
+            .episode_perintah
+            .iter()
+            .map(|e| {
+                let token: std::collections::BTreeSet<String> = normalize_key(&e.utterance_masked)
+                    .split_whitespace()
+                    .map(str::to_string)
+                    .collect();
+                (kueri.intersection(&token).count(), e)
+            })
+            .filter(|(skor, _)| *skor > 0)
+            .collect();
+        peringkat.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.id.cmp(&a.1.id)));
+        peringkat.into_iter().take(batas).map(|(_, e)| e).collect()
+    }
+
+    /// Ekspor bahan latih hanya bentuk termasker dari episode
+    /// sukses terverifikasi: (ucapan termasker, intent).
+    pub fn ekspor_latih_episode(&self) -> Vec<(String, String)> {
+        self.episode_perintah
+            .iter()
+            .filter(|e| e.outcome == HasilEpisode::SuksesTerverifikasi)
+            .map(|e| (e.utterance_masked.clone(), e.intent.clone()))
+            .collect()
     }
 }
