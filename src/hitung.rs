@@ -21,6 +21,11 @@ enum Tok {
     Angka(f64),
     Op(char),
     Persen,
+    /// Awalan akar dengan derajatnya: 2 = kuadrat, 3 = pangkat
+    /// tiga, dst. Mengikat paling rapat pada faktor berikutnya.
+    Akar(f64),
+    /// Postfiks "kuadrat": "lima kuadrat" = 25.
+    Kuadrat,
 }
 
 fn tokenisasi_expr(teks: &str) -> Option<Vec<Tok>> {
@@ -56,6 +61,38 @@ fn tokenisasi_expr(teks: &str) -> Option<Vec<Tok>> {
             }
             "pangkat" => {
                 out.push(Tok::Op('^'));
+                i += 1;
+            }
+            "akar" => {
+                // "akar [kuadrat] [dari] X", "akar pangkat tiga
+                // dari X", "akar pangkat 4 dari X". Kata
+                // pengantarnya ditelan di sini supaya "dari"
+                // tidak jadi perkalian dan sisa ekspresi sesudah
+                // X tetap dihitung parser.
+                let mut j = i + 1;
+                let mut derajat = 2.0f64;
+                match tokens.get(j).map(String::as_str) {
+                    Some("kuadrat") | Some("kuadratnya") => {
+                        j += 1;
+                    }
+                    Some("pangkat") => {
+                        let (d, used) = urai_angka_kata(&tokens[j + 1..])?;
+                        if d < 2.0 || d > 64.0 || d != d.trunc() {
+                            return None;
+                        }
+                        derajat = d;
+                        j += 1 + used;
+                    }
+                    _ => {}
+                }
+                if tokens.get(j).is_some_and(|t| t == "dari") {
+                    j += 1;
+                }
+                out.push(Tok::Akar(derajat));
+                i = j;
+            }
+            "kuadrat" | "kuadratnya" => {
+                out.push(Tok::Kuadrat);
                 i += 1;
             }
             "dari" => {
@@ -136,6 +173,17 @@ impl Parser {
         Some(v)
     }
     fn factor(&mut self) -> Option<f64> {
+        // Tanda di depan mengikat lebih longgar dari pangkat:
+        // "minus dua pangkat dua" = -(2^2) = -4 (konvensi baku),
+        // sedangkan "(minus dua) pangkat dua" = 4 lewat kurung.
+        if matches!(self.peek(), Some(Tok::Op('-'))) {
+            self.next();
+            return Some(-self.factor()?);
+        }
+        if matches!(self.peek(), Some(Tok::Op('+'))) {
+            self.next();
+            return self.factor();
+        }
         let base = self.unary()?;
         if matches!(self.peek(), Some(Tok::Op('^'))) {
             self.next();
@@ -163,13 +211,47 @@ impl Parser {
                 inner
             }
             Tok::Angka(n) => n,
+            Tok::Akar(derajat) => {
+                // Akar mengikat faktor berikutnya saja:
+                // "akar 144 ditambah 7 kali 3" = 12 + 21.
+                let dalam = self.unary()?;
+                if dalam < 0.0 {
+                    // Akar derajat ganjil dari negatif sah
+                    // (akar pangkat tiga -27 = -3); derajat
+                    // genap tidak ada di bilangan nyata.
+                    if derajat % 2.0 == 0.0 {
+                        return None;
+                    }
+                    -(-dalam).powf(1.0 / derajat)
+                } else if derajat == 2.0 {
+                    dalam.sqrt()
+                } else if derajat == 3.0 {
+                    dalam.cbrt()
+                } else {
+                    dalam.powf(1.0 / derajat)
+                }
+            }
             _ => return None,
         };
         self.depth -= 1;
-        // Persen sesudah angka: 15% = 0.15 (lalu "dari X" = *X).
-        if matches!(self.peek(), Some(Tok::Persen)) {
-            self.next();
-            return Some(v / 100.0);
+        // Postfiks mengikat rapat: "lima kuadrat ditambah
+        // satu" = 25 + 1. Persen sesudah angka: 15% = 0.15
+        // (lalu "dari X" = *X), hanya sekali.
+        let mut v = v;
+        let mut persen_sudah = false;
+        loop {
+            match self.peek() {
+                Some(Tok::Kuadrat) => {
+                    self.next();
+                    v *= v;
+                }
+                Some(Tok::Persen) if !persen_sudah => {
+                    self.next();
+                    v /= 100.0;
+                    persen_sudah = true;
+                }
+                _ => break,
+            }
         }
         Some(v)
     }
@@ -301,16 +383,16 @@ pub fn konversi(teks: &str) -> Option<HasilHitung> {
     if kelompok1 != kelompok2 || nama1 == nama2 {
         return None;
     }
-    // Angka sebelum satuan pertama.
+    // Kuantitas sebelum satuan pertama bisa ekspresi majemuk:
+    // "tiga perempat jam", "setengah dari tiga perempat jam",
+    // "dua tambah dua jam". Ambil frasa terpanjang yang
+    // berakhir tepat di satuan dan terurai utuh; kata pengisi
+    // di depannya dilewati satu per satu.
     let mut nilai = None;
-    for back in (1..=6usize).rev() {
-        if pos1 >= back {
-            if let Some((v, used)) = urai_angka_kata(&tokens[pos1 - back..pos1]) {
-                if used == back {
-                    nilai = Some(v);
-                    break;
-                }
-            }
+    for mulai in pos1.saturating_sub(16)..pos1 {
+        if let Some(v) = evaluasi(&tokens[mulai..pos1].join(" ")) {
+            nilai = Some(v);
+            break;
         }
     }
     let nilai = nilai?;
@@ -338,11 +420,24 @@ pub fn tampak_hitung(teks: &str) -> bool {
     if !ada_angka {
         return false;
     }
+    // Pecahan kata: "tiga perempat", "tiga per empat" (bukan
+    // "per hari": sesudah "per" wajib bilangan).
+    let ada_pecahan = tokens.iter().enumerate().any(|(i, t)| {
+        (t == "per"
+            && tokens
+                .get(i + 1)
+                .is_some_and(|n| urai_angka_kata(std::slice::from_ref(n)).is_some()))
+            || t.strip_prefix("per").is_some_and(|sisa| {
+                !sisa.is_empty() && urai_angka_kata(&[sisa.to_string()]).is_some()
+            })
+    });
     lower.contains("berapa")
         || lower.contains("hitung")
         || lower.contains("persen")
         || lower.contains('%')
         || lower.contains("akar")
+        || lower.contains("kuadrat")
+        || ada_pecahan
         || lower.contains("tambah")
         || lower.contains("kurang")
         || lower.contains("kali")
@@ -413,24 +508,9 @@ pub fn jawab_hitung(teks: &str) -> Option<HasilHitung> {
     if let Some(hasil) = konversi(teks) {
         return Some(hasil);
     }
-    let lower = teks.to_ascii_lowercase();
-    // Akar kuadrat: "akar 144", "akar kuadrat dari 81",
-    // "akar kuadrat dari seratus empat puluh empat".
-    if lower.contains("akar") {
-        let nilai = crate::bahasa::cari_angka(teks)?;
-        if nilai < 0.0 {
-            return None;
-        }
-        let akar = nilai.sqrt();
-        return Some(HasilHitung {
-            nilai: akar,
-            jawaban: format!(
-                "Akar kuadrat {} = {}, Bos.",
-                format_angka(nilai),
-                format_angka(akar)
-            ),
-        });
-    }
+    // Akar dan kuadrat kini bagian parser ekspresi (awalan
+    // unari / postfiks), jadi sisa ekspresi sesudahnya tetap
+    // dihitung: "akar kuadrat 144 ditambah 7 kali 3" = 33.
     // Buang kata tanya/pengisi di mana pun posisinya ("seratus
     // dibagi empat hasilnya", "tujuh kali delapan berapa
     // semar"), sisanya harus ekspresi utuh.
@@ -469,8 +549,12 @@ pub fn jawab_hitung(teks: &str) -> Option<HasilHitung> {
         return None;
     }
     let nilai = evaluasi(&sisa.join(" "))?;
-    Some(HasilHitung {
-        nilai,
-        jawaban: format!("Hasilnya {}, Bos.", format_angka(nilai)),
-    })
+    // Bentuk akar/kuadrat digemakan supaya Bos bisa memeriksa
+    // tafsirnya: "akar kuadrat dari 81 = 9, Bos."
+    let jawaban = if sisa.iter().any(|t| t == "akar" || t == "kuadrat") {
+        format!("{} = {}, Bos.", sisa.join(" "), format_angka(nilai))
+    } else {
+        format!("Hasilnya {}, Bos.", format_angka(nilai))
+    };
+    Some(HasilHitung { nilai, jawaban })
 }

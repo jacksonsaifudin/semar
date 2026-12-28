@@ -848,6 +848,10 @@ pub const MODULE_ROUTES: &[(&str, &str)] = &[
     ("lupakan fakta <subjek> <predikat>", "memory_temporal"),
     ("profil fakta", "memory_temporal"),
     ("benchmark semar [jumlah]", "bench_harness"),
+    ("konsolidasi memori", "konsolidasi"),
+    ("cari memori <kueri>", "konsolidasi"),
+    ("graf kebiasaan", "konsolidasi"),
+    ("daftar konsolidasi", "konsolidasi"),
 ];
 
 /// Rute modul untuk satu frasa perintah, bila ada:
@@ -950,6 +954,56 @@ fn arg_after_prefix<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
     None
 }
 
+/// Galat jalur tanpa fokus yang terbukti terjadi SEBELUM
+/// pola apa pun dipanggil (backend/pola tidak ada), sehingga
+/// cadangan jalur biasa tidak mungkin mengulang aksi yang
+/// sudah terjadi. Galat lain (pola dipanggil lalu gagal,
+/// elemen hilang/ambigu/nonaktif, timeout) TIDAK pernah
+/// jatuh ke cadangan: hasil ambigu berhenti jujur, sesuai
+/// janji modul sembuh (aksi ganda lebih buruk dari gagal).
+fn galat_pra_aksi_tanpa_fokus(galat: &str) -> bool {
+    galat.contains("belum tersedia")
+        || galat.contains("tidak menyediakan")
+        || galat.contains("backend_tidak_tersedia")
+}
+
+/// Aktivasi elemen pattern-first: coba tanpa fokus dulu;
+/// hanya galat pra-aksi yang jatuh ke aktivasi biasa
+/// (yang di UIA juga pattern-only). Mengembalikan label
+/// jalur untuk audit.
+pub fn aktifkan_elemen_fokus_bebas_dulu(
+    desktop: &dyn Desktop,
+    identity: &crate::desktop_state::ElementIdentity,
+) -> Result<&'static str, String> {
+    match desktop.activate_element_tanpa_fokus(identity) {
+        Ok(jalur) => Ok(jalur.label()),
+        Err(galat) if galat_pra_aksi_tanpa_fokus(&galat) => {
+            desktop.activate_element(identity)?;
+            Ok("biasa_cadangan_pra_aksi")
+        }
+        Err(galat) => Err(galat),
+    }
+}
+
+/// Ketik di kolom ValuePattern dulu; kolom tanpa pola
+/// Value (galat pra-aksi) jatuh ke ketik biasa eksplisit
+/// (SetFocus + SendInput) karena ini perintah langsung
+/// pemilik. Kegagalan sesudah SetValue tidak diulang.
+pub fn ketik_elemen_fokus_bebas_dulu(
+    desktop: &dyn Desktop,
+    identity: &crate::desktop_state::ElementIdentity,
+    text: &str,
+) -> Result<&'static str, String> {
+    match desktop.type_in_element_tanpa_fokus(identity, text) {
+        Ok(jalur) => Ok(jalur.label()),
+        Err(galat) if galat_pra_aksi_tanpa_fokus(&galat) => {
+            desktop.type_in_element(identity, text)?;
+            Ok("biasa_cadangan_pra_aksi")
+        }
+        Err(galat) => Err(galat),
+    }
+}
+
 /// Backend desktop nyata untuk server MCP transport: snapshot
 /// dari pohon elemen mesin, klik/ketik lewat aktivasi elemen
 /// beridentitas persis yang dicari ulang saat aksi.
@@ -988,8 +1042,11 @@ impl crate::mcp_transport::DesktopBackend for EngineMcpBackend {
         self.desktop.keyboard_guard()?;
         let elements = self.desktop.elements()?;
         let found = resolve_mcp_element(&elements, el)?;
-        self.desktop.activate_element(&found.identity())?;
-        Ok(format!("klik {} {:?}", el.raw.role, el.raw.name))
+        let jalur = aktifkan_elemen_fokus_bebas_dulu(&*self.desktop, &found.identity())?;
+        Ok(format!(
+            "klik {} {:?} jalur={jalur}",
+            el.raw.role, el.raw.name
+        ))
     }
     fn type_text(
         &mut self,
@@ -1004,9 +1061,9 @@ impl crate::mcp_transport::DesktopBackend for EngineMcpBackend {
         self.desktop.keyboard_guard()?;
         let elements = self.desktop.elements()?;
         let found = resolve_mcp_element(&elements, el)?;
-        self.desktop.type_in_element(&found.identity(), text)?;
+        let jalur = ketik_elemen_fokus_bebas_dulu(&*self.desktop, &found.identity(), text)?;
         Ok(format!(
-            "ketik {} karakter di {:?}",
+            "ketik {} karakter di {:?} jalur={jalur}",
             text.chars().count(),
             el.raw.name
         ))
@@ -1112,6 +1169,10 @@ pub struct Engine {
     temporal: Mutex<crate::memory_temporal::TemporalMemory>,
     /// Sesi browser CDP loopback yang sedang tersambung.
     browser: Mutex<Option<crate::cdp::BrowserSession<crate::cdp::TcpWsTransport>>>,
+    /// Konteks browser terisolasi latar (pilar fokus-bebas):
+    /// tab latar berkonteks sendiri, tidak menyentuh tab
+    /// pemilik. Satu sesi pada satu waktu.
+    konteks_terisolasi: Mutex<Option<crate::cdp::KonteksTerisolasi<crate::cdp::TcpWsTransport>>>,
     /// Snapshot MCP terakhir untuk diff perintah snapshot mcp.
     mcp_snapshot: Mutex<Option<crate::mcp_transport::Snapshot>>,
     /// Server MCP transport (endpoint HUD /mcp + CLI stdio).
@@ -1123,6 +1184,31 @@ pub struct Engine {
     /// State delapan lompatan fase 4: perekam Mode Ajari,
     /// mesin watcher lokal, jembatan barge-in replan.
     fase4: Mutex<Fase4State>,
+    /// Tumpukan checkpoint transaksi (pilar transaksional):
+    /// snapshot ringan sebelum tiap rencana/perintah mengubah
+    /// keadaan, untuk "batalkan langkah terakhir".
+    transaksi: Mutex<crate::transaksi::TumpukanTransaksi>,
+    /// Vonis post-condition langkah rencana guru yang sedang
+    /// berjalan (diisi driver loop, dibaca akhir rencana).
+    vonis_langkah_rencana: Mutex<Vec<crate::transaksi::VonisPasca>>,
+    /// Hasil konsolidasi memori idle terakhir + penjadwalnya.
+    konsolidasi: Mutex<KeadaanKonsolidasi>,
+    /// Cap ms perintah Bos terakhir: dasar deteksi idle.
+    aktivitas_terakhir_ms: Mutex<u64>,
+}
+
+/// Keadaan konsolidasi memori idle yang hidup selama engine
+/// berjalan (butir + graf dimuat dari sandbox saat start).
+#[derive(Default)]
+pub struct KeadaanKonsolidasi {
+    pub butir: Vec<crate::konsolidasi::ButirKonsolidasi>,
+    pub graf: crate::konsolidasi::GrafKebiasaan,
+    pub penjadwal: crate::konsolidasi::PenjadwalIdle,
+    pub terakhir_ringkasan: Option<String>,
+    /// Kunci memori yang ditulis konsolidasi sendiri: hanya
+    /// kunci ini yang boleh diperbarui putaran berikutnya;
+    /// titipan Bos tidak pernah ditimpa.
+    pub kunci_turunan: Vec<String>,
 }
 
 /// State fase 4 yang hidup selama engine berjalan.
@@ -2272,6 +2358,22 @@ impl Engine {
             }
             _ => crate::memory_temporal::TemporalMemory::default(),
         };
+        let konsolidasi_awal =
+            match read_small_state_file(&sandbox.root().join(".semar-konsolidasi.txt"), 512 * 1024)
+            {
+                SmallStateFile::Content(data) => {
+                    match crate::konsolidasi::deserialisasi(&data, now_unix() as i64) {
+                        Some((butir, graf)) => KeadaanKonsolidasi {
+                            kunci_turunan: butir.iter().map(|b| b.kunci.clone()).collect(),
+                            butir,
+                            graf,
+                            ..KeadaanKonsolidasi::default()
+                        },
+                        None => KeadaanKonsolidasi::default(),
+                    }
+                }
+                _ => KeadaanKonsolidasi::default(),
+            };
         let mcp_server = crate::mcp_transport::McpTransportServer::new(EngineMcpBackend {
             desktop: desktop.clone(),
             stopped: stopped.clone(),
@@ -2321,10 +2423,15 @@ impl Engine {
             last_screenshot_gray: Mutex::new(None),
             temporal: Mutex::new(temporal),
             browser: Mutex::new(None),
+            konteks_terisolasi: Mutex::new(None),
             mcp_snapshot: Mutex::new(None),
             mcp_server: Mutex::new(mcp_server),
             observasi_terakhir: Mutex::new(None),
             fase4: Mutex::new(Fase4State::default()),
+            transaksi: Mutex::new(crate::transaksi::TumpukanTransaksi::new()),
+            vonis_langkah_rencana: Mutex::new(Vec::new()),
+            konsolidasi: Mutex::new(konsolidasi_awal),
+            aktivitas_terakhir_ms: Mutex::new(now_ms()),
         };
         let scheduled: Vec<ReminderEntry> = engine
             .reminders
@@ -3602,10 +3709,27 @@ impl Engine {
 
     /// Ringkasan episodik relevan ter-ACL untuk prompt guru.
     pub fn ringkasan_episodik_untuk_guru(&self, goal: &str) -> Option<String> {
-        self.wave
+        let episodik = self
+            .wave
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .ringkasan_episodik_untuk_guru(goal)
+            .ringkasan_episodik_untuk_guru(goal);
+        // Butir konsolidasi idle yang relevan (pencarian hybrid
+        // lokal) ikut kanal ACL yang sama: termasker, beberapa
+        // baris, tanpa rahasia, dan hanya sebagai data konteks.
+        let konsolidasi = crate::otak::konteks_konsolidasi_untuk_prompt(
+            &self.konsolidasi_butir(),
+            goal,
+            now_unix() as i64,
+        );
+        match (episodik, konsolidasi) {
+            (Some(a), Some(b)) => {
+                let gabung = format!("{a}\n{b}");
+                Some(gabung.chars().take(900).collect())
+            }
+            (Some(a), None) => Some(a),
+            (None, b) => b,
+        }
     }
 
     /// Daftar skill cache lokal + meta (HUD lihat/hapus).
@@ -3696,6 +3820,743 @@ impl Engine {
             ),
         );
         Some(paket)
+    }
+
+    // ----------------------------------------------------------
+    // Pilar transaksional + konsolidasi memori idle.
+    //
+    // Tiap rencana (majemuk lokal, rencana guru, satu perintah
+    // langsung) di-checkpoint snapshot ringannya sebelum jalan,
+    // syarat pascanya dinilai mesin dari keadaan yang dibaca
+    // ulang sesudah jalan, dan checkpoint-nya masuk tumpukan
+    // undo untuk "batalkan langkah terakhir". Tidak ada
+    // BLOCK/izin baru: perintah Bos tetap langsung jalan.
+    // ----------------------------------------------------------
+
+    /// Path persis yang disentuh eksekutor untuk satu aksi.
+    fn resolve_path_transaksi(&self, action: &Action, path: &Path) -> PathBuf {
+        match action {
+            Action::WriteFile { .. } | Action::DeleteFile { .. } => self.delete_target_path(path),
+            _ => {
+                if path.is_absolute() {
+                    path.to_path_buf()
+                } else if path
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    // Keluar sandbox lewat ".." tidak dibaca
+                    // snapshot-nya: syarat dinilai atas nama berkas
+                    // di sandbox dan eksekutornya sendiri yang
+                    // menolak/menerima apa adanya.
+                    self.sandbox.root().join(
+                        path.file_name()
+                            .map(PathBuf::from)
+                            .unwrap_or_else(|| PathBuf::from("tanpa-nama")),
+                    )
+                } else {
+                    self.sandbox.root().join(path)
+                }
+            }
+        }
+    }
+
+    /// Snapshot satu berkas: isi utuh hanya berkas biasa dalam
+    /// batas; yang lebih besar di-hash saja; symlink/folder
+    /// tidak diikuti isinya.
+    fn snapshot_berkas(
+        &self,
+        path: &Path,
+        sisa_anggaran_isi: &mut usize,
+    ) -> crate::transaksi::BerkasSnapshot {
+        use crate::transaksi::BerkasSnapshot;
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(_) => {
+                return BerkasSnapshot {
+                    path: path.to_path_buf(),
+                    ada: false,
+                    ukuran: 0,
+                    hash: None,
+                    isi: None,
+                    terpotong: false,
+                }
+            }
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return BerkasSnapshot {
+                path: path.to_path_buf(),
+                ada: true,
+                ukuran: meta.len(),
+                hash: None,
+                isi: None,
+                terpotong: true,
+            };
+        }
+        let ukuran = meta.len();
+        // Hash hanya sampai 4 MiB: checkpoint ringan, bukan salinan.
+        if ukuran > 4 * 1024 * 1024 {
+            return BerkasSnapshot {
+                path: path.to_path_buf(),
+                ada: true,
+                ukuran,
+                hash: None,
+                isi: None,
+                terpotong: true,
+            };
+        }
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options
+                .custom_flags(crate::sandbox::oflags::NOFOLLOW | crate::sandbox::oflags::NONBLOCK);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.custom_flags(0x0020_0000);
+        }
+        let bytes = options.open(path).and_then(|file| {
+            use std::io::Read;
+            let mut buf = Vec::new();
+            file.take(ukuran.saturating_add(1)).read_to_end(&mut buf)?;
+            Ok(buf)
+        });
+        match bytes {
+            Ok(bytes) if bytes.len() as u64 == ukuran => {
+                let hash = crate::sha256::sha256_hex(&bytes);
+                let simpan_isi = bytes.len() <= crate::transaksi::MAKS_ISI_CHECKPOINT
+                    && bytes.len() <= *sisa_anggaran_isi;
+                if simpan_isi {
+                    *sisa_anggaran_isi -= bytes.len();
+                }
+                BerkasSnapshot {
+                    path: path.to_path_buf(),
+                    ada: true,
+                    ukuran,
+                    hash: Some(hash),
+                    isi: simpan_isi.then_some(bytes),
+                    terpotong: !simpan_isi,
+                }
+            }
+            _ => BerkasSnapshot {
+                path: path.to_path_buf(),
+                ada: true,
+                ukuran,
+                hash: None,
+                isi: None,
+                terpotong: true,
+            },
+        }
+    }
+
+    /// Snapshot ringan target sekumpulan aksi: berkas target,
+    /// clipboard bila disentuh, tab/jendela, volume, pengaturan.
+    fn snapshot_ringan(&self, actions: &[Action]) -> crate::transaksi::SnapshotRingan {
+        use crate::transaksi::{ClipboardSnapshot, SnapshotRingan, TabSnapshot};
+        let target = crate::transaksi::target_checkpoint(actions);
+        let mut snapshot = SnapshotRingan::default();
+        let mut sisa = crate::transaksi::MAKS_TOTAL_ISI_CHECKPOINT;
+        let mut path_terlihat: Vec<PathBuf> = Vec::new();
+        for action in actions {
+            for mentah in crate::transaksi::target_checkpoint(std::slice::from_ref(action)).berkas {
+                let resolved = self.resolve_path_transaksi(action, &mentah);
+                if path_terlihat.contains(&resolved) {
+                    continue;
+                }
+                path_terlihat.push(resolved.clone());
+                snapshot
+                    .berkas
+                    .push(self.snapshot_berkas(&resolved, &mut sisa));
+            }
+        }
+        if target.clipboard {
+            snapshot.clipboard = Some(match self.desktop.read_clipboard() {
+                Ok(teks) if teks.len() <= crate::transaksi::MAKS_CLIPBOARD_CHECKPOINT => {
+                    ClipboardSnapshot::Terbaca(teks)
+                }
+                _ => ClipboardSnapshot::TidakTerbaca,
+            });
+        }
+        if target.tab {
+            if let Ok(windows) = self.desktop.windows() {
+                for window in &windows {
+                    *snapshot
+                        .aplikasi_jendela
+                        .entry(window.app.to_ascii_lowercase())
+                        .or_insert(0) += 1;
+                    if window.focused && snapshot.tab.is_none() {
+                        snapshot.tab = Some(TabSnapshot {
+                            app: window.app.clone(),
+                            window_id: window.id.clone(),
+                            judul_hash: crate::sha256::sha256_hex(window.title.as_bytes()),
+                        });
+                    }
+                }
+            }
+        }
+        if target.volume {
+            snapshot.volume = self
+                .desktop
+                .volume_status()
+                .ok()
+                .map(|v| (v.percent, v.muted));
+        }
+        for action in actions {
+            let nilai = match action {
+                Action::Daily(DailyAction::BrightnessSet { .. }) => {
+                    self.desktop.brightness_percent().ok().map(i64::from)
+                }
+                Action::Daily(DailyAction::DarkMode { .. }) => {
+                    self.desktop.dark_mode_status().ok().map(i64::from)
+                }
+                Action::Daily(DailyAction::Radio { target, .. }) => {
+                    self.desktop.radio_status(*target).ok().map(i64::from)
+                }
+                _ => None,
+            };
+            if nilai.is_some() {
+                snapshot.pengaturan = nilai;
+                break;
+            }
+        }
+        snapshot
+    }
+
+    /// Syarat pasca sekumpulan aksi terhadap snapshot sebelum.
+    fn syarat_rencana(
+        &self,
+        actions: &[Action],
+        sebelum: &crate::transaksi::SnapshotRingan,
+    ) -> Vec<crate::transaksi::SyaratPasca> {
+        let mut syarat = Vec::new();
+        for action in actions {
+            syarat.extend(crate::transaksi::syarat_dari_aksi(
+                action,
+                sebelum,
+                &|path| self.resolve_path_transaksi(action, path),
+            ));
+        }
+        syarat
+    }
+
+    /// Aksi kebalikan satu langkah, termasuk yang hanya diketahui
+    /// mesin sesudah eksekusi (id pengingat, ekspansi alias lama).
+    fn kebalikan_dari(&self, action: &Action, before: &ObservedState) -> Option<Action> {
+        let inverse = match action {
+            Action::Daily(DailyAction::ReminderCreate { .. }) => self
+                .last_reminder_id
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .map(|id| Action::Daily(DailyAction::ReminderCancel { id })),
+            Action::Daily(DailyAction::AliasRemove { name }) => self
+                .last_alias_removed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .filter(|(removed, _)| removed == name)
+                .map(|(name, expansion)| {
+                    Action::Daily(DailyAction::AliasCreate { name, expansion })
+                }),
+            _ => inverse_action(action, before),
+        }?;
+        match inverse {
+            Action::FocusApp { name } => {
+                let lowered = name.to_ascii_lowercase();
+                self.apps
+                    .contains_key(&lowered)
+                    .then_some(Action::FocusApp { name: lowered })
+            }
+            Action::OpenApp { name } => {
+                let lowered = name.to_ascii_lowercase();
+                self.apps
+                    .contains_key(&lowered)
+                    .then_some(Action::OpenApp { name: lowered })
+            }
+            other => Some(other),
+        }
+    }
+
+    /// Masukkan checkpoint transaksi ke tumpukan undo. Hanya
+    /// transaksi yang mengubah keadaan; audit hanya hitungan,
+    /// label jenis, dan vonis — tidak pernah isi.
+    fn catat_checkpoint(
+        &self,
+        aksi: Vec<Action>,
+        sebelum: crate::transaksi::SnapshotRingan,
+        sesudah: &crate::transaksi::SnapshotRingan,
+        syarat: Vec<crate::transaksi::SyaratPasca>,
+        vonis: &crate::transaksi::VonisPasca,
+        kebalikan: Vec<Action>,
+    ) -> Option<u64> {
+        if !aksi.iter().any(crate::transaksi::aksi_mengubah) || self.is_stopped() {
+            return None;
+        }
+        let label = crate::transaksi::label_transaksi(&aksi);
+        let checkpoint = crate::transaksi::Checkpoint {
+            id: 0,
+            label: label.clone(),
+            at_ms: now_ms(),
+            epoch: self.stop_epoch(),
+            aksi,
+            sebelum,
+            sesudah: sesudah.tanpa_isi(),
+            syarat,
+            vonis: vonis.status,
+            kebalikan,
+        };
+        let id = self
+            .transaksi
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .dorong(checkpoint, now_ms());
+        self.audit_best_effort(
+            "transaksi",
+            &format!(
+                "checkpoint={id} label={label} vonis={} terverifikasi={} gagal={} tidak_terukur={}",
+                vonis.status.label(),
+                vonis.terverifikasi,
+                vonis.gagal,
+                vonis.tidak_terukur
+            ),
+        );
+        Some(id)
+    }
+
+    /// Ringkasan tumpukan undo transaksi untuk panel:
+    /// (id, label, cap ms, vonis) tanpa isi apa pun.
+    pub fn transaksi_ringkasan(&self) -> Vec<(u64, String, u64, crate::transaksi::StatusPasca)> {
+        self.transaksi
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .ringkasan()
+    }
+
+    /// Tulis ulang byte berkas saat pemulihan checkpoint, dengan
+    /// penjaga yang sama seperti tulis berkas biasa (tanpa
+    /// mengikuti symlink, berkas internal SEMAR ditolak).
+    fn tulis_bytes_pulih(&self, path: &Path, isi: &[u8]) -> Result<(), String> {
+        self.reject_semar_internal_path(path, false)?;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() && !parent.is_dir() {
+                return Err(format!("direktori induk tidak ada: {}", parent.display()));
+            }
+        }
+        if std::fs::symlink_metadata(path)
+            .map(|meta| meta.file_type().is_symlink() || meta.is_dir())
+            .unwrap_or(false)
+        {
+            return Err(format!(
+                "tujuan pulih {} symlink/folder; tidak ditimpa",
+                path.display()
+            ));
+        }
+        let mut options = OpenOptions::new();
+        options.write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(crate::sandbox::oflags::NOFOLLOW);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.custom_flags(0x0020_0000);
+        }
+        let mut file = options
+            .open(path)
+            .map_err(|e| format!("gagal menulis pulih {}: {e}", path.display()))?;
+        file.set_len(0)
+            .and_then(|()| file.write_all(isi))
+            .and_then(|()| file.sync_all())
+            .map_err(|e| format!("gagal menulis pulih {}: {e}", path.display()))?;
+        // Baca ulang: pemulihan wajib terbukti, bukan diklaim.
+        let terbaca = std::fs::read(path)
+            .map_err(|e| format!("pulih {} tidak terbaca ulang: {e}", path.display()))?;
+        if terbaca != isi {
+            return Err(format!(
+                "pulih {} tidak terverifikasi: isi terbaca berbeda",
+                path.display()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Batalkan langkah/rencana terakhir dari checkpoint
+    /// transaksi. `None` bila tumpukan kosong/kedaluwarsa:
+    /// pemanggil jatuh ke undo lama.
+    fn batalkan_transaksi_terakhir(&self, transcript: &str) -> Option<Outcome> {
+        use crate::transaksi::LangkahPulih;
+        let checkpoint = self
+            .transaksi
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .ambil_terakhir(now_ms(), self.stop_epoch())?;
+        let sekarang = self.snapshot_ringan(&checkpoint.aksi);
+        let rencana = crate::transaksi::rencana_pulih(&checkpoint, &sekarang);
+        let mut berhasil: Vec<String> = Vec::new();
+        let mut gagal: Vec<String> = Vec::new();
+        let mut catatan: Vec<String> = Vec::new();
+        for langkah in &rencana {
+            let hasil: Result<(), String> = match langkah {
+                LangkahPulih::TulisUlang { path, isi } => self.tulis_bytes_pulih(path, isi),
+                LangkahPulih::HapusBaru { path } => {
+                    self.execute_delete_file(path, false, None).map(|_| ())
+                }
+                LangkahPulih::Clipboard { teks } => {
+                    self.desktop.copy_to_clipboard(teks).and_then(|()| {
+                        match self.desktop.read_clipboard() {
+                            Ok(terbaca) if terbaca == *teks => Ok(()),
+                            Ok(_) => Err("clipboard pulih tidak terverifikasi terbaca".into()),
+                            Err(_) => Ok(()),
+                        }
+                    })
+                }
+                LangkahPulih::FokusJendela { app, window_id } => {
+                    let aktif = self
+                        .desktop
+                        .activate_window(window_id)
+                        .or_else(|_| self.desktop.focus_app(app));
+                    aktif.and_then(|()| {
+                        let fokus = self
+                            .desktop
+                            .windows()
+                            .ok()
+                            .and_then(|ws| ws.into_iter().find(|w| w.focused));
+                        match fokus {
+                            Some(window) if window.app.eq_ignore_ascii_case(app) => Ok(()),
+                            Some(_) => {
+                                Err("fokus pulih tidak terverifikasi di aplikasi asal".into())
+                            }
+                            None => Ok(()),
+                        }
+                    })
+                }
+                LangkahPulih::Volume { persen, bisu } => {
+                    let persen_u8 = u8::try_from(*persen).unwrap_or(100);
+                    let mut hasil = self.desktop.set_volume_percent(persen_u8);
+                    if hasil.is_ok() {
+                        if let Ok(kini) = self.desktop.volume_status() {
+                            if *bisu && !kini.muted {
+                                hasil = self.desktop.volume(VolumeAction::Mute);
+                            } else if !*bisu && kini.muted {
+                                hasil = self.desktop.volume(VolumeAction::Unmute);
+                            }
+                        }
+                    }
+                    hasil
+                }
+                LangkahPulih::Kebalikan { aksi } => {
+                    let _suppress = FlagGuard::set(&SUPPRESS_RECEIPT, true);
+                    let _undo = FlagGuard::set(&SUPPRESS_UNDO_ENTRY, true);
+                    if classify_action(aksi) == Classification::Risky {
+                        self.execute_risky(aksi.clone()).map(|_| ())
+                    } else {
+                        let pesan = self.execute_trivial_inner(aksi);
+                        if pesan.starts_with("Gagal:") {
+                            Err(pesan)
+                        } else {
+                            Ok(())
+                        }
+                    }
+                }
+                LangkahPulih::TidakBisa { alasan } => {
+                    catatan.push(alasan.clone());
+                    continue;
+                }
+            };
+            match hasil {
+                Ok(()) => berhasil.push(langkah.label()),
+                Err(alasan) => gagal.push(format!("{}: {alasan}", langkah.label())),
+            }
+        }
+        // Verifikasi akhir terhadap keadaan sebelum transaksi.
+        let akhir = self.snapshot_ringan(&checkpoint.aksi);
+        let mut terverifikasi = 0usize;
+        let mut belum = 0usize;
+        for awal in &checkpoint.sebelum.berkas {
+            let kini = akhir.berkas_di(&awal.path);
+            let sama = match (awal.ada, kini) {
+                (false, Some(kini)) => !kini.ada,
+                (false, None) => true,
+                (true, Some(kini)) => {
+                    kini.ada
+                        && match (&awal.hash, &kini.hash) {
+                            (Some(a), Some(b)) => a == b,
+                            _ => kini.ukuran == awal.ukuran,
+                        }
+                }
+                (true, None) => false,
+            };
+            if sama {
+                terverifikasi += 1;
+            } else {
+                belum += 1;
+            }
+        }
+        if let Some(crate::transaksi::ClipboardSnapshot::Terbaca(teks)) =
+            &checkpoint.sebelum.clipboard
+        {
+            if matches!(
+                &akhir.clipboard,
+                Some(crate::transaksi::ClipboardSnapshot::Terbaca(kini)) if kini == teks
+            ) {
+                terverifikasi += 1;
+            } else {
+                belum += 1;
+            }
+        }
+        if gagal.is_empty() && catatan.is_empty() && belum == 0 {
+            // Selesai utuh: checkpoint tidak kembali ke tumpukan.
+        } else {
+            // Gagal sebagian: checkpoint kembali supaya Bos bisa
+            // mengulang perintah batalnya; rencana pulih dihitung
+            // ulang dari keadaan terbaru, jadi idempoten.
+            self.transaksi
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .dorong_kembali(checkpoint.clone());
+        }
+        *self.last_repeat.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.audit_best_effort(
+            "transaksi_batal",
+            &format!(
+                "checkpoint={} label={} berhasil={} gagal={} catatan={} terverifikasi={} belum={}",
+                checkpoint.id,
+                checkpoint.label,
+                berhasil.len(),
+                gagal.len(),
+                catatan.len(),
+                terverifikasi,
+                belum
+            ),
+        );
+        let mut pesan = if berhasil.is_empty() && gagal.is_empty() && catatan.is_empty() {
+            format!(
+                "Langkah terakhir ({}) sudah sama dengan keadaan sebelumnya, Bos; tidak ada yang perlu dipulihkan. Terverifikasi: {terverifikasi} target cocok.",
+                checkpoint.label
+            )
+        } else {
+            format!(
+                "Dibatalkan langkah terakhir ({}, checkpoint #{}): {} pemulihan berhasil, terverifikasi {terverifikasi} target kembali seperti sebelum.",
+                checkpoint.label,
+                checkpoint.id,
+                berhasil.len()
+            )
+        };
+        if !berhasil.is_empty() {
+            pesan.push_str(&format!(" Dipulihkan: {}.", berhasil.join("; ")));
+        }
+        if !gagal.is_empty() {
+            pesan.push_str(&format!(
+                " Gagal sebagian: {}. Checkpoint disimpan lagi; ulangi 'batalkan langkah terakhir' untuk mencoba sisanya.",
+                gagal.join("; ")
+            ));
+        }
+        if !catatan.is_empty() {
+            pesan.push_str(&format!(" Catatan: {}.", catatan.join("; ")));
+        }
+        if belum > 0 && gagal.is_empty() && catatan.is_empty() {
+            pesan.push_str(&format!(
+                " {belum} target belum terbukti kembali seperti sebelum."
+            ));
+        }
+        Some(Outcome::new(
+            transcript.to_string(),
+            "SEPELE".to_string(),
+            pesan,
+        ))
+    }
+
+    /// Perintah Bos membatalkan langkah terakhir (panel/CLI).
+    pub fn batalkan_langkah_terakhir(&self) -> Outcome {
+        let _gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_stopped() {
+            return Outcome::new(
+                "batalkan langkah terakhir".to_string(),
+                "GAGAL".to_string(),
+                "Gagal: SEMAR sedang berhenti darurat. Reset dulu untuk mengaktifkan lagi."
+                    .to_string(),
+            );
+        }
+        self.batalkan_transaksi_terakhir("batalkan langkah terakhir")
+            .unwrap_or_else(|| {
+                Outcome::new(
+                    "batalkan langkah terakhir".to_string(),
+                    "SEPELE".to_string(),
+                    "Belum ada langkah terakhir yang bisa dibatalkan, Bos.".to_string(),
+                )
+            })
+    }
+
+    /// Jalankan satu putaran konsolidasi memori sekarang juga:
+    /// episode termasker -> fakta/preferensi/kebiasaan + graf,
+    /// diterapkan ke memori berlapis tanpa menimpa titipan Bos,
+    /// dan disimpan persisten di sandbox.
+    pub fn konsolidasi_memori_sekarang(&self) -> String {
+        let sekarang_unix = now_unix() as i64;
+        let episode = self.daftar_episode_perintah();
+        let (kunci_titipan, kunci_turunan_lama) = {
+            let turunan = self
+                .konsolidasi
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .kunci_turunan
+                .clone();
+            let titipan = self
+                .memory
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .list(now_unix(), None)
+                .map(|entri| {
+                    entri
+                        .into_iter()
+                        .map(|e| e.key)
+                        .filter(|kunci| !turunan.contains(kunci))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            (titipan, turunan)
+        };
+        let laporan = crate::konsolidasi::konsolidasi_episode(
+            &episode,
+            &kunci_titipan,
+            sekarang_unix,
+            self.tz_offset_minutes(),
+        );
+        // Terapkan ke memori berlapis: preferensi ke lapisan
+        // preferensi, fakta/kebiasaan ke lapisan fakta, semua
+        // dengan TTL butirnya. Kunci turunan lama diperbarui,
+        // kunci baru ditambah; konflik apa pun dilewati jujur.
+        let mut diterapkan = 0usize;
+        let mut kunci_turunan_baru: Vec<String> = Vec::new();
+        {
+            let mut memory = self.memory.lock().unwrap_or_else(|e| e.into_inner());
+            for butir in &laporan.butir {
+                let lapisan = match butir.jenis {
+                    crate::konsolidasi::JenisKonsolidasi::Preferensi => MemoryLayer::Preference,
+                    _ => MemoryLayer::Fact,
+                };
+                let hasil = if kunci_turunan_lama.contains(&butir.kunci) {
+                    memory.update(
+                        now_unix(),
+                        Some(lapisan),
+                        &butir.kunci,
+                        &butir.nilai,
+                        Some(butir.ttl_detik),
+                    )
+                } else {
+                    memory.remember(
+                        now_unix(),
+                        lapisan,
+                        MemoryKind::Text,
+                        &butir.kunci,
+                        &butir.nilai,
+                        Some(butir.ttl_detik),
+                    )
+                };
+                if hasil.is_ok() {
+                    diterapkan += 1;
+                    kunci_turunan_baru.push(butir.kunci.clone());
+                }
+            }
+        }
+        let teks_simpan = crate::konsolidasi::serialisasi(&laporan.butir, &laporan.graf);
+        let simpan = save_small_state_file(
+            self.sandbox.root(),
+            ".semar-konsolidasi.txt",
+            ".semar-konsolidasi",
+            &teks_simpan,
+        );
+        let ringkasan = format!(
+            "{} {} butir diterapkan ke memori berlapis{}.",
+            laporan.ringkasan(),
+            diterapkan,
+            if simpan.is_ok() {
+                ""
+            } else {
+                " (simpan persisten gagal, hasil tetap hidup di RAM sesi ini)"
+            }
+        );
+        {
+            let mut keadaan = self.konsolidasi.lock().unwrap_or_else(|e| e.into_inner());
+            keadaan.butir = laporan.butir.clone();
+            keadaan.graf = laporan.graf.clone();
+            keadaan.kunci_turunan = kunci_turunan_baru;
+            keadaan.terakhir_ringkasan = Some(ringkasan.clone());
+            keadaan.penjadwal.catat_jalan(now_ms(), episode.len());
+        }
+        self.audit_best_effort(
+            "konsolidasi_memori",
+            &format!(
+                "episode={} fakta={} preferensi={} kebiasaan={} tepi={} diterapkan={} konflik={} rahasia={}",
+                laporan.episode_diproses,
+                laporan.fakta,
+                laporan.preferensi,
+                laporan.kebiasaan,
+                laporan.tepi_graf,
+                diterapkan,
+                laporan.dilewati_konflik,
+                laporan.dilewati_rahasia
+            ),
+        );
+        ringkasan
+    }
+
+    /// Konsolidasi hanya bila idle dan ada episode baru yang
+    /// cukup (atau `paksa`). Mengembalikan ringkasannya bila jalan.
+    pub fn konsolidasi_bila_idle(&self, paksa: bool) -> Option<String> {
+        if paksa {
+            return Some(self.konsolidasi_memori_sekarang());
+        }
+        let jumlah_episode = self
+            .wave
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .jumlah_episode_perintah();
+        let waktunya = {
+            let keadaan = self.konsolidasi.lock().unwrap_or_else(|e| e.into_inner());
+            let aktivitas = *self
+                .aktivitas_terakhir_ms
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            keadaan
+                .penjadwal
+                .waktunya(now_ms(), aktivitas, jumlah_episode)
+        };
+        waktunya.then(|| self.konsolidasi_memori_sekarang())
+    }
+
+    /// Butir konsolidasi terakhir (panel/lihat).
+    pub fn konsolidasi_butir(&self) -> Vec<crate::konsolidasi::ButirKonsolidasi> {
+        self.konsolidasi
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .butir
+            .clone()
+    }
+
+    /// Graf kebiasaan hasil konsolidasi terakhir.
+    pub fn graf_kebiasaan(&self) -> crate::konsolidasi::GrafKebiasaan {
+        self.konsolidasi
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .graf
+            .clone()
+    }
+
+    /// Pencarian hybrid BM25+TF-IDF+embedding atas butir
+    /// konsolidasi + episode termasker yang masih hidup.
+    pub fn cari_memori_hybrid(
+        &self,
+        kueri: &str,
+        k: usize,
+    ) -> Vec<crate::konsolidasi::HasilHybrid> {
+        let butir = self.konsolidasi_butir();
+        let mut indeks = crate::konsolidasi::IndeksHybrid::dari_butir(&butir);
+        indeks.tambah_episode(&self.daftar_episode_perintah());
+        indeks.cari(kueri, k, now_unix() as i64)
     }
 
     /// Usaha lokal terakhir sebelum perintah pemilik diteruskan
@@ -3921,8 +4782,64 @@ impl Engine {
         if is_stop {
             self.preempt();
         }
+        // Konsolidasi memori idle: hanya sesudah Bos idle cukup
+        // lama dan ada episode baru; tidak menyela berhenti
+        // darurat dan tidak jalan di tengah rencana guru.
+        if source != CommandSource::AiPlan && !is_stop {
+            let _ = self.konsolidasi_bila_idle(false);
+            *self
+                .aktivitas_terakhir_ms
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = now_ms();
+        }
         let gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
-        self.handle_command_locked(input, source, pre_resolved, Some(gate), false)
+        // Transaksi satu langkah: perintah tunggal yang mengubah
+        // keadaan di-checkpoint sebelum jalan dan syarat pascanya
+        // dinilai mesin sesudah jalan, supaya "batalkan langkah
+        // terakhir" bisa memulihkannya. Majemuk/rencana lokal
+        // meng-checkpoint rencananya sendiri di run_compound_segments.
+        let aksi_tunggal = if source != CommandSource::AiPlan && pre_resolved.is_none() {
+            let efektif = match source {
+                CommandSource::Voice => prepare_voice_command(input).ok(),
+                _ => Some(input.to_string()),
+            };
+            efektif
+                .and_then(|teks| parse_command(&teks, &self.app_names()).ok())
+                .filter(|aksi| {
+                    crate::transaksi::aksi_mengubah(aksi)
+                        && !matches!(aksi, Action::Stop | Action::Reset)
+                })
+        } else {
+            None
+        };
+        let checkpoint_tunggal = aksi_tunggal.as_ref().and_then(|aksi| {
+            if self.is_stopped() {
+                return None;
+            }
+            let sebelum = self.snapshot_ringan(std::slice::from_ref(aksi));
+            let syarat = self.syarat_rencana(std::slice::from_ref(aksi), &sebelum);
+            let before = self.capture_state(aksi);
+            Some((sebelum, syarat, before))
+        });
+        let mut outcome =
+            self.handle_command_locked(input, source, pre_resolved, Some(gate), false);
+        if let (Some(aksi), Some((sebelum, syarat, before))) = (aksi_tunggal, checkpoint_tunggal) {
+            if !outcome.failed {
+                let sesudah = self.snapshot_ringan(std::slice::from_ref(&aksi));
+                let vonis = crate::transaksi::verifikasi_pasca(&syarat, &sesudah);
+                if vonis.status == crate::transaksi::StatusPasca::Gagal {
+                    outcome.message = format!(
+                        "{}\n{} Langkah ini tidak diklaim berhasil penuh; 'batalkan langkah terakhir' memulihkan keadaan sebelumnya.",
+                        outcome.message,
+                        vonis.ringkasan()
+                    );
+                    outcome.speak = spoken_summary(&outcome.classification, &outcome.message);
+                }
+                let kebalikan = self.kebalikan_dari(&aksi, &before).into_iter().collect();
+                self.catat_checkpoint(vec![aksi], sebelum, &sesudah, syarat, &vonis, kebalikan);
+            }
+        }
+        outcome
     }
 
     /// Badan perintah dengan gerbang serial sudah dipegang:
@@ -3979,6 +4896,28 @@ impl Engine {
         }
 
         self.check_dnd_expiry();
+        // "Batalkan langkah terakhir": pulihkan checkpoint
+        // transaksi terakhir (berkas/clipboard/tab/volume +
+        // kebalikan). Tumpukan kosong/kedaluwarsa jatuh ke undo
+        // lama. Rencana AI dan segmen majemuk tidak bisa memicunya.
+        if source != CommandSource::AiPlan
+            && !follow_up_resolved
+            && crate::transaksi::frasa_batalkan_langkah(&effective)
+        {
+            if self.is_stopped() {
+                return Outcome::new(
+                    transcript,
+                    "GAGAL".to_string(),
+                    "Gagal: SEMAR sedang berhenti darurat. Reset dulu untuk mengaktifkan lagi."
+                        .to_string(),
+                );
+            }
+            if let Some(outcome) = self.batalkan_transaksi_terakhir(&transcript) {
+                return outcome;
+            }
+            let mut tanpa_gerbang: Option<std::sync::MutexGuard<'_, ()>> = None;
+            return self.undo_last(transcript, source, &mut tanpa_gerbang, now_ms(), None);
+        }
         if let Some(outcome) = self.handle_module_command(&transcript, &effective, source) {
             return outcome;
         }
@@ -5055,6 +5994,10 @@ impl Engine {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        self.transaksi
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         *self.last_repeat.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self
             .numbered_elements
@@ -6063,7 +7006,12 @@ impl Engine {
                     grounding_fingerprint.as_deref(),
                     ElementIntent::Activate,
                 )
-                .map_err(|reason| format!("elemen berubah sebelum eksekusi, batal: {reason}"))?;
+                .map_err(|reason| {
+                    format!(
+                        "elemen berubah sebelum eksekusi, batal: {reason}{}",
+                        self.saran_sembuh_selector(identity)
+                    )
+                })?;
                 self.audit(
                     "aksi_berisiko",
                     &format!(
@@ -6106,7 +7054,7 @@ impl Engine {
                         "SEMAR sedang berhenti darurat; elemen tidak diaktifkan".to_string()
                     );
                 }
-                self.desktop.activate_element(identity)?;
+                let jalur_aksi = aktifkan_elemen_fokus_bebas_dulu(&*self.desktop, identity)?;
                 let started = std::time::Instant::now();
                 let after = self.desktop.elements().ok();
                 let verdict = with_freshness(
@@ -6116,10 +7064,11 @@ impl Engine {
                 self.audit_best_effort(
                     "executed",
                     &format!(
-                        "kind=activate_element app={} role={} element={} verified={}",
+                        "kind=activate_element app={} role={} element={} jalur={} verified={}",
                         audit_app_label(&identity.app),
                         role.key(),
                         identity.digest_short(),
+                        jalur_aksi,
                         verdict.is_verified()
                     ),
                 );
@@ -6154,7 +7103,12 @@ impl Engine {
                     grounding_fingerprint.as_deref(),
                     ElementIntent::Type,
                 )
-                .map_err(|reason| format!("kolom berubah sebelum eksekusi, batal: {reason}"))?;
+                .map_err(|reason| {
+                    format!(
+                        "kolom berubah sebelum eksekusi, batal: {reason}{}",
+                        self.saran_sembuh_selector(identity)
+                    )
+                })?;
                 self.audit(
                     "aksi_berisiko",
                     &format!(
@@ -6189,7 +7143,7 @@ impl Engine {
                 if self.is_stopped() {
                     return Err("SEMAR sedang berhenti darurat; teks tidak diketik".to_string());
                 }
-                self.desktop.type_in_element(identity, text)?;
+                let jalur_aksi = ketik_elemen_fokus_bebas_dulu(&*self.desktop, identity, text)?;
                 let started = std::time::Instant::now();
                 let after = self.desktop.elements().ok();
                 let verdict = with_freshness(
@@ -6199,9 +7153,10 @@ impl Engine {
                 self.audit_best_effort(
                     "executed",
                     &format!(
-                        "kind=type_in_element app={} role=text_field element={} verified={}",
+                        "kind=type_in_element app={} role=text_field element={} jalur={} verified={}",
                         audit_app_label(&identity.app),
                         identity.digest_short(),
+                        jalur_aksi,
                         verdict.is_verified()
                     ),
                 );
@@ -7267,10 +8222,15 @@ impl Engine {
         segments: &[String],
         source: CommandSource,
     ) -> (Vec<String>, bool, Option<String>) {
-        // Perencana multi-langkah: tiap langkah dijalankan lalu
-        // diverifikasi mesin (handle_command_locked membaca
-        // ulang keadaan), kegagalan satu langkah menghentikan
-        // rencana di situ dengan laporan jujur.
+        // Perencana multi-langkah transaksional: checkpoint
+        // snapshot ringan diambil sebelum rencana jalan, tiap
+        // langkah dijalankan lalu syarat pascanya dinilai mesin
+        // dari keadaan yang dibaca ulang. Syarat pasca yang
+        // GAGAL menghentikan sisa rencana (langkah itu tidak
+        // diklaim berhasil); yang tidak terukur dilaporkan jujur
+        // dan rencana lanjut. Checkpoint prefix yang sudah jalan
+        // masuk tumpukan undo walau rencana berhenti di tengah,
+        // supaya "batalkan langkah terakhir" memulihkannya.
         let Some(rencana) = crate::perencana::susun_rencana(segments) else {
             return (
                 Vec::new(),
@@ -7279,8 +8239,26 @@ impl Engine {
             );
         };
         let total = rencana.langkah.len();
+        // Aksi persis tiap segmen untuk checkpoint/syarat pasca.
+        // Segmen yang tidak ter-parse persis (fuzzy lokal) tidak
+        // punya syarat turunan: vonisnya tidak terukur, bukan
+        // dikarang.
+        let aksi_segmen: Vec<Option<Action>> = segments
+            .iter()
+            .map(|segment| {
+                let expanded = self.expand_alias_segment(segment);
+                parse_command(&expanded, &self.app_names())
+                    .ok()
+                    .or_else(|| self.fuzzy_local_action(&expanded))
+            })
+            .collect();
+        let aksi_rencana: Vec<Action> = aksi_segmen.iter().flatten().cloned().collect();
+        let sebelum_rencana = self.snapshot_ringan(&aksi_rencana);
         let mut any_risky = false;
         let mut indeks = 0usize;
+        let mut vonis_langkah: Vec<crate::transaksi::VonisPasca> = Vec::new();
+        let mut aksi_jalan: Vec<Action> = Vec::new();
+        let mut kebalikan_jalan: Vec<Action> = Vec::new();
         let hasil = crate::perencana::jalankan_rencana(&rencana, |langkah| {
             let index = indeks;
             indeks += 1;
@@ -7309,6 +8287,11 @@ impl Engine {
             });
             let strict_chrome_focus = norm == "fokus chrome proses"
                 || ((norm == "fokus chrome" || norm == "focus chrome") && next_is_ketik);
+            let aksi = aksi_segmen.get(index).cloned().flatten();
+            let sebelum_langkah = aksi
+                .as_ref()
+                .map(|aksi| self.snapshot_ringan(std::slice::from_ref(aksi)));
+            let before_obs = aksi.as_ref().map(|aksi| self.capture_state(aksi));
             let outcome = if strict_chrome_focus {
                 self.fokus_chrome_proses(&expanded)
             } else {
@@ -7322,6 +8305,29 @@ impl Engine {
             {
                 return Err(outcome.message);
             }
+            // Post-condition langkah ini dinilai mesin sekarang.
+            if let (Some(aksi), Some(sebelum)) = (&aksi, &sebelum_langkah) {
+                let syarat = self.syarat_rencana(std::slice::from_ref(aksi), sebelum);
+                let sesudah = self.snapshot_ringan(std::slice::from_ref(aksi));
+                let vonis = crate::transaksi::verifikasi_pasca(&syarat, &sesudah);
+                let gagal = vonis.status == crate::transaksi::StatusPasca::Gagal;
+                vonis_langkah.push(vonis.clone());
+                aksi_jalan.push(aksi.clone());
+                if let Some(before) = &before_obs {
+                    if let Some(kebalikan) = self.kebalikan_dari(aksi, before) {
+                        kebalikan_jalan.push(kebalikan);
+                    }
+                }
+                if gagal {
+                    return Err(format!(
+                        "Langkah {}/{}: {} {} Sisa rencana tidak dijalankan; 'batalkan langkah terakhir' memulihkan keadaan sebelum rencana.",
+                        index + 1,
+                        total,
+                        outcome.message,
+                        vonis.ringkasan()
+                    ));
+                }
+            }
             Ok(format!(
                 "Langkah {}/{}: {}",
                 index + 1,
@@ -7330,7 +8336,24 @@ impl Engine {
             ))
         });
         let failure = hasil.ringkasan_gagal(total);
-        (hasil.selesai, any_risky, failure)
+        let mut pesan = hasil.selesai;
+        if !aksi_jalan.is_empty() {
+            let vonis_total = crate::transaksi::VonisPasca::gabung(&vonis_langkah);
+            let sesudah_rencana = self.snapshot_ringan(&aksi_jalan);
+            let syarat_total = self.syarat_rencana(&aksi_jalan, &sebelum_rencana);
+            self.catat_checkpoint(
+                aksi_jalan,
+                sebelum_rencana,
+                &sesudah_rencana,
+                syarat_total,
+                &vonis_total,
+                kebalikan_jalan,
+            );
+            if total > 1 {
+                pesan.push(vonis_total.ringkasan());
+            }
+        }
+        (pesan, any_risky, failure)
     }
 
     /// Langkah majemuk ketik_chrome dari pola otak lokal, bila
@@ -7604,6 +8627,82 @@ impl Engine {
                 })
             };
             return Some(self.module_outcome(transcript, "cari_web", result));
+        }
+
+        // --- konsolidasi memori idle + pencarian hybrid ---
+        // Hanya perintah Bos langsung: rencana guru tidak menulis
+        // atau membaca memori turunan lewat rute ini.
+        if source != CommandSource::AiPlan && is(&["konsolidasi memori", "konsolidasikan memori"]) {
+            let ringkasan = self.konsolidasi_memori_sekarang();
+            let butir = self.konsolidasi_butir();
+            let mut pesan = ringkasan;
+            for satu in butir.iter().take(8) {
+                pesan.push_str(&format!(
+                    "\n- [{}] {} = {} (dukungan {}, keyakinan {:.0} persen)",
+                    satu.jenis.label(),
+                    satu.kunci,
+                    satu.nilai,
+                    satu.dukungan,
+                    satu.keyakinan * 100.0
+                ));
+            }
+            return Some(self.module_outcome(transcript, "konsolidasi", Ok(pesan)));
+        }
+        if source != CommandSource::AiPlan {
+            if let Some(kueri) = arg_after("cari memori ") {
+                let hasil = self.cari_memori_hybrid(&kueri, 5);
+                let pesan = if hasil.is_empty() {
+                    format!(
+                        "Belum ada memori terkonsolidasi yang relevan dengan '{kueri}', Bos. Jalankan 'konsolidasi memori' sesudah beberapa perintah berhasil."
+                    )
+                } else {
+                    let mut teks = format!(
+                        "Memori relevan untuk '{kueri}' (hybrid BM25+TF-IDF+embedding lokal):"
+                    );
+                    for satu in &hasil {
+                        teks.push_str(&format!(
+                            "\n- [{}] {} (skor {:.2}; bm25 {:.2}, tfidf {:.2}, embedding {:.2})",
+                            satu.jenis.label(),
+                            satu.teks,
+                            satu.skor,
+                            satu.bm25,
+                            satu.tfidf,
+                            satu.embedding
+                        ));
+                    }
+                    teks
+                };
+                return Some(self.module_outcome(transcript, "cari_memori", Ok(pesan)));
+            }
+        }
+        if source != CommandSource::AiPlan && is(&["graf kebiasaan", "daftar konsolidasi"]) {
+            let graf = self.graf_kebiasaan();
+            let butir = self.konsolidasi_butir();
+            let mut pesan = format!(
+                "Graf kebiasaan: {} simpul intent, {} tepi urutan. Butir terkonsolidasi: {}.",
+                graf.simpul.len(),
+                graf.tepi.len(),
+                butir.len()
+            );
+            for tepi in graf.tepi.iter().take(8) {
+                pesan.push_str(&format!(
+                    "\n- sesudah {} sering {} ({} kali, peluang {:.0} persen)",
+                    tepi.dari.replace('_', " "),
+                    tepi.ke.replace('_', " "),
+                    tepi.bobot,
+                    tepi.peluang * 100.0
+                ));
+            }
+            for satu in butir.iter().take(8) {
+                let sisa_hari = (satu.kedaluwarsa_unix - now_unix() as i64).max(0) / 86_400;
+                pesan.push_str(&format!(
+                    "\n- [{}] {} = {} (TTL sisa {sisa_hari} hari)",
+                    satu.jenis.label(),
+                    satu.kunci,
+                    satu.nilai
+                ));
+            }
+            return Some(self.module_outcome(transcript, "graf_kebiasaan", Ok(pesan)));
         }
 
         // --- layar: rincian persis dari bukti terbaca ---
@@ -8189,6 +9288,143 @@ impl Engine {
 
     // ---- Fase 4: Mode Ajari / watcher / barge-in / SLM / MCP host / eval ----
 
+    /// Saran perbaikan selector dari snapshot segar saat
+    /// ikatan elemen gagal diverifikasi. Saran saja: patch
+    /// tidak pernah dijalankan/diterapkan otomatis ke
+    /// identitas terikat; pemilik menyebut elemen hasil
+    /// saran untuk mengikat ulang secara eksplisit.
+    fn saran_sembuh_selector(&self, identity: &crate::desktop_state::ElementIdentity) -> String {
+        let gagal = crate::sembuh::Selector {
+            app: identity.app.clone(),
+            element_id: identity.element_id.clone(),
+            role: identity.role,
+            name: identity.name.clone(),
+            bounds: identity.bounds,
+        };
+        match self.desktop.sembuhkan_selector(0, &gagal, &[]) {
+            Ok(patch) => format!(
+                "; saran perbaikan selector: {:?} {} skor {} margin {} (tidak dijalankan otomatis; sebutkan elemen itu untuk mengikat ulang)",
+                sanitize_display(&patch.baru.name),
+                patch.baru.role.key(),
+                patch.skor_milli,
+                patch.margin_milli
+            ),
+            Err(_) => String::new(),
+        }
+    }
+
+    // ---- Konteks terisolasi latar (pilar fokus-bebas) ----
+
+    /// Gerbang privasi konteks latar: membuka/menavigasi URL
+    /// publik adalah egress keluar laptop, jadi Mode Privasi
+    /// menahannya lewat `check_egress` yang sama dengan bridge.
+    /// Satu-satunya pengecualian `about:blank` persis (tanpa
+    /// spasi/kapital tambahan): halaman kosong lokal yang tidak
+    /// mengirim apa pun ke mana pun. Wajib dipanggil sebelum
+    /// sambungan CDP/navigasi apa pun.
+    fn cek_egress_konteks_latar(&self, url: &str) -> Result<(), String> {
+        if url == "about:blank" {
+            return Ok(());
+        }
+        self.check_egress(None).map(|_| ())
+    }
+
+    /// Buka konteks browser terisolasi di tab latar lewat
+    /// CDP loopback yang sama dengan sesi browser. URL
+    /// wajib lolos pagar `url_latar_boleh` dan gerbang
+    /// privasi `cek_egress_konteks_latar` sebelum CDP
+    /// disentuh; konteks lama ditutup sesudah yang baru
+    /// terbukti terbuka. Galat Chrome apa adanya (mis.
+    /// Target domain menolak di sesi tab) dilaporkan jujur.
+    pub fn konteks_terisolasi_buka(&self, url: &str) -> Result<String, String> {
+        if self.is_stopped() {
+            return Err("SEMAR sedang berhenti darurat; konteks latar tidak dibuka".to_string());
+        }
+        self.cek_egress_konteks_latar(url)?;
+        if !crate::cdp::url_latar_boleh(url) {
+            return Err(format!(
+                "URL konteks terisolasi ditolak pagar latar (hanya http/https publik atau about:blank): {url:?}"
+            ));
+        }
+        // Konteks baru dibuktikan terbuka dulu; yang lama
+        // baru ditutup sesudahnya, jadi kegagalan sambung
+        // tidak menghilangkan konteks yang sedang jalan.
+        let client = crate::cdp::connect_active_tab()?;
+        let konteks = crate::cdp::KonteksTerisolasi::buka(client, url)?;
+        let pesan = format!(
+            "Konteks terisolasi latar terbuka untuk {url} (target {}); tab Bos tidak disentuh.",
+            konteks.target_id
+        );
+        let lama = self
+            .konteks_terisolasi
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(konteks);
+        if let Some(lama) = lama {
+            let _ = lama.tutup();
+        }
+        self.audit_best_effort("konteks_terisolasi", "kind=buka url_latar=publik");
+        Ok(pesan)
+    }
+
+    pub fn konteks_terisolasi_navigasi(&self, url: &str) -> Result<String, String> {
+        if self.is_stopped() {
+            return Err("SEMAR sedang berhenti darurat; navigasi latar dibatalkan".to_string());
+        }
+        self.cek_egress_konteks_latar(url)?;
+        let mut slot = self
+            .konteks_terisolasi
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let konteks = slot.as_mut().ok_or("konteks terisolasi belum dibuka")?;
+        konteks.navigasi(url)
+    }
+
+    pub fn konteks_terisolasi_teks(&self, maks_karakter: usize) -> Result<String, String> {
+        let mut slot = self
+            .konteks_terisolasi
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let konteks = slot.as_mut().ok_or("konteks terisolasi belum dibuka")?;
+        konteks.teks_halaman(maks_karakter.clamp(1, 20_000))
+    }
+
+    pub fn konteks_terisolasi_tutup(&self) -> Result<String, String> {
+        let lama = self
+            .konteks_terisolasi
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        match lama {
+            Some(konteks) => {
+                konteks.tutup()?;
+                Ok("Konteks terisolasi latar ditutup dan dibuang.".to_string())
+            }
+            None => Ok("Konteks terisolasi memang belum terbuka.".to_string()),
+        }
+    }
+
+    // ---- Persistensi SkillSembuh (pilar penyembuhan diri) ----
+
+    pub fn skill_sembuh_daftar(&self) -> Vec<crate::sembuh::SkillSembuh> {
+        crate::sembuh::TokoSkillSembuh::baru(self.sandbox.root()).daftar()
+    }
+
+    pub fn skill_sembuh_simpan(
+        &self,
+        skill: &crate::sembuh::SkillSembuh,
+    ) -> Result<String, String> {
+        crate::sembuh::TokoSkillSembuh::baru(self.sandbox.root()).simpan(skill)?;
+        Ok(format!(
+            "Skill sembuh {:?} versi {} tersimpan lokal (keyakinan {} permille, terpromosi {}).",
+            skill.name, skill.version, skill.keyakinan_milli, skill.promoted
+        ))
+    }
+
+    pub fn skill_sembuh_hapus(&self, nama: &str) -> Result<bool, String> {
+        crate::sembuh::TokoSkillSembuh::baru(self.sandbox.root()).hapus(nama)
+    }
+
     pub fn ajari_mulai(&self, nama: &str) -> Result<String, String> {
         self.fase4
             .lock()
@@ -8242,11 +9478,50 @@ impl Engine {
         nama: &str,
         nilai: &std::collections::BTreeMap<String, String>,
     ) -> Result<String, String> {
+        self.ajari_putar_manifest(nama, nilai, None)
+    }
+
+    /// Seperti `ajari_putar`, tetapi bila manifest
+    /// kapabilitas berjenis skill terdaftar untuk nama ini,
+    /// langkah hasil substitusi parameter wajib lolos
+    /// manifest SEBELUM langkah pertama jalan (token
+    /// URL/path absolut di luar manifest membatalkan
+    /// seluruh putaran, bukan berhenti di tengah sesudah
+    /// sebagian jalan). Tanpa manifest terdaftar, skill
+    /// ajaran Bos sendiri jalan seperti biasa.
+    pub fn ajari_putar_manifest(
+        &self,
+        nama: &str,
+        nilai: &std::collections::BTreeMap<String, String>,
+        manifest: Option<&crate::kapabilitas::ManifestKapabilitas>,
+    ) -> Result<String, String> {
         let skill = self
             .ajari_daftar()
             .into_iter()
             .find(|s| s.nama.eq_ignore_ascii_case(nama))
             .ok_or_else(|| format!("skill ajaran {nama:?} tidak ditemukan"))?;
+        if let Some(manifest) = manifest {
+            if manifest.jenis != crate::kapabilitas::JenisKapabilitas::Skill
+                || !manifest.nama.eq_ignore_ascii_case(&skill.nama)
+            {
+                return Err(format!(
+                    "manifest {} ({}) tidak cocok untuk skill ajaran {:?}; putaran batal",
+                    manifest.nama,
+                    manifest.jenis.label(),
+                    skill.nama
+                ));
+            }
+            let langkah = skill.isi(nilai)?;
+            let perintah: Vec<String> = langkah.iter().map(|l| l.perintah.clone()).collect();
+            if let crate::kapabilitas::KeputusanKapabilitas::Tolak { alasan } =
+                crate::fase4::cek_langkah_skill_manifest(manifest, &perintah)
+            {
+                return Err(format!(
+                    "manifest kapabilitas skill {:?} menolak putaran sebelum langkah pertama: {alasan}",
+                    skill.nama
+                ));
+            }
+        }
         let pesan_terakhir = std::cell::RefCell::new(String::new());
         let laporan = crate::fase4::putar_ulang_ajaran(
             &skill,
@@ -12575,6 +13850,17 @@ impl Engine {
         }
         let carry_attempts = carry.attempts;
         let epoch_awal = self.stop_epoch();
+        // Checkpoint transaksi rencana guru: snapshot ringan
+        // sebelum rencana jalan; vonis per langkah diisi driver.
+        let aksi_rencana: Vec<Action> = commands
+            .iter()
+            .filter_map(|command| parse_command(command, &self.app_names()).ok())
+            .collect();
+        let sebelum_rencana = self.snapshot_ringan(&aksi_rencana);
+        self.vonis_langkah_rencana
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         let base_seq = *self.commit_seq.lock().unwrap_or_else(|e| e.into_inner());
         // Pencatatan otomatis dimatikan hanya di thread rencana
         // ini; commit per langkah yang mencatat receipt-nya.
@@ -12621,6 +13907,43 @@ impl Engine {
                     snapshot,
                 });
             }
+        }
+        // Checkpoint prefix rencana yang benar-benar jalan masuk
+        // tumpukan undo, walau rencana berhenti di tengah.
+        {
+            let vonis_langkah = std::mem::take(
+                &mut *self
+                    .vonis_langkah_rencana
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()),
+            );
+            let aksi_jalan: Vec<Action> = report
+                .steps
+                .iter()
+                .filter_map(|step| parse_command(&step.command, &self.app_names()).ok())
+                .collect();
+            if !aksi_jalan.is_empty() && self.stop_epoch() == epoch_awal {
+                let vonis_total = crate::transaksi::VonisPasca::gabung(&vonis_langkah);
+                let sesudah_rencana = self.snapshot_ringan(&aksi_jalan);
+                let syarat_total = self.syarat_rencana(&aksi_jalan, &sebelum_rencana);
+                let kebalikan: Vec<Action> = report
+                    .undo_actions
+                    .iter()
+                    .map(|(_, aksi, _)| aksi.clone())
+                    .collect();
+                self.catat_checkpoint(
+                    aksi_jalan,
+                    sebelum_rencana,
+                    &sesudah_rencana,
+                    syarat_total,
+                    &vonis_total,
+                    kebalikan,
+                );
+            }
+            *self
+                .aktivitas_terakhir_ms
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = now_ms();
         }
         for event in &report.events {
             self.audit_best_effort("loop", event);
@@ -14791,14 +16114,36 @@ impl LoopDriver for EngineLoopDriver<'_> {
                 resolved_action: Some(resolved),
             };
         }
+        // Checkpoint ringan langkah ini sebelum jalan: syarat
+        // pascanya dinilai mesin dari keadaan sesudah yang dibaca
+        // ulang, bukan dari laporan eksekutor.
+        let sebelum_transaksi = self.engine.snapshot_ringan(std::slice::from_ref(&resolved));
         let outcome = self.engine.handle_loop_command(command, resolved.clone());
-        let (status, message) = if outcome.classification == "KLARIFIKASI" {
+        let (mut status, mut message) = if outcome.classification == "KLARIFIKASI" {
             (StepStatus::Clarify, outcome.message.clone())
         } else if outcome.failed {
             (StepStatus::Failed, outcome.message.clone())
         } else {
             (StepStatus::Executed, outcome.message.clone())
         };
+        if status == StepStatus::Executed {
+            let syarat = self
+                .engine
+                .syarat_rencana(std::slice::from_ref(&resolved), &sebelum_transaksi);
+            let sesudah_transaksi = self.engine.snapshot_ringan(std::slice::from_ref(&resolved));
+            let vonis = crate::transaksi::verifikasi_pasca(&syarat, &sesudah_transaksi);
+            message = format!("{message} {}", vonis.ringkasan());
+            if vonis.status == crate::transaksi::StatusPasca::Gagal {
+                // Post-condition gagal: langkah tidak diklaim
+                // berhasil dan sisa rencana berhenti di loop.
+                status = StepStatus::Failed;
+            }
+            self.engine
+                .vonis_langkah_rencana
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(vonis);
+        }
         let after = self.engine.capture_state(action);
         let observation = self.observation(action, &before, &after);
         let typed_candidates = self.typed_candidates(action, &after);

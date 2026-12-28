@@ -84,7 +84,11 @@ pub mod json {
         }
         pub fn as_i64(&self) -> Option<i64> {
             match self {
-                Value::Num(n) if n.fract() == 0.0 && *n >= -9.0e15 && *n <= 9.0e15 => {
+                Value::Num(n)
+                    if n.fract() == 0.0
+                        && *n >= -9_007_199_254_740_992.0
+                        && *n <= 9_007_199_254_740_992.0 =>
+                {
                     Some(*n as i64)
                 }
                 _ => None,
@@ -110,7 +114,7 @@ pub mod json {
                 Value::Bool(true) => out.push_str("true"),
                 Value::Bool(false) => out.push_str("false"),
                 Value::Num(n) => {
-                    if n.fract() == 0.0 && n.abs() <= 9.0e15 {
+                    if n.fract() == 0.0 && n.abs() <= 9_007_199_254_740_992.0 {
                         out.push_str(&format!("{}", *n as i64));
                     } else {
                         out.push_str(&format!("{n}"));
