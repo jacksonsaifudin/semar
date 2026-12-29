@@ -1326,6 +1326,186 @@ pub fn json_samples(body: &str) -> Option<Vec<Vec<f64>>> {
     })
 }
 
+/// Ada kunci ini di tingkat atas objek JSON? Struktural:
+/// kunci di dalam string/objek bersarang tidak dihitung.
+fn ada_kunci_tingkat_atas(body: &str, field: &str) -> bool {
+    let mut parser = JsonParser {
+        chars: body.chars().peekable(),
+    };
+    parser.skip_ws();
+    if parser.next() != Some('{') {
+        return false;
+    }
+    parser.skip_ws();
+    if parser.peek() == Some('}') {
+        return false;
+    }
+    loop {
+        parser.skip_ws();
+        let Some(key) = parser.string() else {
+            return false;
+        };
+        if key == field {
+            return true;
+        }
+        parser.skip_ws();
+        if parser.next() != Some(':') || parser.skip_value(0).is_none() {
+            return false;
+        }
+        parser.skip_ws();
+        match parser.next() {
+            Some(',') => continue,
+            _ => return false,
+        }
+    }
+}
+
+/// Parser ketat field `langkah` pilot: array maks 8 objek
+/// string-saja {tujuan,target|label,harapan,harapan_label,
+/// kebalikan,alternatif}; field asing/kunci dobel/nilai
+/// bukan string ditolak. `None` = field tidak ada (rencana
+/// satu langkah lama dari tujuan/target).
+pub fn parse_langkah_pilot(
+    body: &str,
+) -> Option<Result<crate::pilot_runtime::RencanaPilot, String>> {
+    use crate::pilot_runtime::{HarapanLangkah, LangkahPilot, RencanaPilot};
+    let hasil = scan_object(body, "langkah", |parser| {
+        let parse_array = |parser: &mut JsonParser<'_>| -> Result<RencanaPilot, String> {
+            parser.skip_ws();
+            if parser.next() != Some('[') {
+                return Err("field langkah wajib array objek".to_string());
+            }
+            let mut langkah: Vec<LangkahPilot> = Vec::new();
+            parser.skip_ws();
+            if parser.peek() == Some(']') {
+                parser.next();
+                let rencana = RencanaPilot { langkah };
+                rencana.validasi()?;
+                return Ok(rencana);
+            }
+            loop {
+                if langkah.len() >= crate::pilot_runtime::MAKS_LANGKAH_PILOT {
+                    return Err("langkah pilot maks 8".to_string());
+                }
+                parser.skip_ws();
+                if parser.next() != Some('{') {
+                    return Err("tiap langkah pilot wajib objek".to_string());
+                }
+                let mut tujuan = String::new();
+                let mut target = String::new();
+                let mut harapan_nama = String::new();
+                let mut harapan_label = String::new();
+                let mut kebalikan: Option<String> = None;
+                let mut alternatif: Option<String> = None;
+                let mut tujuan_seen = false;
+                let mut target_seen = false;
+                let mut harapan_label_seen = false;
+                let mut seen: Vec<String> = Vec::new();
+                parser.skip_ws();
+                if parser.peek() == Some('}') {
+                    parser.next();
+                } else {
+                    loop {
+                        parser.skip_ws();
+                        let key = parser.string().ok_or("kunci langkah pilot tidak sah")?;
+                        if seen.contains(&key) {
+                            return Err("kunci langkah pilot dobel".to_string());
+                        }
+                        seen.push(key.clone());
+                        parser.skip_ws();
+                        if parser.next() != Some(':') {
+                            return Err("objek langkah pilot tidak sah".to_string());
+                        }
+                        parser.skip_ws();
+                        let nilai = parser.string().ok_or("nilai langkah pilot wajib string")?;
+                        match key.as_str() {
+                            // Alias tidak boleh hadir berpasangan:
+                            // yang kedua menimpa yang pertama
+                            // diam-diam adalah kunci dobel semantik.
+                            "tujuan" | "goal" => {
+                                if tujuan_seen {
+                                    return Err("kunci langkah pilot dobel".to_string());
+                                }
+                                tujuan_seen = true;
+                                tujuan = nilai;
+                            }
+                            "target" | "label" => {
+                                if target_seen {
+                                    return Err("kunci langkah pilot dobel".to_string());
+                                }
+                                target_seen = true;
+                                target = nilai;
+                            }
+                            "harapan" => harapan_nama = nilai,
+                            "harapan_label" => {
+                                harapan_label_seen = true;
+                                harapan_label = nilai;
+                            }
+                            "kebalikan" => kebalikan = Some(nilai),
+                            "alternatif" => alternatif = Some(nilai),
+                            _ => return Err(format!("field langkah pilot tidak dikenal: {key}")),
+                        }
+                        parser.skip_ws();
+                        match parser.next() {
+                            Some(',') => continue,
+                            Some('}') => break,
+                            _ => return Err("objek langkah pilot tidak sah".to_string()),
+                        }
+                    }
+                }
+                if target.trim().is_empty() {
+                    return Err("tiap langkah pilot wajib target/label".to_string());
+                }
+                if tujuan.trim().is_empty() {
+                    tujuan = target.clone();
+                }
+                if harapan_label_seen && harapan_nama != "label_muncul" {
+                    return Err("harapan_label hanya sah bersama harapan label_muncul".to_string());
+                }
+                let harapan = match harapan_nama.as_str() {
+                    "" | "wilayah_berubah" => HarapanLangkah::WilayahBerubah,
+                    "target_hilang" => HarapanLangkah::TargetHilang,
+                    "sinyal_berubah" => HarapanLangkah::SinyalBerubah,
+                    "label_muncul" => {
+                        if harapan_label.trim().is_empty() {
+                            return Err("harapan label_muncul wajib harapan_label".to_string());
+                        }
+                        HarapanLangkah::LabelMuncul(harapan_label)
+                    }
+                    lain => return Err(format!("harapan langkah tidak dikenal: {lain}")),
+                };
+                langkah.push(LangkahPilot {
+                    tujuan,
+                    target_label: target,
+                    harapan,
+                    kebalikan_label: kebalikan,
+                    alternatif_label: alternatif,
+                });
+                parser.skip_ws();
+                match parser.next() {
+                    Some(',') => continue,
+                    Some(']') => break,
+                    _ => return Err("array langkah pilot tidak sah".to_string()),
+                }
+            }
+            let rencana = RencanaPilot { langkah };
+            rencana.validasi()?;
+            Ok(rencana)
+        };
+        Some(parse_array(parser))
+    });
+    match hasil {
+        Some(hasil) => Some(hasil),
+        // Bedakan field langkah yang rusak dari kata langkah
+        // di dalam nilai/objek bersarang: hanya kunci tingkat
+        // atas yang dihitung, secara struktural.
+        None if ada_kunci_tingkat_atas(body, "langkah") => {
+            Some(Err("field langkah pilot tidak sah".to_string()))
+        }
+        None => None,
+    }
+}
+
 struct JsonParser<'a> {
     chars: std::iter::Peekable<std::str::Chars<'a>>,
 }
@@ -2222,14 +2402,27 @@ fn handle_pilot_route(
             let target = json_string_field(body, "target")
                 .or_else(|| json_string_field(body, "label"))
                 .unwrap_or_default();
-            if tujuan.trim().is_empty() {
+            // Rencana multi-langkah field `langkah` (array
+            // objek ketat maks 8); tanpa itu kompatibilitas
+            // lama tujuan/target = rencana satu langkah.
+            let rencana = match parse_langkah_pilot(body) {
+                Some(Ok(rencana)) => Some(rencana),
+                Some(Err(alasan)) => {
+                    return (
+                        400,
+                        format!("{{\"ok\":false,\"message\":{}}}", escape_json(&alasan)),
+                    );
+                }
+                None => None,
+            };
+            if rencana.is_none() && tujuan.trim().is_empty() {
                 return (
                     400,
-                    "{\"ok\":false,\"message\":\"tujuan pilot wajib diisi (field tujuan/goal).\"}"
+                    "{\"ok\":false,\"message\":\"tujuan pilot wajib diisi (field tujuan/goal atau langkah).\"}"
                         .to_string(),
                 );
             }
-            if engine.pilot_sedang_berjalan() {
+            if engine.pilot_sedang_berjalan() || engine.bench_sedang_berjalan() {
                 return (
                     409,
                     "{\"ok\":false,\"message\":\"pilot lain sedang berjalan; tunggu selesai atau Berhenti Darurat.\"}"
@@ -2254,7 +2447,10 @@ fn handle_pilot_route(
                         std::thread::sleep(std::time::Duration::from_millis(100));
                     }
                 });
-                let hasil = engine.jalankan_pilot(&tujuan, &target);
+                let hasil = match &rencana {
+                    Some(rencana) => engine.jalankan_rencana_pilot(rencana),
+                    None => engine.jalankan_pilot(&tujuan, &target),
+                };
                 selesai_pantau.store(true, std::sync::atomic::Ordering::SeqCst);
                 hasil
             });
@@ -2308,10 +2504,10 @@ fn handle_pilot_route(
             let tujuan = json_string_field(body, "tujuan").unwrap_or_default();
             // Permintaan kedua yang ditolak tidak boleh membalik
             // label fase HUD benchmark pertama yang masih jalan.
-            if engine.bench_sedang_berjalan() {
+            if engine.bench_sedang_berjalan() || engine.pilot_sedang_berjalan() {
                 return (
                     409,
-                    "{\"ok\":false,\"mock\":false,\"message\":\"benchmark pilot nyata lain sedang berjalan; tunggu selesai\"}"
+                    "{\"ok\":false,\"mock\":false,\"message\":\"benchmark/pilot lain sedang berjalan; tunggu selesai\"}"
                         .to_string(),
                 );
             }

@@ -966,6 +966,11 @@ impl KlienVlm {
     /// Ollama/model tidak ada; pemanggil boleh tetap mencoba
     /// jalur cepat UIA/DOM tanpa VLM.
     pub fn hangatkan(&self, abort: &AtomicBool) -> Result<f64, String> {
+        self.hangatkan_cek(&|| abort.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    /// Warm-up dengan predikat abort gabungan (darurat/batal tugas).
+    pub fn hangatkan_cek(&self, abort: &dyn Fn() -> bool) -> Result<f64, String> {
         let endpoint = validasi_url_vlm(&self.konfig.url)?;
         if self.konfig.model.trim().is_empty() {
             return Err("model VLM kosong (SEMAR_VLM_MODEL)".to_string());
@@ -986,7 +991,7 @@ impl KlienVlm {
         // Cold start memuat model bisa puluhan detik di laptop
         // kecil: watchdog warm-up jauh lebih longgar dari
         // watchdog iterasi, tetap abortable Berhenti Darurat.
-        match crate::otak::send_watchdog_flag(
+        match crate::otak::send_watchdog_cek(
             &self.transport,
             &spec,
             TIMEOUT_HANGATKAN_VLM,
@@ -1014,6 +1019,19 @@ impl KlienVlm {
         crop: &CropPilot,
         tujuan: &str,
         abort: &AtomicBool,
+    ) -> HasilVlm {
+        self.tanya_cek(paket, crop, tujuan, &|| {
+            abort.load(std::sync::atomic::Ordering::SeqCst)
+        })
+    }
+
+    /// Tanya dengan predikat abort gabungan (darurat/batal tugas).
+    pub fn tanya_cek(
+        &self,
+        paket: &PaketSom,
+        crop: &CropPilot,
+        tujuan: &str,
+        abort: &dyn Fn() -> bool,
     ) -> HasilVlm {
         let endpoint = match validasi_url_vlm(&self.konfig.url) {
             Ok(e) => e,
@@ -1047,7 +1065,7 @@ impl KlienVlm {
             // (dengan_timeout bisa menaikkannya melewati 16).
             max_time_detik: Some(self.timeout.as_secs().saturating_add(5).max(16)),
         };
-        match crate::otak::send_watchdog_flag(
+        match crate::otak::send_watchdog_cek(
             &self.transport,
             &spec,
             self.timeout,

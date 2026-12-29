@@ -876,6 +876,16 @@ fn nilai_syarat(syarat: &SyaratPasca, sesudah: &SnapshotRingan) -> StatusPasca {
     }
 }
 
+/// Info pengelompokan checkpoint klik pilot satu tugas:
+/// id tugas, label kebalikan kompensasi yang dinyatakan
+/// langkah itu (mis. "Batal"), dan label langkah asalnya.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InfoGrupCheckpoint {
+    pub grup: u64,
+    pub kebalikan_label: Option<String>,
+    pub label_langkah: Option<String>,
+}
+
 /// Satu checkpoint transaksi yang bisa dibatalkan.
 #[derive(Debug, Clone)]
 pub struct Checkpoint {
@@ -893,6 +903,50 @@ pub struct Checkpoint {
     pub vonis: StatusPasca,
     /// Aksi kebalikan per langkah, urutan asal.
     pub kebalikan: Vec<Action>,
+    /// Grup tugas pilot pemilik checkpoint ini (None =
+    /// transaksi biasa). Checkpoint bergrup di-undo bersama
+    /// lewat "batalkan tugas terakhir".
+    pub grup: Option<u64>,
+    /// Label kebalikan kompensasi langkah pilot ini, bila
+    /// dinyatakan rencana; None = dampak kliknya jujur
+    /// tidak terpulihkan mesin.
+    pub kebalikan_label: Option<String>,
+    /// Kompensasi kebalikan langkah ini sudah berhasil pada
+    /// percobaan undo sebelumnya: kebalikan_label dikosongkan
+    /// agar tidak diklik lagi, tetapi langkahnya bukan
+    /// "tanpa kebalikan terdeklarasi" pada retry.
+    pub kompensasi_selesai: bool,
+    /// Label target langkah pilot ini (disebut Bos sendiri).
+    pub label_langkah: Option<String>,
+}
+
+/// Langkah ini benar-benar tanpa kebalikan terdeklarasi?
+/// Yang kompensasinya sudah berhasil pada retry undo
+/// sebelumnya bukan termasuk: pesannya tidak boleh
+/// menyesatkan seolah tidak pernah ada kebalikan.
+pub fn langkah_tanpa_kebalikan(checkpoint: &Checkpoint) -> bool {
+    checkpoint.kebalikan_label.is_none() && !checkpoint.kompensasi_selesai
+}
+
+/// Fase snapshot undo grup: pulihkan checkpoint urutan
+/// terbalik, memeriksa abort SEBELUM tiap pemulihan.
+/// Abort yang sudah aktif sebelum fase mulai berarti nol
+/// pemulihan (fokus/clipboard tidak disentuh sama sekali);
+/// abort di tengah menghentikan sisanya. Mengembalikan
+/// hasil yang sempat jalan + apakah dihentikan abort.
+pub fn pulihkan_snapshot_grup<T>(
+    grup: &[Checkpoint],
+    abort: &dyn Fn() -> bool,
+    mut pulih: impl FnMut(&Checkpoint) -> T,
+) -> (Vec<T>, bool) {
+    let mut hasil = Vec::new();
+    for checkpoint in grup.iter().rev() {
+        if abort() {
+            return (hasil, true);
+        }
+        hasil.push(pulih(checkpoint));
+    }
+    (hasil, false)
 }
 
 impl Checkpoint {
@@ -1100,29 +1154,70 @@ impl TumpukanTransaksi {
         self.berikut_id = self.berikut_id.saturating_add(1);
         let id = checkpoint.id;
         let epoch = checkpoint.epoch;
-        self.entri
-            .retain(|lama| !lama.kedaluwarsa(sekarang_ms, epoch));
+        self.bersihkan_kedaluwarsa(sekarang_ms, epoch);
+        let grup_baru = checkpoint.grup;
         self.entri.push(checkpoint);
-        while self.entri.len() > MAKS_TUMPUKAN_TRANSAKSI
-            || (self.total_isi() > MAKS_TOTAL_TUMPUKAN && self.entri.len() > 1)
-        {
-            self.entri.remove(0);
-        }
+        self.eviksi_sampai_batas(grup_baru, true);
         id
+    }
+
+    /// Buang entri kedaluwarsa. Grup yang sebagian entrinya
+    /// kedaluwarsa dibuang utuh: sisa separuh grup tidak boleh
+    /// nanti diklaim sebagai undo tugas yang utuh.
+    fn bersihkan_kedaluwarsa(&mut self, sekarang_ms: u64, epoch: u64) {
+        let grup_rusak: Vec<u64> = self
+            .entri
+            .iter()
+            .filter(|lama| lama.kedaluwarsa(sekarang_ms, epoch))
+            .filter_map(|lama| lama.grup)
+            .collect();
+        self.entri.retain(|lama| {
+            !lama.kedaluwarsa(sekarang_ms, epoch)
+                && lama.grup.is_none_or(|grup| !grup_rusak.contains(&grup))
+        });
+    }
+
+    /// Eviksi sampai batas jumlah (dan byte bila diminta).
+    /// Grup lama dibuang utuh, tidak pernah separuh; grup
+    /// terlindung (tugas aktif / grup yang sedang didorong
+    /// kembali) tidak disentuh. Bila semua terlindung,
+    /// biarkan melebihi batas daripada kehilangan undo
+    /// diam-diam.
+    fn eviksi_sampai_batas(&mut self, grup_terlindung: Option<u64>, batas_byte: bool) {
+        while self.entri.len() > MAKS_TUMPUKAN_TRANSAKSI
+            || (batas_byte && self.total_isi() > MAKS_TOTAL_TUMPUKAN && self.entri.len() > 1)
+        {
+            let Some(indeks) = self
+                .entri
+                .iter()
+                .position(|lama| grup_terlindung.is_none() || lama.grup != grup_terlindung)
+            else {
+                break;
+            };
+            // Entri terakhir adalah yang baru didorong; jangan
+            // membuangnya sendiri demi batas byte.
+            if indeks + 1 >= self.entri.len() && self.entri.len() <= MAKS_TUMPUKAN_TRANSAKSI {
+                break;
+            }
+            match self.entri[indeks].grup {
+                Some(grup) => self.entri.retain(|lama| lama.grup != Some(grup)),
+                None => {
+                    self.entri.remove(indeks);
+                }
+            }
+        }
     }
 
     /// Intip checkpoint terakhir yang masih sah.
     pub fn intip(&mut self, sekarang_ms: u64, epoch: u64) -> Option<&Checkpoint> {
-        self.entri
-            .retain(|lama| !lama.kedaluwarsa(sekarang_ms, epoch));
+        self.bersihkan_kedaluwarsa(sekarang_ms, epoch);
         self.entri.last()
     }
 
     /// Ambil (pop) checkpoint terakhir yang masih sah. Yang
     /// kedaluwarsa/epoch lama dibuang, tidak dihidupkan lagi.
     pub fn ambil_terakhir(&mut self, sekarang_ms: u64, epoch: u64) -> Option<Checkpoint> {
-        self.entri
-            .retain(|lama| !lama.kedaluwarsa(sekarang_ms, epoch));
+        self.bersihkan_kedaluwarsa(sekarang_ms, epoch);
         self.entri.pop()
     }
 
@@ -1130,10 +1225,103 @@ impl TumpukanTransaksi {
     /// sebagian: Bos bisa mengulang perintah batalnya).
     pub fn dorong_kembali(&mut self, mut checkpoint: Checkpoint) {
         normalisasi_kebalikan_checkpoint(&mut checkpoint);
+        let grup = checkpoint.grup;
         self.entri.push(checkpoint);
-        while self.entri.len() > MAKS_TUMPUKAN_TRANSAKSI {
-            self.entri.remove(0);
+        self.eviksi_sampai_batas(grup, false);
+    }
+
+    /// Grup checkpoint tertua (untuk pagar eviksi grup aktif).
+    pub fn grup_tertua(&self) -> Option<u64> {
+        self.entri.first().and_then(|c| c.grup)
+    }
+
+    /// Ambil checkpoint grup tugas teratas yang berurutan
+    /// tanpa selingan aksi lain. Menolak jujur bila teratas
+    /// bukan grup pilot atau grup yang sama muncul lagi di
+    /// bawah selingan (undo tugas tidak boleh melompati aksi
+    /// Bos yang menyela). Hasil urutan kronologis.
+    pub fn ambil_grup_teratas(
+        &mut self,
+        sekarang_ms: u64,
+        epoch: u64,
+    ) -> Result<Vec<Checkpoint>, String> {
+        let grup_rusak: Vec<u64> = self
+            .entri
+            .iter()
+            .filter(|lama| lama.kedaluwarsa(sekarang_ms, epoch))
+            .filter_map(|lama| lama.grup)
+            .collect();
+        self.entri
+            .retain(|lama| !lama.kedaluwarsa(sekarang_ms, epoch));
+        // Grup teratas yang sebagian entrinya kedaluwarsa
+        // tidak utuh lagi: tolak jujur, jangan mengembalikan
+        // separuh grup atau melompat ke tugas yang lebih lama.
+        let teratas_rusak = self
+            .entri
+            .last()
+            .and_then(|teratas| teratas.grup)
+            .is_some_and(|grup| grup_rusak.contains(&grup));
+        // Semua sisa grup rusak dibuang utuh sekarang juga,
+        // termasuk yang di bawah grup teratas: kalau hanya
+        // entri kedaluwarsanya yang dibuang, sisa separuh grup
+        // di bawah akan bocor dan ter-undo seolah utuh pada
+        // panggilan berikutnya.
+        self.entri
+            .retain(|lama| lama.grup.is_none_or(|grup| !grup_rusak.contains(&grup)));
+        if teratas_rusak {
+            return Err(
+                "sebagian checkpoint tugas pilot sudah kedaluwarsa; undo tugas ditolak \
+                 karena grupnya tidak utuh lagi"
+                    .to_string(),
+            );
         }
+        let Some(teratas) = self.entri.last() else {
+            return Err("belum ada tugas pilot yang bisa dibatalkan".to_string());
+        };
+        let Some(grup) = teratas.grup else {
+            return Err(
+                "checkpoint teratas bukan tugas pilot; ada aksi lain sesudah tugas itu,                  batalkan satu-satu dengan 'batalkan langkah terakhir'"
+                    .to_string(),
+            );
+        };
+        let mut jumlah = 0usize;
+        for entri in self.entri.iter().rev() {
+            if entri.grup == Some(grup) {
+                jumlah += 1;
+            } else {
+                break;
+            }
+        }
+        if self.entri[..self.entri.len() - jumlah]
+            .iter()
+            .any(|entri| entri.grup == Some(grup))
+        {
+            return Err(
+                "checkpoint tugas pilot terselingi aksi lain; undo tugas ditolak,                  batalkan satu-satu dengan 'batalkan langkah terakhir'"
+                    .to_string(),
+            );
+        }
+        Ok(self.entri.split_off(self.entri.len() - jumlah))
+    }
+
+    /// Dorong kembali grup checkpoint (pemulihan gagal
+    /// sebagian) dalam urutan kronologis asalnya.
+    pub fn dorong_kembali_banyak(&mut self, grup: Vec<Checkpoint>) {
+        for checkpoint in grup {
+            self.dorong_kembali(checkpoint);
+        }
+    }
+
+    /// Id checkpoint non-grup terakhir (0 bila tidak ada):
+    /// penanda sela pilot — klik tugas sendiri bergrup tidak
+    /// menggesernya, aksi penyela biasa menggesernya.
+    pub fn id_checkpoint_non_grup_terakhir(&self) -> u64 {
+        self.entri
+            .iter()
+            .rev()
+            .find(|c| c.grup.is_none())
+            .map(|c| c.id)
+            .unwrap_or(0)
     }
 
     /// Ringkasan aman untuk panel: id, label, umur, vonis.
@@ -1313,10 +1501,11 @@ pub fn rencana_pulih(checkpoint: &Checkpoint, sekarang: &SnapshotRingan) -> Vec<
             ClipboardSnapshot::TidakTerbaca => {
                 // Hanya laporkan bila transaksi memang mengubah
                 // clipboard (ada syarat clipboard-nya).
-                if checkpoint
-                    .syarat
-                    .iter()
-                    .any(|s| matches!(s, SyaratPasca::ClipboardIsi { .. }))
+                if checkpoint.grup.is_some()
+                    || checkpoint
+                        .syarat
+                        .iter()
+                        .any(|s| matches!(s, SyaratPasca::ClipboardIsi { .. }))
                 {
                     langkah.push(LangkahPulih::TidakBisa {
                         alasan: "clipboard sebelum transaksi tidak terbaca backend".to_string(),
@@ -1333,7 +1522,10 @@ pub fn rencana_pulih(checkpoint: &Checkpoint, sekarang: &SnapshotRingan) -> Vec<
             .is_some_and(|kini| kini.window_id == tab.window_id && kini.app == tab.app);
         // Fokus hanya dipulihkan bila transaksi memang menyentuh
         // tab/fokus (target tab) dan fokus sekarang berbeda.
-        let menyentuh_tab = target_checkpoint(&checkpoint.aksi).tab;
+        // Klik pilot bergrup menyentuh fokus secara nyata
+        // walau aksinya ClickMouse: snapshot fokus awal tugas
+        // wajib dipulihkan undo tugas.
+        let menyentuh_tab = target_checkpoint(&checkpoint.aksi).tab || checkpoint.grup.is_some();
         if menyentuh_tab && !kini_sama {
             langkah.push(LangkahPulih::FokusJendela {
                 app: tab.app.clone(),
@@ -1431,7 +1623,7 @@ pub fn rencana_pulih(checkpoint: &Checkpoint, sekarang: &SnapshotRingan) -> Vec<
 /// Apakah teks adalah perintah membatalkan langkah terakhir.
 /// Bentuk persis saja (dengan kata panggil/sopan di depan):
 /// frasa lain tetap jatuh ke parser biasa, tidak ditebak.
-pub fn frasa_batalkan_langkah(text: &str) -> bool {
+fn frasa_bersih(text: &str) -> String {
     let mut bersih = crate::command::strip_wake_call(text.trim())
         .trim()
         .trim_end_matches(['.', '!', '?'])
@@ -1442,9 +1634,12 @@ pub fn frasa_batalkan_langkah(text: &str) -> bool {
             bersih = sisa.trim().to_string();
         }
     }
-    let bersih = bersih.split_whitespace().collect::<Vec<_>>().join(" ");
+    bersih.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+pub fn frasa_batalkan_langkah(text: &str) -> bool {
     matches!(
-        bersih.as_str(),
+        frasa_bersih(text).as_str(),
         "batalkan langkah terakhir"
             | "batalkan langkah yang terakhir"
             | "batalkan langkah tadi"
@@ -1452,6 +1647,20 @@ pub fn frasa_batalkan_langkah(text: &str) -> bool {
             | "undo langkah terakhir"
             | "undo last step"
             | "batalkan transaksi terakhir"
+    )
+}
+
+/// Perintah membatalkan seluruh tugas pilot terakhir
+/// (checkpoint bergrup): frasa persis, terpisah dari
+/// "batalkan langkah terakhir".
+pub fn frasa_batalkan_tugas(text: &str) -> bool {
+    matches!(
+        frasa_bersih(text).as_str(),
+        "batalkan tugas terakhir"
+            | "batalkan tugas yang terakhir"
+            | "batalkan tugas pilot terakhir"
+            | "undo tugas terakhir"
+            | "undo last task"
     )
 }
 
@@ -1528,6 +1737,10 @@ mod tests {
             syarat: Vec::new(),
             vonis: StatusPasca::Terverifikasi,
             kebalikan: Vec::new(),
+            grup: None,
+            kebalikan_label: None,
+            kompensasi_selesai: false,
+            label_langkah: None,
         };
         let kini_persis = SnapshotRingan {
             berkas: vec![berkas("/sb/baru.txt", Some(b"halo"))],
