@@ -15,7 +15,7 @@ Yang sudah diketahui dan dinyatakan terbuka di README (bagian
 "Residu dan batas jujur") bukan temuan baru, tetapi laporan yang
 memperluas atau membuktikan dampaknya tetap diterima.
 
-Versi yang didukung: rilis terbaru saja (saat ini 0.9.5).
+Versi yang didukung: rilis terbaru saja (saat ini 0.9.6).
 
 ## Model ancaman singkat
 
@@ -219,7 +219,7 @@ sampai tulisan atau hapus menyeluruh berikutnya. Batas kunci
 
 `deny(unsafe_code)` berlaku untuk seluruh crate (atribut di
 `src/lib.rs` dan lints di `Cargo.toml`). Pengecualiannya hanya
-FFI sistem operasi yang terisolasi di sembilan berkas, total 170 blok,
+FFI sistem operasi yang terisolasi di sepuluh berkas, total 193 blok,
 masing-masing per-statement dan berkomentar SAFETY;
 jumlahnya disematkan tes statis supaya tidak berubah diam-diam.
 
@@ -234,8 +234,9 @@ jumlahnya disematkan tes statis supaya tidak berubah diam-diam.
 | `src/daemon.rs` | 33 | FFI Windows daemon peristiwa: jendela pesan clipboard (RegisterClassExW/GetMessageW/AddClipboardFormatListener), GetForegroundWindow/GetWindowTextW, GetLastInputInfo/GetTickCount, event + overlapped I/O pemantauan direktori |
 | `src/mcp_transport.rs` | 1 | FFI Windows BCryptGenRandom untuk byte acak sesi MCP |
 | `src/visual2.rs` | 11 | FFI Windows GDI tangkap layar (GetDC/CreateCompatibleDC/Bitmap/SelectObject dan pelepasannya) |
+| `src/dxgi.rs` | 23 | FFI COM DXGI/D3D11 Desktop Duplication Windows (CreateDXGIFactory1/D3D11CreateDevice, vtable factory/adapter/output/duplication/texture/context, staging Map/Unmap, Release berpasangan) |
 
-Di luar sembilan berkas itu tidak ada blok unsafe sama
+Di luar sepuluh berkas itu tidak ada blok unsafe sama
 sekali; tes inventaris mendaftarkan semua berkas
 `src/*.rs` termasuk yang nol.
 Pohon elemen semantik fase 4 (`src/fase4.rs`) menyusun elemen

@@ -530,6 +530,8 @@ fn rate_route(path: &str, urgent_stop: bool) -> Option<&'static str> {
         "/command" if urgent_stop => None,
         "/command" | "/mcp" | "/skill/hapus" | "/episode/hapus" => Some("command"),
         "/muse" | "/mandor" | "/otak/tes" | "/otak/simpan" | "/pencarian/simpan" => Some("mandor"),
+        "/pilot/mulai" | "/eval/pilot-nyata" => Some("mandor"),
+        // /pilot/status baca-saja dipolling HUD: bebas ember command.
         _ => fase4_rate_route(path).or_else(|| pilar56_rate_route(path)),
     }
 }
@@ -2193,6 +2195,152 @@ fn handle_fase4_route(
     }
 }
 
+/// Rute Pilot Loop nyata (v0.9.6): mulai tugas pilot
+/// end-to-end, baca statusnya selagi jalan, dan benchmark
+/// VLM lokal nyata berlabel mock:false. Mutasi dibekukan
+/// Berhenti Darurat; status tetap terbaca. FaseKerja HUD
+/// mengikuti fase pilot lewat panel.
+fn handle_pilot_route(
+    engine: &Arc<Engine>,
+    mandor_state: &Mutex<MandorState>,
+    path: &str,
+    body: &str,
+) -> (u16, String) {
+    match path {
+        "/pilot/status" => (200, engine.pilot_status().json(engine.is_stopped())),
+        "/pilot/mulai" => {
+            if engine.is_stopped() {
+                return (
+                    403,
+                    "{\"ok\":false,\"message\":\"Berhenti darurat aktif; pilot dibekukan sampai reset.\"}"
+                        .to_string(),
+                );
+            }
+            let tujuan = json_string_field(body, "tujuan")
+                .or_else(|| json_string_field(body, "goal"))
+                .unwrap_or_default();
+            let target = json_string_field(body, "target")
+                .or_else(|| json_string_field(body, "label"))
+                .unwrap_or_default();
+            if tujuan.trim().is_empty() {
+                return (
+                    400,
+                    "{\"ok\":false,\"message\":\"tujuan pilot wajib diisi (field tujuan/goal).\"}"
+                        .to_string(),
+                );
+            }
+            if engine.pilot_sedang_berjalan() {
+                return (
+                    409,
+                    "{\"ok\":false,\"message\":\"pilot lain sedang berjalan; tunggu selesai atau Berhenti Darurat.\"}"
+                        .to_string(),
+                );
+            }
+            set_fase(mandor_state, crate::pilar::FaseKerja::Berpikir);
+            // FaseKerja HUD mengikuti fase pilot per iterasi:
+            // pemantau memetakan status pilot engine ke panel
+            // selagi loop jalan di utas ini.
+            let selesai_pantau = std::sync::atomic::AtomicBool::new(false);
+            let hasil = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    while !selesai_pantau.load(std::sync::atomic::Ordering::SeqCst) {
+                        let fase = match engine.pilot_status().fase.as_str() {
+                            "bertindak" => crate::pilar::FaseKerja::Bertindak,
+                            "verifikasi" => crate::pilar::FaseKerja::Verifikasi,
+                            "selesai" => crate::pilar::FaseKerja::Selesai,
+                            _ => crate::pilar::FaseKerja::Berpikir,
+                        };
+                        set_fase(mandor_state, fase);
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
+                });
+                let hasil = engine.jalankan_pilot(&tujuan, &target);
+                selesai_pantau.store(true, std::sync::atomic::Ordering::SeqCst);
+                hasil
+            });
+            set_fase(mandor_state, crate::pilar::FaseKerja::Selesai);
+            match hasil {
+                Ok(laporan) => (
+                    200,
+                    format!(
+                        "{{\"ok\":{},\"message\":{},\"pilot\":{}}}",
+                        laporan.selesai,
+                        escape_json(&laporan.ringkasan()),
+                        laporan.json()
+                    ),
+                ),
+                Err(alasan) => {
+                    let kode = if alasan.contains("sedang berjalan") {
+                        409
+                    } else if alasan.contains("wajib diisi") {
+                        400
+                    } else {
+                        200
+                    };
+                    (
+                        kode,
+                        format!("{{\"ok\":false,\"message\":{}}}", escape_json(&alasan)),
+                    )
+                }
+            }
+        }
+        "/eval/pilot-nyata" => {
+            if engine.is_stopped() {
+                return (
+                    403,
+                    "{\"ok\":false,\"mock\":false,\"message\":\"Berhenti darurat aktif; benchmark pilot dibekukan sampai reset.\"}"
+                        .to_string(),
+                );
+            }
+            let model: Vec<String> = json_string_field(body, "model")
+                .unwrap_or_default()
+                .split(',')
+                .map(|m| m.trim().to_string())
+                .filter(|m| !m.is_empty())
+                .take(4)
+                .collect();
+            let sampel = json_number_field(body, "sampel").unwrap_or(5.0);
+            let sampel = if sampel.is_finite() && sampel > 0.0 {
+                (sampel as usize).clamp(1, 50)
+            } else {
+                5
+            };
+            let tujuan = json_string_field(body, "tujuan").unwrap_or_default();
+            // Permintaan kedua yang ditolak tidak boleh membalik
+            // label fase HUD benchmark pertama yang masih jalan.
+            if engine.bench_sedang_berjalan() {
+                return (
+                    409,
+                    "{\"ok\":false,\"mock\":false,\"message\":\"benchmark pilot nyata lain sedang berjalan; tunggu selesai\"}"
+                        .to_string(),
+                );
+            }
+            set_fase(mandor_state, crate::pilar::FaseKerja::Berpikir);
+            let laporan = engine.bench_pilot_nyata(&model, sampel, &tujuan);
+            set_fase(mandor_state, crate::pilar::FaseKerja::Selesai);
+            let kode = if laporan
+                .galat
+                .as_deref()
+                .is_some_and(|g| g.contains("sedang berjalan"))
+            {
+                409
+            } else {
+                200
+            };
+            (
+                kode,
+                format!(
+                    "{{\"ok\":{},\"mock\":false,\"message\":{},\"bench\":{}}}",
+                    laporan.galat.is_none(),
+                    escape_json(&laporan.ringkasan()),
+                    laporan.json()
+                ),
+            )
+        }
+        _ => (404, "{\"error\":\"tidak ditemukan\"}".to_string()),
+    }
+}
+
 /// Rute HUD pilar 5+6: daemon peristiwa + persiapan diam satu
 /// klik, manifest kapabilitas, remote companion, golden eval.
 /// Semua rute ini kena batas laju (pilar56_rate_route) dan
@@ -2600,7 +2748,7 @@ fn handle_connection(
     let path_only = request.path.split('?').next().unwrap_or("/");
 
     if request.method == "GET" {
-        if path_only == "/" {
+        if path_only == "/" || path_only == "/hud/ringkas" {
             let nonce = random_hex(16);
             let csp = hud_csp(&nonce);
             let page = hud_page(&nonce);
@@ -2618,6 +2766,21 @@ fn handle_connection(
             if let Some(bytes) = avatar_asset("kepala") {
                 return respond_bytes(&mut stream, 200, "image/webp", bytes);
             }
+        }
+        // Ornamen foto Bos (mega mendung, gunungan+bunga, atap
+        // joglo genteng, logo) latar transparan WebP tertanam di
+        // binary: panel self-contained offline, tanpa CDN.
+        let hud_asset: Option<&[u8]> = match path_only {
+            "/hud/logo-semar.webp" => Some(include_bytes!("../assets/hud/logo-semar.webp")),
+            "/hud/awan-mega-mendung.webp" => {
+                Some(include_bytes!("../assets/hud/awan-mega-mendung.webp"))
+            }
+            "/hud/gunungan-bunga.webp" => Some(include_bytes!("../assets/hud/gunungan-bunga.webp")),
+            "/hud/joglo-genteng.webp" => Some(include_bytes!("../assets/hud/joglo-genteng.webp")),
+            _ => None,
+        };
+        if let Some(bytes) = hud_asset {
+            return respond_bytes(&mut stream, 200, "image/webp", bytes);
         }
         if path_only == "/avatar/aksara.woff2" {
             return respond_bytes(&mut stream, 200, "font/woff2", avatar_font());
@@ -3166,6 +3329,10 @@ fn handle_connection(
             }
             respond(&mut stream, code, "application/json", &json, None)
         }
+        "/pilot/mulai" | "/pilot/status" | "/eval/pilot-nyata" => {
+            let (code, json) = handle_pilot_route(engine, mandor_state, path_only, &body);
+            respond(&mut stream, code, "application/json", &json, None)
+        }
         path if pilar56_rute(path) => {
             let (code, json) = handle_pilar56_route(engine, mandor_state, path, &body);
             respond(&mut stream, code, "application/json", &json, None)
@@ -3379,461 +3546,1399 @@ fn hud_page(nonce: &str) -> String {
 <title>SEMAR</title>
 <link rel="icon" href="/favicon.ico">
 <style nonce="{nonce}">
-  body {{ margin:0; font-family: Georgia, 'Times New Roman', serif;
-         background:#1d130b; color:#f3e5c8; }}
-  main {{ max-width:720px; margin:0 auto; padding:24px 16px 48px; }}
-  header {{ text-align:center; }}
-  h1 {{ letter-spacing:.35em; margin:8px 0 0; color:#e8b84b; }}
-  .sub {{ color:#c9a86a; font-style:italic; margin-top:4px; }}
-  .card {{ background:#2a1c10; border:1px solid #6b4a1f; border-radius:12px;
-           padding:16px; margin-top:16px; }}
-  label {{ display:block; margin-bottom:6px; color:#e8b84b; }}
-  label.spaced {{ margin-top:14px; }}
-  input[type=text], input[type=password] {{ width:100%; box-sizing:border-box; padding:10px;
-    border-radius:8px; border:1px solid #6b4a1f; background:#160e07;
-    color:#f3e5c8; font-size:16px; }}
-  button {{ padding:10px 16px; border-radius:8px; border:1px solid #e8b84b;
-    background:#3a2612; color:#f3e5c8; cursor:pointer; font-size:15px; }}
-  button:hover {{ background:#4d3218; }}
-  button.danger {{ border-color:#c0392b; background:#3d1410; }}
-  .row {{ display:flex; gap:8px; flex-wrap:wrap; margin-top:10px; }}
-  pre {{ white-space:pre-wrap; word-break:break-word; background:#160e07;
-         border:1px solid #6b4a1f; border-radius:8px; padding:12px;
-         min-height:60px; }}
-  button.listening {{ border-color:#c0392b; background:#5a1a12; }}
-  #gunungan {{ transition: filter .25s ease, transform .25s ease; }}
-  #gunungan.dengar {{ filter: drop-shadow(0 0 14px #e8b84b); transform: scale(1.06); }}
-  #gunungan.berhenti {{ filter: grayscale(1) drop-shadow(0 0 10px #c0392b); }}
-  #ptt {{ touch-action:none; user-select:none; -webkit-user-select:none; }}
-  #ptt.listening {{ border-color:#c0392b; background:#5a1a12; }}
-  #visual-state {{ color:#e8b84b; font-style:italic; }}
-  .check {{ display:flex; gap:8px; align-items:center; margin-top:10px;
-    color:#f3e5c8; font-size:15px; }}
-  .check input {{ width:18px; height:18px; }}
-  .hint {{ color:#c9a86a; font-size:14px; }}
-  code {{ color:#ffd97a; }}
-  @font-face {{ font-family:'Noto Sans Javanese';
-    src:url(/avatar/aksara.woff2) format('woff2');
-    font-weight:700; font-display:swap; }}
-  /* Panggung avatar: wayang teknologi berlapis kedalaman.
-     Jauh (matriks) - tengah-belakang (gunungan/halo/cincin) -
-     avatar - depan (partikel/bingkai). */
-  #avatar-stage {{ position:relative; box-sizing:border-box; width:min(560px,100%); aspect-ratio:16/10;
-    margin:10px auto 0; border-radius:18px; overflow:hidden; isolation:isolate;
-    background:radial-gradient(ellipse 78% 92% at 50% 38%, #2c2113 0%, #181008 55%, #070503 100%);
-    border:1px solid rgba(232,184,75,.38);
-    transition:width .35s ease, filter .4s ease; }}
-  #avatar-stage.kecil {{ width:168px; }}
-  #avatar-stage.sembunyi {{ display:none; }}
-  #avatar-stage img {{ position:absolute; pointer-events:none; user-select:none; }}
-  .avatar-layer {{ position:absolute; inset:0; pointer-events:none;
-    will-change:transform,opacity; }}
-  #layer-far {{ z-index:1; }}
-  #layer-mid {{ z-index:2; }}
-  #layer-glow {{ position:absolute; inset:0; z-index:2;
-    pointer-events:none; }}
-  #avatar-vignette {{ position:absolute; inset:0; z-index:0; pointer-events:none;
-    background:radial-gradient(ellipse 74% 80% at 50% 42%, transparent 52%, rgba(0,0,0,.55) 100%); }}
-  #layer-avatar {{ z-index:4; }}
-  #layer-front {{ z-index:5; }}
-  #avatar-bg {{ position:absolute; inset:0; width:100%; height:100%; opacity:.5;
-    pointer-events:none; }}
-  #avatar-aksara {{ position:absolute; inset:0; z-index:1; width:100%; height:100%;
-    pointer-events:none; }}
-  /* Halo blencong: gradien statis, hanya opacity/skala dianimasikan. */
-  #avatar-halo {{ position:absolute; left:6%; right:6%; top:-8%; height:84%;
-    pointer-events:none; transform-origin:50% 40%;
-    will-change:transform,opacity; opacity:.42;
+  @font-face {{
+    font-family: 'AksaraJawa';
+    src: url('/avatar/aksara.woff2') format('woff2');
+    font-display: swap;
+  }}
+  :root {{
+    --bg: #050609;
+    --bg-panel: rgba(12, 16, 23, 0.90);
+    --bg-panel-solid: #0d1119;
+    --bg-btn: rgba(20, 25, 34, 0.92);
+    --border-gold: rgba(214, 170, 74, 0.34);
+    --border-gold-hi: rgba(242, 203, 108, 0.72);
+    --gold: #f0c259;
+    --gold-hi: #ffe6a3;
+    --gold-dim: #b48a3e;
+    --cyan: #54d8ff;
+    --cyan-soft: rgba(84, 216, 255, 0.35);
+    --text: #ece5d5;
+    --muted: #9b9382;
+    --danger: #d6453d;
+    --danger-bg: rgba(122, 22, 20, 0.62);
+  }}
+  *, *::before, *::after {{ box-sizing: border-box; }}
+  html, body {{
+    margin: 0;
+    padding: 0;
+    min-height: 100%;
     background:
-      radial-gradient(ellipse 34% 42% at 50% 42%, rgba(255,236,180,.95) 0%, rgba(245,196,81,.48) 48%, transparent 74%),
-      radial-gradient(ellipse 58% 66% at 50% 46%, rgba(245,196,81,.42) 0%, rgba(201,140,40,.16) 56%, transparent 80%); }}
-  .avatar-rim {{ position:absolute; bottom:6%; width:44%; height:46%;
-    border-radius:50%; pointer-events:none; will-change:opacity; opacity:.4; }}
-  #rim-l {{ left:-6%;
-    background:radial-gradient(ellipse at 62% 42%, rgba(255,205,105,.72) 0%, rgba(245,170,60,.26) 52%, transparent 72%); }}
-  #rim-r {{ right:-6%;
-    background:radial-gradient(ellipse at 38% 42%, rgba(110,205,255,.46) 0%, rgba(57,198,255,.15) 52%, transparent 72%); }}
-  #avatar-floor {{ position:absolute; left:16%; right:16%; bottom:0; height:13%;
-    pointer-events:none;
-    background:radial-gradient(ellipse at 50% 88%, rgba(0,0,0,.62) 0%, transparent 68%); }}
-  #avatar-gunungan {{ position:absolute; inset:0; width:100%; height:100%;
-    pointer-events:none; }}
-  #avatar-body {{ inset:0; width:100%; height:100%; transform-origin:50% 100%;
-    will-change:transform; }}
-  #avatar-headwrap {{ position:absolute; inset:0; z-index:2; transform-origin:50% 62%;
-    will-change:transform; }}
-  #avatar-head {{ inset:0; width:100%; height:100%; }}
-  #avatar-mouth {{ position:absolute; left:42%; top:47.5%; width:16%; height:4.9%;
-    transform-origin:50% 15%; will-change:transform,opacity; }}
-  #avatar-jaw {{ left:37.5%; top:47.5%; width:25%; will-change:transform; }}
-  .avatar-iris {{ width:4.5%; aspect-ratio:1; border-radius:50%;
-    transform:translate(-50%,-50%); will-change:transform;
-    filter:drop-shadow(0 0 5px rgba(255,190,60,.95)); }}
-  #iris-l {{ left:44.75%; top:35.7%; }}
-  #iris-r {{ left:55.3%; top:35.7%; }}
-  .avatar-lid {{ position:absolute; width:6.4%; height:10%; border-radius:50%;
-    transform:translate(-50%,-56%) scaleY(0); transform-origin:50% 0%;
-    background:linear-gradient(#e9b075,#c97f47 72%,#a86432);
-    will-change:transform; pointer-events:none; }}
-  #lid-l {{ left:44.75%; top:35.7%; }}
-  #lid-r {{ left:55.3%; top:35.7%; }}
-  #avatar-rays {{ position:absolute; inset:0; z-index:3; width:100%; height:100%;
-    transform-origin:50% 9.1%; will-change:transform,opacity; pointer-events:none; }}
-  #avatar-ring {{ position:absolute; inset:0; width:100%; height:100%;
-    pointer-events:none; will-change:opacity; }}
-  #ring-spin {{ transform-origin:280px 142px; will-change:transform; }}
-  /* Kanvas depan: partikel orbit, aliran data, busur titik suara. */
-  #avatar-tech {{ position:absolute; inset:0; width:100%; height:100%;
-    pointer-events:none; }}
-  /* Bingkai lengkung gunungan + ornamen sulur + cahaya berjalan. */
-  #avatar-frame {{ position:absolute; inset:0; width:100%; height:100%;
-    z-index:6; pointer-events:none; }}
-  #avatar-scrim {{ position:absolute; left:0; right:0; bottom:0; height:20%;
-    z-index:6; pointer-events:none;
-    background:linear-gradient(180deg, transparent, rgba(0,0,0,.52)); }}
-  /* Panggung hanya indikator mikrofon ON/OFF dan subtitle. */
-  #mic-indicator {{ position:absolute; top:3%; left:2.2%; z-index:7;
-    display:flex; align-items:center; gap:7px; pointer-events:none;
-    padding:6px 12px; border-radius:999px;
-    background:rgba(12,9,5,.72); border:1px solid rgba(245,196,81,.38);
-    box-shadow:inset 0 1px 0 rgba(255,246,220,.14);
-    color:#e8d9ae; font-size:12px; font-weight:700; letter-spacing:.06em;
-    font-family:ui-monospace,Menlo,Consolas,monospace; }}
-  #mic-pulse {{ position:absolute; inset:-1px; border-radius:999px;
-    border:1.5px solid rgba(64,224,140,.8); opacity:0; pointer-events:none;
-    will-change:transform,opacity; }}
-  #mic-dot {{ width:8px; height:8px; border-radius:50%; flex:none;
-    background:#8a7a55; box-shadow:0 0 0 2px rgba(138,122,85,.25); }}
-  #mic-indicator.on {{ color:#d8ffe9; border-color:rgba(64,224,140,.65); }}
-  #mic-indicator.on #mic-dot {{ background:#2ee66b;
-    box-shadow:0 0 10px 3px rgba(46,230,107,.75); }}
-  #avatar-subtitle {{ position:absolute; left:50%; bottom:3%; z-index:7;
-    transform:translate(-50%,6px); opacity:0; width:max-content; max-width:86%;
-    box-sizing:border-box; pointer-events:none; text-align:center;
-    padding:9px 16px; border-radius:14px;
-    background:rgba(12,9,5,.72); border:1px solid rgba(245,196,81,.32);
-    box-shadow:inset 0 1px 0 rgba(255,246,220,.14), 0 6px 18px rgba(0,0,0,.45);
-    color:#fff6e5; font-size:16.5px; line-height:1.38; font-weight:600;
-    text-shadow:0 1px 3px rgba(0,0,0,.9);
-    transition:opacity .24s cubic-bezier(.22,1,.36,1),
-               transform .24s cubic-bezier(.22,1,.36,1); }}
-  #avatar-subtitle.tampil {{ opacity:1; transform:translate(-50%,0); }}
-  #avatar-stage.kecil #avatar-aksara,
-  #avatar-stage.kecil #layer-front,
-  #avatar-stage.kecil #avatar-subtitle {{ display:none; }}
-  #avatar-stage.kecil #mic-indicator {{ font-size:9px; padding:4px 8px; }}
-  @media (max-width:480px) {{
-    #mic-indicator {{ font-size:10.5px; padding:5px 9px; }}
-    #avatar-subtitle {{ font-size:14.5px; padding:8px 12px; max-width:90%; }}
+      radial-gradient(ellipse 68% 42% at 50% 6%, rgba(168, 114, 34, 0.20), transparent 62%),
+      radial-gradient(ellipse 46% 38% at 50% 52%, rgba(212, 162, 54, 0.08), transparent 68%),
+      linear-gradient(180deg, #06070b 0%, #090b11 55%, #050609 100%);
+    color: var(--text);
+    font-family: 'Segoe UI', system-ui, -apple-system, Roboto, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    overflow-x: hidden;
   }}
-  @media (prefers-reduced-motion: reduce) {{
-    #avatar-subtitle {{ transition:none; }}
+  main {{
+    width: min(1520px, 100%);
+    margin: 0 auto;
+    padding: 6px 14px 36px;
   }}
-  .avatar-lamp {{ position:absolute; z-index:3; width:2.3%; aspect-ratio:1; border-radius:50%;
-    pointer-events:none; will-change:opacity; }}
-  .lamp-oranye {{ background:radial-gradient(circle,#ffd9a0,#ff7a1a 65%,transparent 72%);
-    box-shadow:0 0 10px 3px rgba(255,122,26,.75); }}
-  .lamp-biru {{ background:radial-gradient(circle,#cfeeff,#2ea8ff 65%,transparent 72%);
-    box-shadow:0 0 10px 3px rgba(46,168,255,.75); }}
-  /* Posisi lampu di kelas CSS ber-nonce: atribut style inline
-     diblokir style-src 'nonce-...' (tanpa unsafe-inline). */
-  .lamp-pos-1 {{ left:36.1%; top:68.4%; }}
-  .lamp-pos-2 {{ left:39.3%; top:71.6%; }}
-  .lamp-pos-3 {{ left:61.9%; top:68.4%; }}
-  .lamp-pos-4 {{ left:58.7%; top:71.6%; }}
-  .lamp-pos-5 {{ left:48.9%; top:75.4%; }}
-  /* Bawaan tampilan: saturasi 150%, bayangan 130%,
-     kontras 150%. Basis bayangan 100% = box-shadow 0 10px 30px
-     rgba(0,0,0,.55); 130% menskalakan blur-nya jadi 39px. */
-  #avatar-stage {{ filter:saturate(1.5) contrast(1.5);
-    box-shadow:0 0 34px rgba(232,184,75,.18) inset,
-    0 10px 39px rgba(0,0,0,.55); }}
-  .avatar-controls {{ display:flex; flex-wrap:wrap; gap:6px 14px;
-    justify-content:center; margin-top:8px; font-size:13px; color:#e8b84b; }}
-  .avatar-controls label {{ display:flex; align-items:center; gap:6px;
-    margin:0; }}
-  .avatar-controls input[type=range] {{ width:92px; accent-color:#e8b84b; }}
-  .avatar-controls output {{ min-width:42px; text-align:left; color:#ffe9a8;
-    font-family:ui-monospace,Menlo,Consolas,monospace; }}
-  #avatar-mode {{ margin-top:8px; padding:6px 12px; font-size:13px; }}
 
-  /* ===== Panel premium hitam-emas (prinsip Awwwards: dua warna
-     disiplin, tipografi besar sebagai arsitektur, HUD presisi,
-     gerak sinematik halus; avatar v6 tidak diubah) ===== */
-  :root {{ --hitam:#050403; --emas:#d4a72c; --emas-terang:#f2c94c;
-    --kertas:#f3ead8; --redup:#b8ab90; --garis:rgba(212,167,44,.28); }}
-  body {{ background:
-      radial-gradient(90% 55% at 50% 0%, rgba(212,167,44,.13), transparent 60%),
-      radial-gradient(70% 50% at 50% 110%, rgba(212,167,44,.07), transparent 65%),
-      var(--hitam);
-    color:var(--kertas);
-    font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;
-    -webkit-font-smoothing:antialiased; min-height:100svh; }}
-  ::selection {{ background:var(--emas); color:#141003; }}
-  main {{ max-width:760px; padding:18px 16px 56px; }}
-  .versi-panel {{ text-align:center; font-size:12px; opacity:.75; letter-spacing:.12em; }}
-  .judul-besar {{ font-family:Georgia,'Times New Roman',serif; font-weight:700;
-    font-size:clamp(64px,15vw,132px); line-height:.92; letter-spacing:.05em;
-    margin:2px 0 -6px; position:relative; z-index:1; pointer-events:none;
-    color:transparent;
-    background:linear-gradient(180deg,#f7e3ac 0%,var(--emas-terang) 38%,#9a7414 72%,#5c440a 100%);
-    -webkit-background-clip:text; background-clip:text; }}
-  .aksara-judul {{ font-family:'Noto Sans Javanese',Georgia,serif;
-    color:rgba(212,167,44,.55); font-size:clamp(17px,3vw,24px);
-    letter-spacing:.4em; margin:0 0 12px; }}
-  #avatar-stage {{ width:min(640px,100%); border-radius:20px;
-    border:1px solid var(--garis);
-    box-shadow:0 24px 70px rgba(0,0,0,.65), 0 0 0 1px rgba(0,0,0,.4),
-      0 0 44px rgba(212,167,44,.14); }}
-  #avatar-mode {{ margin-top:12px; padding:7px 16px; font-size:12px;
-    font-family:ui-monospace,Menlo,Consolas,monospace; letter-spacing:.12em;
-    text-transform:uppercase; border-radius:999px; background:rgba(11,9,6,.6);
-    border:1px solid var(--garis); color:var(--redup);
-    transition:border-color .3s ease,color .3s ease; }}
-  #avatar-mode:hover {{ border-color:var(--emas); color:var(--emas-terang); background:rgba(11,9,6,.6); }}
-  .card {{ background:linear-gradient(165deg,rgba(212,167,44,.06),rgba(11,9,6,.72) 55%);
-    border:1px solid var(--garis); border-radius:18px; padding:18px;
-    margin-top:14px; backdrop-filter:blur(6px);
-    box-shadow:0 14px 40px rgba(0,0,0,.45);
-    animation:naik .7s cubic-bezier(.22,1,.36,1) both; }}
-  .card:nth-of-type(2) {{ animation-delay:.08s; }}
-  .card:nth-of-type(3) {{ animation-delay:.16s; }}
-  @keyframes naik {{ from {{ opacity:0; transform:translateY(14px); }}
-    to {{ opacity:1; transform:none; }} }}
-  label {{ font-family:ui-monospace,Menlo,Consolas,monospace; font-size:11px;
-    letter-spacing:.26em; text-transform:uppercase; color:var(--emas);
-    margin-bottom:10px; }}
-  input[type=text], input[type=password], select {{
-    width:100%; box-sizing:border-box; padding:13px 14px; margin-top:8px;
-    border-radius:12px; border:1px solid var(--garis);
-    background:rgba(5,4,3,.72); color:var(--kertas); font-size:16px;
-    outline:none; transition:border-color .25s ease, box-shadow .25s ease; }}
-  input[type=text]:first-of-type, select {{ margin-top:0; }}
-  input:focus, select:focus {{ border-color:var(--emas);
-    box-shadow:0 0 0 3px rgba(212,167,44,.18); }}
-  input::placeholder {{ color:#8a7d63; }}
-  button {{ padding:11px 18px; border-radius:999px;
-    border:1px solid var(--garis); background:rgba(11,9,6,.55);
-    color:var(--kertas); cursor:pointer; font-size:14px; font-weight:600;
-    transition:border-color .25s ease,color .25s ease,background .25s ease,transform .15s ease; }}
-  button:hover {{ border-color:var(--emas); color:var(--emas-terang); background:rgba(11,9,6,.55); }}
-  button:active {{ transform:scale(.97); }}
-  button:focus-visible {{ outline:2px solid var(--emas-terang); outline-offset:2px; }}
-  #send, #otak-simpan {{ background:linear-gradient(180deg,var(--emas-terang),var(--emas));
-    border-color:transparent; color:#141003; }}
-  #send:hover, #otak-simpan:hover {{ color:#141003; filter:brightness(1.07); }}
-  button.danger {{ border-color:rgba(214,90,60,.5); background:rgba(40,12,8,.55); color:#f0b9a4; }}
-  button.danger:hover {{ border-color:#e07856; color:#ffd9c9; background:rgba(40,12,8,.55); }}
-  button.listening {{ border-color:var(--emas-terang); color:var(--emas-terang);
-    box-shadow:0 0 0 3px rgba(212,167,44,.2); }}
-  pre {{ background:rgba(5,4,3,.72); border:1px solid var(--garis);
-    border-radius:12px; padding:14px; min-height:52px; margin:0;
-    font-family:ui-monospace,Menlo,Consolas,monospace; font-size:13.5px;
-    line-height:1.7; color:var(--kertas); }}
-  .hint {{ color:var(--redup); font-size:13px; line-height:1.55; margin:10px 0 0; }}
-  .hint:empty {{ display:none; }}
-  @media (min-width:920px) {{
-    main {{ max-width:1020px; display:grid; grid-template-columns:1fr 1fr;
-      gap:14px; align-items:start; }}
-    header {{ grid-column:1 / -1; }}
-    .card {{ margin-top:0; }}
-    .card:first-of-type {{ grid-column:1 / -1; }}
+  /* ===== Topbar (Tanggal live kiri, User & Versi nyata kanan) ===== */
+  .topbar {{
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    padding: 2px 10px 6px;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: #c8ad72;
   }}
+  .topbar span {{ white-space: nowrap; }}
+
+  /* ===== Bingkai Utama 16:9 Satu Layar Penuh ===== */
+  .bingkai {{
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    min-height: calc(100svh - 38px);
+    padding: 8px 20px 14px;
+    border-radius: 16px;
+    border: 1px solid rgba(214, 170, 74, 0.42);
+    background:
+      radial-gradient(ellipse 56% 42% at 50% 4%, rgba(164, 112, 34, 0.18), transparent 62%),
+      radial-gradient(ellipse 42% 46% at 50% 50%, rgba(28, 34, 48, 0.34), transparent 72%),
+      rgba(7, 9, 14, 0.94);
+    box-shadow:
+      0 0 0 1px rgba(242, 203, 108, 0.08) inset,
+      0 22px 60px rgba(0, 0, 0, 0.78);
+    overflow: hidden;
+  }}
+  .bingkai::before {{
+    content: '';
+    position: absolute;
+    inset: 6px;
+    border-radius: 12px;
+    border: 1px solid rgba(214, 170, 74, 0.14);
+    pointer-events: none;
+    z-index: 0;
+  }}
+
+  /* ===== Awan Mega Mendung Panjang Simetris Sudut Atas ===== */
+  .awan {{
+    position: absolute;
+    top: 6px;
+    width: clamp(260px, 42%, 625px);
+    height: clamp(70px, 8.6vw, 112px);
+    object-fit: contain;
+    object-position: left top;
+    pointer-events: none;
+    user-select: none;
+    z-index: 1;
+    opacity: 0.96;
+    filter: drop-shadow(0 6px 14px rgba(0, 0, 0, 0.72));
+  }}
+  .awan.kiri {{ left: 8px; }}
+  .awan.kanan {{ right: 8px; transform: scaleX(-1); }}
+
+  /* ===== Header: Joglo + Logo Baru + SEMAR + Pil Status ===== */
+  header {{
+    position: relative;
+    z-index: 4;
+    text-align: center;
+    padding: 0 0 6px;
+    flex-shrink: 0;
+  }}
+  #gunungan {{ display: none; }}
+  .joglo-bungkus {{
+    position: relative;
+    width: clamp(200px, 20.5vw, 280px);
+    height: clamp(64px, 6.8vw, 94px);
+    margin: -4px auto 0;
+    display: flex;
+    align-items: flex-end;
+    justify-content: center;
+  }}
+  #joglo {{
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    object-position: center bottom;
+    display: block;
+    filter: drop-shadow(0 4px 12px rgba(0, 0, 0, 0.78));
+  }}
+  #logo-semar {{
+    position: absolute;
+    left: 50%;
+    top: 6%;
+    transform: translateX(-50%);
+    height: 78%;
+    width: auto;
+    object-fit: contain;
+    pointer-events: none;
+    filter:
+      drop-shadow(0 2px 6px rgba(0, 0, 0, 0.9))
+      drop-shadow(0 0 10px rgba(84, 216, 255, 0.32));
+    animation: logo-melayang 5.6s ease-in-out infinite;
+  }}
+  .judul-baris {{
+    display: grid;
+    grid-template-columns: 1fr auto 1fr;
+    align-items: center;
+    gap: clamp(12px, 2.2vw, 34px);
+    max-width: 780px;
+    margin: -2px auto 0;
+  }}
+  .judul-besar {{
+    margin: 0;
+    font-family: Georgia, 'Times New Roman', serif;
+    font-size: clamp(30px, 3.6vw, 48px);
+    font-weight: 700;
+    letter-spacing: 0.14em;
+    line-height: 1;
+    padding-left: 0.14em;
+    background: linear-gradient(180deg, #fff1be 0%, #f0c259 48%, #b98229 100%);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+    filter: drop-shadow(0 3px 10px rgba(240, 194, 89, 0.24));
+    background-size: 220% 100%;
+    animation: judul-shimmer 7s ease-in-out infinite;
+    user-select: none;
+  }}
+  .aksara-judul {{
+    font-family: 'AksaraJawa', Georgia, serif;
+    font-size: clamp(13px, 1.3vw, 17px);
+    line-height: 1.15;
+    color: #d6b26a;
+    letter-spacing: 0.08em;
+    margin-top: 2px;
+    opacity: 0.92;
+  }}
+  .pil {{
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 14px;
+    border-radius: 999px;
+    border: 1px solid rgba(214, 170, 74, 0.42);
+    background: linear-gradient(180deg, rgba(22, 26, 35, 0.92), rgba(10, 13, 19, 0.95));
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.1em;
+    color: #e9dec8;
+    white-space: nowrap;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45);
+  }}
+  #pil-sistem {{ justify-self: end; }}
+  #pil-ai {{ justify-self: start; }}
+  .pil .titik {{
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    background: radial-gradient(circle, #d6f8ff 0%, #54d8ff 60%, #1d7ca6 100%);
+    box-shadow: 0 0 8px rgba(84, 216, 255, 0.85);
+    flex-shrink: 0;
+    animation: titik-denyut 2.4s ease-in-out infinite;
+  }}
+  .pil.mati {{
+    border-color: rgba(214, 69, 61, 0.72);
+    background: rgba(68, 16, 16, 0.86);
+  }}
+  .pil.mati .titik {{
+    background: #ff6b63;
+    box-shadow: 0 0 10px rgba(255, 107, 99, 0.9);
+  }}
+  .pil .cincin {{
+    width: 11px;
+    height: 11px;
+    border-radius: 50%;
+    border: 1.8px solid rgba(240, 194, 89, 0.28);
+    border-top-color: #ffe394;
+    border-right-color: #f0c259;
+    animation: putar-cincin 3.2s linear infinite;
+    flex-shrink: 0;
+  }}
+  @keyframes putar-cincin {{ to {{ transform: rotate(360deg); }} }}
+
+  /* ===== Grid 3 Kolom Utama ===== */
+  .tata {{
+    position: relative;
+    z-index: 3;
+    display: grid;
+    grid-template-columns: minmax(226px, 24.5%) minmax(0, 1fr) minmax(226px, 24.5%);
+    gap: clamp(12px, 1.4vw, 20px);
+    align-items: stretch;
+    flex: 1 1 auto;
+    min-height: 0;
+    margin-top: 6px;
+  }}
+  .kolom {{
+    display: flex;
+    flex-direction: column;
+    gap: clamp(10px, 1.1vw, 14px);
+    min-height: 0;
+  }}
+  .panel-kotak {{
+    position: relative;
+    background: var(--bg-panel);
+    border: 1px solid var(--border-gold);
+    border-radius: 12px;
+    padding: 12px 13px;
+    box-shadow:
+      0 1px 0 rgba(255, 230, 163, 0.08) inset,
+      0 10px 26px rgba(0, 0, 0, 0.52);
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    transition: border-color 0.22s, box-shadow 0.22s;
+  }}
+  .panel-kotak::before {{
+    content: '';
+    position: absolute;
+    top: -1px;
+    left: 14px;
+    right: 14px;
+    height: 1.5px;
+    background: linear-gradient(90deg, rgba(240, 194, 89, 0.65) 0%, rgba(240, 194, 89, 0.15) 55%, rgba(84, 216, 255, 0.72) 100%);
+    border-radius: 2px;
+    pointer-events: none;
+  }}
+  .panel-kotak.tumbuh {{ flex: 1 1 auto; min-height: 0; }}
+  .panel-judul {{
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    margin: 0 0 10px;
+    font-size: 11.5px;
+    font-weight: 700;
+    letter-spacing: 0.13em;
+    color: var(--gold-hi);
+    text-transform: uppercase;
+    flex-shrink: 0;
+  }}
+  .panel-judul svg {{
+    width: 15px;
+    height: 15px;
+    stroke: var(--gold);
+    fill: none;
+    stroke-width: 1.8;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    flex-shrink: 0;
+  }}
+
+  /* ===== Mode Asisten (2 Tombol Saja: Suara Aktif + Respon Cepat) ===== */
+  .mode-baris {{
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }}
+  .mode-baris button {{
+    padding: 8px 10px;
+    border-radius: 8px;
+    border: 1px solid rgba(214, 170, 74, 0.34);
+    background: var(--bg-btn);
+    color: #ddd5c3;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.18s, border-color 0.18s, color 0.18s, box-shadow 0.18s;
+  }}
+  .mode-baris button:hover {{
+    border-color: var(--border-gold-hi);
+    color: #fff;
+  }}
+  .mode-baris button.aktif {{
+    background: linear-gradient(180deg, #ffe395 0%, #e5af42 100%);
+    border-color: #ffe8aa;
+    color: #161006;
+    box-shadow: 0 0 14px rgba(240, 194, 89, 0.38);
+  }}
+
+  /* ===== Riwayat Percakapan ===== */
+  #riwayat {{
+    flex: 1 1 auto;
+    min-height: 130px;
+    max-height: clamp(190px, 34vh, 360px);
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+    padding-right: 4px;
+    font-size: 12.5px;
+    line-height: 1.42;
+    scrollbar-width: thin;
+    scrollbar-color: rgba(214, 170, 74, 0.4) transparent;
+  }}
+  #riwayat .kosong {{
+    color: var(--muted);
+    font-size: 12px;
+    line-height: 1.5;
+    padding: 6px 2px;
+  }}
+  .entri {{ display: flex; flex-direction: column; gap: 2px; animation: entri-masuk 0.28s ease-out; }}
+  @keyframes entri-masuk {{ from {{ opacity: 0; transform: translateY(4px); }} to {{ opacity: 1; transform: none; }} }}
+  .entri .siapa {{
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    color: var(--gold);
+  }}
+  .entri.user .siapa {{ color: #a7d8ee; }}
+  .entri .isi {{ color: #ece5d5; word-break: break-word; white-space: pre-wrap; }}
+
+  /* ===== Kolom Tengah: Panggung Avatar SEMAR ===== */
+  .tengah {{
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    min-height: 0;
+    gap: 8px;
+  }}
+  #avatar-stage {{
+    position: relative;
+    width: 100%;
+    flex: 0 1 auto;
+    aspect-ratio: 16 / 10;
+    max-height: 54vh;
+    border-radius: 16px;
+    overflow: hidden;
+    background: radial-gradient(circle at 50% 46%, #131822 0%, #07090e 72%, #040508 100%);
+    border: 1px solid rgba(240, 194, 89, 0.56);
+    box-shadow:
+      0 0 28px rgba(240, 194, 89, 0.14) inset,
+      0 14px 36px rgba(0, 0, 0, 0.72);
+    isolation: isolate;
+    animation: panggung-napas 6.4s ease-in-out infinite;
+    transform-origin: center;
+  }}
+  #avatar-stage.kecil {{
+    max-width: 360px;
+    min-height: 220px;
+    max-height: 250px;
+  }}
+  #avatar-stage.sembunyi {{ display: none; }}
+  .avatar-layer {{
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+  }}
+  #layer-far {{ z-index: 1; }}
+  #layer-glow {{ z-index: 2; pointer-events: none; position: absolute; inset: 0; }}
+  #layer-mid {{ z-index: 3; }}
+  #avatar-vignette {{
+    position: absolute;
+    inset: 0;
+    z-index: 4;
+    pointer-events: none;
+    background: radial-gradient(ellipse 76% 78% at 50% 48%, transparent 52%, rgba(4, 5, 9, 0.72) 100%);
+  }}
+  #layer-avatar {{ z-index: 5; }}
+  #layer-front {{ z-index: 7; }}
+
+  /* Hilangkan aura/sinar kuning di atas rambut Semar + ring lama yang bentrok */
+  #avatar-halo, #avatar-rays, #avatar-gunungan, #avatar-ring {{ display: none !important; }}
+
+  #avatar-bg {{ width: 100%; height: 100%; opacity: 0.35; }}
+  .avatar-rim {{
+    position: absolute;
+    top: 12%;
+    bottom: 8%;
+    width: 14%;
+    pointer-events: none;
+    opacity: 0.32;
+  }}
+  #rim-l {{ left: 0; background: radial-gradient(ellipse at left, rgba(84, 216, 255, 0.22), transparent 72%); }}
+  #rim-r {{ right: 0; background: radial-gradient(ellipse at right, rgba(240, 194, 89, 0.22), transparent 72%); }}
+  #avatar-floor {{
+    position: absolute;
+    left: 16%;
+    right: 16%;
+    bottom: 0;
+    height: 16%;
+    background: radial-gradient(ellipse at 50% 100%, rgba(84, 216, 255, 0.16), transparent 72%);
+  }}
+
+  /* Avatar body + aksara + mandala hologram + kepala */
+  #avatar-body {{
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: fill;
+    z-index: 1;
+  }}
+  #avatar-aksara {{
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    z-index: 2;
+    opacity: 0.92;
+  }}
+  #avatar-hologram {{
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    z-index: 3;
+    pointer-events: none;
+    filter: drop-shadow(0 0 5px rgba(240, 194, 89, 0.32));
+    animation: holo-denyut 5.2s ease-in-out infinite;
+  }}
+  @keyframes holo-denyut {{
+    0%, 100% {{ opacity: 0.88; filter: drop-shadow(0 0 4px rgba(240, 194, 89, 0.26)); }}
+    50% {{ opacity: 1; filter: drop-shadow(0 0 9px rgba(84, 216, 255, 0.34)); }}
+  }}
+  #holo-putar {{
+    transform-origin: 280px 175px;
+    animation: holo-spin 46s linear infinite;
+  }}
+  #holo-putar-lawan {{
+    transform-origin: 280px 175px;
+    animation: holo-spin-rev 64s linear infinite;
+  }}
+  @keyframes holo-spin {{ to {{ transform: rotate(360deg); }} }}
+  @keyframes holo-spin-rev {{ to {{ transform: rotate(-360deg); }} }}
+
+  #avatar-headwrap {{
+    position: absolute;
+    inset: 0;
+    z-index: 5;
+    transform-origin: 50% 42%;
+  }}
+  #avatar-head {{
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: fill;
+  }}
+  #avatar-jaw {{
+    position: absolute;
+    left: 37.5%;
+    top: 47.5%;
+    width: 25%;
+    height: auto;
+  }}
+  #avatar-mouth {{
+    position: absolute;
+    left: 42%;
+    top: 47.5%;
+    width: 16%;
+    height: 4.9%;
+    opacity: 0;
+    transform-origin: 50% 25%;
+  }}
+  .avatar-iris {{
+    position: absolute;
+    top: 35.7%;
+    width: 4.5%;
+    aspect-ratio: 1;
+    transform: translate(-50%, -50%);
+    height: auto;
+    pointer-events: none;
+    mix-blend-mode: screen;
+    opacity: 0.92;
+  }}
+  #iris-l {{ left: 44.75%; }}
+  #iris-r {{ left: 55.3%; }}
+  .avatar-lid {{
+    position: absolute;
+    top: 30.8%;
+    width: 6.2%;
+    height: 4.8%;
+    border-radius: 50%;
+    background: #8c5a18;
+    opacity: 0;
+    transform-origin: top center;
+    transform: scaleY(0);
+  }}
+  #lid-l {{ left: 42.3%; }}
+  #lid-r {{ left: 51.5%; }}
+
+  .avatar-lamp {{
+    position: absolute;
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    z-index: 6;
+    pointer-events: none;
+    filter: blur(2.5px);
+  }}
+  .lamp-oranye {{ background: #ff7b29; box-shadow: 0 0 12px #ff7b29; }}
+  .lamp-biru {{ background: #54d8ff; box-shadow: 0 0 12px #54d8ff; }}
+  .lamp-pos-1 {{ left: 37%; top: 72%; }}
+  .lamp-pos-2 {{ left: 42%; top: 67%; }}
+  .lamp-pos-3 {{ left: 61%; top: 72%; }}
+  .lamp-pos-4 {{ left: 57%; top: 67%; }}
+  .lamp-pos-5 {{ left: 49.5%; top: 82%; }}
+
+  #avatar-tech {{
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    opacity: 0.55;
+  }}
+  #avatar-frame {{
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    z-index: 8;
+    pointer-events: none;
+  }}
+  #avatar-scrim {{
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 22%;
+    z-index: 8;
+    pointer-events: none;
+    background: linear-gradient(180deg, transparent 0%, rgba(5, 7, 11, 0.72) 100%);
+  }}
+
+  /* Lencana Mikrofon kiri-atas panggung */
+  #mic-indicator {{
+    position: absolute;
+    top: 12px;
+    left: 14px;
+    z-index: 9;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 5px 12px;
+    border-radius: 999px;
+    border: 1px solid rgba(214, 170, 74, 0.45);
+    background: rgba(11, 14, 21, 0.86);
+    backdrop-filter: blur(6px);
+    font-size: 11.5px;
+    font-weight: 600;
+    color: #efe4cc;
+    letter-spacing: 0.03em;
+  }}
+  #mic-indicator.on {{
+    border-color: rgba(240, 194, 89, 0.85);
+    box-shadow: 0 0 14px rgba(240, 194, 89, 0.25);
+  }}
+  #mic-dot {{
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: #6f7787;
+    flex-shrink: 0;
+  }}
+  #mic-indicator.on #mic-dot {{
+    background: #ffe394;
+    box-shadow: 0 0 8px #f0c259;
+  }}
+  #mic-pulse {{
+    position: absolute;
+    inset: -2px;
+    border-radius: 999px;
+    border: 1px solid rgba(240, 194, 89, 0.65);
+    opacity: 0;
+    pointer-events: none;
+  }}
+  #avatar-subtitle {{
+    position: absolute;
+    left: 50%;
+    bottom: 12px;
+    transform: translate(-50%, 8px);
+    z-index: 9;
+    max-width: 88%;
+    padding: 6px 14px;
+    border-radius: 999px;
+    border: 1px solid rgba(240, 194, 89, 0.36);
+    background: rgba(8, 11, 18, 0.84);
+    color: #fff2ce;
+    font-size: 12.5px;
+    text-align: center;
+    opacity: 0;
+    transition: opacity 0.24s, transform 0.24s;
+    pointer-events: none;
+  }}
+  #avatar-subtitle.tampil {{
+    opacity: 1;
+    transform: translate(-50%, 0);
+  }}
+
+  /* Tombol AVATAR: PENUH tepat di bawah panggung */
+  #avatar-mode {{
+    padding: 5px 18px;
+    border-radius: 999px;
+    border: 1px solid rgba(214, 170, 74, 0.48);
+    background: linear-gradient(180deg, rgba(24, 29, 39, 0.94), rgba(11, 14, 20, 0.96));
+    color: #ebdcb8;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    cursor: pointer;
+    transition: border-color 0.18s, box-shadow 0.18s, color 0.18s;
+  }}
+  #avatar-mode:hover {{
+    border-color: var(--gold-hi);
+    color: #fff;
+    box-shadow: 0 0 12px rgba(240, 194, 89, 0.24);
+  }}
+
+  /* ===== Kanan: Analisis Suara + Aksi Cepat ===== */
+  #waveform {{
+    width: 100%;
+    height: clamp(92px, 13.5vh, 134px);
+    display: block;
+    border-radius: 8px;
+    border: 1px solid rgba(214, 170, 74, 0.22);
+    background: #070a10;
+  }}
+  .suara-meta {{
+    margin-top: 8px;
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    color: #c8beaa;
+    text-align: center;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }}
+  .aksi-grid {{
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+    flex: 1 1 auto;
+    align-content: stretch;
+  }}
+  .aksi-grid button {{
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    padding: 10px 6px;
+    min-height: 68px;
+    border-radius: 10px;
+    border: 1px solid rgba(214, 170, 74, 0.30);
+    background:
+      radial-gradient(ellipse 90% 62% at 50% 38%, rgba(240, 194, 89, 0.10), transparent 70%),
+      linear-gradient(180deg, rgba(22, 27, 37, 0.94), rgba(12, 16, 23, 0.96));
+    color: #e6dcc7;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: border-color 0.18s, transform 0.14s, box-shadow 0.18s, background 0.18s;
+  }}
+  .aksi-grid button:hover {{
+    border-color: var(--gold-hi);
+    background: linear-gradient(180deg, rgba(35, 39, 48, 0.96), rgba(18, 22, 31, 0.98));
+    box-shadow: 0 0 14px rgba(240, 194, 89, 0.18);
+    transform: translateY(-1px);
+  }}
+  .aksi-grid button svg {{
+    width: 25px;
+    height: 25px;
+    transition: transform 0.18s, filter 0.18s;
+    stroke: var(--gold);
+    fill: none;
+    stroke-width: 1.7;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }}
+
+  /* ===== Bar Perintah Bawah + Gunungan Bunga Sudut ===== */
+  .perintah-bar {{
+    position: relative;
+    z-index: 4;
+    margin: 10px 112px 2px;
+    padding: 8px 10px;
+    border-radius: 14px;
+    border: 1px solid rgba(214, 170, 74, 0.38);
+    background: rgba(11, 15, 22, 0.94);
+    box-shadow: 0 10px 26px rgba(0, 0, 0, 0.62);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+  }}
+  .perintah-bar input[type="text"] {{
+    flex: 1 1 240px;
+    min-width: 160px;
+    padding: 9px 14px;
+    border-radius: 9px;
+    border: 1px solid rgba(214, 170, 74, 0.32);
+    background: rgba(6, 9, 14, 0.94);
+    color: var(--text);
+    font-size: 13.5px;
+    outline: none;
+    transition: border-color 0.18s, box-shadow 0.18s;
+  }}
+  .perintah-bar input[type="text"]:focus {{
+    border-color: var(--gold-hi);
+    box-shadow: 0 0 0 2px rgba(240, 194, 89, 0.18);
+  }}
+  .perintah-bar .row {{
+    display: flex;
+    flex-wrap: wrap;
+    gap: 7px;
+    margin: 0;
+  }}
+  .perintah-bar button {{
+    padding: 9px 14px;
+    border-radius: 9px;
+    border: 1px solid rgba(214, 170, 74, 0.44);
+    background: var(--bg-btn);
+    color: #efe5cf;
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: border-color 0.18s, background 0.18s, box-shadow 0.18s;
+  }}
+  .perintah-bar button:hover {{ border-color: var(--gold-hi); color: #fff; }}
+  #send {{
+    background: linear-gradient(180deg, #ffe395 0%, #e1a839 100%);
+    border-color: #ffeaad;
+    color: #161006;
+    font-weight: 700;
+    padding: 9px 20px;
+  }}
+  #send:hover {{ box-shadow: 0 0 14px rgba(240, 194, 89, 0.45); color: #161006; }}
+  #mic.listening {{
+    border-color: var(--cyan);
+    background: rgba(18, 56, 74, 0.88);
+    color: #dff8ff;
+    box-shadow: 0 0 12px rgba(84, 216, 255, 0.35);
+  }}
+  .perintah-bar button.danger {{
+    border-color: rgba(235, 87, 80, 0.82);
+    background: var(--danger-bg);
+    color: #ffd9d6;
+  }}
+  .perintah-bar button.danger:hover {{
+    background: rgba(162, 28, 24, 0.84);
+    box-shadow: 0 0 14px rgba(214, 69, 61, 0.42);
+  }}
+  .perintah-bar .hint {{
+    width: 100%;
+    margin: 0;
+    font-size: 11px;
+    color: var(--muted);
+    line-height: 1.35;
+  }}
+  #voice-status:empty {{ display: none; }}
+
+  /* Gunungan + bunga kamboja putih sudut bawah — kecil, rapi, tidak menutup teks */
+  .gunungan-sudut {{
+    position: absolute;
+    bottom: 4px;
+    width: clamp(64px, 5.8vw, 86px);
+    height: auto;
+    pointer-events: none;
+    user-select: none;
+    z-index: 2;
+    opacity: 0.96;
+    filter: drop-shadow(0 4px 12px rgba(0, 0, 0, 0.78));
+  }}
+  .gunungan-sudut.kiri {{ left: 6px; }}
+  .gunungan-sudut.kanan {{ right: 6px; transform: scaleX(-1); }}
+
+  /* ===== Modal Aksi Cepat In-Panel (pengganti window.prompt) ===== */
+  .modal-latar {{
+    position: fixed;
+    inset: 0;
+    z-index: 100;
+    background: rgba(3, 5, 9, 0.76);
+    backdrop-filter: blur(5px);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+  }}
+  .modal-latar.terbuka {{ display: flex; }}
+  .modal-kotak {{
+    width: min(440px, 100%);
+    border-radius: 14px;
+    border: 1px solid rgba(240, 194, 89, 0.56);
+    background: #0d121b;
+    padding: 18px;
+    box-shadow: 0 20px 56px rgba(0, 0, 0, 0.85);
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }}
+  .modal-kotak h3 {{
+    margin: 0;
+    font-size: 14px;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    color: var(--gold-hi);
+  }}
+  .modal-kotak p {{
+    margin: 0;
+    font-size: 12.5px;
+    color: var(--muted);
+    line-height: 1.45;
+  }}
+  .modal-pilihan {{
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }}
+  .modal-pilihan button {{
+    padding: 7px 12px;
+    border-radius: 8px;
+    border: 1px solid rgba(214, 170, 74, 0.36);
+    background: var(--bg-btn);
+    color: var(--text);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+  }}
+  .modal-pilihan button:hover, .modal-pilihan button.terpilih {{
+    border-color: var(--gold-hi);
+    background: rgba(240, 194, 89, 0.18);
+    color: #fff;
+  }}
+  .modal-input {{
+    width: 100%;
+    padding: 10px 12px;
+    border-radius: 8px;
+    border: 1px solid rgba(214, 170, 74, 0.4);
+    background: #070a10;
+    color: var(--text);
+    font-size: 13.5px;
+    outline: none;
+  }}
+  .modal-input:focus {{ border-color: var(--gold-hi); }}
+  .modal-input.tersembunyi {{ display: none; }}
+  .modal-aksi {{
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+  }}
+  .modal-aksi button {{
+    padding: 8px 16px;
+    border-radius: 8px;
+    border: 1px solid rgba(214, 170, 74, 0.42);
+    background: var(--bg-btn);
+    color: var(--text);
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+  }}
+  .modal-aksi button.utama {{
+    background: linear-gradient(180deg, #ffe395 0%, #e1a839 100%);
+    border-color: #ffeaad;
+    color: #161006;
+    font-weight: 700;
+  }}
+
+  /* ===== Kartu Pengaturan & Kontrol Lanjutan (di bawah lipatan) ===== */
+  .pengaturan-judul {{
+    margin: 26px 4px 10px;
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: 0.18em;
+    color: var(--gold);
+    text-transform: uppercase;
+  }}
+  .card {{
+    background: var(--bg-panel-solid);
+    border: 1px solid var(--border-gold);
+    border-radius: 12px;
+    padding: 16px;
+    margin-top: 12px;
+    box-shadow: 0 10px 26px rgba(0, 0, 0, 0.48);
+  }}
+  .card label {{
+    display: block;
+    margin: 12px 0 6px;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--gold-hi);
+  }}
+  .card label:first-child {{ margin-top: 0; }}
+  .card input[type="text"],
+  .card input[type="password"],
+  .card select {{
+    width: 100%;
+    padding: 9px 12px;
+    margin-bottom: 8px;
+    border-radius: 8px;
+    border: 1px solid rgba(214, 170, 74, 0.32);
+    background: #070a10;
+    color: var(--text);
+    font-size: 13.5px;
+  }}
+  .card .row {{
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin: 6px 0 10px;
+  }}
+  .card button {{
+    padding: 8px 14px;
+    border-radius: 8px;
+    border: 1px solid rgba(214, 170, 74, 0.45);
+    background: var(--bg-btn);
+    color: var(--text);
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+  }}
+  .card button:hover {{ border-color: var(--gold-hi); color: #fff; }}
+  .card pre {{
+    margin: 0;
+    padding: 12px;
+    border-radius: 8px;
+    border: 1px solid rgba(214, 170, 74, 0.24);
+    background: #070a10;
+    color: #efe5cf;
+    white-space: pre-wrap;
+    word-break: break-word;
+    font-size: 13px;
+    line-height: 1.5;
+  }}
+  .hint {{
+    margin: 6px 0 0;
+    font-size: 12px;
+    color: var(--muted);
+    line-height: 1.4;
+  }}
+
+  /* ===== Mode Ringkas (/hud/ringkas) ===== */
+  body.ringkas .kolom,
+  body.ringkas .pengaturan-judul,
+  body.ringkas .card {{ display: none; }}
+  body.ringkas .tata {{ grid-template-columns: minmax(0, 1fr); }}
+  body.ringkas main {{ max-width: 760px; }}
+  body.ringkas .perintah-bar {{ margin: 10px 0 0; }}
+
+  /* ===== Responsif Laptop Pendek (1366x768) ===== */
+  @media (max-height: 820px) and (min-width: 1081px) {{
+    .bingkai {{ padding: 6px 16px 10px; }}
+    .joglo-bungkus {{ height: 64px; width: 210px; }}
+    .judul-besar {{ font-size: 32px; }}
+    .aksara-judul {{ font-size: 13px; }}
+    .panel-kotak {{ padding: 9px 11px; }}
+    .panel-judul {{ margin-bottom: 7px; font-size: 11px; }}
+    .aksi-grid button {{ min-height: 54px; padding: 7px 4px; }}
+    #waveform {{ height: 84px; }}
+    #avatar-stage {{ min-height: 240px; max-height: 46vh; }}
+    .perintah-bar {{ margin: 8px 116px 0; padding: 6px 8px; }}
+    .gunungan-sudut {{ width: 92px; }}
+  }}
+
+  /* ===== Responsif HP / Tablet (<= 1080px): tidak terpotong ===== */
+  @media (max-width: 1080px) {{
+    main {{ padding: 6px 8px 28px; }}
+    .topbar {{
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 2px;
+      font-size: 10px;
+      padding: 2px 4px 6px;
+    }}
+    .bingkai {{
+      min-height: auto;
+      padding: 8px 10px 66px;
+    }}
+    .awan {{
+      width: 38%;
+      max-width: 170px;
+      height: 48px;
+      top: 4px;
+      opacity: 0.72;
+    }}
+    .joglo-bungkus {{ width: 175px; height: 58px; }}
+    .judul-baris {{
+      grid-template-columns: 1fr;
+      gap: 6px;
+      justify-items: center;
+      margin-top: 2px;
+    }}
+    #pil-sistem, #pil-ai {{ justify-self: center; }}
+    .judul-besar {{ font-size: 30px; order: -1; }}
+    .tata {{
+      grid-template-columns: minmax(0, 1fr);
+      gap: 10px;
+    }}
+    .tengah {{ order: -1; }}
+    #avatar-stage {{
+      min-height: 260px;
+      max-height: 360px;
+      aspect-ratio: 16 / 10;
+    }}
+    #riwayat {{ max-height: 220px; }}
+    .perintah-bar {{
+      margin: 10px 0 0;
+      padding: 8px;
+    }}
+    .perintah-bar .row {{ width: 100%; }}
+    .perintah-bar button {{ flex: 1 1 auto; text-align: center; }}
+    .gunungan-sudut {{ width: 52px; opacity: 0.85; }}
+  }}
+
+  /* ===== Efek hidup: shimmer, glow bernapas, hover & fokus ===== */
+  @keyframes judul-shimmer {{
+    0%, 100% {{ background-position: 0% 50%; }}
+    50% {{ background-position: 100% 50%; }}
+  }}
+  @keyframes logo-melayang {{
+    0%, 100% {{ transform: translateX(-50%) translateY(0); }}
+    50% {{ transform: translateX(-50%) translateY(-2.5px); }}
+  }}
+  @keyframes titik-denyut {{
+    0%, 100% {{ box-shadow: 0 0 5px rgba(84, 216, 255, 0.55); }}
+    50% {{ box-shadow: 0 0 12px rgba(84, 216, 255, 0.95); }}
+  }}
+  @keyframes panggung-napas {{
+    0%, 100% {{ box-shadow: 0 0 28px rgba(240, 194, 89, 0.13) inset, 0 14px 36px rgba(0, 0, 0, 0.72); }}
+    50% {{ box-shadow: 0 0 38px rgba(84, 216, 255, 0.16) inset, 0 14px 40px rgba(0, 0, 0, 0.76); }}
+  }}
+  .panel-kotak:hover {{
+    border-color: rgba(242, 203, 108, 0.58);
+    box-shadow: 0 1px 0 rgba(255, 230, 163, 0.10) inset, 0 12px 30px rgba(0, 0, 0, 0.56), 0 0 18px rgba(240, 194, 89, 0.10);
+  }}
+  .aksi-grid button:hover svg {{ transform: translateY(-2px) scale(1.08); filter: drop-shadow(0 0 6px rgba(240, 194, 89, 0.65)); }}
+  button:active {{ transform: scale(0.975); }}
+  button:focus-visible, input:focus-visible, select:focus-visible {{
+    outline: 2px solid var(--cyan);
+    outline-offset: 2px;
+  }}
+  .modal-latar.terbuka .modal-kotak {{ animation: modal-masuk 0.24s ease-out; }}
+  @keyframes modal-masuk {{
+    from {{ opacity: 0; transform: translateY(10px) scale(0.975); }}
+    to {{ opacity: 1; transform: none; }}
+  }}
+  #mic-indicator.on #mic-pulse {{ animation: mic-denyut 1.8s ease-out infinite; }}
+  @keyframes mic-denyut {{
+    0% {{ opacity: 0.75; transform: scale(1); }}
+    100% {{ opacity: 0; transform: scale(1.14); }}
+  }}
+  ::selection {{ background: rgba(240, 194, 89, 0.38); color: #fff8e2; }}
+  .card input[type="range"] {{ width: 100%; accent-color: var(--gold); margin: 2px 0 10px; }}
+  .card .saklar {{ display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--text); margin: 8px 0; cursor: pointer; }}
+  .card .saklar input {{ width: 17px; height: 17px; accent-color: var(--gold); }}
+  .status-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 8px; margin-top: 10px; }}
+  .status-grid p {{
+    margin: 0; padding: 9px 11px; border-radius: 8px; font-size: 12px; line-height: 1.45;
+    border: 1px solid rgba(214, 170, 74, 0.22); background: #070a10; color: #ddd3ba;
+    white-space: pre-wrap; word-break: break-word;
+  }}
+  .status-grid p:empty {{ display: none; }}
+
   @media (prefers-reduced-motion: reduce) {{
-    .card {{ animation:none; }}
-    button, input, select, #avatar-mode {{ transition:none; }}
+    .pil .cincin, .pil .titik, #holo-putar, #holo-putar-lawan, #avatar-hologram,
+    .judul-besar, #logo-semar, #avatar-stage, #mic-indicator.on #mic-pulse,
+    .entri, .modal-latar.terbuka .modal-kotak {{ animation: none; }}
+    button, input, select, #avatar-mode, .panel-kotak {{ transition: none; }}
   }}
 </style>
 </head>
 <body>
 <main>
-  <header>
-    <svg id="gunungan" class="idle" width="90" height="120" viewBox="0 0 90 120" role="img" aria-label="Gunungan">
-      <path d="M45 4 C62 26 76 44 76 70 C76 94 62 108 45 116 C28 108 14 94 14 70 C14 44 28 26 45 4 Z"
-            fill="none" stroke="#e8b84b" stroke-width="3"/>
-      <path d="M45 20 C56 36 64 50 64 68 C64 86 55 96 45 102 C35 96 26 86 26 68 C26 50 34 36 45 20 Z"
-            fill="none" stroke="#c9a86a" stroke-width="2"/>
-      <circle cx="45" cy="52" r="9" fill="none" stroke="#e8b84b" stroke-width="2"/>
-      <path d="M45 70 L45 96 M32 84 L58 84" stroke="#c9a86a" stroke-width="2"/>
-      <circle cx="45" cy="52" r="3" fill="#e8b84b"/>
-    </svg>
-    <div class="judul-besar" aria-hidden="true">SEMAR</div><div class="versi-panel" aria-label="versi SEMAR">v{versi}</div>
-    <div class="aksara-judul" aria-hidden="true">ꦱꦼꦩꦂ</div>
-    <div id="avatar-stage" data-state="idle" role="img"
-         aria-label="Avatar SEMAR cyborg beranimasi">
-      <div class="avatar-layer" id="layer-far">
-      <svg id="avatar-bg" viewBox="0 0 560 350" preserveAspectRatio="none" aria-hidden="true">
-        <g fill="none" stroke="#8a6420" stroke-width="1" opacity=".45">
-          <path d="M0 52 H110 L142 84 H215 M560 44 H450 L418 76 H345"/>
-          <path d="M0 128 H74 L108 160 H168 M560 136 H486 L452 168 H392"/>
-          <path d="M0 238 H96 L130 208 H182 M560 230 H464 L430 200 H378"/>
-          <path d="M0 312 H120 L152 284 H205 M560 306 H440 L408 278 H355"/>
-          <circle cx="110" cy="52" r="3"/><circle cx="450" cy="44" r="3"/>
-          <circle cx="74" cy="128" r="3"/><circle cx="486" cy="136" r="3"/>
-          <circle cx="96" cy="238" r="3"/><circle cx="464" cy="230" r="3"/>
-        </g>
-      </svg>
+  <div class="topbar">
+    <span id="tanggal-panel">—</span>
+    <span>USER: ADMIN &nbsp;•&nbsp; SEMAR ASSISTANT v{versi}</span>
+  </div>
+  <div class="bingkai">
+    <img class="awan kiri" src="/hud/awan-mega-mendung.webp" alt="">
+    <img class="awan kanan" src="/hud/awan-mega-mendung.webp" alt="">
+    <header>
+      <svg id="gunungan" class="idle" width="90" height="120" viewBox="0 0 90 120" aria-hidden="true"></svg>
+      <div class="joglo-bungkus">
+        <img id="joglo" src="/hud/joglo-genteng.webp" alt="Atap joglo genteng cokelat">
+        <img id="logo-semar" src="/hud/logo-semar.webp" alt="Logo SEMAR gunungan emas bermata bintang biru">
       </div>
-      <div id="layer-glow">
-      <div id="avatar-halo"></div>
-      <div class="avatar-rim" id="rim-l"></div>
-      <div class="avatar-rim" id="rim-r"></div>
-      <div id="avatar-floor"></div>
+      <div class="judul-baris">
+        <div class="pil" id="pil-sistem"><span class="titik"></span><span id="pil-sistem-teks">SISTEM: AKTIF</span></div>
+        <h1 class="judul-besar">SEMAR</h1>
+        <div class="pil" id="pil-ai"><span class="cincin"></span><span id="pil-ai-teks">AI CORE: OPTIMAL</span></div>
       </div>
-      <div class="avatar-layer" id="layer-mid">
-      <svg id="avatar-gunungan" viewBox="0 0 560 350" preserveAspectRatio="none" aria-hidden="true">
-        <defs>
-          <linearGradient id="gold-grad" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stop-color="#ffe9a8"/>
-            <stop offset="55%" stop-color="#f5c451"/>
-            <stop offset="100%" stop-color="#9a6b1e"/>
-          </linearGradient>
-        </defs>
-        <path d="M280 4 C385 60 442 130 442 214 C442 286 366 332 280 346
-                 C194 332 118 286 118 214 C118 130 175 60 280 4 Z"
-              fill="#f5c451" fill-opacity=".09" stroke="url(#gold-grad)"
-              stroke-width="2.2" opacity=".95"/>
-        <path d="M280 18 C374 70 428 136 428 214 C428 278 358 320 280 333
-                 C202 320 132 278 132 214 C132 136 186 70 280 18 Z"
-              fill="none" stroke="url(#gold-grad)" stroke-width="1" opacity=".55"/>
-        <g fill="none" stroke="#ffd98a" stroke-width="1.3" opacity=".65">
-          <path d="M252 30 q-16-12-28-2 q10 10 22 5"/>
-          <path d="M308 30 q16-12 28-2 q-10 10-22 5"/>
-          <path d="M142 296 q-14 4-12 16 q10 6 16-3 q5-8-4-13"/>
-          <path d="M418 296 q14 4 12 16 q-10 6-16-3 q-5-8 4-13"/>
-        </g>
-        <g stroke="#f5c451" stroke-width="1.4" opacity=".5">
-          <path d="M192 84 L179 71 M368 84 L381 71 M152 158 L137 151
-                   M408 158 L423 151 M170 250 L155 257 M390 250 L405 257"/>
-        </g>
-        <circle cx="280" cy="13" r="3" fill="#ffe9a8" opacity=".9"/>
-      </svg>
-      <svg id="avatar-ring" viewBox="0 0 560 350" aria-hidden="true">
-        <g id="ring-spin">
-          <circle cx="280" cy="142" r="122" fill="none" stroke="#c9a86a"
-                  stroke-width="5" stroke-dasharray="2 9.6" opacity=".8"/>
-          <circle cx="280" cy="142" r="113" fill="none" stroke="#f5c451"
-                  stroke-width="1.2" stroke-dasharray="34 18" opacity=".5"/>
-        </g>
-        <circle cx="280" cy="142" r="131" fill="none" stroke="#8a6420"
-                stroke-width="1" opacity=".6"/>
-        <path id="arc-mic" d="M280 20 A122 122 0 0 0 280 264" fill="none"
-              stroke="#35c4ff" stroke-width="4" stroke-linecap="round"
-              stroke-dasharray="0 384" opacity="0"/>
-        <path id="arc-mouth" d="M280 20 A122 122 0 0 1 280 264" fill="none"
-              stroke="#ffd24a" stroke-width="4" stroke-linecap="round"
-              stroke-dasharray="0 384" opacity="0"/>
-      </svg>
-      </div>
-      <div id="avatar-vignette"></div>
-      <div class="avatar-layer" id="layer-avatar">
-      <img id="avatar-body" src="/avatar/badan.webp" alt="">
-      <canvas id="avatar-aksara" aria-hidden="true"></canvas>
-      <div id="avatar-headwrap">
-        <img id="avatar-head" src="/avatar/kepala.webp" alt="">
-        <svg id="avatar-mouth" viewBox="0 0 100 34" aria-hidden="true">
-          <path d="M4 8 Q50 26 96 8 Q88 30 50 32 Q12 30 4 8 Z" fill="#200905"/>
-          <path d="M18 11 Q50 23 82 11 L78 16 Q50 26 22 16 Z" fill="#b8a888" opacity=".8"/>
-          <ellipse cx="50" cy="27" rx="22" ry="4.5" fill="#6b241c"/>
-        </svg>
-        <img id="avatar-jaw" src="/avatar/rahang.webp" alt="">
-        <img class="avatar-iris" id="iris-l" src="/avatar/iris.webp" alt="">
-        <img class="avatar-iris" id="iris-r" src="/avatar/iris.webp" alt="">
-        <div class="avatar-lid" id="lid-l"></div>
-        <div class="avatar-lid" id="lid-r"></div>
-      </div>
-      <svg id="avatar-rays" viewBox="0 0 560 350" aria-hidden="true">
-        <defs><radialGradient id="ray-glow"><stop offset="0%" stop-color="#fff3c4" stop-opacity=".5"/><stop offset="55%" stop-color="#ffd24a" stop-opacity=".15"/><stop offset="100%" stop-color="#ffd24a" stop-opacity="0"/></radialGradient></defs>
-        <ellipse cx="280" cy="20" rx="50" ry="20" fill="url(#ray-glow)"/>
-        <g fill="none" stroke="#ffedb0" stroke-linecap="round">
-          <path d="M280 32 Q255 4 168 64" stroke-width="1.2" opacity="0.53"/>
-          <path d="M280 32 Q258 3 178 54" stroke-width="1.3" opacity="0.57"/>
-          <path d="M280 32 Q260 2 187 44" stroke-width="1.5" opacity="0.60"/>
-          <path d="M280 32 Q262 1 197 36" stroke-width="1.6" opacity="0.64"/>
-          <path d="M280 32 Q264 1 207 28" stroke-width="1.7" opacity="0.68"/>
-          <path d="M280 32 Q266 -0 217 22" stroke-width="1.9" opacity="0.71"/>
-          <path d="M280 32 Q268 -1 226 16" stroke-width="2.0" opacity="0.75"/>
-          <path d="M280 32 Q270 -2 236 11" stroke-width="2.1" opacity="0.79"/>
-          <path d="M280 32 Q273 -3 246 8" stroke-width="2.2" opacity="0.82"/>
-          <path d="M280 32 Q275 -4 256 5" stroke-width="2.4" opacity="0.86"/>
-          <path d="M280 32 Q277 -5 265 3" stroke-width="2.5" opacity="0.90"/>
-          <path d="M280 32 Q279 -6 275 2" stroke-width="2.6" opacity="0.93"/>
-          <path d="M280 32 Q281 -6 285 2" stroke-width="2.6" opacity="0.93"/>
-          <path d="M280 32 Q283 -5 295 3" stroke-width="2.5" opacity="0.90"/>
-          <path d="M280 32 Q285 -4 304 5" stroke-width="2.4" opacity="0.86"/>
-          <path d="M280 32 Q287 -3 314 8" stroke-width="2.2" opacity="0.82"/>
-          <path d="M280 32 Q290 -2 324 11" stroke-width="2.1" opacity="0.79"/>
-          <path d="M280 32 Q292 -1 334 16" stroke-width="2.0" opacity="0.75"/>
-          <path d="M280 32 Q294 -0 343 22" stroke-width="1.9" opacity="0.71"/>
-          <path d="M280 32 Q296 1 353 28" stroke-width="1.7" opacity="0.68"/>
-          <path d="M280 32 Q298 1 363 36" stroke-width="1.6" opacity="0.64"/>
-          <path d="M280 32 Q300 2 373 44" stroke-width="1.5" opacity="0.60"/>
-          <path d="M280 32 Q302 3 382 54" stroke-width="1.3" opacity="0.57"/>
-          <path d="M280 32 Q305 4 392 64" stroke-width="1.2" opacity="0.53"/>
-        </g>
-        <g fill="#fff3c4">
-          <circle cx="168" cy="64" r="1.9" opacity="0.53"/><circle cx="187" cy="44" r="2.1" opacity="0.60"/><circle cx="207" cy="28" r="2.4" opacity="0.68"/><circle cx="226" cy="16" r="2.6" opacity="0.75"/><circle cx="246" cy="8" r="2.8" opacity="0.82"/><circle cx="265" cy="3" r="3.0" opacity="0.90"/><circle cx="285" cy="2" r="3.1" opacity="0.93"/><circle cx="304" cy="5" r="2.9" opacity="0.86"/><circle cx="324" cy="11" r="2.7" opacity="0.79"/><circle cx="343" cy="22" r="2.5" opacity="0.71"/><circle cx="363" cy="36" r="2.2" opacity="0.64"/><circle cx="382" cy="54" r="2.0" opacity="0.57"/>
-          <circle cx="280" cy="30" r="5" opacity="0.95"/>
-        </g>
-      </svg>
-      <div class="avatar-lamp lamp-oranye lamp-pos-1"></div>
-      <div class="avatar-lamp lamp-biru lamp-pos-2"></div>
-      <div class="avatar-lamp lamp-oranye lamp-pos-3"></div>
-      <div class="avatar-lamp lamp-biru lamp-pos-4"></div>
-      <div class="avatar-lamp lamp-biru lamp-pos-5"></div>
-      </div>
-      <div class="avatar-layer" id="layer-front">
-      <canvas id="avatar-tech" aria-hidden="true"></canvas>
-      </div>
-      <svg id="avatar-frame" viewBox="0 0 560 350" preserveAspectRatio="none" aria-hidden="true">
-        <defs>
-          <g id="sulur">
-            <path d="M5 46 C5 22 22 5 46 5" fill="none" stroke="#ffd98a"
-                  stroke-width="1.7" opacity=".85"/>
-            <path d="M12 46 C12 29 29 12 46 12" fill="none" stroke="#f5c451"
-                  stroke-width=".8" opacity=".55"/>
-            <path d="M46 5 q11 0 11 9 q0 8-8 8 q-6 0-6-6" fill="none"
-                  stroke="#ffd98a" stroke-width="1.3" opacity=".8"/>
-            <path d="M5 46 q0 11 9 11 q8 0 8-8 q0-6-6-6" fill="none"
-                  stroke="#ffd98a" stroke-width="1.3" opacity=".8"/>
-            <path d="M17 17 l8 0 l-8 8 Z" fill="#f5c451" opacity=".75"/>
-            <circle cx="46" cy="46" r="1.8" fill="#ffe9a8" opacity=".8"/>
-          </g>
-        </defs>
-        <rect x="2" y="2" width="556" height="346" rx="16" fill="none"
-              stroke="#f5c451" stroke-opacity=".16" stroke-width="1"/>
-        <rect id="frame-beam-glow" x="2" y="2" width="556" height="346" rx="16"
-              fill="none" stroke="#f5c451" stroke-width="5" stroke-linecap="round"
-              pathLength="100" stroke-dasharray="13 87" opacity=".16"/>
-        <rect id="frame-beam" x="2" y="2" width="556" height="346" rx="16"
-              fill="none" stroke="#ffe9a8" stroke-width="2" stroke-linecap="round"
-              pathLength="100" stroke-dasharray="13 87" opacity=".85"/>
-        <use href="#sulur"/>
-        <use href="#sulur" transform="translate(560 0) scale(-1 1)"/>
-        <use href="#sulur" transform="translate(0 350) scale(1 -1)"/>
-        <use href="#sulur" transform="translate(560 350) scale(-1 -1)"/>
-      </svg>
-      <div id="avatar-scrim"></div>
-      <div id="mic-indicator" class="off"><span id="mic-pulse"></span><span id="mic-dot"></span><span id="mic-label">Mikrofon OFF</span></div>
-      <div id="avatar-subtitle"></div>
-    </div>
-    <button id="avatar-mode" type="button">Avatar: penuh</button>
-  </header>
+      <div class="aksara-judul" aria-hidden="true">ꦱꦼꦩꦂ</div>
+    </header>
 
-  <section class="card">
-    <input type="hidden" id="token">
-    <input type="text" id="command" autocomplete="off"
-      placeholder="Perintah untuk SEMAR…">
+    <div class="tata">
+      <div class="kolom">
+        <section class="panel-kotak" aria-label="Mode asisten">
+          <h2 class="panel-judul">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1L7 17M17 7l2.1-2.1"/></svg>
+            MODE ASISTEN
+          </h2>
+          <div class="mode-baris">
+            <button id="mode-suara" type="button" class="aktif" aria-pressed="true">Suara Aktif</button>
+            <button id="mode-cepat" type="button" aria-pressed="false">Respon Cepat</button>
+          </div>
+        </section>
+        <section class="panel-kotak tumbuh" aria-label="Riwayat percakapan">
+          <h2 class="panel-judul">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a8.5 8.5 0 0 1-8.5 8.5 8.4 8.4 0 0 1-3.8-.9L3 21l1.4-5.2A8.5 8.5 0 1 1 21 12z"/></svg>
+            RIWAYAT PERCAKAPAN
+          </h2>
+          <div id="riwayat" aria-live="polite"><div class="kosong">Belum ada percakapan. Perintah Bos dan jawaban SEMAR tampil di sini.</div></div>
+        </section>
+      </div>
+
+      <div class="tengah">
+        <div id="avatar-stage" data-state="idle" role="img" aria-label="Avatar SEMAR cyborg beranimasi">
+          <div class="avatar-layer" id="layer-far">
+            <svg id="avatar-bg" viewBox="0 0 560 350" preserveAspectRatio="none" aria-hidden="true">
+              <g fill="none" stroke="#8a6420" stroke-width="0.9" opacity=".36">
+                <path d="M0 52 H108 L140 84 H210 M560 44 H452 L420 76 H350"/>
+                <path d="M0 132 H72 L106 164 H164 M560 138 H488 L454 170 H396"/>
+                <path d="M0 240 H94 L128 210 H180 M560 232 H466 L432 202 H380"/>
+                <circle cx="108" cy="52" r="2.5"/><circle cx="452" cy="44" r="2.5"/>
+                <circle cx="72" cy="132" r="2.5"/><circle cx="488" cy="138" r="2.5"/>
+              </g>
+            </svg>
+          </div>
+          <div id="layer-glow">
+            <div id="avatar-halo"></div>
+            <div class="avatar-rim" id="rim-l"></div>
+            <div class="avatar-rim" id="rim-r"></div>
+            <div id="avatar-floor"></div>
+          </div>
+          <div class="avatar-layer" id="layer-mid">
+            <svg id="avatar-ring" viewBox="0 0 560 350" aria-hidden="true">
+              <g id="ring-spin"></g>
+              <path id="arc-mic" d="M0 0"/>
+              <path id="arc-mouth" d="M0 0"/>
+            </svg>
+          </div>
+          <div id="avatar-vignette"></div>
+          <div class="avatar-layer" id="layer-avatar">
+            <img id="avatar-body" src="/avatar/badan.webp" alt="">
+            <canvas id="avatar-aksara" aria-hidden="true"></canvas>
+            <svg id="avatar-hologram" viewBox="0 0 560 350" aria-hidden="true">
+              <defs>
+                <mask id="holo-siluet" maskUnits="userSpaceOnUse" x="0" y="0" width="560" height="350">
+                  <rect x="0" y="0" width="560" height="350" fill="#fff"/>
+                  <ellipse cx="280" cy="122" rx="92" ry="96" fill="#000"/>
+                  <path d="M122 350 L152 262 Q166 224 214 208 L346 208 Q394 224 408 262 L438 350 Z" fill="#000"/>
+                </mask>
+                <radialGradient id="holo-glow" cx="50%" cy="50%" r="50%">
+                  <stop offset="0%" stop-color="#f0c259" stop-opacity="0.14"/>
+                  <stop offset="68%" stop-color="#f0c259" stop-opacity="0.04"/>
+                  <stop offset="100%" stop-color="#f0c259" stop-opacity="0"/>
+                </radialGradient>
+              </defs>
+              <g mask="url(#holo-siluet)">
+                <circle cx="280" cy="175" r="168" fill="url(#holo-glow)"/>
+                <g fill="none" stroke="#e8ba54">
+                  <circle cx="280" cy="175" r="166" stroke-width="1.35" opacity=".78"/>
+                  <circle cx="280" cy="175" r="158" stroke-width="0.7" opacity=".48"/>
+                  <circle cx="280" cy="175" r="144" stroke-width="1.25" opacity=".72"/>
+                  <circle cx="280" cy="175" r="120" stroke-width="0.8" stroke-dasharray="2 6" opacity=".62"/>
+                  <circle cx="280" cy="175" r="102" stroke-width="1.15" opacity=".68"/>
+                  <circle cx="280" cy="175" r="84" stroke-width="0.75" stroke-dasharray="4 6" opacity=".52"/>
+                </g>
+                <g id="holo-putar" fill="none" stroke="#f5d37d">
+                  <polygon points="280.0,9.0 323.2,70.6 397.4,57.6 384.4,131.8 446.0,175.0 384.4,218.2 397.4,292.4 323.2,279.4 280.0,341.0 236.8,279.4 162.6,292.4 175.6,218.2 114.0,175.0 175.6,131.8 162.6,57.6 236.8,70.6" stroke-width="1.45" opacity=".78"/>
+                  <circle cx="280" cy="175" r="131" stroke-width="2.6" stroke-dasharray="1.5 8.5" opacity=".74"/>
+                  <g stroke-width="1.1" opacity=".68">
+                    <line x1="436.0" y1="175.0" x2="444.0" y2="175.0"/><line x1="433.6" y1="202.1" x2="441.5" y2="203.5"/>
+                    <line x1="426.6" y1="228.4" x2="434.1" y2="231.1"/><line x1="415.1" y1="253.0" x2="422.0" y2="257.0"/>
+                    <line x1="399.5" y1="275.3" x2="405.6" y2="280.4"/><line x1="380.3" y1="294.5" x2="385.4" y2="300.6"/>
+                    <line x1="358.0" y1="310.1" x2="362.0" y2="317.0"/><line x1="333.4" y1="321.6" x2="336.1" y2="329.1"/>
+                    <line x1="307.1" y1="328.6" x2="308.5" y2="336.5"/><line x1="280.0" y1="331.0" x2="280.0" y2="339.0"/>
+                    <line x1="252.9" y1="328.6" x2="251.5" y2="336.5"/><line x1="226.6" y1="321.6" x2="223.9" y2="329.1"/>
+                    <line x1="202.0" y1="310.1" x2="198.0" y2="317.0"/><line x1="179.7" y1="294.5" x2="174.6" y2="300.6"/>
+                    <line x1="160.5" y1="275.3" x2="154.4" y2="280.4"/><line x1="144.9" y1="253.0" x2="138.0" y2="257.0"/>
+                    <line x1="133.4" y1="228.4" x2="125.9" y2="231.1"/><line x1="126.4" y1="202.1" x2="118.5" y2="203.5"/>
+                    <line x1="124.0" y1="175.0" x2="116.0" y2="175.0"/><line x1="126.4" y1="147.9" x2="118.5" y2="146.5"/>
+                    <line x1="133.4" y1="121.6" x2="125.9" y2="118.9"/><line x1="144.9" y1="97.0" x2="138.0" y2="93.0"/>
+                    <line x1="160.5" y1="74.7" x2="154.4" y2="69.6"/><line x1="179.7" y1="55.5" x2="174.6" y2="49.4"/>
+                    <line x1="202.0" y1="39.9" x2="198.0" y2="33.0"/><line x1="226.6" y1="28.4" x2="223.9" y2="20.9"/>
+                    <line x1="252.9" y1="21.4" x2="251.5" y2="13.5"/><line x1="280.0" y1="19.0" x2="280.0" y2="11.0"/>
+                    <line x1="307.1" y1="21.4" x2="308.5" y2="13.5"/><line x1="333.4" y1="28.4" x2="336.1" y2="20.9"/>
+                    <line x1="358.0" y1="39.9" x2="362.0" y2="33.0"/><line x1="380.3" y1="55.5" x2="385.4" y2="49.4"/>
+                    <line x1="399.5" y1="74.7" x2="405.6" y2="69.6"/><line x1="415.1" y1="97.0" x2="422.0" y2="93.0"/>
+                    <line x1="426.6" y1="121.6" x2="434.1" y2="118.9"/><line x1="433.6" y1="147.9" x2="441.5" y2="146.5"/>
+                  </g>
+                  <g fill="#54d8ff" stroke="none" opacity=".88">
+                    <circle cx="406.5" cy="216.1" r="2.8"/><circle cx="361.9" cy="279.8" r="2.6"/>
+                    <circle cx="266.1" cy="307.3" r="2.6"/><circle cx="181.2" cy="264.0" r="2.8"/>
+                    <circle cx="147.7" cy="188.9" r="2.6"/><circle cx="162.6" cy="112.6" r="2.8"/>
+                    <circle cx="221.7" cy="55.5" r="2.6"/><circle cx="316.7" cy="47.2" r="2.6"/>
+                    <circle cx="384.8" cy="93.1" r="2.8"/><circle cx="410.1" cy="147.3" r="2.6"/>
+                  </g>
+                </g>
+                <g id="holo-putar-lawan" fill="none" stroke="#e4b34a">
+                  <polygon points="335.9,40.1 353.5,101.5 414.9,119.1 384.0,175.0 414.9,230.9 353.5,248.5 335.9,309.9 280.0,279.0 224.1,309.9 206.5,248.5 145.1,230.9 176.0,175.0 145.1,119.1 206.5,101.5 224.1,40.1 280.0,71.0" stroke-width="1.15" opacity=".72"/>
+                  <polygon points="280.0,51.0 367.7,87.3 404.0,175.0 367.7,262.7 280.0,299.0 192.3,262.7 156.0,175.0 192.3,87.3" stroke-width="1.05" opacity=".64"/>
+                  <circle cx="280" cy="175" r="92" stroke-width="1.5" stroke-dasharray="22 12" opacity=".7"/>
+                </g>
+                <g fill="#ffe8aa" opacity=".82">
+                  <path d="M280.0 3.0 l4 5 l-4 5 l-4 -5 Z"/>
+                  <path d="M446.0 170.0 l4 5 l-4 5 l-4 -5 Z"/>
+                  <path d="M280.0 337.0 l4 5 l-4 5 l-4 -5 Z"/>
+                  <path d="M114.0 170.0 l4 5 l-4 5 l-4 -5 Z"/>
+                </g>
+              </g>
+            </svg>
+            <div id="avatar-headwrap">
+              <img id="avatar-head" src="/avatar/kepala.webp" alt="">
+              <svg id="avatar-mouth" viewBox="0 0 100 34" aria-hidden="true">
+                <path d="M4 8 Q50 26 96 8 Q88 30 50 32 Q12 30 4 8 Z" fill="#200905"/>
+                <path d="M18 11 Q50 23 82 11 L78 16 Q50 26 22 16 Z" fill="#b8a888" opacity=".8"/>
+                <ellipse cx="50" cy="27" rx="22" ry="4.5" fill="#6b241c"/>
+              </svg>
+              <img id="avatar-jaw" src="/avatar/rahang.webp" alt="">
+              <img class="avatar-iris" id="iris-l" src="/avatar/iris.webp" alt="">
+              <img class="avatar-iris" id="iris-r" src="/avatar/iris.webp" alt="">
+              <div class="avatar-lid" id="lid-l"></div>
+              <div class="avatar-lid" id="lid-r"></div>
+            </div>
+            <svg id="avatar-rays" viewBox="0 0 560 350" aria-hidden="true"></svg>
+            <div class="avatar-lamp lamp-oranye lamp-pos-1"></div>
+            <div class="avatar-lamp lamp-biru lamp-pos-2"></div>
+            <div class="avatar-lamp lamp-oranye lamp-pos-3"></div>
+            <div class="avatar-lamp lamp-biru lamp-pos-4"></div>
+            <div class="avatar-lamp lamp-biru lamp-pos-5"></div>
+          </div>
+          <div class="avatar-layer" id="layer-front">
+            <canvas id="avatar-tech" aria-hidden="true"></canvas>
+          </div>
+          <svg id="avatar-frame" viewBox="0 0 560 350" preserveAspectRatio="none" aria-hidden="true">
+            <defs>
+              <g id="sulur">
+                <path d="M5 46 C5 22 22 5 46 5" fill="none" stroke="#ffd98a" stroke-width="1.6" opacity=".82"/>
+                <path d="M12 46 C12 29 29 12 46 12" fill="none" stroke="#f5c451" stroke-width=".8" opacity=".52"/>
+                <path d="M46 5 q11 0 11 9 q0 8-8 8 q-6 0-6-6" fill="none" stroke="#ffd98a" stroke-width="1.2" opacity=".78"/>
+                <path d="M5 46 q0 11 9 11 q8 0 8-8 q0-6-6-6" fill="none" stroke="#ffd98a" stroke-width="1.2" opacity=".78"/>
+                <path d="M17 17 l8 0 l-8 8 Z" fill="#f5c451" opacity=".7"/>
+                <circle cx="46" cy="46" r="1.6" fill="#ffe9a8" opacity=".75"/>
+              </g>
+            </defs>
+            <rect x="2" y="2" width="556" height="346" rx="16" fill="none" stroke="#f5c451" stroke-opacity=".22" stroke-width="1"/>
+            <rect id="frame-beam-glow" x="2" y="2" width="556" height="346" rx="16" fill="none" stroke="#f5c451" stroke-width="4" stroke-linecap="round" pathLength="100" stroke-dasharray="12 88" opacity=".14"/>
+            <rect id="frame-beam" x="2" y="2" width="556" height="346" rx="16" fill="none" stroke="#ffe9a8" stroke-width="1.6" stroke-linecap="round" pathLength="100" stroke-dasharray="12 88" opacity=".78"/>
+            <use href="#sulur"/>
+            <use href="#sulur" transform="translate(560 0) scale(-1 1)"/>
+            <use href="#sulur" transform="translate(0 350) scale(1 -1)"/>
+            <use href="#sulur" transform="translate(560 350) scale(-1 -1)"/>
+          </svg>
+          <div id="avatar-scrim"></div>
+          <div id="mic-indicator" class="off"><span id="mic-pulse"></span><span id="mic-dot"></span><span id="mic-label">Mikrofon: OFF</span></div>
+          <div id="avatar-subtitle"></div>
+        </div>
+        <button id="avatar-mode" type="button">AVATAR: PENUH</button>
+      </div>
+
+      <div class="kolom">
+        <section class="panel-kotak" aria-label="Analisis suara">
+          <h2 class="panel-judul">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 14v-4M8 18V6M12 21V3M16 17V7M20 14v-4"/></svg>
+            ANALISIS SUARA
+          </h2>
+          <canvas id="waveform" width="560" height="220" role="img" aria-label="Gelombang suara mikrofon"></canvas>
+          <div class="suara-meta" id="suara-meta">SIAGA • MIKROFON OFF</div>
+        </section>
+        <section class="panel-kotak tumbuh" aria-label="Aksi cepat">
+          <h2 class="panel-judul">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2L4 14h7l-1 8 9-12h-7z"/></svg>
+            AKSI CEPAT
+          </h2>
+          <div class="aksi-grid">
+            <button id="aksi-jadwal" type="button"><svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/></svg>Jadwal</button>
+            <button id="aksi-catatan" type="button"><svg viewBox="0 0 24 24"><rect x="5" y="3" width="14" height="18" rx="2"/><path d="M9 8h6M9 12h6M9 16h4"/></svg>Catatan</button>
+            <button id="aksi-cari" type="button" title="Pencarian web; mode privasi membatasi egress"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.8-3.8"/></svg>Cari Info</button>
+            <button id="aksi-terjemah" type="button"><svg viewBox="0 0 24 24"><path d="M4 5h9M8.5 3v2c0 4-2.5 7.5-5 9M6 8c1.5 3 4 5.5 7 7M13 21l4.5-10L22 21M14.8 17h5.4"/></svg>Terjemahan</button>
+            <button id="aksi-kontrol" type="button"><svg viewBox="0 0 24 24"><path d="M5 7h9M18 7h1M5 12h3M12 12h7M5 17h11M20 17h-1"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="17" r="2"/></svg>Kontrol</button>
+            <button id="aksi-pengaturan" type="button"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.2"/><path d="M12 2.8v3M12 18.2v3M2.8 12h3M18.2 12h3M5.5 5.5l2.1 2.1M16.4 16.4l2.1 2.1M18.5 5.5l-2.1 2.1M7.6 16.4l-2.1 2.1"/></svg>Pengaturan</button>
+          </div>
+        </section>
+      </div>
+    </div>
+
+    <section class="perintah-bar" aria-label="Bar perintah SEMAR">
+      <input type="hidden" id="token">
+      <input type="text" id="command" autocomplete="off" aria-label="Perintah untuk SEMAR" placeholder="Perintah untuk SEMAR...">
+      <div class="row">
+        <button id="send" type="button">Kirim</button>
+        <button id="mic" type="button">Mulai Dengar</button>
+        <button id="stop" type="button" class="danger">Berhenti Darurat</button>
+        <button id="reset" type="button">Reset</button>
+      </div>
+      <p class="hint lebar-penuh" id="voice-status"></p>
+    </section>
+
+    <img class="gunungan-sudut kiri" src="/hud/gunungan-bunga.webp" alt="">
+    <img class="gunungan-sudut kanan" src="/hud/gunungan-bunga.webp" alt="">
+  </div>
+
+  <div class="modal-latar" id="semar-modal" role="dialog" aria-modal="true" aria-labelledby="semar-modal-judul">
+    <div class="modal-kotak">
+      <h3 id="semar-modal-judul">Aksi Cepat</h3>
+      <p id="semar-modal-ket"></p>
+      <div class="modal-pilihan" id="semar-modal-pilihan"></div>
+      <input type="text" class="modal-input" id="semar-modal-input" autocomplete="off">
+      <div class="modal-aksi">
+        <button type="button" id="semar-modal-batal">Batal</button>
+        <button type="button" class="utama" id="semar-modal-ok">Jalankan</button>
+      </div>
+    </div>
+  </div>
+
+  <h2 class="pengaturan-judul" id="pengaturan-judul">PENGATURAN &amp; KONTROL LANJUTAN</h2>
+  <section class="card" id="suara-card">
+    <label for="goal">Tanya guru kepintaran (rencana langsung dijalankan)</label>
+    <input type="text" id="goal" autocomplete="off"
+      placeholder="Tujuan besar, contoh: rapikan folder unduhan">
     <div class="row">
-      <button id="send" type="button">Kirim</button>
-      <button id="mic" type="button">Mikrofon: otomatis</button>
-      <button id="stop" type="button" class="danger">Berhenti Darurat</button>
-      <button id="reset" type="button">Reset</button>
+      <button id="ask-otak" type="button">Tanya + jalankan</button>
+      <button id="follow-repeat" type="button">Ulangi</button>
+      <button id="follow-cancel" type="button">Batalkan</button>
+      <button id="follow-last" type="button">Yang tadi</button>
     </div>
-    <p class="hint" id="voice-status"></p>
-    <p class="hint" id="voice-privacy">Mikrofon: mode cloud mengirim audio ke layanan pengenalan suara browser (Google di Chrome, Microsoft di Edge). Mode privasi nyala mematikan mikrofon cloud seketika.</p>
+    <label>Suara &amp; mikrofon</label>
+    <div class="row">
+      <button id="ptt" type="button">Tahan untuk bicara</button>
+      <button id="hush" type="button">Diam (hentikan suara SEMAR)</button>
+      <button id="enroll" type="button">Daftarkan suara Bos</button>
+      <button id="enroll-clear" type="button">Hapus sidik suara</button>
+    </div>
+    <label class="saklar"><input type="checkbox" id="speak-toggle" checked> Jawaban SEMAR dibacakan (TTS)</label>
+    <label class="saklar"><input type="checkbox" id="wake-toggle"> Mode panggilan &quot;Semar&quot; saja (wake word)</label>
+    <label for="voice-profile">Profil suara</label>
+    <select id="voice-profile">
+      <option value="robot" selected>Robot</option>
+      <option value="normal">Normal</option>
+    </select>
+    <p class="hint" id="voice-privacy">Mikrofon: mode cloud mengirim audio ke layanan pengenalan suara browser. Mode privasi nyala mematikan mikrofon cloud seketika.</p>
+    <label>Tampilan avatar</label>
+    <label for="av-sat">Saturasi <span id="av-sat-val">100%</span></label>
+    <input type="range" id="av-sat" min="50" max="200" value="100">
+    <label for="av-shadow">Bayangan <span id="av-shadow-val">100%</span></label>
+    <input type="range" id="av-shadow" min="0" max="200" value="100">
+    <label for="av-contrast">Kontras <span id="av-contrast-val">100%</span></label>
+    <input type="range" id="av-contrast" min="50" max="200" value="100">
+    <label>Status live dari server</label>
+    <div class="status-grid">
+      <p id="visual-state">Semar diam, siap mendengar.</p>
+      <p id="privacy-status"></p>
+      <p id="receipt-last"></p>
+      <p id="memory-status"></p>
+      <p id="token-usage"></p>
+      <p id="wave-status"></p>
+      <p id="wave-suggestion"></p>
+    </div>
   </section>
-
   <section class="card" id="otak-card">
     <label for="otak-provider">Upgrade kepintaran (opsional)</label>
     <select id="otak-provider">
@@ -3904,7 +5009,6 @@ fn hud_page(nonce: &str) -> String {
     <p class="hint" id="fase4-status"></p>
   </section>
 
-
   <section class="card" id="pilar56-card">
     <label for="daemon-direktori">Daemon peristiwa (direktori dipantau, pisah ;)</label>
     <input type="text" id="daemon-direktori" autocomplete="off"
@@ -3934,6 +5038,7 @@ fn hud_page(nonce: &str) -> String {
     </div>
     <p class="hint" id="pilar56-status"></p>
   </section>
+
   <section class="card">
     <pre id="output" aria-live="polite">Siap, Bos.</pre>
     <p class="hint" id="loop-status"></p>
@@ -3947,7 +5052,7 @@ function mustEl(id) {{
   if (el) return el;
   var dummy = document.createElement('div');
   dummy.checked = (id === 'speak-toggle');
-  dummy.value = (id === 'av-sat' || id === 'av-contrast') ? '150' : (id === 'av-shadow' ? '130' : '');
+  dummy.value = (id === 'av-sat' || id === 'av-contrast' || id === 'av-shadow') ? '100' : '';
   return dummy;
 }}
 var tokenInput = document.getElementById('token');
@@ -3985,7 +5090,28 @@ if (location.hash.indexOf('#token=') === 0) {{
   history.replaceState(null, '', location.pathname);
 }}
 
-function show(text) {{ output.textContent = text; }}
+var riwayatTerakhir = '';
+function catatRiwayat(siapa, teks) {{
+  teks = String(teks || '').trim();
+  if (!teks) return;
+  var kunci = siapa + '|' + teks;
+  if (kunci === riwayatTerakhir) return;
+  riwayatTerakhir = kunci;
+  var wadah = document.getElementById('riwayat');
+  if (!wadah) return;
+  var kosong = wadah.querySelector('.kosong');
+  if (kosong) kosong.remove();
+  var blok = document.createElement('div'); blok.className = 'entri' + (siapa === 'Bos' ? ' user' : '');
+  var nama = document.createElement('div'); nama.className = 'siapa';
+  nama.textContent = siapa + ':';
+  var isi = document.createElement('div'); isi.className = 'isi';
+  isi.textContent = teks;
+  blok.appendChild(nama); blok.appendChild(isi);
+  wadah.appendChild(blok);
+  while (wadah.children.length > 30) wadah.removeChild(wadah.firstChild);
+  wadah.scrollTop = wadah.scrollHeight;
+}}
+function show(text) {{ output.textContent = text; catatRiwayat('SEMAR', text); }}
 
 function ackStatus(text) {{
   show(text);
@@ -3995,13 +5121,22 @@ function ackStatus(text) {{
   if (sub) {{ sub.textContent = text; sub.classList.add('tampil'); }}
   avatarWake();
 }}
+var activeControllers = [];
+function abortInFlight() {{
+  while (activeControllers.length) {{
+    var c = activeControllers.pop();
+    c._manualAbort = true;
+    try {{ c.abort(); }} catch (e) {{}}
+  }}
+}}
 function post(path, payload) {{
   var epoch = stopEpoch;
-  var thinking = (path === '/command' || path === '/mandor');
+  var thinking = (path === '/command' || path === '/mandor' || path === '/pilot/mulai');
   if (thinking) {{ thinkCount++; avatarWake(); }}
   var startedAt = Date.now();
   var settled = false;
   var controller = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+  if (controller && path !== '/stop') activeControllers.push(controller);
   // Batas keras panel selaras deadline server: rencana guru kepintaran
   // maks 25 detik + eksekusi loop maks 60 detik = 85 detik.
   // Panel menunggu sampai 100 detik supaya tidak mengaku
@@ -4018,7 +5153,7 @@ function post(path, payload) {{
       ? 'Siap, Bos. guru kepintaran menyusun rencana…'
       : 'Siap, Bos. Perintah diterima, saya kerjakan…');
     ackTimer = setTimeout(function () {{
-      if (!settled && typeof speakAloud === 'function') {{
+      if (!settled && !window.__responCepat && typeof speakAloud === 'function') {{
         speakAloud('Siap, Bos, saya kerjakan.');
       }}
     }}, 700);
@@ -4033,6 +5168,10 @@ function post(path, payload) {{
   }}
   var doneThinking = function () {{
     settled = true;
+    if (controller) {{
+      var idx = activeControllers.indexOf(controller);
+      if (idx !== -1) activeControllers.splice(idx, 1);
+    }}
     if (abortTimer !== null) clearTimeout(abortTimer);
     if (ackTimer !== null) clearTimeout(ackTimer);
     if (tickTimer !== null) clearInterval(tickTimer);
@@ -4046,12 +5185,24 @@ function post(path, payload) {{
     }},
     body: JSON.stringify(payload),
     signal: controller ? controller.signal : undefined
-  }}).then(function (res) {{ return res.json(); }}).then(function (data) {{
+  }}).then(function (res) {{
+    return res.json().catch(function () {{ return {{}}; }}).then(function (data) {{
+      data = data || {{}};
+      if (!res.ok && !data.message && !data.error) data.error = 'HTTP ' + res.status;
+      return data;
+    }});
+  }}).then(function (data) {{
     doneThinking();
     data._epoch = epoch;
     return data;
   }}, function (err) {{
     doneThinking();
+    if (err && err.name === 'AbortError' &&
+        ((controller && controller._manualAbort) || epoch !== stopEpoch)) {{
+      var diam = new Error('Dibatalkan oleh Berhenti Darurat.');
+      diam._diam = true; diam._epoch = epoch;
+      throw diam;
+    }}
     if (err && err.name === 'AbortError') {{
       throw new Error('SEMAR belum menjawab dalam 100 detik. Tugasnya mungkin masih berjalan di server, jadi jangan ulangi perintah yang sama dulu; server menolak tugas dobel yang sama. Tunggu sebentar lalu tanya statusnya, Bos.');
     }}
@@ -4151,11 +5302,27 @@ document.getElementById('cari-simpan').addEventListener('click', function () {{
   }});
 }});
 if (tokenInput.value.trim()) cariCall('/pencarian/status', {{}});
+function ringkasDaftar(data) {{
+  if (!data) return '';
+  if (data.message) return data.message;
+  if (data.error) return 'Galat: ' + data.error;
+  var kunci = ['skills', 'watchers', 'manifest', 'persiapan'];
+  for (var i = 0; i < kunci.length; i++) {{
+    var daftar = data[kunci[i]];
+    if (Array.isArray(daftar)) {{
+      if (!daftar.length) return 'Daftar ' + kunci[i] + ': kosong.';
+      return 'Daftar ' + kunci[i] + ' (' + daftar.length + '):\n' + daftar.map(function (item) {{
+        return typeof item === 'string' ? '- ' + item
+          : '- ' + (item.nama || item.judul || item.id || JSON.stringify(item));
+      }}).join('\n');
+    }}
+  }}
+  return data.ok ? 'Selesai, Bos.' : 'Tidak ada rincian dari server.';
+}}
 function fase4Call(path, payload) {{
   var statusEl = document.getElementById('fase4-status');
   return post(path, payload).then(function (data) {{
-    if (data && data.message) statusEl.textContent = data.message;
-    else if (data) statusEl.textContent = JSON.stringify(data);
+    statusEl.textContent = ringkasDaftar(data);
     return data;
   }}).catch(function (err) {{
     statusEl.textContent = 'Gagal menghubungi SEMAR: ' + err;
@@ -4194,8 +5361,7 @@ document.getElementById('mcp-katalog').addEventListener('click', function () {{
 function pilar56Call(path, payload) {{
   var statusEl = document.getElementById('pilar56-status');
   return post(path, payload).then(function (data) {{
-    if (data && data.message) statusEl.textContent = data.message;
-    else if (data) statusEl.textContent = JSON.stringify(data);
+    statusEl.textContent = ringkasDaftar(data);
     if (data && data.token_pairing) {{
       statusEl.textContent = (data.message || '') +
         ' Token pairing: ' + data.token_pairing;
@@ -4291,6 +5457,7 @@ function render(data) {{
 }}
 
 function fail(err) {{
+  if (err && (err._diam || (err._epoch !== undefined && err._epoch !== stopEpoch))) return;
   var text = 'Maaf, Bos. ' + err;
   ackStatus(text);
   if (typeof speakAloud === 'function') speakAloud(text);
@@ -4321,6 +5488,7 @@ var pollRetry = setInterval(function () {{
 
 document.getElementById('send').addEventListener('click', function () {{
   cancelDelayed();
+  catatRiwayat('Bos', commandInput.value);
   post('/command', {{ command: commandInput.value }}).then(render).catch(fail);
 }});
 commandInput.addEventListener('keydown', function (ev) {{
@@ -4396,12 +5564,30 @@ function renderLoopPanel(data) {{
   var el = document.getElementById('loop-status');
   var auth = document.getElementById('bridge-auth');
   if (auth) auth.textContent = (data.bridge_auth && data.bridge_auth.rejected) ? 'Kunci bridge lama tidak cocok.' : '';
+  // Status live server wajib terlihat, bukan hanya diterima:
+  // privasi, receipt, memori, token, gelombang.
+  if (data.privacy && typeof data.privacy.on === 'boolean') {{
+    privacyStatusEl.textContent = data.privacy.on
+      ? 'Mode privasi lokal: NYALA (egress dibatasi).'
+      : 'Mode privasi lokal: mati.';
+  }}
+  if (typeof data.receipt === 'string') {{
+    receiptEl.textContent = data.receipt ? 'Receipt: ' + data.receipt : '';
+  }}
+  if (typeof data.memory === 'string') memoryStatusEl.textContent = data.memory;
+  if (typeof data.token_usage === 'string') {{
+    var tu = document.getElementById('token-usage');
+    if (tu) tu.textContent = data.token_usage;
+  }}
+  renderWavePanel(data);
   if (!el || !data.loop_status) return;
   var ls = data.loop_status;
   var parts = [];
   if (ls.step_total) parts.push('Langkah ' + ls.step_current + '/' + ls.step_total);
   if (ls.fase) parts.push('Fase: ' + ls.fase);
   if (ls.status && ls.status !== 'belum_ada') parts.push(ls.status);
+  if (ls.verification && ls.verification !== 'belum_dijalankan') parts.push('verifikasi: ' + ls.verification);
+  if (ls.stop_reason) parts.push(ls.stop_reason);
   if (data.receipt) parts.push(data.receipt);
   el.textContent = parts.join(' · ');
 }}
@@ -4648,7 +5834,13 @@ function reportInterrupt(heard, confidence, source, isFinal, timeoutMs) {{
       at_ms: Date.now()
     }}),
     signal: controller ? controller.signal : undefined
-  }}).then(function (res) {{ return res.json(); }}).then(function (data) {{
+  }}).then(function (res) {{
+    return res.json().catch(function () {{ return {{}}; }}).then(function (data) {{
+      data = data || {{}};
+      if (!res.ok && !data.message && !data.error) data.error = 'HTTP ' + res.status;
+      return data;
+    }});
+  }}).then(function (data) {{
     if (timer !== null) clearTimeout(timer);
     // Balasan yang tiba sesudah berhenti darurat manual tidak
     // boleh mengubah keadaan apa pun.
@@ -4736,6 +5928,7 @@ document.getElementById('stop').addEventListener('click', function () {{
   if (recognition) {{ try {{ recognition.abort(); }} catch (e) {{}} }}
   pttHeld = false; pttWanted = false;
   if (typeof stopListening === 'function') stopListening();
+  abortInFlight();
   setVisual('berhenti');
   post('/stop', {{}}).then(render).catch(fail);
 }});
@@ -4777,6 +5970,12 @@ function setVisual(state) {{
     state === 'dengar' ? 'Semar mendengar…' :
     state === 'berhenti' ? 'Semar berhenti darurat. Tekan Reset untuk aktif lagi.' :
     'Semar diam, siap mendengar.';
+  var pilSistem = document.getElementById('pil-sistem');
+  var pilSistemTeks = document.getElementById('pil-sistem-teks');
+  if (pilSistem && pilSistemTeks) {{
+    pilSistem.classList.toggle('mati', state === 'berhenti');
+    pilSistemTeks.textContent = state === 'berhenti' ? 'SISTEM: BERHENTI' : 'SISTEM: AKTIF';
+  }}
 }}
 var hushBtn = mustEl('hush');
 var speakToggle = mustEl('speak-toggle');
@@ -4851,9 +6050,9 @@ function syncMicButton() {{
   // start() baru dipanggil.
   var on = listening && micConfirmed;
   micBtn.classList.toggle('listening', on);
-  micBtn.textContent = on ? 'Mikrofon ON — matikan'
+  micBtn.textContent = on ? 'Berhenti Dengar'
     : listening ? 'Mikrofon menyala… — matikan'
-    : micAlways ? 'Mikrofon: otomatis' : 'Mikrofon OFF — nyalakan';
+    : 'Mulai Dengar';
 }}
 function setMicAlways(on) {{
   micAlways = on;
@@ -5172,7 +6371,7 @@ function stopFeatures() {{
   featAnalyser = null;
 }}
 function refreshTray() {{
-  var el = mustEl('tray-status');
+  var el = document.getElementById('tray-status');
   if (!el || !tokenInput.value) return;
   post('/tray', {{ listening: !!listening }}).then(function (d) {{
     el.textContent = d.message || '';
@@ -5807,7 +7006,7 @@ maybeAutoMic();
     aksaraCanvas.getContext('2d') : null;
   var fontReady = false;
   if (document.fonts && document.fonts.load) {{
-    document.fonts.load('700 16px "Noto Sans Javanese"').then(function () {{
+    document.fonts.load('700 16px "AksaraJawa", "Noto Sans Javanese", serif').then(function () {{
       fontReady = true; wake();
     }}, function () {{ fontReady = true; }});
     setTimeout(function () {{ fontReady = true; }}, 1500);
@@ -5826,7 +7025,7 @@ maybeAutoMic();
                      seq: Math.floor(Math.random() * 20) }});
     }}
   }})();
-  var DEPTH_PX = [13, 17, 23], DEPTH_A = [0.32, 0.54, 0.72];
+  var DEPTH_PX = [15, 19, 25], DEPTH_A = [0.62, 0.86, 1];
   var DEPTH_V = [0.55, 0.85, 1.15], DEPTH_TRAIL = [7, 9, 11];
   // Sprite glyph sekali render: drawImage jauh lebih ringan
   // daripada fillText ratusan kali per frame.
@@ -5842,7 +7041,7 @@ maybeAutoMic();
           var cv = document.createElement('canvas');
           cv.width = 64; cv.height = 64;
           var c2 = cv.getContext('2d');
-          c2.font = '700 44px "Noto Sans Javanese"';
+          c2.font = '700 44px "AksaraJawa", "Noto Sans Javanese", serif';
           c2.textAlign = 'center'; c2.textBaseline = 'middle';
           c2.fillStyle = colors[ci];
           c2.fillText(AKSARA.charAt(gi), 32, 34);
@@ -5893,7 +7092,7 @@ maybeAutoMic();
       if (state === 'dengar' && !reduced) {{
         x += (w / 2 - x) * 0.04 * ringAmp;
       }}
-      ctx.font = '700 ' + glyphPx.toFixed(1) + 'px "Noto Sans Javanese"';
+      ctx.font = '700 ' + glyphPx.toFixed(1) + 'px "AksaraJawa", "Noto Sans Javanese", serif';
       for (var i = 0; i < trail; i++) {{
         var y = col.y - i * spacing;
         if (y < -spacing || y > h + spacing) continue;
@@ -5929,13 +7128,13 @@ maybeAutoMic();
     }}
   }}
 
-  // Filter tampilan: bawaan Bos saturasi 150%, bayangan 130%
-  // (basis 100% = blur box-shadow 30px), kontras 150%.
+  // Filter tampilan: bawaan netral saturasi 100%, bayangan 100%
+  // (basis 100% = blur box-shadow 30px), kontras 100%.
   var satSlider = mustEl('av-sat');
   var shadowSlider = mustEl('av-shadow');
   var contrastSlider = mustEl('av-contrast');
   // Nilai slider tampilan dipersistensi; tanpa simpanan yang
-  // sah, bawaan HTML tetap 150/130/150.
+  // sah, bawaan HTML tetap 100/100/100.
   [[satSlider, 'semar.avatar.sat', 50, 200],
    [shadowSlider, 'semar.avatar.shadow', 0, 200],
    [contrastSlider, 'semar.avatar.contrast', 50, 200]].forEach(function (cfg) {{
@@ -5948,9 +7147,9 @@ maybeAutoMic();
     }} catch (e) {{}}
   }});
   function applyFilter() {{
-    var sat = satSlider ? Number(satSlider.value) : 150;
-    var shadow = shadowSlider ? Number(shadowSlider.value) : 130;
-    var con = contrastSlider ? Number(contrastSlider.value) : 150;
+    var sat = (satSlider && satSlider.tagName === 'INPUT') ? Number(satSlider.value) : 100;
+    var shadow = (shadowSlider && shadowSlider.tagName === 'INPUT') ? Number(shadowSlider.value) : 100;
+    var con = (contrastSlider && contrastSlider.tagName === 'INPUT') ? Number(contrastSlider.value) : 100;
     var berhenti = shownState === 'berhenti';
     stage.style.filter =
       'saturate(' + ((sat / 100) * (berhenti ? 0.55 : 1)).toFixed(3) + ') ' +
@@ -6390,7 +7589,7 @@ maybeAutoMic();
       stageTextCache.micOn = micOn;
       micIndicator.className = micOn ? 'on' : 'off';
     }}
-    stageSet('mic', micLabel, micOn ? 'Mikrofon ON' : 'Mikrofon OFF');
+    stageSet('mic', micLabel, micOn ? 'Mikrofon: AKTIF' : 'Mikrofon: OFF');
     if (micPulse) {{
       if (micOn && !reduced) {{
         var phase = (now % 1600) / 1600;
@@ -6456,6 +7655,429 @@ maybeAutoMic();
   applyMode();
   applyFilter();
 }})();
+
+// ===== Kontrol terpadu panel SEMAR (waktu, status nyata, mode, waveform, aksi cepat, pilot) =====
+(function () {{
+  if (location.pathname === '/hud/ringkas') {{
+    document.body.classList.add('ringkas');
+    var st = document.getElementById('avatar-stage');
+    if (st) st.classList.add('kecil');
+  }}
+
+  // 1. Jam & tanggal Indonesia live dengan zona waktu nyata (WIB/WITA/WIT)
+  var hari = ['MINGGU', 'SENIN', 'SELASA', 'RABU', 'KAMIS', 'JUMAT', 'SABTU'];
+  var bulan = ['JANUARI', 'FEBRUARI', 'MARET', 'APRIL', 'MEI', 'JUNI', 'JULI',
+    'AGUSTUS', 'SEPTEMBER', 'OKTOBER', 'NOVEMBER', 'DESEMBER'];
+  function pad(n) {{ return (n < 10 ? '0' : '') + n; }}
+  function zonaWib(d) {{
+    var off = -d.getTimezoneOffset();
+    if (off === 420) return ' WIB';
+    if (off === 480) return ' WITA';
+    if (off === 540) return ' WIT';
+    var jam = Math.floor(Math.abs(off) / 60), menit = Math.abs(off) % 60;
+    return ' UTC' + (off < 0 ? '-' : '+') + pad(jam) + ':' + pad(menit);
+  }}
+  function segarkanTanggal() {{
+    var d = new Date();
+    var el = document.getElementById('tanggal-panel');
+    if (el) {{
+      el.textContent = hari[d.getDay()] + ', ' + d.getDate() + ' ' +
+        bulan[d.getMonth()] + ' ' + d.getFullYear() + ' • ' +
+        pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds()) + zonaWib(d);
+    }}
+  }}
+  segarkanTanggal();
+  setInterval(segarkanTanggal, 1000);
+
+  // 2. Mode Asisten: Suara Aktif (TTS on/off) + Respon Cepat (tanpa tombol ID/Jawa)
+  var modeSuara = document.getElementById('mode-suara');
+  var modeCepat = document.getElementById('mode-cepat');
+  function sinkronSuara() {{
+    var on = (typeof speakToggle === 'undefined') ? true : !!speakToggle.checked;
+    modeSuara.classList.toggle('aktif', on);
+    modeSuara.setAttribute('aria-pressed', on ? 'true' : 'false');
+    modeSuara.textContent = on ? 'Suara Aktif' : 'Suara Mati';
+  }}
+  if (typeof speakToggle !== 'undefined' && speakToggle.addEventListener) {{
+    speakToggle.addEventListener('change', sinkronSuara);
+  }}
+  modeSuara.addEventListener('click', function () {{
+    if (typeof speakToggle !== 'undefined') {{
+      speakToggle.checked = !speakToggle.checked;
+      if (!speakToggle.checked && 'speechSynthesis' in window) {{
+        window.speechSynthesis.cancel();
+      }}
+    }}
+    sinkronSuara();
+    ackStatus(modeSuara.classList.contains('aktif')
+      ? 'Suara balasan SEMAR aktif.'
+      : 'Suara balasan SEMAR mati; jawaban tetap tampil di riwayat.');
+  }});
+  sinkronSuara();
+
+  modeCepat.addEventListener('click', function () {{
+    window.__responCepat = !window.__responCepat;
+    modeCepat.classList.toggle('aktif', !!window.__responCepat);
+    modeCepat.setAttribute('aria-pressed', window.__responCepat ? 'true' : 'false');
+    ackStatus(window.__responCepat
+      ? 'Respon cepat nyala: langsung eksekusi tanpa jeda suara pengakuan.'
+      : 'Respon cepat mati.');
+  }});
+
+  // 3. Pil status tunggal & jujur dari /pilot/status + status otak + status loop
+  var otakUpgradeAktif = false;
+  function cekOtak() {{
+    if (document.hidden) return;
+    post('/otak/status', {{}}).then(function (d) {{
+      otakUpgradeAktif = Boolean(d && (d.has_key || d.aktif));
+    }}).catch(function () {{}});
+  }}
+  function segarkanStatus() {{
+    if (document.hidden) return;
+    post('/pilot/status', {{}}).then(function (d) {{
+      var pil = document.getElementById('pil-sistem');
+      var teks = document.getElementById('pil-sistem-teks');
+      var berhenti = !!(d && (d.berhenti_darurat || d.stopped)) ||
+        (typeof avatarStopped !== 'undefined' && avatarStopped);
+      pil.classList.toggle('mati', berhenti);
+      if (berhenti) {{
+        teks.textContent = 'SISTEM: BERHENTI';
+      }} else if (d && d.jalan && d.fase) {{
+        teks.textContent = 'SISTEM: PILOT ' + String(d.fase).toUpperCase();
+      }} else {{
+        teks.textContent = 'SISTEM: AKTIF';
+      }}
+      var ai = document.getElementById('pil-ai-teks');
+      var loop = document.getElementById('loop-status');
+      var otakEl = document.getElementById('otak-status');
+      var fase = loop && /Fase: ([^·]+)/.exec(loop.textContent || '');
+      var faseTeks = fase ? fase[1].trim().toUpperCase() : '';
+      var adaKunci = otakUpgradeAktif || (otakEl && /tersimpan|terhubung|aktif/i.test(otakEl.textContent || ''));
+      if (faseTeks && faseTeks !== 'SELESAI' && faseTeks !== 'SIAGA') {{
+        ai.textContent = 'AI CORE: ' + faseTeks;
+      }} else {{
+        ai.textContent = adaKunci ? 'AI CORE: OPTIMAL' : 'AI CORE: LOKAL';
+      }}
+    }}).catch(function (err) {{
+      if (err && err._diam) return;
+      var pil = document.getElementById('pil-sistem');
+      var teks = document.getElementById('pil-sistem-teks');
+      if (pil) pil.classList.add('mati');
+      if (teks) teks.textContent = 'SISTEM: TERPUTUS';
+    }});
+  }}
+  cekOtak();
+  segarkanStatus();
+  setInterval(segarkanStatus, 3000);
+  setInterval(cekOtak, 15000);
+
+  // 4. Waveform Analisis Suara nyata (Web Audio API: garis datar + SIAGA saat mic mati)
+  var kanvas = document.getElementById('waveform');
+  var ctx = kanvas ? kanvas.getContext('2d') : null;
+  var riwayatLevel = new Array(64).fill(0);
+  var lastMetaAt = 0;
+  function gambarWaveform() {{
+    if (!ctx) return;
+    var micAktif = !!(document.getElementById('mic') &&
+      document.getElementById('mic').classList.contains('listening'));
+    var level = micAktif ? Math.min(1, Math.max(0, micLevel || 0)) : 0;
+    riwayatLevel.push(level);
+    riwayatLevel.shift();
+
+    var w = kanvas.width, h = kanvas.height, mid = h / 2;
+    ctx.clearRect(0, 0, w, h);
+
+    // Grid halus seperti referensi
+    ctx.strokeStyle = 'rgba(214, 170, 74, 0.20)';
+    ctx.lineWidth = 1;
+    for (var gy = 1; gy < 4; gy++) {{
+      ctx.beginPath(); ctx.moveTo(0, h * gy / 4); ctx.lineTo(w, h * gy / 4); ctx.stroke();
+    }}
+    for (var gx = 1; gx < 8; gx++) {{
+      ctx.beginPath(); ctx.moveTo(w * gx / 8, 0); ctx.lineTo(w * gx / 8, h); ctx.stroke();
+    }}
+    // Garis tengah baseline
+    ctx.strokeStyle = micAktif ? 'rgba(240, 194, 89, 0.28)' : 'rgba(214, 170, 74, 0.34)';
+    ctx.beginPath(); ctx.moveTo(0, mid); ctx.lineTo(w, mid); ctx.stroke();
+
+    {{
+      var bw = w / riwayatLevel.length;
+      for (var i = 0; i < riwayatLevel.length; i++) {{
+        var v = riwayatLevel[i];
+        var amp = Math.max(2, v * (h / 2 - 12));
+        var rasio = i / riwayatLevel.length;
+        ctx.fillStyle = !micAktif ? 'rgba(214, 170, 74, 0.34)'
+          : (rasio > 0.72 ? '#54d8ff' : (rasio > 0.56 ? '#9dd4b8' : '#f0c259'));
+        ctx.fillRect(i * bw + 1.5, mid - amp, Math.max(2.5, bw - 3.5), amp * 2);
+      }}
+    }}
+
+    var now = Date.now();
+    if (now - lastMetaAt >= 250) {{
+      lastMetaAt = now;
+      var meta = document.getElementById('suara-meta');
+      if (!meta) return;
+      if (!micAktif) {{
+        meta.textContent = 'SIAGA • MIKROFON OFF';
+      }} else {{
+        var lat = (typeof featCtx !== 'undefined' && featCtx && typeof featCtx.baseLatency === 'number' && featCtx.baseLatency > 0)
+          ? Math.round(featCtx.baseLatency * 1000) + 'ms' : '—';
+        var khz = (typeof featCtx !== 'undefined' && featCtx && featCtx.sampleRate)
+          ? (Math.round(featCtx.sampleRate / 100) / 10) + ' kHz' : '—';
+        var db = level > 0.0005 ? (Math.round(20 * Math.log10(level) * 10) / 10) + ' dB' : '—';
+        meta.textContent = 'LATENSI: ' + lat + ' • ' + khz + ' • AMP: ' + db;
+      }}
+    }}
+  }}
+  setInterval(gambarWaveform, 60);
+
+  // 5. Modal In-Panel untuk Aksi Cepat (menggantikan window.prompt)
+  var modal = document.getElementById('semar-modal');
+  var modalJudul = document.getElementById('semar-modal-judul');
+  var modalKet = document.getElementById('semar-modal-ket');
+  var modalPilihan = document.getElementById('semar-modal-pilihan');
+  var modalInput = document.getElementById('semar-modal-input');
+  var modalOk = document.getElementById('semar-modal-ok');
+  var modalBatal = document.getElementById('semar-modal-batal');
+  var modalCallback = null;
+  var modalPilihanAktif = '';
+
+  var modalPemicu = null;
+  function tutupModal() {{
+    modal.classList.remove('terbuka');
+    modalCallback = null;
+    if (modalPemicu && modalPemicu.focus) modalPemicu.focus();
+    modalPemicu = null;
+  }}
+  document.addEventListener('keydown', function (ev) {{
+    if (!modal.classList.contains('terbuka')) return;
+    if (ev.key === 'Escape') {{
+      ev.preventDefault(); tutupModal();
+    }} else if (ev.key === 'Tab') {{
+      var fokus = modal.querySelectorAll(
+        'button:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])');
+      var terlihat = [];
+      for (var i = 0; i < fokus.length; i++) {{
+        if (!fokus[i].classList.contains('tersembunyi') &&
+            fokus[i].offsetParent !== null) terlihat.push(fokus[i]);
+      }}
+      if (!terlihat.length) {{ ev.preventDefault(); return; }}
+      var pertama = terlihat[0], terakhir = terlihat[terlihat.length - 1];
+      if (ev.shiftKey && document.activeElement === pertama) {{
+        ev.preventDefault(); terakhir.focus();
+      }} else if (!ev.shiftKey && document.activeElement === terakhir) {{
+        ev.preventDefault(); pertama.focus();
+      }} else if (!modal.contains(document.activeElement)) {{
+        ev.preventDefault(); pertama.focus();
+      }}
+    }}
+  }});
+  function bukaModal(opsi) {{
+    modalPemicu = document.activeElement;
+    modalJudul.textContent = opsi.judul || 'Aksi Cepat';
+    modalKet.textContent = opsi.ket || '';
+    modalPilihan.innerHTML = '';
+    modalPilihanAktif = opsi.bawaan || '';
+    if (opsi.pilihan && opsi.pilihan.length) {{
+      opsi.pilihan.forEach(function (item) {{
+        var b = document.createElement('button');
+        b.type = 'button';
+        b.textContent = item.label;
+        b.setAttribute('aria-pressed', item.nilai === modalPilihanAktif ? 'true' : 'false');
+        if (item.nilai === modalPilihanAktif) b.classList.add('terpilih');
+        b.addEventListener('click', function () {{
+          modalPilihanAktif = item.nilai;
+          var semua = modalPilihan.querySelectorAll('button');
+          for (var j = 0; j < semua.length; j++) {{
+            semua[j].classList.remove('terpilih');
+            semua[j].setAttribute('aria-pressed', 'false');
+          }}
+          b.classList.add('terpilih');
+          b.setAttribute('aria-pressed', 'true');
+          if (item.placeholder) modalInput.placeholder = item.placeholder;
+          if (typeof item.butuhInput === 'boolean') {{
+            modalInput.classList.toggle('tersembunyi', !item.butuhInput);
+            if (item.butuhInput) modalInput.focus();
+          }}
+        }});
+        modalPilihan.appendChild(b);
+      }});
+    }}
+    modalInput.value = opsi.nilaiAwal || '';
+    modalInput.placeholder = opsi.placeholder || '';
+    modalInput.classList.toggle('tersembunyi', opsi.tampilInput === false);
+    modalOk.textContent = opsi.labelOk || 'Jalankan';
+    modalCallback = opsi.onSubmit || null;
+    modal.classList.add('terbuka');
+    setTimeout(function () {{
+      if (opsi.tampilInput !== false) modalInput.focus();
+      else {{
+        var terpilih = modalPilihan.querySelector('button.terpilih') || modalOk;
+        if (terpilih) terpilih.focus();
+      }}
+    }}, 30);
+  }}
+  function kirimModal() {{
+    var cb = modalCallback;
+    var nilai = modalInput.value.trim();
+    var pilihan = modalPilihanAktif;
+    tutupModal();
+    if (cb) cb(nilai, pilihan);
+  }}
+  modalBatal.addEventListener('click', tutupModal);
+  modalOk.addEventListener('click', kirimModal);
+  modal.addEventListener('click', function (ev) {{
+    if (ev.target === modal) tutupModal();
+  }});
+  modalInput.addEventListener('keydown', function (ev) {{
+    if (ev.key === 'Enter') {{ ev.preventDefault(); kirimModal(); }}
+    else if (ev.key === 'Escape') {{ ev.preventDefault(); tutupModal(); }}
+  }});
+
+  function kirimPerintah(teks) {{
+    commandInput.value = teks;
+    document.getElementById('send').click();
+  }}
+  function keKartu(id) {{
+    var el = document.getElementById(id);
+    if (el) el.scrollIntoView({{ behavior: 'smooth', block: 'start' }});
+  }}
+
+  // 6. Wiring 6 Tombol Aksi Cepat (tunggal, tanpa listener duplikat)
+  document.getElementById('aksi-jadwal').addEventListener('click', function () {{
+    kirimPerintah('daftar pengingat');
+  }});
+
+  document.getElementById('aksi-catatan').addEventListener('click', function () {{
+    bukaModal({{
+      judul: 'Catatan SEMAR',
+      ket: 'Isi teks untuk mencatat baru, atau kosongkan lalu klik Jalankan untuk membaca catatan terakhir.',
+      placeholder: 'Contoh: Beli kabel USB-C sore ini…',
+      labelOk: 'Simpan / Baca',
+      onSubmit: function (isi) {{
+        if (isi) {{
+          try {{
+            if (typeof privacyOn !== 'undefined' && privacyOn) throw new Error('privasi');
+            var daftar = JSON.parse(window.localStorage.getItem('semar.catatan') || '[]');
+            daftar.push({{ t: new Date().toISOString(), isi: isi }});
+            window.localStorage.setItem('semar.catatan', JSON.stringify(daftar.slice(-50)));
+          }} catch (e) {{}}
+          kirimPerintah('catat ' + isi);
+        }} else {{
+          kirimPerintah('baca catatan terakhir');
+        }}
+      }}
+    }});
+  }});
+
+  document.getElementById('aksi-cari').addEventListener('click', function () {{
+    var catatanPrivasi = (typeof privacyOn !== 'undefined' && privacyOn)
+      ? 'Mode privasi NYALA: pencarian hanya lewat sumber yang diizinkan.'
+      : 'Masukkan topik yang ingin dicari SEMAR.';
+    bukaModal({{
+      judul: 'Cari Info',
+      ket: catatanPrivasi,
+      placeholder: 'Contoh: cuaca Semarang hari ini',
+      labelOk: 'Cari',
+      onSubmit: function (q) {{
+        if (q) kirimPerintah('cari ' + q);
+        else ackStatus('Cari Info dibatalkan: topiknya kosong, Bos.');
+      }}
+    }});
+  }});
+
+  document.getElementById('aksi-terjemah').addEventListener('click', function () {{
+    bukaModal({{
+      judul: 'Terjemahan',
+      ket: 'Pilih bahasa tujuan dan masukkan teks yang ingin diterjemahkan.',
+      bawaan: 'bahasa Inggris',
+      pilihan: [
+        {{ label: 'Ke Inggris', nilai: 'bahasa Inggris', butuhInput: true }},
+        {{ label: 'Ke Indonesia', nilai: 'bahasa Indonesia', butuhInput: true }},
+        {{ label: 'Ke Jawa Krama', nilai: 'bahasa Jawa Krama', butuhInput: true }}
+      ],
+      placeholder: 'Tulis teks yang akan diterjemahkan…',
+      labelOk: 'Terjemahkan',
+      onSubmit: function (teks, bahasa) {{
+        if (teks) kirimPerintah('terjemahkan ke ' + (bahasa || 'bahasa Inggris') + ': ' + teks);
+        else ackStatus('Terjemahan dibatalkan: teksnya kosong, Bos.');
+      }}
+    }});
+  }});
+
+  document.getElementById('aksi-kontrol').addEventListener('click', function () {{
+    bukaModal({{
+      judul: 'Kontrol Sistem & Pilot',
+      ket: 'Pilih tindakan kontrol nyata untuk desktop atau pilot layar.',
+      bawaan: 'pilot',
+      pilihan: [
+        {{ label: 'Pilot Layar', nilai: 'pilot', butuhInput: true, placeholder: 'Tujuan pilot (target yang diklik/dikerjakan)…' }},
+        {{ label: 'Baca Layar', nilai: 'capture', butuhInput: false }},
+        {{ label: 'Undo Langkah', nilai: 'undo', butuhInput: false }},
+        {{ label: 'Status Privasi', nilai: 'privasi', butuhInput: false }},
+        {{ label: 'Panel Daemon', nilai: 'daemon', butuhInput: false }}
+      ],
+      placeholder: 'Tujuan pilot (target yang diklik/dikerjakan)…',
+      labelOk: 'Eksekusi',
+      onSubmit: function (teks, pilih) {{
+        if (pilih === 'undo') kirimPerintah('batalkan langkah terakhir');
+        else if (pilih === 'capture') kirimPerintah('baca layar');
+        else if (pilih === 'privasi') kirimPerintah('status mode privasi');
+        else if (pilih === 'daemon') keKartu('pilar56-card');
+        else if (pilih === 'pilot' && teks) {{
+          catatRiwayat('Bos', 'pilot: ' + teks);
+          post('/pilot/mulai', {{ tujuan: teks, target: teks }}).then(render).catch(fail);
+        }} else if (pilih === 'pilot') {{
+          ackStatus('Pilot dibatalkan: tujuannya kosong, Bos. Isi target yang diklik/dikerjakan.');
+        }}
+      }}
+    }});
+  }});
+
+  document.getElementById('aksi-pengaturan').addEventListener('click', function () {{
+    bukaModal({{
+      judul: 'Pengaturan & Evaluasi',
+      ket: 'Pilih bagian pengaturan atau jalankan benchmark nyata.',
+      bawaan: 'provider',
+      tampilInput: false,
+      pilihan: [
+        {{ label: 'Provider AI / Kunci', nilai: 'provider', butuhInput: false }},
+        {{ label: 'Lokal (Ollama)', nilai: 'ollama', butuhInput: false }},
+        {{ label: 'Bench Pilot Nyata', nilai: 'bench', butuhInput: false }},
+        {{ label: 'Golden Eval', nilai: 'golden', butuhInput: false }}
+      ],
+      labelOk: 'Buka',
+      onSubmit: function (_teks, pilih) {{
+        if (pilih === 'ollama') {{
+          var sel = document.getElementById('otak-provider');
+          if (sel) {{ sel.value = 'lokal'; sel.dispatchEvent(new Event('change')); }}
+          keKartu('otak-card');
+          ackStatus('Provider Lokal (Ollama) dipilih; klik Tes sambungan lalu Simpan.');
+        }} else if (pilih === 'bench') {{
+          post('/eval/pilot-nyata', {{}}).then(render).catch(fail);
+        }} else if (pilih === 'golden') {{
+          post('/eval/golden', {{}}).then(render).catch(fail);
+        }} else {{
+          keKartu('otak-card');
+        }}
+      }}
+    }});
+  }});
+
+  // 7. Awalan "pilot: ..." di bar perintah langsung menuju POST /pilot/mulai
+  document.getElementById('send').addEventListener('click', function (ev) {{
+    var v = commandInput.value.trim();
+    if (/^pilot\s*:/i.test(v)) {{
+      ev.stopImmediatePropagation();
+      var tujuan = v.replace(/^pilot\s*:\s*/i, '');
+      if (!tujuan) {{ ackStatus('Pilot dibatalkan: tujuannya kosong, Bos.'); return; }}
+      commandInput.value = '';
+      catatRiwayat('Bos', v);
+      post('/pilot/mulai', {{ tujuan: tujuan, target: tujuan }})
+        .then(render).catch(fail);
+    }}
+  }}, true);
+}})();
 </script>
 </body>
 </html>
@@ -6515,6 +8137,7 @@ mod loop_panel_tests {
         assert_eq!(rate_route("/command", false), Some("command"));
         assert_eq!(rate_route("/stop", false), None);
         assert_eq!(rate_route("/reset", false), None);
+        assert_eq!(rate_route("/pilot/status", false), None);
     }
 
     #[test]
@@ -6763,22 +8386,20 @@ mod loop_panel_tests {
             "id=\"layer-avatar\"",
             "id=\"layer-front\"",
             "id=\"avatar-halo\"",
-            "id=\"avatar-gunungan\"",
             "id=\"avatar-frame\"",
             "id=\"frame-beam\"",
             "id=\"mic-pulse\"",
             "id=\"mic-indicator\"",
             "id=\"avatar-subtitle\"",
-            "Mikrofon OFF",
-            "Mikrofon ON",
+            "Mikrofon: OFF",
+            "Mikrofon: AKTIF",
             "/avatar/aksara.woff2",
             "@font-face",
             "id=\"arc-mic\"",
             "id=\"arc-mouth\"",
             "ꦲꦤꦕꦫꦏ",
-            "aspect-ratio:16/10",
-            "saturate(1.5) contrast(1.5)",
-            "0 10px 39px rgba(0,0,0,.55)",
+            "aspect-ratio: 16 / 10;",
+            "#avatar-halo, #avatar-rays, #avatar-gunungan, #avatar-ring { display: none !important; }",
         ] {
             assert!(page.contains(needle), "HUD kehilangan {needle}");
         }
@@ -6814,6 +8435,86 @@ mod loop_panel_tests {
             assert!(page.contains(&format!("lamp-pos-{pos}")), "lamp-pos-{pos}");
         }
         assert!(!hud_csp("n").contains("unsafe-inline"));
+        // Panel referensi Bos: tiga kolom, aksi cepat, waveform,
+        // wiring nyata, tanpa CDN/angka palsu.
+        for needle in [
+            "MODE ASISTEN",
+            "RIWAYAT PERCAKAPAN",
+            "ANALISIS SUARA",
+            "AKSI CEPAT",
+            "id=\"joglo\"",
+            "/hud/joglo-genteng.webp",
+            "/hud/awan-mega-mendung.webp",
+            "awan kiri",
+            "gunungan-sudut",
+            "/hud/gunungan-bunga.webp",
+            "id=\"aksi-jadwal\"",
+            "id=\"aksi-catatan\"",
+            "id=\"aksi-cari\"",
+            "id=\"aksi-terjemah\"",
+            "id=\"aksi-kontrol\"",
+            "id=\"aksi-pengaturan\"",
+            "id=\"waveform\"",
+            "id=\"riwayat\"",
+            "Mulai Dengar",
+            "Berhenti Darurat",
+            "/pilot/status",
+            "/pilot/mulai",
+            "/hud/ringkas",
+            "daftar pengingat",
+            "SEMAR ASSISTANT v",
+            "id=\"logo-semar\"",
+            "/hud/logo-semar.webp",
+            "id=\"avatar-hologram\"",
+            "holo-putar",
+            "id=\"semar-modal\"",
+            "activeControllers",
+            "id=\"goal\"",
+            "id=\"ask-otak\"",
+            "id=\"follow-repeat\"",
+            "id=\"ptt\"",
+            "id=\"hush\"",
+            "id=\"speak-toggle\"",
+            "id=\"voice-profile\"",
+            "id=\"wake-toggle\"",
+            "id=\"enroll\"",
+            "id=\"privacy-status\"",
+            "id=\"receipt-last\"",
+            "id=\"memory-status\"",
+            "id=\"wave-status\"",
+            "id=\"av-sat\"",
+            "renderWavePanel(data);",
+            "ringkasDaftar",
+            "_manualAbort",
+            "diam._diam = true",
+            "err._diam",
+            "\"AksaraJawa\", \"Noto Sans Javanese\", serif",
+            "Boolean(d && (d.has_key || d.aktif))",
+            "document.hidden",
+            "document.getElementById('tray-status')",
+            "ev.key === 'Tab'",
+            "privacyOn) throw new Error('privasi')",
+            "id=\"av-sat\" min=\"50\" max=\"200\" value=\"100\"",
+            "id=\"av-shadow\" min=\"0\" max=\"200\" value=\"100\"",
+            "id=\"av-contrast\" min=\"50\" max=\"200\" value=\"100\"",
+        ] {
+            assert!(page.contains(needle), "panel referensi kehilangan {needle}");
+        }
+        for palsu in [
+            "99.8%",
+            "99,8%",
+            "cdn.",
+            "fonts.googleapis",
+            "mode-bahasa",
+            "ID / Jawa",
+            "v3.2",
+            "mustEl('tray-status')",
+            "d.provider",
+            "value=\"150\"",
+            "value=\"130\"",
+        ] {
+            assert!(!page.contains(palsu), "angka/CDN palsu di panel: {palsu}");
+        }
     }
 
     #[test]
@@ -6855,5 +8556,56 @@ mod loop_panel_tests {
         );
         assert!(json.contains("\"token_usage\""), "{json}");
         assert!(json.ends_with('}'), "{json}");
+    }
+
+    #[test]
+    fn rute_pilot_kosong_400_konflik_409_bench_single_flight() {
+        let dir = std::env::temp_dir().join(format!(
+            "semar-server-pilot-{}-{}",
+            std::process::id(),
+            random_hex(4)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = Arc::new(
+            Engine::new(
+                crate::sandbox::Sandbox::open(&dir).unwrap(),
+                std::collections::BTreeMap::new(),
+                Box::new(crate::engine::SystemLauncher),
+            )
+            .unwrap(),
+        );
+        let state = Mutex::new(MandorState::default());
+        // Input kosong -> 400, bukan 200 ok:false.
+        let (code, json) = handle_pilot_route(&engine, &state, "/pilot/mulai", "{}");
+        assert_eq!(code, 400, "{json}");
+        let (code, json) = handle_pilot_route(
+            &engine,
+            &state,
+            "/pilot/mulai",
+            r#"{"tujuan":"  ","target":"Simpan"}"#,
+        );
+        assert_eq!(code, 400, "{json}");
+        // Pilot lain berjalan -> 409.
+        engine.tandai_pilot_berjalan_untuk_uji(true, false);
+        let (code, json) = handle_pilot_route(
+            &engine,
+            &state,
+            "/pilot/mulai",
+            r#"{"tujuan":"klik Simpan","target":"Simpan"}"#,
+        );
+        assert_eq!(code, 409, "{json}");
+        // Benchmark single-flight: yang kedua -> 409.
+        engine.tandai_pilot_berjalan_untuk_uji(false, true);
+        set_fase(&state, crate::pilar::FaseKerja::Bertindak);
+        let (code, json) = handle_pilot_route(&engine, &state, "/eval/pilot-nyata", "{}");
+        assert_eq!(code, 409, "{json}");
+        assert!(json.contains("sedang berjalan"), "{json}");
+        // Penolakan 409 tidak membalik fase HUD benchmark pertama.
+        assert_eq!(
+            fase_sekarang(&state),
+            crate::pilar::FaseKerja::Bertindak.label()
+        );
+        engine.tandai_pilot_berjalan_untuk_uji(false, false);
+        std::fs::remove_dir_all(dir).ok();
     }
 }

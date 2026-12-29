@@ -60,7 +60,7 @@ dari jaringan dan tidak butuh berkas pendamping.
 
 ## Unduh
 
-Rilis saat ini **0.9.5**, tersedia di
+Rilis saat ini **0.9.6**, tersedia di
 [halaman rilis GitHub](https://github.com/jacksonsaifudin/semar/releases):
 binary Linux x86_64 (`.tar.gz`) dan pratinjau Windows x86_64
 (`.zip`, hasil cross-compile; uji terbatas di laptop Windows
@@ -107,6 +107,61 @@ jelas, bukan dijalankan setengah. Suara butuh Chrome atau Edge.
 Membangun dari sumber: lihat "Cara pakai" di bawah. Catatan
 perubahan ada di `CHANGELOG.md`, cara melapor celah di
 `SECURITY.md`.
+
+## Pilot Loop nyata + Ollama lokal (opsional)
+
+Pilot Loop mengklik target berlabel di layar secara
+end-to-end: kandidat UIA/DOM yang cukup yakin diklik jalur
+cepat tanpa VLM; bila buntu, wilayah layar yang berubah
+(DXGI dirty rects di Windows, fallback GDI) dipotong maks
+512 px, diberi tanda Set-of-Marks teredaksi, dan ditanyakan
+ke VLM **Ollama di komputer yang sama** (loopback saja,
+tidak ada VLM cloud). Klik lewat jalur aksi SEMAR biasa
+(checkpoint/undo/audit ikut), hasilnya diverifikasi dari
+perubahan layar, loop menunda saat Bos sedang memakai
+mouse/keyboard, dan Berhenti Darurat memutusnya seketika.
+Rute HUD: `POST /pilot/mulai` dengan
+`{"tujuan":"klik Simpan","target":"Simpan"}`,
+`POST /pilot/status`, dan benchmark nyata
+`POST /eval/pilot-nyata`.
+
+### Panduan Ollama 1 menit
+
+1. Pasang Ollama dari <https://ollama.com> (Windows/macOS/
+   Linux), lalu unduh model vision kecil:
+   `ollama pull qwen2.5vl:3b` (lebih ringan) atau
+   `ollama pull qwen2.5vl:7b` (lebih akurat, lebih lambat).
+2. Pastikan Ollama jalan lokal: `ollama list`. SEMAR
+   bawaan menembak `http://127.0.0.1:11434` model
+   `qwen2.5vl:7b`; ganti lewat env `SEMAR_VLM_MODEL=qwen2.5vl:3b`
+   (dan `SEMAR_VLM_URL` bila port lain, tetap loopback).
+3. Buktikan latensi di laptop sendiri, jangan percaya
+   angka mock: `semar --bench-pilot-nyata --sampel 10 qwen2.5vl:3b qwen2.5vl:7b`
+   mencetak warm-up `keep_alive`, p50/p95 per tahap, dan
+   label `mock:false`. Target p95 total <2.000 ms hanya
+   dinyatakan lulus bila terukur begitu di mesin itu.
+
+## English summary
+
+SEMAR is a local computer-control assistant named after
+Semar, the wise punakawan figure of Javanese wayang. Its
+local brain interprets free-form Indonesian commands with
+no API key and no network; an optional teacher AI (your
+own key, pasted once in the panel) only helps with what
+the local brain cannot yet do, and successful teacher
+plans are distilled back into local knowledge. By the
+owner's decision there are no permission prompts: exact
+commands run immediately, every action is audit-logged,
+and an Emergency Stop blocks new actions until reset.
+Version 0.9.6 adds the real Pilot Loop: UIA/DOM fast-path
+clicking, DXGI Desktop Duplication capture with honest GDI
+fallback on Windows, redacted Set-of-Marks crops to a
+local-only Ollama vision model when structural grounding
+is stuck, user-input cooldown, checkpoint/undo per click,
+and a `mock:false` latency benchmark
+(`semar --bench-pilot-nyata`). Double-click `semar.exe` on
+Windows or run `./semar` on Linux; the panel opens itself.
+Apache-2.0.
 
 ## Perintah modul
 
@@ -906,16 +961,20 @@ Berkas audit sendiri tidak bisa dibaca/ditulis lewat perintah.
 
 ## Residu dan batas jujur
 
-- **Pilot Loop (0.9.5) belum DXGI dan VLM nyata belum
-  teruji.** Diff dirty-rect berjalan dari capture yang sudah
-  ada, bukan DXGI Desktop Duplication. VLM pilot hanya
-  Ollama loopback lokal (`SEMAR_VLM_URL`/`SEMAR_VLM_MODEL`);
-  tidak ada jalur VLM cloud, crop Set-of-Marks tetap
-  teredaksi, dan Mode Privasi nyala tidak mengirim gambar
-  keluar mesin. Angka latensi di `/eval/golden` field
-  `pilot` adalah golden mock sintetis, bukan bukti latensi
-  VLM/laptop nyata. Berhenti Darurat membatalkan panggilan
-  inferensi planner/VLM yang sedang jalan.
+- **Pilot Loop nyata (0.9.6) belum teruji di laptop
+  pemilik.** Capture DXGI Desktop Duplication (dirty rects
+  native, satu output primer) dengan fallback GDI jujur
+  saat RDP/lock screen/driver lama/rotasi bukan identitas;
+  VLM pilot hanya Ollama loopback lokal
+  (`SEMAR_VLM_URL`/`SEMAR_VLM_MODEL`), tidak ada jalur VLM
+  cloud, crop Set-of-Marks tetap teredaksi, Mode Privasi
+  nyala tidak mengirim gambar keluar mesin. Angka
+  `/eval/golden` field `pilot` tetap golden mock; bukti
+  latensi nyata hanya dari `--bench-pilot-nyata` /
+  `/eval/pilot-nyata` berlabel `mock:false` di mesin
+  pemilik. Klik koordinat monitor berorigin negatif belum
+  didukung. Berhenti Darurat membatalkan loop pilot dan
+  panggilan inferensi planner/VLM yang sedang jalan.
 - **TOCTOU:** di Linux/macOS baca/tulis sandbox membuka path
   bertingkat per komponen dengan `openat` + `O_NOFOLLOW`, jadi
   komponen yang ditukar jadi symlink di tengah jalan tidak bisa

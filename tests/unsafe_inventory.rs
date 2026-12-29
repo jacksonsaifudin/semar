@@ -1,6 +1,6 @@
 //! Inventaris unsafe yang disematkan: jumlah blok dan izin per
 //! berkas tidak boleh berubah diam-diam. Unsafe hanya untuk FFI
-//! sistem operasi di sembilan berkas, tiap blok langsung jalan
+//! sistem operasi di sepuluh berkas, tiap blok langsung jalan
 //! per-statement dan berkomentar SAFETY; di tempat lain
 //! `deny(unsafe_code)` berlaku (lib.rs dan lints Cargo).
 //! Semua berkas `src/*.rs` terdaftar di sini, termasuk yang
@@ -103,7 +103,15 @@ const INVENTORY: &[(&str, &str, usize, usize)] = &[
     ),
     ("perencana.rs", include_str!("../src/perencana.rs"), 0, 0),
     ("persist.rs", include_str!("../src/persist.rs"), 0, 0),
+    ("dxgi.rs", include_str!("../src/dxgi.rs"), 23, 23),
     ("pilar.rs", include_str!("../src/pilar.rs"), 0, 0),
+    ("pilot.rs", include_str!("../src/pilot.rs"), 0, 0),
+    (
+        "pilot_runtime.rs",
+        include_str!("../src/pilot_runtime.rs"),
+        0,
+        0,
+    ),
     ("pola.rs", include_str!("../src/pola.rs"), 0, 0),
     ("proactive.rs", include_str!("../src/proactive.rs"), 0, 0),
     (
@@ -166,8 +174,8 @@ fn inventaris_unsafe_per_berkas_tetap() {
         total_blocks += blocks;
         total_allows += allows;
     }
-    assert_eq!(total_blocks, 170);
-    assert_eq!(total_allows, 170);
+    assert_eq!(total_blocks, 193);
+    assert_eq!(total_allows, 193);
 }
 
 #[test]
@@ -215,7 +223,8 @@ fn deny_unsafe_berlaku_di_luar_berkas_ffi() {
         "`src/daemon.rs` | 33",
         "`src/mcp_transport.rs` | 1",
         "`src/visual2.rs` | 11",
-        "170 blok",
+        "`src/dxgi.rs` | 23",
+        "193 blok",
     ] {
         assert!(security.contains(claim), "SECURITY.md menyebut {claim}");
     }

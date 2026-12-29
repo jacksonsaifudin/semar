@@ -81,6 +81,7 @@ fn curl_abortable_membunuh_proses_tidur_cepat() {
         fake.to_string_lossy().into_owned(),
     ));
     let spec = HttpRequestSpec {
+        max_time_detik: None,
         method: "POST",
         url: "http://127.0.0.1:11434/api/chat".to_string(),
         headers: Vec::new(),
@@ -143,6 +144,7 @@ fn vlm_cloud_tidak_pernah_dipanggil_dan_mock_loopback_jalan() {
         KonfigVlm {
             url: "https://vlm.contoh.com:11434".into(),
             model: "apa-pun".into(),
+            ..KonfigVlm::default()
         },
         hitung.clone() as Arc<dyn Transport>,
     );

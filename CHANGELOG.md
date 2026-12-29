@@ -1,5 +1,51 @@
 # Catatan perubahan
 
+## 0.9.6 — 29 Desember 2026
+
+- Pilot Loop nyata end-to-end: `MesinPilot` + `KlienVlm`
+  tersambung eksekutor sungguhan lewat rute `/pilot/mulai`
+  dan `/pilot/status`. Kandidat UIA/DOM cukup yakin diklik
+  jalur cepat (aktivasi pola UIA tanpa fokus dulu, DOM CDP
+  terverifikasi identitas); bila buntu, crop wilayah
+  berubah maks 512 px + Set-of-Marks teredaksi ditanyakan
+  ke VLM Ollama loopback saja. Klik lewat jalur aksi SEMAR
+  yang sudah ada sehingga checkpoint/undo/audit/receipt
+  ikut; hasil klik diverifikasi dari perubahan layar di
+  sekitar target. Cooldown input pemilik
+  (`GetLastInputInfo`) menunda loop, FaseKerja HUD
+  mengikuti fase pilot, Berhenti Darurat memutus loop dan
+  inferensi seketika.
+- Capture DXGI Desktop Duplication (Windows): dirty rects
+  native dari OS, staging texture D3D11, fallback GDI jujur
+  saat RDP/lock screen/driver lama/rotasi bukan identitas/
+  access lost yang gagal dibuat ulang. FFI COM terisolasi
+  di `src/dxgi.rs`, terdaftar inventaris unsafe.
+- Benchmark VLM lokal nyata berlabel `mock:false`:
+  `semar --bench-pilot-nyata [--sampel N] [model...]` dan
+  rute `/eval/pilot-nyata`, dengan warm-up `keep_alive`,
+  `num_predict` terjepit 48-64, crop 512, p50/p95 per
+  tahap, dan perbandingan model (mis. qwen2.5vl:3b vs 7b).
+  Tanpa Ollama/layar hasilnya galat jujur; tidak ada klaim
+  latensi <2 detik sebelum terukur di laptop pemilik.
+- README dwibahasa (Indonesia + English ringkas) dan
+  panduan Ollama lokal 1 menit.
+- Pengerasan verifikasi pilot: "target hilang" hanya bukti
+  bila kandidat UIA/DOM ada sebelum klik jalur cepat (klik
+  VLM meleset di layar diam tidak lagi dinyatakan selesai);
+  klik DOM diverifikasi perubahan sinyal DOM/UIA, bukan
+  rect viewport; label kembar seri/dekat (mis. dua tombol
+  "Hapus") tidak diklik jalur cepat diam-diam, melainkan
+  jatuh ke VLM crop; frame DXGI baru ber-dirty kosong jatuh
+  ke diff piksel nyata; warm-up VLM memakai `--max-time`
+  curl 130 detik di atas watchdog 120 detiknya; benchmark
+  mengukur capture+diff tiap sampel dan single-flight;
+  `/pilot/mulai` menjawab 400 untuk tujuan kosong dan 409
+  bila pilot lain berjalan.
+- Residu jujur: DXGI satu output primer, belum teruji di
+  laptop pemilik (termasuk latensi capture/VLM nyata);
+  klik koordinat monitor berorigin negatif belum didukung;
+  video demo menunggu jalur generate pemilik.
+
 ## 0.9.5 — 29 Desember 2026
 
 - Pilot Loop Diff-Based Hybrid: diff blok dirty-rect dari

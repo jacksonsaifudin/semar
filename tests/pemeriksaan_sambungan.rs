@@ -229,6 +229,7 @@ fn temuan3_pin_localhost_dan_batas_respons_curl() {
     assert_eq!(args[posisi + 1], "2097152");
 
     let spec = |url: &str| HttpRequestSpec {
+        max_time_detik: None,
         method: "POST",
         url: url.to_string(),
         headers: Vec::new(),
@@ -273,6 +274,7 @@ fn curl_palsu(dir: &Path, nama: &str, skrip: &str) -> String {
 fn temuan3_dan13_curl_keluar63_dan_stderr_teredaksi() {
     let dir = temp_dir("curl");
     let spec = HttpRequestSpec {
+        max_time_detik: None,
         method: "POST",
         url: "https://api.contoh.example/v1/chat/completions".to_string(),
         headers: vec![(
@@ -321,6 +323,7 @@ fn temuan3_dan13_curl_keluar63_dan_stderr_teredaksi() {
         "https://192.168.1.1/v1/chat/completions",
     ] {
         let jahat = HttpRequestSpec {
+            max_time_detik: None,
             url: url.to_string(),
             ..spec.clone()
         };

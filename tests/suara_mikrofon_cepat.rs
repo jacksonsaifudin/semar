@@ -84,8 +84,8 @@ fn panel_mikrofon_always_on_restart_sendiri() {
         "function scheduleMicRestart(delay)",
         "window.addEventListener('focus'",
         "visibilitychange",
-        "Mikrofon ON — matikan",
-        "Mikrofon OFF — nyalakan",
+        "Berhenti Dengar",
+        "Mulai Dengar",
         "Izinkan mikrofon sekali",
         "navigator.permissions.query",
         "scheduleMicRestart(SPEAK_GUARD_MS)", // sesudah jeda pengaman gema
@@ -94,7 +94,7 @@ fn panel_mikrofon_always_on_restart_sendiri() {
         assert!(src.contains(needle), "panel wajib memuat {needle}");
     }
     // Tombol bukan lagi gerbang tiap kali bicara.
-    assert!(!src.contains(">Mulai dengar<"));
+    assert!(src.contains(">Mulai Dengar<"));
 }
 
 #[test]

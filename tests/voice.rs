@@ -188,12 +188,12 @@ fn hud_memuat_mikrofon_dan_jawaban_bersuara() {
         &format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
     );
     for needle in [
-        "Mikrofon: otomatis",
+        "Izinkan mikrofon sekali",
         "SpeechRecognition",
         "speechSynthesis",
         "id-ID",
         "source: 'voice'",
-        "Mikrofon OFF",
+        "Mikrofon: OFF",
         "Permissions-Policy: microphone=(self)",
     ] {
         assert!(page.contains(needle), "HUD wajib memuat {needle}");
