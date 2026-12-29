@@ -2652,19 +2652,17 @@ fn send_watchdog(
     })
 }
 
-/// Watchdog yang sama untuk pemanggil berbendera abort polos
-/// (pilot VLM): batas waktu pendek + Berhenti Darurat langsung
-/// membunuh panggilan, bukan menunggu --max-time curl.
-pub(crate) fn send_watchdog_flag(
+/// Watchdog yang sama dengan predikat abort gabungan
+/// (Berhenti Darurat ATAU batal tugas pilot kill-switch):
+/// keduanya membunuh panggilan curl yang sedang jalan.
+pub(crate) fn send_watchdog_cek(
     transport: &Arc<dyn Transport>,
     spec: &HttpRequestSpec,
     limit: Duration,
     label: &str,
-    abort: &std::sync::atomic::AtomicBool,
+    cek_abort: &dyn Fn() -> bool,
 ) -> Result<(u16, String), String> {
-    send_watchdog_int(transport, spec, limit, label, &|| {
-        abort.load(std::sync::atomic::Ordering::SeqCst)
-    })
+    send_watchdog_int(transport, spec, limit, label, cek_abort)
 }
 
 fn send_watchdog_int(
