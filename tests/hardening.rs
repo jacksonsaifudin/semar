@@ -72,7 +72,7 @@ impl Desktop for RecordingDesktop {
         self.record(format!("key {combo}"));
         Ok(())
     }
-    fn move_mouse(&self, x: u32, y: u32) -> Result<(), String> {
+    fn move_mouse(&self, x: i32, y: i32) -> Result<(), String> {
         self.record(format!("move {x} {y}"));
         Ok(())
     }
@@ -80,7 +80,7 @@ impl Desktop for RecordingDesktop {
         &self,
         button: MouseButton,
         count: u32,
-        at: Option<(u32, u32)>,
+        at: Option<(i32, i32)>,
     ) -> Result<(), String> {
         self.record(format!("click {} {count} {at:?}", button.label()));
         Ok(())
@@ -358,7 +358,7 @@ fn desktop_perintah_jahat_klarifikasi() {
         "ketik",
         "tekan tombol-asing",
         "tekan ctrl+ctrl+c",
-        "kursor -1 5",
+        "kursor -16385 5",
         "kursor 99999 5",
         "kursor 1",
         "klik 1 2 3",

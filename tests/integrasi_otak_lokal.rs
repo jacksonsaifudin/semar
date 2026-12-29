@@ -56,7 +56,7 @@ impl Desktop for Pencatat {
         self.catat(&format!("tekan {combo}"));
         Ok(())
     }
-    fn move_mouse(&self, x: u32, y: u32) -> Result<(), String> {
+    fn move_mouse(&self, x: i32, y: i32) -> Result<(), String> {
         self.catat(&format!("kursor {x} {y}"));
         Ok(())
     }
@@ -64,7 +64,7 @@ impl Desktop for Pencatat {
         &self,
         _button: MouseButton,
         _count: u32,
-        _at: Option<(u32, u32)>,
+        _at: Option<(i32, i32)>,
     ) -> Result<(), String> {
         self.catat("klik");
         Ok(())

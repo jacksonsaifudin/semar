@@ -282,7 +282,8 @@ fn hud_anti_gema_dan_ringkasan_wave_tampil() {
     assert!(server.contains("wave_summary"));
     // Suara robot bawaan + label upgrade kepintaran selaras
     // (istilah "Otak AI" sudah tidak dipakai di panel).
-    assert!(server.contains("Mikrofon: otomatis"));
+    assert!(server.contains("Mikrofon: AKTIF"));
+    assert!(server.contains("Mikrofon: OFF"));
     assert!(server.contains("Upgrade kepintaran"));
     assert!(!server.contains("Otak AI"));
 }
