@@ -1741,7 +1741,10 @@ fn cmd_mandor(args: &[String]) -> Result<(), String> {
     // tertanam dari API key panel.
     let planner: Box<dyn Planner> = match config {
         Some(config) => Box::new(HttpPlanner::new(config)),
-        None => Box::new(semar::otak::OtakPlanner::new(otak_store)),
+        None => Box::new(
+            semar::otak::OtakPlanner::new(otak_store)
+                .dengan_bendera_abort(engine.bendera_berhenti()),
+        ),
     };
     let planner = planner.as_ref();
     let fetched = fetch_plan_routed(&engine, planner, &goal)?;

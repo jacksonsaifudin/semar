@@ -60,7 +60,7 @@ dari jaringan dan tidak butuh berkas pendamping.
 
 ## Unduh
 
-Rilis saat ini **0.9.4**, tersedia di
+Rilis saat ini **0.9.5**, tersedia di
 [halaman rilis GitHub](https://github.com/jacksonsaifudin/semar/releases):
 binary Linux x86_64 (`.tar.gz`) dan pratinjau Windows x86_64
 (`.zip`, hasil cross-compile; uji terbatas di laptop Windows
@@ -906,6 +906,16 @@ Berkas audit sendiri tidak bisa dibaca/ditulis lewat perintah.
 
 ## Residu dan batas jujur
 
+- **Pilot Loop (0.9.5) belum DXGI dan VLM nyata belum
+  teruji.** Diff dirty-rect berjalan dari capture yang sudah
+  ada, bukan DXGI Desktop Duplication. VLM pilot hanya
+  Ollama loopback lokal (`SEMAR_VLM_URL`/`SEMAR_VLM_MODEL`);
+  tidak ada jalur VLM cloud, crop Set-of-Marks tetap
+  teredaksi, dan Mode Privasi nyala tidak mengirim gambar
+  keluar mesin. Angka latensi di `/eval/golden` field
+  `pilot` adalah golden mock sintetis, bukan bukti latensi
+  VLM/laptop nyata. Berhenti Darurat membatalkan panggilan
+  inferensi planner/VLM yang sedang jalan.
 - **TOCTOU:** di Linux/macOS baca/tulis sandbox membuka path
   bertingkat per komponen dengan `openat` + `O_NOFOLLOW`, jadi
   komponen yang ditukar jadi symlink di tengah jalan tidak bisa

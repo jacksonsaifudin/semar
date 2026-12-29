@@ -1,5 +1,41 @@
 # Catatan perubahan
 
+## 0.9.5 — 29 Desember 2026
+
+- Pilot Loop Diff-Based Hybrid: diff blok dirty-rect dari
+  capture yang ada (belum DXGI) digabung sinyal perubahan
+  UIA/DOM, mesin loop dengan tunggu loading ber-backoff,
+  circuit breaker tanpa progres, cooldown saat pengguna
+  aktif, dan batas iterasi. Kandidat UIA/DOM cukup yakin
+  jalan tanpa VLM; bila buntu hanya wilayah berubah yang
+  dipotong (crop + Set-of-Marks teredaksi, sisi terpanjang
+  512-672) dan ditanyakan ke VLM Ollama loopback lokal saja
+  (`SEMAR_VLM_URL`/`SEMAR_VLM_MODEL`) — tidak ada jalur VLM
+  cloud, jadi Mode Privasi nyala pun gambar tidak keluar
+  mesin. Jawaban VLM divalidasi ketat (mark dikenal,
+  koordinat di dalam crop, keyakinan cukup) atau fallback
+  jujur. Laporan latensi per tahap + golden pilot mock ikut
+  di `/eval/golden` (field `pilot`, dilabeli mock).
+- Inferensi abortable: Berhenti Darurat membatalkan
+  panggilan planner/VLM yang sedang jalan (proses curl
+  dibunuh), bukan hanya memblokir aksi berikutnya.
+- Perbaikan residu: berhenti lewat jalur lokal
+  `/muse`/`/mandor` mematikan layanan latar sama seperti
+  `/command`; `/stop` memicu Berhenti Darurat engine sebelum
+  layanan latar dimatikan; domain manifest bentuk `0X...`
+  ditolak sama seperti `0x...`; kebalikan rename campuran
+  absolut/relatif tidak ter-resolve dan dilaporkan jujur
+  tidak bisa dipulihkan.
+- Hitung Bahasa Indonesia: satuan kecepatan (kilometer per
+  jam, mil per jam/mph, knot, meter per detik dan bentuk
+  garis miringnya, faktor eksak) dan suhu Kelvin, termasuk
+  suhu negatif; tambah/kurang sekelompok kecepatan ikut
+  bekerja.
+- Residu jujur: DXGI Desktop Duplication belum ada (diff
+  blok dari capture yang ada), VLM nyata belum teruji di
+  laptop pemilik, angka latensi golden adalah mock, pilot
+  belum tersambung loop eksekusi klik engine.
+
 ## 0.9.4 — 28 Desember 2026
 
 - Pilar fokus-bebas + penyembuhan diri: aktivasi/ketik

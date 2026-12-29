@@ -26,6 +26,10 @@ enum Tok {
     Akar(f64),
     /// Postfiks "kuadrat": "lima kuadrat" = 25.
     Kuadrat,
+    /// Postfiks "kubik": "lima kubik" = 125. Hanya sesudah
+    /// bilangan/pecahan langsung; "meter kubik" adalah
+    /// satuan volume dan ditangani konversi, bukan pangkat.
+    Kubik,
 }
 
 fn tokenisasi_expr(teks: &str) -> Option<Vec<Tok>> {
@@ -75,6 +79,11 @@ fn tokenisasi_expr(teks: &str) -> Option<Vec<Tok>> {
                     Some("kuadrat") | Some("kuadratnya") => {
                         j += 1;
                     }
+                    Some("kubik") | Some("kubiknya") => {
+                        // "akar kubik dari 27" = 3.
+                        derajat = 3.0;
+                        j += 1;
+                    }
                     Some("pangkat") => {
                         let (d, used) = urai_angka_kata(&tokens[j + 1..])?;
                         if d < 2.0 || d > 64.0 || d != d.trunc() {
@@ -94,6 +103,21 @@ fn tokenisasi_expr(teks: &str) -> Option<Vec<Tok>> {
             "kuadrat" | "kuadratnya" => {
                 out.push(Tok::Kuadrat);
                 i += 1;
+            }
+            "kubik" | "kubiknya" => {
+                // Postfiks hanya sah langsung sesudah bilangan,
+                // pecahan, kurung tutup, atau postfiks lain.
+                // Sesudah kata satuan ("meter kubik") ini satuan
+                // volume, bukan pangkat tiga, jadi ekspresi
+                // murni menolaknya dan konversi yang menjawab.
+                match out.last() {
+                    Some(Tok::Angka(_)) | Some(Tok::Kuadrat) | Some(Tok::Kubik)
+                    | Some(Tok::Persen) | Some(Tok::Op(')')) => {
+                        out.push(Tok::Kubik);
+                        i += 1;
+                    }
+                    _ => return None,
+                }
             }
             "dari" => {
                 // "15 persen dari 2 juta": persen-dari = kali/100,
@@ -245,6 +269,10 @@ impl Parser {
                     self.next();
                     v *= v;
                 }
+                Some(Tok::Kubik) => {
+                    self.next();
+                    v = v * v * v;
+                }
                 Some(Tok::Persen) if !persen_sudah => {
                     self.next();
                     v /= 100.0;
@@ -322,6 +350,8 @@ const SATUAN: &[(&str, f64, &str)] = &[
     ("gb", 1024.0 * 1024.0 * 1024.0, "data"),
     ("tb", 1024.0 * 1024.0 * 1024.0 * 1024.0, "data"),
     ("hektar", 10_000.0, "luas"),
+    // Ejaan baku KBBI; "hektar" di atas tetap diterima.
+    ("hektare", 10_000.0, "luas"),
     ("are", 100.0, "luas"),
 ];
 
@@ -332,47 +362,204 @@ fn cari_satuan(kata: &str) -> Option<(&'static str, f64, &'static str)> {
         .map(|(n, f, g)| (*n, *f, *g))
 }
 
-/// Konversi satuan: "2 jam berapa menit", "5 km ke meter",
-/// "100 celsius ke fahrenheit".
-pub fn konversi(teks: &str) -> Option<HasilHitung> {
-    let lower = teks.to_ascii_lowercase();
-    // Suhu khusus (bukan faktor linear murni).
-    if lower.contains("celsius") || lower.contains("celcius") || lower.contains("fahrenheit") {
-        let nilai = crate::bahasa::cari_angka(teks)?;
-        if lower.contains("fahrenheit") && (lower.contains("celsius") || lower.contains("celcius"))
-        {
-            // Arah ditentukan urutan penyebutan.
-            let pos_c = lower.find("celsius").or_else(|| lower.find("celcius"))?;
-            let pos_f = lower.find("fahrenheit")?;
-            if pos_c < pos_f {
-                let f = nilai * 9.0 / 5.0 + 32.0;
-                return Some(HasilHitung {
-                    nilai: f,
-                    jawaban: format!(
-                        "{} derajat Celsius = {} derajat Fahrenheit, Bos.",
-                        format_angka(nilai),
-                        format_angka(f)
-                    ),
-                });
-            }
-            let c = (nilai - 32.0) * 5.0 / 9.0;
-            return Some(HasilHitung {
-                nilai: c,
-                jawaban: format!(
-                    "{} derajat Fahrenheit = {} derajat Celsius, Bos.",
-                    format_angka(nilai),
-                    format_angka(c)
-                ),
-            });
-        }
+/// Satuan volume dua kata ("meter kubik", "sentimeter
+/// kubik") adalah satuan, bukan pangkat tiga dari
+/// panjangnya: faktornya ke liter, dan kata "kubik"
+/// sesudahnya ditelan sebagai bagian satuan supaya tidak
+/// dibaca postfiks pangkat.
+const SATUAN_KUBIK: &[(&str, &str, f64)] = &[
+    ("milimeter", "milimeter kubik", 0.000_001),
+    ("sentimeter", "sentimeter kubik", 0.001),
+    ("desimeter", "desimeter kubik", 1.0),
+    ("meter", "meter kubik", 1_000.0),
+    ("kilometer", "kilometer kubik", 1_000_000_000_000.0),
+];
+
+/// Satuan luas dua kata ("meter persegi", "sentimeter
+/// persegi") sama polanya: faktornya ke meter persegi
+/// (basis kelompok "luas", sejajar hektar/are), dan kata
+/// "persegi" ditelan supaya satuan panjang satu katanya
+/// tidak menang. "persegi" tanpa dasar panjang di depannya
+/// ("bentuk persegi", "lima persegi") bukan satuan dan
+/// tidak menghasilkan jawaban apa pun.
+const SATUAN_PERSEGI: &[(&str, &str, f64)] = &[
+    ("milimeter", "milimeter persegi", 0.000_001),
+    ("sentimeter", "sentimeter persegi", 0.000_1),
+    ("desimeter", "desimeter persegi", 0.01),
+    ("meter", "meter persegi", 1.0),
+    ("kilometer", "kilometer persegi", 1_000_000.0),
+];
+
+/// Satuan kecepatan: (pola token, nama, faktor ke meter per
+/// detik sebagai basis kelompok "kecepatan"). Faktornya
+/// eksak, bukan pembulatan: kilometer per jam = 1000/3600 =
+/// 5/18, mil per jam = 1609,344/3600 = 0,44704, knot =
+/// 1852/3600 = 463/900. Pola tiga kata ("kilometer per
+/// jam", "mil per jam") wajib menang atas satuan satu kata
+/// di dalamnya ("jam" waktu, "mil" panjang), jadi tabel ini
+/// diperiksa paling dulu di `urai_satuan_di`. Bentuk garis
+/// miring terurai rapi oleh tokenisasi ("km/jam" menjadi
+/// token "km", "/", "jam"), jadi ikut dikenali. Nama tiap
+/// bentuk dipertahankan apa adanya, sejajar alias lama
+/// ("km" berbanding "kilometer"), supaya jawaban menggemakan
+/// bentuk yang ditanyakan.
+const SATUAN_KECEPATAN: &[(&[&str], &str, f64)] = &[
+    (&["meter", "per", "detik"], "meter per detik", 1.0),
+    (&["m", "per", "detik"], "m per detik", 1.0),
+    (&["meter", "/", "detik"], "meter/detik", 1.0),
+    (&["m", "/", "detik"], "m/detik", 1.0),
+    (&["m", "/", "s"], "m/s", 1.0),
+    (
+        &["kilometer", "per", "jam"],
+        "kilometer per jam",
+        5.0 / 18.0,
+    ),
+    (&["km", "per", "jam"], "km per jam", 5.0 / 18.0),
+    (&["kilometer", "/", "jam"], "kilometer/jam", 5.0 / 18.0),
+    (&["km", "/", "jam"], "km/jam", 5.0 / 18.0),
+    (&["km", "/", "h"], "km/h", 5.0 / 18.0),
+    (&["mil", "per", "jam"], "mil per jam", 0.44704),
+    (&["mil", "/", "jam"], "mil/jam", 0.44704),
+    (&["mph"], "mph", 0.44704),
+    (&["knot"], "knot", 463.0 / 900.0),
+    (&["knots"], "knots", 463.0 / 900.0),
+];
+
+/// Urai satuan yang mulai di token `i` (satu sampai tiga
+/// kata): (nama, faktor ke basis, kelompok, token terpakai).
+/// Kecepatan multi-kata didahulukan, lalu satuan dua kata,
+/// supaya "kilometer per jam" tidak terbaca "jam" waktu,
+/// "meter persegi" tidak terbaca panjang "meter", dan
+/// "meter kubik" tidak terbaca pangkat tiga.
+fn urai_satuan_di(tokens: &[String], i: usize) -> Option<(&'static str, f64, &'static str, usize)> {
+    if i >= tokens.len() {
         return None;
     }
+    for (pola, nama, faktor) in SATUAN_KECEPATAN {
+        if tokens.len() - i >= pola.len()
+            && pola
+                .iter()
+                .enumerate()
+                .all(|(j, kata_pola)| tokens[i + j].as_str() == *kata_pola)
+        {
+            return Some((nama, *faktor, "kecepatan", pola.len()));
+        }
+    }
+    let kata = tokens.get(i)?.as_str();
+    let berikut = tokens.get(i + 1).map(String::as_str);
+    if berikut == Some("kubik") {
+        if let Some((_, nama, faktor)) = SATUAN_KUBIK.iter().find(|(dasar, _, _)| *dasar == kata) {
+            return Some((nama, *faktor, "volume", 2));
+        }
+    }
+    if berikut == Some("persegi") {
+        if let Some((_, nama, faktor)) = SATUAN_PERSEGI.iter().find(|(dasar, _, _)| *dasar == kata)
+        {
+            return Some((nama, *faktor, "luas", 2));
+        }
+    }
+    cari_satuan(kata).map(|(nama, faktor, kelompok)| (nama, faktor, kelompok, 1))
+}
+
+/// Nama tampil satuan suhu. Kelvin ditulis tanpa "derajat"
+/// di depannya, sesuai ejaan baku; Celsius dan Fahrenheit
+/// memakai "derajat" seperti sebelumnya.
+fn label_suhu(satuan: &str) -> &'static str {
+    match satuan {
+        "fahrenheit" => "derajat Fahrenheit",
+        "kelvin" => "kelvin",
+        _ => "derajat Celsius",
+    }
+}
+
+/// Suhu apa pun ke Celsius sebagai poros: K = C + 273,15
+/// dan F = C * 9/5 + 32, jadi Fahrenheit ke Kelvin (dan
+/// sebaliknya) lewat Celsius.
+fn suhu_ke_celsius(nilai: f64, satuan: &str) -> f64 {
+    match satuan {
+        "fahrenheit" => (nilai - 32.0) * 5.0 / 9.0,
+        "kelvin" => nilai - 273.15,
+        _ => nilai,
+    }
+}
+
+fn celsius_ke_suhu(celsius: f64, satuan: &str) -> f64 {
+    match satuan {
+        "fahrenheit" => celsius * 9.0 / 5.0 + 32.0,
+        "kelvin" => celsius + 273.15,
+        _ => celsius,
+    }
+}
+
+/// Angka pertama untuk pertanyaan suhu, termasuk tanda
+/// negatifnya: "minus sepuluh derajat celsius", "-40
+/// celsius". Pencari angka umum tidak membawa tanda, jadi
+/// kata/token tepat sebelum frasa angka diperiksa di sini.
+fn cari_angka_suhu(teks: &str) -> Option<f64> {
     let tokens = token(teks);
-    // Pola: <angka> <satuan1> ... <satuan2>
+    for i in 0..tokens.len() {
+        if let Some((nilai, _)) = urai_angka_kata(&tokens[i..]) {
+            let negatif = i > 0 && matches!(tokens[i - 1].as_str(), "minus" | "negatif" | "-");
+            return Some(if negatif { -nilai } else { nilai });
+        }
+    }
+    None
+}
+
+/// Konversi satuan: "2 jam berapa menit", "5 km ke meter",
+/// "100 celsius ke fahrenheit", "36 kilometer per jam
+/// berapa meter per detik".
+pub fn konversi(teks: &str) -> Option<HasilHitung> {
+    let lower = teks.to_ascii_lowercase();
+    // Suhu khusus (bukan faktor linear murni): Celsius,
+    // Fahrenheit, dan Kelvin. Arah ditentukan urutan
+    // penyebutan dua satuan suhu pertama yang berbeda.
+    // Hanya satu satuan suhu yang disebut berarti tujuannya
+    // bukan suhu ("300 kelvin berapa meter"), jadi tidak
+    // dijawab sama sekali.
+    let mut suhu_disebut: Vec<(usize, &'static str)> = Vec::new();
+    for (satuan, ejaan) in [
+        ("celsius", &["celsius", "celcius"][..]),
+        ("fahrenheit", &["fahrenheit"][..]),
+        ("kelvin", &["kelvin"][..]),
+    ] {
+        if let Some(pos) = ejaan.iter().filter_map(|kata| lower.find(kata)).min() {
+            suhu_disebut.push((pos, satuan));
+        }
+    }
+    if !suhu_disebut.is_empty() {
+        if suhu_disebut.len() < 2 {
+            return None;
+        }
+        suhu_disebut.sort_by_key(|(pos, _)| *pos);
+        let dari = suhu_disebut[0].1;
+        let ke = suhu_disebut[1].1;
+        let nilai = cari_angka_suhu(teks)?;
+        let hasil = celsius_ke_suhu(suhu_ke_celsius(nilai, dari), ke);
+        if !hasil.is_finite() {
+            return None;
+        }
+        return Some(HasilHitung {
+            nilai: hasil,
+            jawaban: format!(
+                "{} {} = {} {}, Bos.",
+                format_angka(nilai),
+                label_suhu(dari),
+                format_angka(hasil),
+                label_suhu(ke)
+            ),
+        });
+    }
+    let tokens = token(teks);
+    // Pola: <angka> <satuan1> ... <satuan2>.
     let mut found: Vec<(usize, &'static str, f64, &'static str)> = Vec::new();
-    for (i, t) in tokens.iter().enumerate() {
-        if let Some((nama, faktor, kelompok)) = cari_satuan(t) {
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if let Some((nama, faktor, kelompok, terpakai)) = urai_satuan_di(&tokens, i) {
             found.push((i, nama, faktor, kelompok));
+            i += terpakai;
+        } else {
+            i += 1;
         }
     }
     if found.len() < 2 {
@@ -409,6 +596,156 @@ pub fn konversi(teks: &str) -> Option<HasilHitung> {
     })
 }
 
+/// Hasil penafsiran pola kuantitas bersatuan. `Tolak`
+/// berarti polanya cocok tetapi kelompok satuannya beda:
+/// pertanyaan itu tidak boleh dijawab sama sekali, jadi
+/// penafsir berikutnya (konversi) tidak boleh menafsirnya
+/// ulang jadi jawaban yang salah.
+enum Kuantitas {
+    Jawab(HasilHitung),
+    Tolak,
+    BukanPola,
+}
+
+/// Penjumlahan/pengurangan dua kuantitas bersatuan
+/// sekelompok: "<kuantitas> <satuan> ditambah/dikurangi
+/// <kuantitas> <satuan> [berapa <satuan hasil>]". Kuantitas
+/// bisa kata, digit, pecahan, atau bilangan campuran
+/// ("setengah jam", "satu tiga perempat hektar", "dua ribu
+/// lima ratus meter persegi") karena diurai parser ekspresi
+/// yang sama. Hasil dalam satuan sesudah "berapa" bila
+/// disebut, selain itu satuan suku pertama. Kelompok beda
+/// ("dua meter ditambah tiga kilogram") ditolak, bukan
+/// dijawab. Wajib dicoba sebelum konversi: konversi membaca
+/// satuan pertama dan terakhir saja, jadi bentuk ini akan
+/// salah tafsir sebagai konversi biasa.
+fn jawab_kuantitas(teks: &str) -> Kuantitas {
+    const PENGISI_AWAL: &[&str] = &[
+        "tolong",
+        "hitung",
+        "hitunglah",
+        "hitungkan",
+        "coba",
+        "semar",
+        "bos",
+        "kak",
+        "bang",
+        "please",
+        "plis",
+        "kalau",
+    ];
+    const PENGISI_AKHIR: &[&str] = &[
+        "bos",
+        "dong",
+        "ya",
+        "sih",
+        "nih",
+        "deh",
+        "semar",
+        "tolong",
+        "please",
+        "plis",
+        "hasilnya",
+        "hasil",
+        "jawabannya",
+        "jawaban",
+        "jadi",
+    ];
+    let mut tokens = token(teks);
+    while tokens
+        .first()
+        .is_some_and(|t| PENGISI_AWAL.contains(&t.as_str()))
+    {
+        tokens.remove(0);
+    }
+    while tokens
+        .last()
+        .is_some_and(|t| PENGISI_AKHIR.contains(&t.as_str()))
+    {
+        tokens.pop();
+    }
+    // Suku pertama: kuantitas utuh, satuan, lalu operator.
+    // Satuan dicari dari kiri; kuantitas di depannya harus
+    // terurai utuh sebagai ekspresi ("dua tambah dua jam"
+    // kuantitasnya 4 jam), kata lain di depannya menggagalkan
+    // kandidat itu.
+    for pos1 in 1..tokens.len() {
+        let Some((nama1, faktor1, kelompok1, terpakai1)) = urai_satuan_di(&tokens, pos1) else {
+            continue;
+        };
+        let pos_op = pos1 + terpakai1;
+        let tambah = match tokens.get(pos_op).map(String::as_str) {
+            Some("ditambah" | "tambah" | "tambahkan" | "ditambahkan" | "plus" | "+") => true,
+            Some(
+                "dikurangi" | "dikurang" | "kurang" | "kurangkan" | "dikurangkan" | "minus" | "-",
+            ) => false,
+            _ => continue,
+        };
+        let Some(nilai1) = evaluasi(&tokens[..pos1].join(" ")) else {
+            continue;
+        };
+        // Suku kedua: kuantitas utuh lalu satuan, sesudahnya
+        // hanya boleh "berapa" dan/atau satuan hasil.
+        for pos2 in pos_op + 2..tokens.len() {
+            let Some((nama2, faktor2, kelompok2, terpakai2)) = urai_satuan_di(&tokens, pos2) else {
+                continue;
+            };
+            let Some(nilai2) = evaluasi(&tokens[pos_op + 1..pos2].join(" ")) else {
+                continue;
+            };
+            let sisa: Vec<&str> = tokens[pos2 + terpakai2..]
+                .iter()
+                .map(String::as_str)
+                .filter(|t| !PENGISI_AKHIR.contains(t))
+                .collect();
+            let satuan_hasil = match sisa.as_slice() {
+                [] | ["berapa"] => (nama1, faktor1, kelompok1),
+                ["berapa", ..] => {
+                    let sisa_tokens: Vec<String> =
+                        sisa[1..].iter().map(|t| t.to_string()).collect();
+                    match urai_satuan_di(&sisa_tokens, 0) {
+                        Some((nama, faktor, kelompok, terpakai))
+                            if terpakai == sisa_tokens.len() =>
+                        {
+                            (nama, faktor, kelompok)
+                        }
+                        _ => continue,
+                    }
+                }
+                _ => continue,
+            };
+            // Pola utuh cocok; kelompok beda berarti tolak
+            // total, bukan serahkan ke konversi.
+            if kelompok2 != kelompok1 || satuan_hasil.2 != kelompok1 {
+                return Kuantitas::Tolak;
+            }
+            let basis = if tambah {
+                nilai1 * faktor1 + nilai2 * faktor2
+            } else {
+                nilai1 * faktor1 - nilai2 * faktor2
+            };
+            let hasil = basis / satuan_hasil.1;
+            if !hasil.is_finite() {
+                return Kuantitas::Tolak;
+            }
+            return Kuantitas::Jawab(HasilHitung {
+                nilai: hasil,
+                jawaban: format!(
+                    "{} {} {} {} {} = {} {}, Bos.",
+                    format_angka(nilai1),
+                    nama1,
+                    if tambah { "ditambah" } else { "dikurangi" },
+                    format_angka(nilai2),
+                    nama2,
+                    format_angka(hasil),
+                    satuan_hasil.0
+                ),
+            });
+        }
+    }
+    Kuantitas::BukanPola
+}
+
 /// Apakah teks tampak pertanyaan hitung.
 pub fn tampak_hitung(teks: &str) -> bool {
     let lower = teks.to_ascii_lowercase();
@@ -437,9 +774,12 @@ pub fn tampak_hitung(teks: &str) -> bool {
         || lower.contains('%')
         || lower.contains("akar")
         || lower.contains("kuadrat")
+        || lower.contains("kubik")
         || ada_pecahan
         || lower.contains("tambah")
         || lower.contains("kurang")
+        || lower.contains("plus")
+        || lower.contains("minus")
         || lower.contains("kali")
         || lower.contains("bagi")
         || lower.contains("pangkat")
@@ -505,6 +845,14 @@ pub fn jawab_hitung(teks: &str) -> Option<HasilHitung> {
     if let Some(hasil) = jawab_diskon(teks) {
         return Some(hasil);
     }
+    // Kuantitas bersatuan sebelum konversi, yang akan salah
+    // menafsir bentuk ini sebagai konversi satuan pertama ke
+    // satuan terakhir.
+    match jawab_kuantitas(teks) {
+        Kuantitas::Jawab(hasil) => return Some(hasil),
+        Kuantitas::Tolak => return None,
+        Kuantitas::BukanPola => {}
+    }
     if let Some(hasil) = konversi(teks) {
         return Some(hasil);
     }
@@ -551,7 +899,10 @@ pub fn jawab_hitung(teks: &str) -> Option<HasilHitung> {
     let nilai = evaluasi(&sisa.join(" "))?;
     // Bentuk akar/kuadrat digemakan supaya Bos bisa memeriksa
     // tafsirnya: "akar kuadrat dari 81 = 9, Bos."
-    let jawaban = if sisa.iter().any(|t| t == "akar" || t == "kuadrat") {
+    let jawaban = if sisa
+        .iter()
+        .any(|t| t == "akar" || t == "kuadrat" || t == "kubik")
+    {
         format!("{} = {}, Bos.", sisa.join(" "), format_angka(nilai))
     } else {
         format!("Hasilnya {}, Bos.", format_angka(nilai))

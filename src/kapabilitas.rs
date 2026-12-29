@@ -290,9 +290,12 @@ pub fn domain_manifest_sah(domain: &str) -> bool {
     // oktal/heksa, bagian melebar) bukan domain DNS sah:
     // peramban bisa menguraikannya jadi alamat lain.
     if inti.split('.').all(|label| {
+        // Label di-lowercase dulu: "0X7F000001" sama samar
+        // dengan "0x7f000001" bagi pengurai alamat peramban.
+        let rendah = label.to_ascii_lowercase();
         !label.is_empty()
             && (label.chars().all(|c| c.is_ascii_digit())
-                || label.strip_prefix("0x").is_some_and(|hex| {
+                || rendah.strip_prefix("0x").is_some_and(|hex| {
                     !hex.is_empty() && hex.chars().all(|c| c.is_ascii_hexdigit())
                 }))
     }) {

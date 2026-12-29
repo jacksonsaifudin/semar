@@ -620,6 +620,28 @@ fn penyebut_pecahan(tokens: &[String]) -> Option<(f64, usize)> {
     Some((nilai, 1))
 }
 
+/// Bagian pecahan dari bilangan campuran sesudah bilangan
+/// bulatnya: "tiga perempat" pada "satu tiga perempat" (1,75),
+/// "dua pertiga" pada "satu dua pertiga", "tiga per empat"
+/// pada "satu tiga per empat". Pembilang kata atau digit,
+/// wajib pecahan murni (0 < pembilang < penyebut) supaya
+/// frasa bukan campuran tidak tertelan. Mengembalikan
+/// (nilai pecahan, token terpakai).
+fn pecahan_campuran(tokens: &[String]) -> Option<(f64, usize)> {
+    let (pembilang, pused) = match tokens.first() {
+        Some(t) if t.chars().next().is_some_and(|c| c.is_ascii_digit()) => {
+            (t.parse::<f64>().ok()?, 1usize)
+        }
+        _ => kelompok_ratusan(tokens)?,
+    };
+    let (penyebut, dused) = penyebut_pecahan(&tokens[pused..])?;
+    if pembilang >= 1.0 && pembilang < penyebut && pembilang == pembilang.trunc() {
+        Some((pembilang / penyebut, pused + dused))
+    } else {
+        None
+    }
+}
+
 pub fn urai_angka_kata(tokens: &[String]) -> Option<(f64, usize)> {
     if tokens.is_empty() {
         return None;
@@ -650,6 +672,14 @@ pub fn urai_angka_kata(tokens: &[String]) -> Option<(f64, usize)> {
             // "2 setengah" = 2,5: pecahan kata sesudah bilangan
             // bulat menambah, bukan menggantikan.
             let (mut nilai, mut pakai) = (v, 1usize);
+            // Bilangan campuran berdigit: "1 tiga perempat"
+            // = 1,75. Bilangan bulat dibatasi <= 999 supaya
+            // angka besar (tahun, harga) tidak tertelan.
+            let campuran_digit = if v == v.trunc() && (1.0..=999.0).contains(&v) {
+                pecahan_campuran(&tokens[1..])
+            } else {
+                None
+            };
             // Pecahan kata berdigit: "3 perempat", "3 per 4".
             // Pembilang dibatasi <= 999 supaya "100000 per 2
             // orang" (harga per orang) tidak jadi pecahan.
@@ -658,7 +688,10 @@ pub fn urai_angka_kata(tokens: &[String]) -> Option<(f64, usize)> {
             } else {
                 None
             };
-            if let Some((penyebut, used)) = pecahan_digit {
+            if let Some((pecahan, used)) = campuran_digit {
+                nilai = v + pecahan;
+                pakai = 1 + used;
+            } else if let Some((penyebut, used)) = pecahan_digit {
                 nilai = v / penyebut;
                 pakai = 1 + used;
             } else if v == v.trunc() {
@@ -683,14 +716,6 @@ pub fn urai_angka_kata(tokens: &[String]) -> Option<(f64, usize)> {
         }
         return None;
     }
-    // Bentuk khusus satu token.
-    match tokens[0].as_str() {
-        "nol" | "kosong" => return Some((0.0, 1)),
-        "setengah" => return Some((0.5, 1)),
-        "seperempat" => return Some((0.25, 1)),
-        "sepertiga" => return Some((1.0 / 3.0, 1)),
-        _ => {}
-    }
     const SKALA: &[(&str, f64)] = &[
         ("triliun", 1_000_000_000_000.0),
         ("miliar", 1_000_000_000.0),
@@ -698,6 +723,29 @@ pub fn urai_angka_kata(tokens: &[String]) -> Option<(f64, usize)> {
         ("juta", 1_000_000.0),
         ("ribu", 1_000.0),
     ];
+    let skala_sesudah = |pos: usize| {
+        tokens
+            .get(pos)
+            .and_then(|t| SKALA.iter().find(|(nama, _)| nama == t).map(|(_, v)| *v))
+    };
+    // Bentuk khusus satu token. "perempat" mandiri = 0,25
+    // ("perempat jam" = 15 menit), sama seperti "seperempat".
+    // Skala boleh mengikuti: "setengah juta" = 500.000.
+    let khusus = match tokens[0].as_str() {
+        "nol" | "kosong" => Some(0.0),
+        "setengah" => Some(0.5),
+        "seperempat" | "perempat" => Some(0.25),
+        "sepertiga" => Some(1.0 / 3.0),
+        _ => None,
+    };
+    if let Some(v) = khusus {
+        if v > 0.0 {
+            if let Some(skala) = skala_sesudah(1) {
+                return Some((v * skala, 2));
+            }
+        }
+        return Some((v, 1));
+    }
     let mut total = 0.0f64;
     let mut used = 0usize;
     let mut skala_terakhir = f64::INFINITY;
@@ -752,16 +800,38 @@ pub fn urai_angka_kata(tokens: &[String]) -> Option<(f64, usize)> {
     // besar, supaya "dua juta per dua orang" tidak berubah
     // jadi pecahan. Skala boleh mengikuti pecahan:
     // "tiga perempat juta" = 750.000.
+    //
+    // Bilangan campuran didahulukan: bilangan bulat di depan
+    // pecahan kata adalah bagian bilangan itu, bukan dibuang
+    // dan bukan pembilangnya. "satu tiga perempat" = 1,75,
+    // "dua tiga perempat jam" = 2,75 jam, "tiga satu
+    // perempat" = 3,25. "satu perempat" = 1,25: pecahan
+    // seperempatnya disebut "perempat" mandiri sesudah
+    // bilangan bulat satu, sedangkan "tiga perempat" tetap
+    // 0,75 (tiga adalah pembilang) dan "satu per empat"
+    // tetap 0,25 (bentuk terpisah adalah pembilang/penyebut).
     let mut jadi_pecahan = false;
     if skala_terakhir == f64::INFINITY && total == total.trunc() {
-        if let Some((penyebut, pused)) = penyebut_pecahan(&tokens[used..]) {
-            total /= penyebut;
-            used += pused;
-            jadi_pecahan = true;
-            if let Some(skala) = tokens
-                .get(used)
-                .and_then(|t| SKALA.iter().find(|(nama, _)| nama == t).map(|(_, v)| *v))
-            {
+        if total >= 1.0 {
+            if let Some((pecahan, pused)) = pecahan_campuran(&tokens[used..]) {
+                total += pecahan;
+                used += pused;
+                jadi_pecahan = true;
+            } else if total == 1.0 && tokens.get(used).is_some_and(|t| t == "perempat") {
+                total += 0.25;
+                used += 1;
+                jadi_pecahan = true;
+            }
+        }
+        if !jadi_pecahan {
+            if let Some((penyebut, pused)) = penyebut_pecahan(&tokens[used..]) {
+                total /= penyebut;
+                used += pused;
+                jadi_pecahan = true;
+            }
+        }
+        if jadi_pecahan {
+            if let Some(skala) = skala_sesudah(used) {
                 total *= skala;
                 used += 1;
             }
@@ -786,15 +856,29 @@ pub fn urai_angka_kata(tokens: &[String]) -> Option<(f64, usize)> {
         if digit_used > 0 {
             total += pecahan;
             used += 1 + digit_used;
+            // "tiga koma lima juta" = 3.500.000.
+            if skala_terakhir == f64::INFINITY {
+                if let Some(skala) = skala_sesudah(used) {
+                    total *= skala;
+                    used += 1;
+                }
+            }
         }
     }
     // Pecahan kata sesudah bilangan bulat: "dua setengah jam"
     // = 2,5 jam. Tanpa ini pemanggil yang mencoba frasa
     // terpanjang gagal lalu jatuh ke "setengah" saja = 0,5.
+    // Skala boleh mengikuti: "dua setengah juta" = 2.500.000.
     if !jadi_pecahan && total == total.trunc() {
         if let Some(pecahan) = pecahan_kata(tokens.get(used).map(String::as_str)) {
             total += pecahan;
             used += 1;
+            if skala_terakhir == f64::INFINITY {
+                if let Some(skala) = skala_sesudah(used) {
+                    total *= skala;
+                    used += 1;
+                }
+            }
         }
     }
     Some((total, used))

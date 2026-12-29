@@ -15,7 +15,7 @@ Yang sudah diketahui dan dinyatakan terbuka di README (bagian
 "Residu dan batas jujur") bukan temuan baru, tetapi laporan yang
 memperluas atau membuktikan dampaknya tetap diterima.
 
-Versi yang didukung: rilis terbaru saja (saat ini 0.9.4).
+Versi yang didukung: rilis terbaru saja (saat ini 0.9.5).
 
 ## Model ancaman singkat
 
@@ -144,6 +144,14 @@ saklar tetap nyala; bila gagal saat menyalakan, privasi
 berlaku sesi itu dan dinyatakan tidak tersimpan. Indikator
 HUD membaca state otoritatif engine. Saat privasi nyala
 tujuan tidak dikirim ke bridge; perintah lokal tetap jalan.
+Pengecualian lokal yang disengaja: VLM Pilot Loop hanya
+boleh loopback (127.0.0.1/localhost/[::1], bukan port
+HUD/CDP) dan tidak punya jalur cloud, jadi crop
+Set-of-Marks teredaksi boleh ditanyakan ke Ollama di mesin
+yang sama saat privasi nyala; URL VLM non-loopback ditolak
+sebelum apa pun dikirim. Paket SoM untuk guru cloud tetap
+ditolak saat privasi nyala. Berhenti Darurat membatalkan
+panggilan inferensi planner/VLM yang sedang jalan.
 
 Patch padat terikat hash konteks bergaram + ACK sesi acak dari
 permintaan rencana (id tugas, tingkat, epoch): bridge menghitung

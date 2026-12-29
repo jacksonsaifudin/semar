@@ -1744,10 +1744,45 @@ pub fn build_structured_request(
     }
 }
 
+/// Penanda internal pembatalan Berhenti Darurat. Seperti
+/// TIMEOUT:, penanda ini membuat pemanggil berhenti mengulang
+/// dan dibuang sebelum pesan sampai ke Bos.
+pub const ABORT_MARKER: &str = "ABORT:";
+pub const PESAN_ABORT: &str =
+    "ABORT:Panggilan inferensi dibatalkan Berhenti Darurat, Bos. Reset dulu bila mau lanjut.";
+
+pub fn is_abort(reason: &str) -> bool {
+    reason.starts_with(ABORT_MARKER)
+}
+
+pub fn strip_abort(reason: &str) -> String {
+    reason
+        .strip_prefix(ABORT_MARKER)
+        .unwrap_or(reason)
+        .to_string()
+}
+
 /// Cara mengirim permintaan. Implementasi bawaan curl OS;
 /// tes memakai penyedia tiruan.
 pub trait Transport: Send + Sync {
     fn send(&self, spec: &HttpRequestSpec) -> Result<(u16, String), String>;
+
+    /// Kirim yang bisa dibatalkan di tengah jalan: `abort`
+    /// true = berhenti secepatnya dan Err berawalan ABORT:
+    /// ("dibatalkan Berhenti Darurat"). Bawaan hanya memeriksa
+    /// bendera sebelum kirim; CurlTransport menimpanya dengan
+    /// polling proses anak + kill, jadi inferensi yang sedang
+    /// jalan benar-benar mati, bukan ditinggal menggantung.
+    fn send_abortable(
+        &self,
+        spec: &HttpRequestSpec,
+        abort: &std::sync::atomic::AtomicBool,
+    ) -> Result<(u16, String), String> {
+        if abort.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(PESAN_ABORT.to_string());
+        }
+        self.send(spec)
+    }
 }
 
 pub struct CurlTransport {
@@ -1980,12 +2015,23 @@ fn write_body_temp(body: &str) -> Result<PathBuf, String> {
 
 impl Transport for CurlTransport {
     fn send(&self, spec: &HttpRequestSpec) -> Result<(u16, String), String> {
+        self.send_abortable(spec, &std::sync::atomic::AtomicBool::new(false))
+    }
+
+    fn send_abortable(
+        &self,
+        spec: &HttpRequestSpec,
+        abort: &std::sync::atomic::AtomicBool,
+    ) -> Result<(u16, String), String> {
+        if abort.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(PESAN_ABORT.to_string());
+        }
         let body_file = if spec.body.is_empty() {
             None
         } else {
             Some(write_body_temp(&spec.body)?)
         };
-        let result = self.send_inner(spec, body_file.as_deref());
+        let result = self.send_inner(spec, body_file.as_deref(), abort);
         if let Some(path) = &body_file {
             let _ = std::fs::remove_file(path);
         }
@@ -1993,11 +2039,32 @@ impl Transport for CurlTransport {
     }
 }
 
+/// Baca pipa anak sampai EOF dengan batas simpan: sisanya
+/// tetap dikuras (dibuang) supaya anak tidak macet di pipa
+/// penuh, tetapi memori tidak ikut membengkak.
+fn baca_pipa_terbatas<R: std::io::Read>(mut pipa: R, batas_simpan: usize) -> Vec<u8> {
+    let mut simpan: Vec<u8> = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match pipa.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if simpan.len() < batas_simpan {
+                    let ambil = (batas_simpan - simpan.len()).min(n);
+                    simpan.extend_from_slice(&buf[..ambil]);
+                }
+            }
+        }
+    }
+    simpan
+}
+
 impl CurlTransport {
     fn send_inner(
         &self,
         spec: &HttpRequestSpec,
         body_file: Option<&std::path::Path>,
+        abort: &std::sync::atomic::AtomicBool,
     ) -> Result<(u16, String), String> {
         validasi_tujuan_curl(&spec.url)?;
         let mut command = std::process::Command::new(&self.program);
@@ -2022,9 +2089,51 @@ impl CurlTransport {
         if let Some(mut stdin) = child.stdin.take() {
             let _ = stdin.write_all(Self::config_text(spec, body_file).as_bytes());
         }
-        let output = child
-            .wait_with_output()
-            .map_err(|e| format!("Panggilan ke penyedia AI terputus: {e}. Coba lagi."))?;
+        // stdout/stderr dibaca thread pembaca terpisah sejak
+        // awal: polling try_wait di thread ini tidak pernah
+        // deadlock pipa penuh (respons curl dibatasi
+        // --max-filesize, pembaca tetap menguras sisanya),
+        // dan abort bisa membunuh anak di tengah jalan.
+        let pembaca_stdout = child.stdout.take().map(|pipa| {
+            std::thread::spawn(move || baca_pipa_terbatas(pipa, BATAS_RESPONS_CURL_BYTES + 4096))
+        });
+        let pembaca_stderr = child
+            .stderr
+            .take()
+            .map(|pipa| std::thread::spawn(move || baca_pipa_terbatas(pipa, 64 * 1024)));
+        let status = loop {
+            if abort.load(std::sync::atomic::Ordering::SeqCst) {
+                let _ = child.kill();
+                let _ = child.wait();
+                // Pembaca pipa TIDAK di-join di jalur abort:
+                // proses cucu yang mewarisi pipa (mis. sleep di
+                // bawah shell) bisa menahannya lama sesudah anak
+                // mati; thread pembaca dibiarkan lepas dan mati
+                // sendiri saat pipa tertutup. Vonis abort tidak
+                // menunggu siapa pun.
+                drop(pembaca_stdout);
+                drop(pembaca_stderr);
+                return Err(PESAN_ABORT.to_string());
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                Err(e) => {
+                    return Err(format!(
+                        "Panggilan ke penyedia AI terputus: {e}. Coba lagi."
+                    ))
+                }
+            }
+        };
+        let output = std::process::Output {
+            status,
+            stdout: pembaca_stdout
+                .and_then(|p| p.join().ok())
+                .unwrap_or_default(),
+            stderr: pembaca_stderr
+                .and_then(|p| p.join().ok())
+                .unwrap_or_default(),
+        };
         let exit_awal = output.status.code().unwrap_or(-1);
         if exit_awal == 63 {
             // --max-filesize: respons melewati batas dan curl
@@ -2501,32 +2610,91 @@ fn http_error_message_body(config: &OtakConfig, code: u16, body: &str) -> String
     format!("{base}{detail}")
 }
 
-/// Kirim satu permintaan dengan watchdog: thread pekerja
-/// ditinggal (detached) bila melewati batas, SEMAR menjawab
-/// jujur alih-alih diam. curl sendiri juga dibatasi
-/// --max-time 16, jadi pekerja nyata berhenti sendiri.
+/// Kirim satu permintaan dengan watchdog + abort Berhenti
+/// Darurat. Pekerja memakai `send_abortable` dengan bendera
+/// lokal; watchdog memeriksa bendera engine (`abort`, bila
+/// terpasang) tiap 10 ms. Abort terpicu -> bendera lokal
+/// diset (CurlTransport membunuh proses curl-nya), pekerja
+/// ditunggu sebentar, lalu Err ABORT: jujur. Batas waktu
+/// lewat -> bendera lokal juga diset supaya curl yang
+/// menggantung ikut mati, bukan ditinggal hidup.
 fn send_watchdog(
     transport: &Arc<dyn Transport>,
     spec: &HttpRequestSpec,
     limit: Duration,
     label: &str,
+    abort: Option<&Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<(u16, String), String> {
+    send_watchdog_int(transport, spec, limit, label, &|| {
+        abort.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst))
+    })
+}
+
+/// Watchdog yang sama untuk pemanggil berbendera abort polos
+/// (pilot VLM): batas waktu pendek + Berhenti Darurat langsung
+/// membunuh panggilan, bukan menunggu --max-time curl.
+pub(crate) fn send_watchdog_flag(
+    transport: &Arc<dyn Transport>,
+    spec: &HttpRequestSpec,
+    limit: Duration,
+    label: &str,
+    abort: &std::sync::atomic::AtomicBool,
+) -> Result<(u16, String), String> {
+    send_watchdog_int(transport, spec, limit, label, &|| {
+        abort.load(std::sync::atomic::Ordering::SeqCst)
+    })
+}
+
+fn send_watchdog_int(
+    transport: &Arc<dyn Transport>,
+    spec: &HttpRequestSpec,
+    limit: Duration,
+    label: &str,
+    cek_abort: &dyn Fn() -> bool,
+) -> Result<(u16, String), String> {
+    use std::sync::atomic::Ordering::SeqCst;
+    if cek_abort() {
+        return Err(PESAN_ABORT.to_string());
+    }
     let (tx, rx) = std::sync::mpsc::channel();
     let transport = Arc::clone(transport);
     let spec = spec.clone();
+    let lokal = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let lokal_pekerja = Arc::clone(&lokal);
     std::thread::spawn(move || {
-        let _ = tx.send(transport.send(&spec));
+        let _ = tx.send(transport.send_abortable(&spec, &lokal_pekerja));
     });
-    match rx.recv_timeout(limit) {
-        Ok(result) => result,
-        Err(_) => Err(format!(
-            "TIMEOUT:{label} tidak menjawab dalam {}, jadi panggilan saya batalkan supaya SEMAR tidak menggantung. Sebabnya biasanya jaringan lambat atau penyedia sedang sibuk. Ucapkan perintahnya lagi untuk coba lagi, Bos.",
-            if limit >= Duration::from_secs(1) {
-                format!("{} detik", limit.as_secs())
-            } else {
-                format!("{} ms", limit.as_millis())
+    let mulai = Instant::now();
+    loop {
+        if cek_abort() {
+            lokal.store(true, SeqCst);
+            // Beri pekerja kesempatan mati bersih (kill curl
+            // hitungan milidetik); apa pun hasilnya, vonisnya
+            // tetap dibatalkan Berhenti Darurat.
+            let _ = rx.recv_timeout(Duration::from_secs(1));
+            return Err(PESAN_ABORT.to_string());
+        }
+        let sisa = limit.saturating_sub(mulai.elapsed());
+        if sisa.is_zero() {
+            lokal.store(true, SeqCst);
+            return Err(format!(
+                "TIMEOUT:{label} tidak menjawab dalam {}, jadi panggilan saya batalkan supaya SEMAR tidak menggantung. Sebabnya biasanya jaringan lambat atau penyedia sedang sibuk. Ucapkan perintahnya lagi untuk coba lagi, Bos.",
+                if limit >= Duration::from_secs(1) {
+                    format!("{} detik", limit.as_secs())
+                } else {
+                    format!("{} ms", limit.as_millis())
+                }
+            ));
+        }
+        match rx.recv_timeout(sisa.min(Duration::from_millis(10))) {
+            Ok(result) => return result,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(format!(
+                    "{label} terputus sebelum menjawab. Coba lagi sebentar, Bos."
+                ))
             }
-        )),
+        }
     }
 }
 
@@ -2555,6 +2723,33 @@ pub fn call_ai_deadline(
     attempt_timeout: Duration,
     deadline: Instant,
 ) -> Result<String, String> {
+    call_ai_deadline_abortable(
+        config,
+        transport,
+        system,
+        user,
+        max_tokens,
+        retry_delay,
+        attempt_timeout,
+        deadline,
+        None,
+    )
+}
+
+/// Sama `call_ai_deadline`, tetapi bendera Berhenti Darurat
+/// engine membatalkan panggilan yang sedang jalan.
+#[allow(clippy::too_many_arguments)]
+pub fn call_ai_deadline_abortable(
+    config: &OtakConfig,
+    transport: &Arc<dyn Transport>,
+    system: &str,
+    user: &str,
+    max_tokens: u32,
+    retry_delay: Duration,
+    attempt_timeout: Duration,
+    deadline: Instant,
+    abort: Option<&Arc<std::sync::atomic::AtomicBool>>,
+) -> Result<String, String> {
     let spec = build_request(config, system, user, max_tokens);
     call_spec_deadline(
         config,
@@ -2564,6 +2759,7 @@ pub fn call_ai_deadline(
         retry_delay,
         attempt_timeout,
         deadline,
+        abort,
     )
     .map_err(|(reason, _)| reason)
 }
@@ -2615,6 +2811,36 @@ pub fn call_ai_structured_deadline(
     attempt_timeout: Duration,
     deadline: Instant,
 ) -> Result<String, String> {
+    call_ai_structured_deadline_abortable(
+        config,
+        transport,
+        system,
+        user,
+        max_tokens,
+        skema,
+        gambar_png_base64,
+        retry_delay,
+        attempt_timeout,
+        deadline,
+        None,
+    )
+}
+
+/// Sama `call_ai_structured_deadline` + bendera abort engine.
+#[allow(clippy::too_many_arguments)]
+pub fn call_ai_structured_deadline_abortable(
+    config: &OtakConfig,
+    transport: &Arc<dyn Transport>,
+    system: &str,
+    user: &str,
+    max_tokens: u32,
+    skema: SkemaKeluaran,
+    gambar_png_base64: Option<&str>,
+    retry_delay: Duration,
+    attempt_timeout: Duration,
+    deadline: Instant,
+    abort: Option<&Arc<std::sync::atomic::AtomicBool>>,
+) -> Result<String, String> {
     let spec = build_structured_request(config, system, user, max_tokens, skema, gambar_png_base64);
     match call_spec_deadline(
         config,
@@ -2624,12 +2850,13 @@ pub fn call_ai_structured_deadline(
         retry_delay,
         attempt_timeout,
         deadline,
+        abort,
     ) {
         Ok(reply) => Ok(reply),
         Err((reason, Some(code))) if bentuk_native_ditolak(code, &reason) => {
             // Fallback parse lama: permintaan generik lama.
             // Gambar tidak ikut (jalur lama teks saja).
-            call_ai_deadline(
+            call_ai_deadline_abortable(
                 config,
                 transport,
                 system,
@@ -2638,6 +2865,7 @@ pub fn call_ai_structured_deadline(
                 retry_delay,
                 attempt_timeout,
                 deadline,
+                abort,
             )
             .map_err(|_| reason)
         }
@@ -2654,10 +2882,14 @@ fn call_spec_deadline(
     retry_delay: Duration,
     attempt_timeout: Duration,
     deadline: Instant,
+    abort: Option<&Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<String, (String, Option<u16>)> {
     let spec = spec.clone();
     let mut last_error = String::new();
     for attempt in 0..3 {
+        if abort.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst)) {
+            return Err((PESAN_ABORT.to_string(), None));
+        }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err((
@@ -2673,13 +2905,24 @@ fn call_spec_deadline(
             ));
         }
         if attempt > 0 && !retry_delay.is_zero() {
-            std::thread::sleep((retry_delay * attempt).min(remaining));
+            // Jeda retry dipecah 10 ms sambil mengecek abort:
+            // Berhenti Darurat tidak tertahan sleep utuh.
+            let jeda = (retry_delay * attempt).min(remaining);
+            let mulai_jeda = Instant::now();
+            while mulai_jeda.elapsed() < jeda {
+                if abort.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst)) {
+                    return Err((PESAN_ABORT.to_string(), None));
+                }
+                std::thread::sleep(
+                    Duration::from_millis(10).min(jeda.saturating_sub(mulai_jeda.elapsed())),
+                );
+            }
         }
         let limit = attempt_timeout.min(deadline.saturating_duration_since(Instant::now()));
         if limit.is_zero() {
             break;
         }
-        match send_watchdog(transport, &spec, limit, config.provider.label()) {
+        match send_watchdog(transport, &spec, limit, config.provider.label(), abort) {
             Ok((200..=299, body)) => {
                 return if structured {
                     extract_structured_reply(config.provider, &body)
@@ -2695,6 +2938,10 @@ fn call_spec_deadline(
                 }
             }
             Err(reason) => {
+                if is_abort(&reason) {
+                    // Berhenti Darurat tidak pernah diulang.
+                    return Err((reason, None));
+                }
                 if is_timeout(&reason) {
                     return Err((strip_timeout(&reason), None));
                 }
@@ -2723,7 +2970,7 @@ pub fn call_ai(
         ATTEMPT_TIMEOUT,
         Instant::now() + PLAN_DEADLINE,
     )
-    .map_err(|reason| strip_empty_reply(&reason))
+    .map_err(|reason| strip_abort(&strip_empty_reply(&reason)))
 }
 
 /// Tes sambungan satu penyedia dengan kunci yang baru ditempel
@@ -2731,6 +2978,15 @@ pub fn call_ai(
 pub fn test_connection(
     config: &OtakConfig,
     transport: &Arc<dyn Transport>,
+) -> Result<String, String> {
+    test_connection_abortable(config, transport, None)
+}
+
+/// Sama `test_connection` + bendera abort engine.
+pub fn test_connection_abortable(
+    config: &OtakConfig,
+    transport: &Arc<dyn Transport>,
+    abort: Option<&Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<String, String> {
     let spec = build_test_request(config);
     let started = Instant::now();
@@ -2747,6 +3003,7 @@ pub fn test_connection(
             &spec,
             TEST_TIMEOUT.min(remaining),
             config.provider.label(),
+            abort,
         ) {
             Ok((code @ 200..=299, body)) => {
                 // HTTP 2xx saja belum bukti model bisa dipakai:
@@ -2788,6 +3045,9 @@ pub fn test_connection(
                 }
             }
             Err(reason) => {
+                if is_abort(&reason) {
+                    return Err(strip_abort(&reason));
+                }
                 if is_timeout(&reason) {
                     return Err(strip_timeout(&reason));
                 }
@@ -2795,7 +3055,7 @@ pub fn test_connection(
             }
         }
     }
-    Err(strip_timeout(&last_error))
+    Err(strip_abort(&strip_timeout(&last_error)))
 }
 
 const SYSTEM_PLAN: &str = "Otak AI SEMAR. Balas HANYA JSON {\"summary\":\"maks 8 kata\",\"steps\":[\"...\"]} tanpa teks lain. \
@@ -2972,6 +3232,10 @@ pub struct OtakPlanner {
     retry_delay: Duration,
     attempt_timeout: Duration,
     plan_deadline: Duration,
+    /// Bendera Berhenti Darurat engine (bila terpasang):
+    /// panggilan inferensi yang sedang jalan dibatalkan
+    /// seketika saat Bos menekan Berhenti Darurat.
+    abort: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl OtakPlanner {
@@ -2982,7 +3246,15 @@ impl OtakPlanner {
             retry_delay: Duration::from_millis(300),
             attempt_timeout: ATTEMPT_TIMEOUT,
             plan_deadline: PLAN_DEADLINE,
+            abort: None,
         }
+    }
+
+    /// Pasang bendera Berhenti Darurat engine
+    /// (`Engine::bendera_berhenti`).
+    pub fn dengan_bendera_abort(mut self, abort: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        self.abort = Some(abort);
+        self
     }
 
     pub fn with_transport(store: Arc<OtakStore>, transport: Arc<dyn Transport>) -> Self {
@@ -2992,6 +3264,7 @@ impl OtakPlanner {
             retry_delay: Duration::from_millis(1),
             attempt_timeout: ATTEMPT_TIMEOUT,
             plan_deadline: PLAN_DEADLINE,
+            abort: None,
         }
     }
 
@@ -3079,7 +3352,7 @@ impl Planner for OtakPlanner {
                     "{user}\nPengingat: balas HANYA JSON {{\"summary\":\"...\",\"steps\":[\"...\"]}}."
                 )
             };
-            let reply = match call_ai_structured_deadline(
+            let reply = match call_ai_structured_deadline_abortable(
                 &config,
                 &self.transport,
                 SYSTEM_PLAN,
@@ -3094,13 +3367,14 @@ impl Planner for OtakPlanner {
                 self.retry_delay,
                 attempt_timeout,
                 deadline,
+                self.abort.as_ref(),
             ) {
                 Ok(reply) => reply,
                 Err(reason) if is_empty_reply(&reason) && attempt == 0 => {
                     last_error = reason;
                     continue;
                 }
-                Err(reason) => return Err(strip_empty_reply(&reason)),
+                Err(reason) => return Err(strip_abort(&strip_empty_reply(&reason))),
             };
             match parse_plan_json(extract_json_object(&reply)) {
                 Ok(plan) if !plan.steps.is_empty() => return Ok(plan),
@@ -3118,7 +3392,7 @@ impl Planner for OtakPlanner {
                 }
             }
         }
-        Err(strip_empty_reply(&last_error))
+        Err(strip_abort(&strip_empty_reply(&last_error)))
     }
 
     fn patch(&self, request: &PatchRequest) -> Result<PatchResponse, String> {
@@ -3127,7 +3401,7 @@ impl Planner for OtakPlanner {
         // patch tetap tier sesi rencana asal untuk hash
         // konteks/ACK bridge.
         let config = self.config()?.untuk_tier(ModelTier::Kuat);
-        let reply = call_ai_structured_deadline(
+        let reply = call_ai_structured_deadline_abortable(
             &config,
             &self.transport,
             SYSTEM_PATCH,
@@ -3142,8 +3416,9 @@ impl Planner for OtakPlanner {
             self.retry_delay,
             self.attempt_timeout.min(PATCH_DEADLINE),
             Instant::now() + PATCH_DEADLINE.min(self.plan_deadline),
+            self.abort.as_ref(),
         )
-        .map_err(|reason| strip_empty_reply(&reason))?;
+        .map_err(|reason| strip_abort(&strip_empty_reply(&reason)))?;
         parse_patch_json(
             extract_json_object(&reply),
             &request.id_tugas,

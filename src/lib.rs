@@ -86,6 +86,7 @@ pub mod pengetahuan;
 pub mod perencana;
 pub mod persist;
 pub mod pilar;
+pub mod pilot;
 pub mod pola;
 pub mod proactive;
 pub mod push_to_talk;

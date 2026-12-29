@@ -1372,9 +1372,13 @@ pub fn rencana_pulih(checkpoint: &Checkpoint, sekarang: &SnapshotRingan) -> Vec<
             // terhadap akar kanonik yang sama. Perbandingan
             // di atas tetap path penuh.
             if let Action::Daily(DailyAction::RenameFile { from, to, .. }) = kebalikan {
-                if !from.is_absolute()
-                    && !to.is_absolute()
-                    && akar_untuk_kebalikan(checkpoint, from, to).is_none()
+                // Campuran absolut/relatif (||, bukan &&) sama
+                // tidak ter-resolve-nya dengan relatif tanpa
+                // akar: satu sisi menunjuk path penuh, sisi
+                // lain nama relatif yang akarnya tidak pasti.
+                if (!from.is_absolute() || !to.is_absolute())
+                    && (from.is_absolute() != to.is_absolute()
+                        || akar_untuk_kebalikan(checkpoint, from, to).is_none())
                 {
                     // Path kebalikan tidak ter-resolve penuh:
                     // menjalankannya bisa me-rename berkas
