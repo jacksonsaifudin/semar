@@ -1296,53 +1296,879 @@ pub fn tampak_hitung(teks: &str) -> bool {
         || konversi(teks).is_some()
 }
 
+/// Pemilik satu sebutan persen dalam kalimat diskon. Persen
+/// cashback dan pajak disebut dalam kalimat yang sama cukup
+/// sering, tetapi keduanya bukan potongan harga di kasir.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JenisPersen {
+    Diskon,
+    Cashback,
+    Pajak,
+    // Kenaikan harga/persen lain: bukan potongan, dan harga
+    // dasarnya ikut berubah sehingga tidak aman dihitung
+    // sebagai diskon dari harga yang disebut.
+    Lain,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SebutanPersen {
+    nilai: f64,
+    awal: usize,
+    akhir: usize,
+    jenis: JenisPersen,
+}
+
+fn kata_diskon(kata: &str) -> bool {
+    matches!(
+        kata,
+        "diskon" | "diskonnya" | "didiskon" | "potongan" | "potongannya"
+    )
+}
+
+fn jenis_label(kata: &str) -> Option<JenisPersen> {
+    match kata {
+        "cashback" => Some(JenisPersen::Cashback),
+        "pajak" | "pajaknya" | "ppn" => Some(JenisPersen::Pajak),
+        "naik" | "kenaikan" | "meningkat" | "dinaikkan" | "bunga" => Some(JenisPersen::Lain),
+        kata if kata_diskon(kata)
+            || matches!(
+                kata,
+                "tambahan" | "ekstra" | "extra" | "voucher" | "kupon" | "rabat" | "promo"
+            ) =>
+        {
+            Some(JenisPersen::Diskon)
+        }
+        _ => None,
+    }
+}
+
+/// Tentukan pemilik sebutan persen dari label terdekatnya:
+/// "cashback 20 persen", "20 persen pajak", "tambahan
+/// 10 persen di kasir". Label yang menempel tepat sebelum
+/// angka menang atas label sesudah kata persen, karena label
+/// sesudahnya bisa membuka sebutan berikutnya ("cashback
+/// 20 persen diskon 50 persen"). Pencarian ke belakang tidak
+/// melewati sebutan persen sebelumnya.
+fn jenis_sebutan(tokens: &[String], awal: usize, akhir: usize, batas: usize) -> JenisPersen {
+    let mut sesudah = None;
+    if let Some(kata) = tokens.get(akhir + 1) {
+        if kata == "cash" && tokens.get(akhir + 2).is_some_and(|t| t == "back") {
+            sesudah = Some(JenisPersen::Cashback);
+        } else if matches!(kata.as_str(), "berupa" | "sebagai" | "untuk") {
+            if let Some(berikut) = tokens.get(akhir + 2) {
+                if berikut == "cash" && tokens.get(akhir + 3).is_some_and(|t| t == "back") {
+                    sesudah = Some(JenisPersen::Cashback);
+                } else {
+                    sesudah = jenis_label(berikut);
+                }
+            }
+        } else {
+            sesudah = jenis_label(kata);
+        }
+    }
+    let mulai = awal.saturating_sub(8).max(batas);
+    let mut sebelum = None;
+    let mut jarak_sebelum = usize::MAX;
+    for pos in (mulai..awal).rev() {
+        let jenis = if tokens[pos] == "back" && pos > 0 && tokens[pos - 1] == "cash" {
+            Some(JenisPersen::Cashback)
+        } else {
+            jenis_label(&tokens[pos])
+        };
+        if let Some(jenis) = jenis {
+            sebelum = Some(jenis);
+            jarak_sebelum = awal - pos;
+            break;
+        }
+    }
+    if jarak_sebelum == 1 {
+        if let Some(jenis) = sebelum {
+            return jenis;
+        }
+    }
+    if let Some(jenis) = sesudah {
+        return jenis;
+    }
+    sebelum.unwrap_or(JenisPersen::Diskon)
+}
+
+/// Apakah celah antar dua sebutan persen menandakan tingkat
+/// potongan berikutnya: "50 persen ditambah 20 persen",
+/// "30 persen lalu 10 persen lagi", "dan tambahan 10 persen
+/// di kasir", atau gaya promo rapat "50% 20%". Persen lain
+/// yang berdiri sendiri ("diskon 20 persen, baterai tinggal
+/// 80 persen") tidak ikut tertelan.
+fn celah_bertingkat(celah: &[String]) -> bool {
+    celah.is_empty()
+        || celah.iter().any(|t| {
+            kata_diskon(t)
+                || matches!(
+                    t.as_str(),
+                    "+" | "plus"
+                        | "ditambah"
+                        | "tambah"
+                        | "lalu"
+                        | "kemudian"
+                        | "disusul"
+                        | "tambahan"
+                        | "ekstra"
+                        | "extra"
+                        | "lagi"
+                        | "bertingkat"
+                        | "ganda"
+                        | "voucher"
+                        | "kupon"
+                        | "rabat"
+                        | "promo"
+                        | "kasir"
+                )
+        })
+        || celah
+            .iter()
+            .all(|t| matches!(t.as_str(), "dan" | "sama" | "juga" | "ada" | "serta"))
+}
+
+fn daftar_persen(nilai: &[f64], penghubung: &str) -> String {
+    nilai
+        .iter()
+        .map(|v| format!("{} persen", format_angka(*v)))
+        .collect::<Vec<_>>()
+        .join(penghubung)
+}
+
+/// Kata penanda harga sebelum potongan: "harga awalnya",
+/// "harga coret", "harga semula", dan kawan-kawannya.
+fn kata_harga_awal(kata: &str) -> bool {
+    matches!(
+        kata,
+        "awal"
+            | "awalnya"
+            | "asli"
+            | "aslinya"
+            | "normal"
+            | "normalnya"
+            | "coret"
+            | "coretnya"
+            | "semula"
+            | "semulanya"
+            | "asal"
+            | "asalnya"
+    )
+}
+
+/// Apakah kalimat menanyakan harga sebelum potongan, bukan
+/// menyebutkannya sebagai data. "Harga awalnya berapa" dan
+/// "berapa harga coretnya kalau bayar ..." adalah pertanyaan;
+/// "harga awal 200 ribu diskon 20 persen bayar berapa" data,
+/// karena angkanya langsung mengikuti frasa itu. Frasa
+/// "sebelum diskon/potongan" diperlakukan sama.
+fn minta_harga_awal(tokens: &[String]) -> bool {
+    let ada_berapa = tokens.iter().any(|t| t == "berapa");
+    for (i, t) in tokens.iter().enumerate() {
+        if t == "sebelum"
+            && tokens
+                .get(i + 1)
+                .is_some_and(|n| kata_diskon(n) || n == "dipotong")
+        {
+            let sesudah = i + 2;
+            if tokens.get(sesudah).is_some_and(|n| n == "berapa") {
+                return true;
+            }
+            let angka_menyusul = tokens
+                .get(sesudah)
+                .is_some_and(|_| urai_angka_kata(&tokens[sesudah..]).is_some());
+            if ada_berapa
+                && !angka_menyusul
+                && (sesudah >= tokens.len() || (i > 0 && tokens[i - 1] == "harga"))
+            {
+                return true;
+            }
+            continue;
+        }
+        let penanda =
+            kata_harga_awal(t) || (t == "sebelumnya" && i > 0 && tokens[i - 1] == "harga");
+        if !penanda {
+            continue;
+        }
+        // Angka tepat sesudah frasa berarti harga awalnya
+        // disebut sebagai data, bukan ditanyakan.
+        if tokens
+            .get(i + 1)
+            .is_some_and(|_| urai_angka_kata(&tokens[i + 1..]).is_some())
+        {
+            continue;
+        }
+        if tokens[i + 1..].iter().take(3).any(|n| n == "berapa") {
+            return true;
+        }
+        let berikut = tokens.get(i + 1).map(String::as_str);
+        if berikut.is_none() {
+            return true;
+        }
+        if ada_berapa
+            && matches!(
+                berikut,
+                Some("kalau" | "jika" | "bila" | "ya" | "dong" | "sih" | "nih")
+            )
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Apakah harga awal disebut sebagai data (angka mengikuti
+/// frasa harga awal atau frasa sebelum diskon). Bila begitu,
+/// kalimatnya bentuk maju walaupun ada jumlah bayar sesudah
+/// diskon, jadi jangan dibaca mundur.
+fn harga_awal_disebut(tokens: &[String]) -> bool {
+    tokens.iter().enumerate().any(|(i, t)| {
+        let awal_frasa = if kata_harga_awal(t) {
+            Some(i + 1)
+        } else if t == "sebelum"
+            && tokens
+                .get(i + 1)
+                .is_some_and(|n| kata_diskon(n) || n == "dipotong")
+        {
+            Some(i + 2)
+        } else {
+            None
+        };
+        awal_frasa.is_some_and(|pos| {
+            tokens
+                .get(pos)
+                .is_some_and(|_| urai_angka_kata(&tokens[pos..]).is_some())
+        })
+    })
+}
+
+/// Apakah ada frasa sesudah/setelah diskon atau potongan:
+/// "bayar 80 ribu setelah diskon 20 persen".
+fn ada_sesudah_diskon(tokens: &[String]) -> bool {
+    tokens.iter().enumerate().any(|(i, t)| {
+        matches!(t.as_str(), "setelah" | "sesudah" | "usai")
+            && tokens[i + 1..]
+                .iter()
+                .take(3)
+                .any(|n| kata_diskon(n) || n == "dipotong")
+    })
+}
+
+/// Cari angka kandidat yang terikat kata penanda di depannya,
+/// misalnya jumlah bayar sesudah kata "bayar" atau potongan
+/// nominal sesudah kata "potongan". Kata "berapa" di antara
+/// penanda dan angka membatalkan ikatan ("bayar berapa dari
+/// harga 200 ribu" menanyakan bayar, bukan menyebutkannya),
+/// begitu pula angka kandidat lain di antaranya.
+fn kandidat_terikat(
+    tokens: &[String],
+    kandidat: &[(usize, f64, usize)],
+    penanda: &[&str],
+    jarak_maks: usize,
+) -> Option<(usize, f64)> {
+    let mut terbaik: Option<(usize, usize, f64)> = None;
+    for &(pos, nilai, _) in kandidat {
+        let mulai = pos.saturating_sub(jarak_maks);
+        for p in (mulai..pos).rev() {
+            if tokens[p] == "berapa" {
+                break;
+            }
+            if kandidat.iter().any(|&(kp, _, _)| kp > p && kp < pos) {
+                break;
+            }
+            if penanda.contains(&tokens[p].as_str()) {
+                let jarak = pos - p;
+                if terbaik.is_none_or(|(j, _, _)| jarak < j) {
+                    terbaik = Some((jarak, pos, nilai));
+                }
+                break;
+            }
+        }
+    }
+    terbaik.map(|(_, pos, nilai)| (pos, nilai))
+}
+
+/// Bulatkan hasil bagi yang nyaris bulat supaya tampil sebagai
+/// rupiah utuh, bukan desimal panjang sisa galat biner.
+fn rapikan(nilai: f64) -> f64 {
+    let bulat = nilai.round();
+    if (nilai - bulat).abs() <= (nilai.abs() * 1e-12).max(1e-9) {
+        bulat
+    } else {
+        nilai
+    }
+}
+
+/// Catatan cashback dan pajak untuk jawaban mundur. Cashback
+/// dihitung dari jumlah bayar dan kembali sesudah pembayaran;
+/// pajak/PPN bukan tingkat potongan.
+fn catatan_cashback_pajak(bayar: f64, cashback: &[f64], pajak: &[f64], catatan: &mut Vec<String>) {
+    if !cashback.is_empty() {
+        let kembali: f64 = cashback.iter().map(|c| bayar * c / 100.0).sum();
+        catatan.push(format!(
+            "Cashback {} terpisah dan tidak ikut mengurangi harga bayar di kasir, kembali {} sesudah pembayaran",
+            daftar_persen(cashback, " dan "),
+            format_angka(rapikan(kembali))
+        ));
+    }
+    if !pajak.is_empty() {
+        catatan.push(format!(
+            "Persen pajak/PPN {} tidak dihitung sebagai diskon",
+            daftar_persen(pajak, " dan ")
+        ));
+    }
+}
+
+/// Gabung kalimat utama dan catatan, selalu ditutup gaya
+/// jawaban yang ada.
+fn tutup_jawaban(utama: String, catatan: &[String]) -> String {
+    if catatan.is_empty() {
+        format!("{utama}, Bos.")
+    } else {
+        format!("{utama}. {}, Bos.", catatan.join(". "))
+    }
+}
+
 /// Pola harga diskon: "harga sejuta diskon dua puluh persen
-/// bayar berapa", "potongan 15 persen dari harga 200 ribu".
+/// bayar berapa", "potongan 15 persen dari harga 200 ribu",
+/// dan bentuk bertingkat "harga 200 ribu diskon 50 persen
+/// ditambah 20 persen". Tingkat berikutnya dihitung dari
+/// harga yang sudah turun, jadi 50% + 20% efektifnya 60%,
+/// bukan 70%. Cashback dan pajak yang ikut disebut tidak
+/// mengurangi harga bayar di kasir. Bentuk mundurnya juga
+/// dijawab: jumlah bayar sesudah diskon diketahui dan harga
+/// awalnya ditanyakan, termasuk potongan nominal tanpa
+/// persen.
 fn jawab_diskon(teks: &str) -> Option<HasilHitung> {
     let tokens = token(teks);
-    if !tokens.iter().any(|t| t == "diskon" || t == "potongan") {
+    if !tokens.iter().any(|t| kata_diskon(t)) {
         return None;
     }
-    let persen = crate::bahasa::cari_persen(teks)? as f64;
-    // Harga = angka yang bukan nilai persen (angka tepat
-    // sebelum kata persen/%/percent adalah persennya, apa pun
-    // besarnya: harga 20 diskon 25 persen tetap terjawab).
-    // Bila kata "harga" disebut, angka terdekat dengannya yang
-    // jadi harga; tanpa itu, angka non-persen terbesar.
-    let posisi_harga = tokens.iter().position(|t| t == "harga");
-    let mut kandidat: Vec<(usize, f64)> = Vec::new();
+    // Semua sebutan persen berangka, termasuk persen dieja
+    // kata dan koma desimal ("dua belas koma lima persen",
+    // "12,5%"). Frasa angka terpanjang yang berakhir tepat
+    // sebelum kata persen yang dipakai, dan nilainya tidak
+    // dipotong di 100 supaya kelebihan diskon bisa
+    // dijelaskan, bukan disembunyikan.
+    let mut sebutan: Vec<SebutanPersen> = Vec::new();
+    for (i, t) in tokens.iter().enumerate() {
+        if !matches!(t.as_str(), "%" | "persen" | "percent") {
+            continue;
+        }
+        for mundur in (1..=8usize).rev() {
+            if i < mundur {
+                continue;
+            }
+            if let Some((nilai, terpakai)) = urai_angka_kata(&tokens[i - mundur..i]) {
+                if terpakai == mundur {
+                    sebutan.push(SebutanPersen {
+                        nilai,
+                        awal: i - mundur,
+                        akhir: i,
+                        jenis: JenisPersen::Diskon,
+                    });
+                    break;
+                }
+            }
+        }
+    }
+    // Bentuk lisan tanpa kata persen: "diskon setengah",
+    // "potongan seperempat", "diskon penuh". "Setengah juta"
+    // adalah harga dan "setengah persen" adalah 0,5 persen,
+    // keduanya bukan bentuk ini. Bentuk ini juga gugur bila
+    // angka persennya disebut sesudahnya ("diskon maksimal
+    // 50 persen" tingkatnya 50, bukan 100 ditambah 50).
+    for (i, t) in tokens.iter().enumerate() {
+        let berikut = tokens.get(i + 1).map(String::as_str);
+        let nilai = match t.as_str() {
+            "setengah" | "seperempat"
+                if !matches!(
+                    berikut,
+                    Some(
+                        "%" | "persen"
+                            | "percent"
+                            | "ribu"
+                            | "juta"
+                            | "miliar"
+                            | "milyar"
+                            | "triliun"
+                    )
+                ) =>
+            {
+                let sebelum_angka = i > 0
+                    && (urai_angka_kata(&tokens[i - 1..i]).is_some()
+                        || matches!(tokens[i - 1].as_str(), "puluh" | "belas" | "ratus"));
+                let ada_konteks = tokens[i.saturating_sub(3)..i].iter().any(|k| {
+                    kata_diskon(k)
+                        || matches!(
+                            k.as_str(),
+                            "tambahan"
+                                | "ekstra"
+                                | "extra"
+                                | "lalu"
+                                | "plus"
+                                | "ditambah"
+                                | "kemudian"
+                                | "disusul"
+                                | "+"
+                        )
+                }) || matches!(berikut, Some("lagi"))
+                    || berikut.is_some_and(kata_diskon);
+                if sebelum_angka || !ada_konteks {
+                    continue;
+                }
+                if t == "setengah" {
+                    50.0
+                } else {
+                    25.0
+                }
+            }
+            "penuh" | "full" | "maksimal"
+                if tokens[i.saturating_sub(2)..i]
+                    .iter()
+                    .any(|k| kata_diskon(k)) =>
+            {
+                100.0
+            }
+            _ => continue,
+        };
+        if sebutan
+            .iter()
+            .any(|s| (s.awal <= i && i <= s.akhir) || (s.awal > i && s.awal <= i + 3))
+        {
+            continue;
+        }
+        sebutan.push(SebutanPersen {
+            nilai,
+            awal: i,
+            akhir: i,
+            jenis: JenisPersen::Diskon,
+        });
+    }
+    sebutan.sort_by_key(|s| s.awal);
+    let mut batas = 0usize;
+    for s in &mut sebutan {
+        s.jenis = jenis_sebutan(&tokens, s.awal, s.akhir, batas);
+        batas = s.akhir + 1;
+    }
+    // Pisahkan tingkat diskon dari cashback dan pajak.
+    // Tingkat pertama wajib berkonteks diskon (atau satu-
+    // satunya persen, seperti perilaku lama); tingkat
+    // berikutnya wajib terhubung sebagai potongan lanjutan.
+    let mut tingkat: Vec<f64> = Vec::new();
+    let mut cashback: Vec<f64> = Vec::new();
+    let mut pajak: Vec<f64> = Vec::new();
+    for (idx, s) in sebutan.iter().enumerate() {
+        match s.jenis {
+            JenisPersen::Cashback => cashback.push(s.nilai),
+            JenisPersen::Pajak => pajak.push(s.nilai),
+            JenisPersen::Lain => return None,
+            JenisPersen::Diskon => {
+                let celah_awal = if idx == 0 {
+                    0
+                } else {
+                    sebutan[idx - 1].akhir + 1
+                };
+                let celah = &tokens[celah_awal..s.awal];
+                let diterima = if tingkat.is_empty() {
+                    celah.iter().any(|t| {
+                        kata_diskon(t)
+                            || matches!(
+                                t.as_str(),
+                                "tambahan"
+                                    | "ekstra"
+                                    | "extra"
+                                    | "voucher"
+                                    | "kupon"
+                                    | "rabat"
+                                    | "promo"
+                            )
+                    }) || tokens[(s.akhir + 1).min(tokens.len())..]
+                        .iter()
+                        .take(3)
+                        .any(|t| kata_diskon(t))
+                        || sebutan.len() == 1
+                        || ((!cashback.is_empty() || !pajak.is_empty()) && celah_bertingkat(celah))
+                } else {
+                    celah_bertingkat(celah)
+                };
+                if diterima {
+                    tingkat.push(s.nilai);
+                }
+            }
+        }
+    }
+    // Angka yang bukan nilai persen. Angka milik sebutan
+    // persen mana pun (termasuk cashback dan pajak) tidak
+    // pernah jadi harga maupun jumlah bayar.
+    let mut kandidat: Vec<(usize, f64, usize)> = Vec::new();
     let mut i = 0usize;
     while i < tokens.len() {
+        if sebutan.iter().any(|s| s.awal <= i && i <= s.akhir) {
+            i += 1;
+            continue;
+        }
         if let Some((v, used)) = urai_angka_kata(&tokens[i..]) {
             let sesudah = tokens.get(i + used).map(String::as_str);
             if !matches!(sesudah, Some("persen") | Some("%") | Some("percent")) {
-                kandidat.push((i, v));
+                kandidat.push((i, v, used));
             }
             i += used.max(1);
         } else {
             i += 1;
         }
     }
+    let minta_awal = minta_harga_awal(&tokens);
+    let bayar_jelas = kandidat_terikat(
+        &tokens,
+        &kandidat,
+        &[
+            "bayar",
+            "bayarnya",
+            "dibayar",
+            "membayar",
+            "pembayaran",
+            "kasir",
+        ],
+        6,
+    );
+    if tingkat.is_empty() {
+        // Potongan nominal tanpa persen: "dapat potongan
+        // 20 ribu bayar 80 ribu harga awalnya berapa" berarti
+        // harga awalnya jumlah bayar ditambah potongannya.
+        let nominal = kandidat_terikat(
+            &tokens,
+            &kandidat,
+            &[
+                "potongan",
+                "potongannya",
+                "diskon",
+                "diskonnya",
+                "didiskon",
+                "dikurangi",
+                "pengurangan",
+            ],
+            4,
+        )
+        .or_else(|| {
+            kandidat
+                .iter()
+                .find(|&&(pos, _, used)| {
+                    tokens[pos + used..]
+                        .iter()
+                        .take(2)
+                        .any(|t| matches!(t.as_str(), "potongannya" | "diskonnya"))
+                })
+                .map(|&(pos, nilai, _)| (pos, nilai))
+        });
+        if let (Some((pos_bayar, bayar)), Some((pos_nominal, potongan))) = (bayar_jelas, nominal) {
+            let ada_berapa = tokens.iter().any(|t| t == "berapa");
+            if pos_bayar != pos_nominal && (minta_awal || ada_berapa) {
+                let awal = rapikan(bayar + potongan);
+                let mut catatan = Vec::new();
+                catatan_cashback_pajak(bayar, &cashback, &pajak, &mut catatan);
+                let utama = format!(
+                    "Bayar {} sesudah potongan {}, jadi harga awalnya {}",
+                    format_angka(bayar),
+                    format_angka(potongan),
+                    format_angka(awal)
+                );
+                return Some(HasilHitung {
+                    nilai: awal,
+                    jawaban: tutup_jawaban(utama, &catatan),
+                });
+            }
+        }
+        return None;
+    }
+    // Bentuk mundur: jumlah bayar sesudah diskon diketahui dan
+    // harga awalnya yang ditanyakan, jadi harga awal adalah
+    // jumlah bayar dibagi faktor sisa tiap tingkat. Penanda
+    // mundurnya pertanyaan harga awal/asli/normal/coret/
+    // sebelum diskon, atau jumlah bayar yang disebut sesudah
+    // frasa setelah/sesudah diskon tanpa harga awal sebagai
+    // data. Bentuk maju lama tidak berubah: "harga 200 ribu
+    // diskon 20 persen bayar berapa" tidak punya jumlah bayar
+    // yang disebut, jadi tetap dihitung maju di bawah.
+    let bayar_terikat = bayar_jelas
+        .or_else(|| kandidat_terikat(&tokens, &kandidat, &["jadi", "jadinya", "menjadi"], 4));
+    let bayar_mundur: Option<(Option<usize>, f64)> = if minta_awal {
+        match bayar_terikat {
+            Some((pos, nilai)) => Some((Some(pos), nilai)),
+            None if kandidat.len() == 1 => Some((Some(kandidat[0].0), kandidat[0].1)),
+            None if kandidat.is_empty() && tokens.iter().any(|t| t == "gratis") => {
+                Some((None, 0.0))
+            }
+            None => {
+                // Sisa kandidat sesudah membuang angka yang
+                // terikat potongan nominal atau cashback;
+                // bila tinggal satu, itulah jumlah bayarnya.
+                let terikat_lain: Vec<usize> = [
+                    kandidat_terikat(
+                        &tokens,
+                        &kandidat,
+                        &["potongan", "potongannya", "diskon", "diskonnya"],
+                        4,
+                    ),
+                    kandidat_terikat(&tokens, &kandidat, &["cashback"], 4),
+                ]
+                .into_iter()
+                .flatten()
+                .map(|(pos, _)| pos)
+                .collect();
+                let sisa: Vec<&(usize, f64, usize)> = kandidat
+                    .iter()
+                    .filter(|&&(pos, _, _)| !terikat_lain.contains(&pos))
+                    .collect();
+                if sisa.len() == 1 {
+                    Some((Some(sisa[0].0), sisa[0].1))
+                } else {
+                    None
+                }
+            }
+        }
+    } else if ada_sesudah_diskon(&tokens) && !harga_awal_disebut(&tokens) {
+        bayar_jelas.map(|(pos, nilai)| (Some(pos), nilai))
+    } else {
+        None
+    };
+    // "diskon hingga 50 persen" adalah batas atas promo,
+    // bukan potongan pasti.
+    let ada_hingga = sebutan
+        .iter()
+        .filter(|s| s.jenis == JenisPersen::Diskon)
+        .any(|s| {
+            tokens[s.awal.saturating_sub(4)..s.awal]
+                .iter()
+                .any(|t| t == "hingga" || t == "sampai")
+        });
+    if let Some((pos_bayar, bayar)) = bayar_mundur {
+        // Potongan nominal yang ikut disebut di samping
+        // tingkat persen dihitung sesudah diskon persennya,
+        // dan urutan itu dinyatakan di jawaban.
+        let nominal = kandidat_terikat(
+            &tokens,
+            &kandidat,
+            &[
+                "potongan",
+                "potongannya",
+                "diskon",
+                "diskonnya",
+                "didiskon",
+                "dikurangi",
+                "pengurangan",
+            ],
+            4,
+        )
+        .filter(|&(pos, _)| Some(pos) != pos_bayar)
+        .map(|(_, nilai)| nilai);
+        let faktor_mundur: f64 = tingkat.iter().map(|d| (1.0 - d / 100.0).max(0.0)).product();
+        let efektif_mundur = (1.0 - faktor_mundur) * 100.0;
+        let frasa_diskon = if tingkat.len() == 1 {
+            if ada_hingga {
+                format!("diskon hingga {} persen", format_angka(tingkat[0]))
+            } else {
+                format!("diskon {} persen", format_angka(tingkat[0]))
+            }
+        } else if ada_hingga {
+            format!(
+                "diskon bertingkat hingga {} (total efektifnya {} persen)",
+                daftar_persen(&tingkat, " lalu "),
+                format_angka(rapikan(efektif_mundur))
+            )
+        } else {
+            format!(
+                "diskon bertingkat {} (total efektifnya {} persen)",
+                daftar_persen(&tingkat, " lalu "),
+                format_angka(rapikan(efektif_mundur))
+            )
+        };
+        let mut catatan: Vec<String> = Vec::new();
+        let lebih: Vec<f64> = tingkat.iter().copied().filter(|d| *d > 100.0).collect();
+        if tingkat.iter().any(|d| *d >= 100.0) {
+            // Potongan penuh membuat bayar nol berapa pun
+            // harga awalnya, jadi bayar nol tidak menentukan
+            // satu harga awal dan bayar di atas nol tidak
+            // cocok dengan potongan penuh itu.
+            if !lebih.is_empty() {
+                let kelebihan: Vec<f64> = lebih.iter().map(|d| d - 100.0).collect();
+                catatan.push(format!(
+                    "Tingkat {} melebihi harga penuh dengan kelebihan {}, dan kelebihan itu tidak membuat harga awalnya negatif",
+                    daftar_persen(&lebih, " dan "),
+                    daftar_persen(&kelebihan, " dan ")
+                ));
+            }
+            catatan_cashback_pajak(bayar, &cashback, &pajak, &mut catatan);
+            let utama = if bayar == 0.0 && nominal.is_none_or(|n| n == 0.0) {
+                format!(
+                    "Bayar {} setelah {}, harga awal tidak bisa ditentukan dari bayar nol karena harga awal berapa pun jadi gratis",
+                    format_angka(bayar),
+                    frasa_diskon
+                )
+            } else {
+                format!(
+                    "Bayar {} setelah {} tidak cocok dengan potongan penuh karena bayarnya seharusnya 0, jadi harga awal tidak bisa ditentukan dari angka bayar itu",
+                    format_angka(bayar),
+                    frasa_diskon
+                )
+            };
+            return Some(HasilHitung {
+                nilai: 0.0,
+                jawaban: tutup_jawaban(utama, &catatan),
+            });
+        }
+        let awal = rapikan((bayar + nominal.unwrap_or(0.0)) / faktor_mundur);
+        if ada_hingga {
+            catatan.push(
+                "Itu skenario potongan maksimum, karena kata hingga berarti potongan sebenarnya belum pasti dan harga awal sebenarnya bisa lebih rendah"
+                    .to_string(),
+            );
+        }
+        catatan_cashback_pajak(bayar, &cashback, &pajak, &mut catatan);
+        let utama = match nominal {
+            Some(potongan) => format!(
+                "Bayar {} setelah {} dan potongan nominal {} yang dihitung sesudah diskon persennya, jadi harga awalnya {}",
+                format_angka(bayar),
+                frasa_diskon,
+                format_angka(potongan),
+                format_angka(awal)
+            ),
+            None => format!(
+                "Bayar {} setelah {}, jadi harga awalnya {}",
+                format_angka(bayar),
+                frasa_diskon,
+                format_angka(awal)
+            ),
+        };
+        return Some(HasilHitung {
+            nilai: awal,
+            jawaban: tutup_jawaban(utama, &catatan),
+        });
+    }
+    // Harga bentuk maju = angka terdekat kata "harga" bila
+    // disebut, selain itu angka non-persen terbesar, seperti
+    // sebelumnya.
+    let posisi_harga = tokens.iter().position(|t| t == "harga");
     let harga = match posisi_harga {
         Some(ph) => kandidat
             .iter()
-            .min_by_key(|(pos, _)| pos.abs_diff(ph))
-            .map(|(_, v)| *v)?,
+            .min_by_key(|(pos, _, _)| pos.abs_diff(ph))
+            .map(|(_, v, _)| *v),
         None => kandidat
             .iter()
-            .map(|(_, v)| *v)
-            .fold(None::<f64>, |h, v| Some(h.map_or(v, |h| h.max(v))))?,
+            .map(|(_, v, _)| *v)
+            .fold(None::<f64>, |h, v| Some(h.map_or(v, |h| h.max(v)))),
     };
-    let bayar = harga * (100.0 - persen) / 100.0;
-    Some(HasilHitung {
-        nilai: bayar,
-        jawaban: format!(
-            "Harga {} diskon {} persen, bayarnya {} , Bos.",
+    // Faktor bayar per tingkat; tingkat 100 persen ke atas
+    // membuat harga gratis, tidak pernah negatif.
+    let faktor: f64 = tingkat.iter().map(|d| (1.0 - d / 100.0).max(0.0)).product();
+    let efektif = (1.0 - faktor) * 100.0;
+    let jumlah_naif: f64 = tingkat.iter().sum();
+    let mut catatan: Vec<String> = Vec::new();
+    let lebih: Vec<f64> = tingkat.iter().copied().filter(|d| *d > 100.0).collect();
+    if !lebih.is_empty() {
+        let kelebihan: Vec<f64> = lebih.iter().map(|d| d - 100.0).collect();
+        catatan.push(format!(
+            "Tingkat {} melebihi harga penuh, jadi potongannya dibatasi sampai gratis dan kelebihan {} tidak menjadi uang kembali kecuali syarat promo menyebut cashback terpisah.",
+            daftar_persen(&lebih, " dan "),
+            daftar_persen(&kelebihan, " dan ")
+        ));
+    } else if tingkat.len() > 1 && tingkat.contains(&100.0) {
+        catatan.push(
+            "Harga sudah gratis pada tingkat 100 persen, tingkat berikutnya tidak mengurangi lagi."
+                .to_string(),
+        );
+    }
+    // Diskon hingga adalah batas atas promo, bukan potongan
+    // pasti; hitungan maju di atas skenario maksimumnya.
+    if ada_hingga {
+        catatan.push(
+            "Kata hingga berarti itu potongan maksimumnya, jadi angka di atas skenario paling murah, bukan yang pasti didapat."
+                .to_string(),
+        );
+    }
+    if !pajak.is_empty() {
+        catatan.push(format!(
+            "Persen pajak/PPN {} tidak dihitung sebagai diskon.",
+            daftar_persen(&pajak, " dan ")
+        ));
+    }
+    let gabung = |utama: String, catatan: &[String]| {
+        if catatan.is_empty() {
+            utama
+        } else {
+            format!("{} {}", utama, catatan.join(" "))
+        }
+    };
+    let Some(harga) = harga else {
+        // Tanpa harga, pertanyaan total persen bertingkat
+        // dijawab persen efektifnya. Diskon tunggal tanpa
+        // harga tetap tidak dijawab, seperti sebelumnya.
+        if tingkat.len() < 2 {
+            return None;
+        }
+        if !cashback.is_empty() {
+            catatan.push(format!(
+                "Cashback {} terpisah dan tidak ikut total diskon.",
+                daftar_persen(&cashback, " dan ")
+            ));
+        }
+        let utama = if (jumlah_naif - efektif).abs() > 1e-9 {
+            format!(
+                "Diskon bertingkat {} total efektifnya {} persen, bukan {} persen, Bos. Tingkat berikutnya dihitung dari harga yang sudah turun.",
+                daftar_persen(&tingkat, " lalu "),
+                format_angka(efektif),
+                format_angka(jumlah_naif)
+            )
+        } else {
+            format!(
+                "Diskon bertingkat {} total efektifnya {} persen, Bos. Tingkat berikutnya dihitung dari harga yang sudah turun.",
+                daftar_persen(&tingkat, " lalu "),
+                format_angka(efektif)
+            )
+        };
+        return Some(HasilHitung {
+            nilai: efektif,
+            jawaban: gabung(utama, &catatan),
+        });
+    };
+    let bayar = harga * faktor;
+    if !cashback.is_empty() {
+        let kembali: f64 = cashback.iter().map(|c| bayar * c / 100.0).sum();
+        catatan.push(format!(
+            "Cashback {} dihitung terpisah dari harga bayar, kembali {} sesudah pembayaran, bukan potongan di kasir.",
+            daftar_persen(&cashback, " dan "),
+            format_angka(kembali)
+        ));
+    }
+    let utama = if tingkat.len() == 1 {
+        format!(
+            "Harga {} diskon {} persen, bayarnya {}, Bos.",
             format_angka(harga),
-            format_angka(persen),
+            format_angka(tingkat[0]),
             format_angka(bayar)
         )
-        .replace(" ,", ","),
+    } else if (jumlah_naif - efektif).abs() > 1e-9 {
+        format!(
+            "Harga {} diskon bertingkat {}, total efektifnya {} persen, bukan {} persen, bayarnya {}, Bos.",
+            format_angka(harga),
+            daftar_persen(&tingkat, " lalu "),
+            format_angka(efektif),
+            format_angka(jumlah_naif),
+            format_angka(bayar)
+        )
+    } else {
+        format!(
+            "Harga {} diskon bertingkat {}, total efektifnya {} persen, bayarnya {}, Bos.",
+            format_angka(harga),
+            daftar_persen(&tingkat, " lalu "),
+            format_angka(efektif),
+            format_angka(bayar)
+        )
+    };
+    Some(HasilHitung {
+        nilai: bayar,
+        jawaban: gabung(utama, &catatan),
     })
 }
 

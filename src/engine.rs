@@ -5876,9 +5876,12 @@ impl Engine {
     }
 
     /// Seperti `handle_command_source`, ditambah ciri suara dari
-    /// HUD. Ciri diterima untuk kompatibilitas panel tetapi tidak
-    /// menahan perintah apa pun: suara yang terdengar langsung
-    /// bisa memerintah (keputusan pemilik, tanpa izin).
+    /// HUD. Secara bawaan (mode Bebas) ciri tidak menahan
+    /// perintah apa pun: suara yang terdengar langsung bisa
+    /// memerintah (keputusan pemilik, tanpa izin). Hanya bila
+    /// pemilik sendiri menyalakan `SEMAR_VOICE_GATE=terkunci`
+    /// perintah suara wajib cocok sidik suara terdaftar; teks
+    /// dan berhenti darurat tidak pernah digerbang.
     pub fn handle_command_features(
         &self,
         input: &str,
@@ -5915,7 +5918,7 @@ impl Engine {
         &self,
         input: &str,
         source: CommandSource,
-        _features: Option<&[f64]>,
+        features: Option<&[f64]>,
         pre_resolved: Option<Action>,
         gate_sudah: Option<std::sync::MutexGuard<'_, ()>>,
     ) -> Outcome {
@@ -5931,6 +5934,45 @@ impl Engine {
                 == Ok(Action::Stop);
         if is_stop {
             self.preempt();
+        }
+        // Gerbang suara opt-in pemilik: hanya aktif bila
+        // SEMAR_VOICE_GATE=terkunci dipasang pemilik sebelum
+        // SEMAR dimulai. Bawaan Bebas tidak memeriksa apa pun.
+        // Berhenti darurat suara tidak pernah digerbang.
+        if source == CommandSource::Voice
+            && !is_stop
+            && crate::voice_gate::mode_dari_env()
+                == crate::voice_gate::ModeKeamanan::TerkunciSuaraBos
+        {
+            let check = self
+                .voice_guard
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .check_detailed(features, now_ms());
+            let pesan = match check.decision {
+                crate::voiceprint::VoiceDecision::Accepted => None,
+                crate::voiceprint::VoiceDecision::NoProfile => Some(
+                    "Gerbang suara terkunci aktif (SEMAR_VOICE_GATE=terkunci) tetapi sidik suara Bos belum terdaftar, jadi perintah suara tidak dijalankan. Daftarkan sidik suara di panel, atau perintahkan lewat teks."
+                        .to_string(),
+                ),
+                crate::voiceprint::VoiceDecision::Rejected => Some(
+                    "Suara tidak cocok dengan sidik suara Bos, jadi perintah suara tidak dijalankan (gerbang SEMAR_VOICE_GATE=terkunci). Ucapkan lagi lebih dekat ke mikrofon, atau pakai teks."
+                        .to_string(),
+                ),
+                crate::voiceprint::VoiceDecision::LockedOut => Some(
+                    "Gerbang suara terkunci sementara sesudah beberapa kali suara tidak cocok. Tunggu sebentar, atau perintahkan lewat teks."
+                        .to_string(),
+                ),
+            };
+            if let Some(pesan) = pesan {
+                // Audit hanya kode keputusan, tidak pernah
+                // transkrip/ciri suara.
+                self.audit_best_effort(
+                    "voice_gate_tolak",
+                    &format!("decision={:?}", check.decision),
+                );
+                return Outcome::new(input.to_string(), "GAGAL".to_string(), pesan);
+            }
         }
         // Konsolidasi memori idle: hanya sesudah Bos idle cukup
         // lama dan ada episode baru; tidak menyela berhenti

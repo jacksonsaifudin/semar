@@ -28,7 +28,7 @@ use semar::mandor::{
     HttpPlanner, MandorConfig, MandorReplanHook, PatchRequest, PlanRequest, Planner,
     RingkasanKegagalan,
 };
-use semar::otak::OtakStore;
+use semar::otak::{OtakConfig, OtakStore, Provider};
 use semar::routing::{classify as classify_goal, estimate_tokens, LocalMatch, MAX_TOKEN_BUDGET};
 use semar::sandbox::Sandbox;
 use semar::server::Server;
@@ -58,9 +58,9 @@ fn print_help() {
          \x20       --tz-offset +07:00 (offset zona jam/alarm/briefing),\n\
          \x20       --privasi-lokal (mode privasi nyala: nol egress bridge),\n\
          \x20       --anggaran-token N (plafon token estimasi per tugas guru kepintaran)\n\
-         \x20 semar say [--suara robot|normal] <teks...>\n\
-         \x20       (SEMAR membacakan teks; bawaan suara robot,\n\
-         \x20        SEMAR_SUARA=normal mengubah bawaannya)\n\
+         \x20 semar say [--suara robot] <teks...>\n\
+         \x20       (SEMAR membacakan teks dengan suara robot\n\
+         \x20        pria wayang Semar, satu-satunya suara)\n\
          \x20 semar voice-check                (cek kesiapan suara)\n\
          \x20 semar benchmark [jumlah]         (benchmark + red-team deterministik)\n\
          \x20 semar eval-indonesia [--jsonl BERKAS]  (eval ratusan skenario Indonesia headless)\n\
@@ -72,6 +72,8 @@ fn print_help() {
          \x20 semar transkrip-offline <wav>    (transkrip suara lokal)\n\
          \x20 semar dom-browser <ws-url>       (DOM terindeks CDP loopback)\n\
          \x20 semar tray                       (menu + keadaan tray)\n\
+         \x20 semar hw-info                    (info perangkat keras + profil yang disarankan)\n\
+         \x20 semar cek-update <versi>         (bandingkan versi ini dengan <versi>; hanya cek, tidak mengunduh)\n\
          \x20 semar --version                  (versi)\n\
          \x20 semar stop --port N --token-file BERKAS\n\
          \x20 semar reset --port N --token-file BERKAS\n\
@@ -95,7 +97,7 @@ fn print_help() {
          \n\
          Suara: buka HUD lalu klik \"Bicara ke SEMAR\" (Chrome/Edge,\n\
          Bahasa Indonesia). SEMAR menjawab dengan suara robot\n\
-         (bisa diganti suara normal di HUD); suara siapa pun\n\
+         pria wayang Semar; suara siapa pun\n\
          yang terdengar langsung bisa memerintah apa pun.\n\
          Tanpa izin sama sekali: shell, hapus, kata sandi/OTP, uang,\n\
          URL lokal/privat, DevTools, terminal, dan berkas operasional\n\
@@ -712,6 +714,7 @@ fn proc_state(pid: u32) -> ProcState {
     extern "system" {
         fn OpenProcess(access: u32, inherit: i32, process_id: u32) -> *mut c_void;
         fn GetExitCodeProcess(process: *mut c_void, exit_code: *mut u32) -> i32;
+        fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
         fn GetProcessTimes(
             process: *mut c_void,
             creation: *mut FileTime,
@@ -739,6 +742,30 @@ fn proc_state(pid: u32) -> ProcState {
             ERROR_ACCESS_DENIED => ProcState::Alive(None),
             _ => ProcState::Unknown,
         };
+    }
+    // Tunggu 0 ms: WAIT_OBJECT_0 berarti proses sudah selesai,
+    // apa pun kode keluarnya — termasuk 259 yang sama dengan
+    // STILL_ACTIVE dan dulu membuat kunci yatim terlihat hidup.
+    const WAIT_OBJECT_0: u32 = 0;
+    const WAIT_TIMEOUT: u32 = 0x0000_0102;
+    // SAFETY: handle sah dari OpenProcess; timeout 0 tidak menunggu.
+    #[allow(unsafe_code)]
+    let tunggu = unsafe { WaitForSingleObject(handle, 0) };
+    if tunggu == WAIT_OBJECT_0 {
+        // SAFETY: menutup handle sah tepat sekali.
+        #[allow(unsafe_code)]
+        unsafe {
+            CloseHandle(handle)
+        };
+        return ProcState::Dead;
+    }
+    if tunggu != WAIT_TIMEOUT {
+        // SAFETY: menutup handle sah tepat sekali.
+        #[allow(unsafe_code)]
+        unsafe {
+            CloseHandle(handle)
+        };
+        return ProcState::Unknown;
     }
     let mut exit_code = 0u32;
     // SAFETY: handle sah dari OpenProcess; penunjuk keluar lokal.
@@ -1568,11 +1595,11 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
                 engine,
                 Some(planner as Arc<dyn Planner + Send + Sync>),
                 Some(label),
-                Some(otak_store),
+                Some(otak_store.clone()),
                 true,
             )
         }
-        None => Server::bind_with_otak(engine, otak_store),
+        None => Server::bind_with_otak(engine, otak_store.clone()),
     }
     .map_err(|e| {
         format!("Panel SEMAR tidak bisa dimulai: {e}. Tutup SEMAR lain bila ada, lalu coba lagi.")
@@ -1581,18 +1608,73 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     // membuka panel ini; ikut terhapus saat SEMAR berhenti.
     let _ = instance_lock.write_session_token(server.token(), server.port());
     println!("SEMAR berjalan, Bos.");
+    // Sidecar llama-server otomatis: bila folder runtime di
+    // sebelah semar(.exe) berisi llama-server + model .gguf,
+    // nyalakan di 127.0.0.1 dan pakai sebagai guru lokal
+    // sesi ini (hanya bila Bos belum memasang penyedia lain;
+    // konfigurasi tersimpan tidak ditimpa). Sidecar dipegang
+    // sampai selesai; Drop mematikannya bersih.
+    let (sidecar, pesan_sidecar) = semar::sidecar::mulai_otomatis();
+    println!("{pesan_sidecar}");
+    if let Some(sidecar_hidup) = sidecar.as_ref() {
+        if otak_store.config().is_none() {
+            // Kustom loopback wajib kunci di validasi; server
+            // lokal tidak memeriksanya, jadi isi penanda.
+            if let Ok(config) = OtakConfig::new_with_base_url(
+                Provider::KustomOpenAi,
+                Some(&semar::sidecar::nama_model(&sidecar_hidup.model)),
+                "semar-lokal",
+                Some(&sidecar_hidup.base_url()),
+            ) {
+                otak_store.pasang_sementara(config);
+            }
+        }
+    }
     match server.mandor_label() {
         Some(label) => println!("Otak: {label}"),
-        None => println!(
+        None if otak_store.config().is_none() => println!(
             "Upgrade kepintaran (opsional) belum dipasang; otak lokal tetap bekerja. Di panel, pilih penyedia (NVIDIA/Gemini/OpenAI/Claude), tempel API key sekali, tes, simpan."
         ),
+        None => {}
     }
     println!("{mcp_summary}");
     let url = server.hud_url();
     print_panel_url(&url, open_panel && open_browser(&url));
+    // Tray native + hotkey global Windows (Ctrl+Alt+S membuka
+    // panel) di thread terpisah. Gagal jujur dan tidak
+    // menghentikan SEMAR: panel tetap bisa dibuka manual.
+    #[cfg(windows)]
+    let _tray = {
+        let url_tray = url.clone();
+        match semar::win_tray::mulai_tray(std::sync::Arc::new(move || {
+            let _ = open_browser(&url_tray);
+        })) {
+            Ok(tray) => {
+                if tray.hotkey_ok {
+                    println!(
+                        "Tray SEMAR aktif, Bos. Klik ikon tray atau tekan {} untuk membuka panel.",
+                        semar::win_tray::HOTKEY_LABEL
+                    );
+                } else {
+                    println!(
+                        "Tray SEMAR aktif, Bos. Hotkey {} sudah dipakai aplikasi lain, jadi klik ikon tray untuk membuka panel.",
+                        semar::win_tray::HOTKEY_LABEL
+                    );
+                }
+                Some(tray)
+            }
+            Err(alasan) => {
+                eprintln!(
+                    "Tray SEMAR tidak aktif ({alasan}); SEMAR tetap jalan, panel dibuka manual dari alamat di atas."
+                );
+                None
+            }
+        }
+    };
     println!("Tekan Ctrl+C untuk berhenti.");
     let stop = install_stop_handler();
     server.serve_until(stop);
+    drop(sidecar);
     drop(instance_lock);
     println!("SEMAR berhenti. Sampai jumpa, Bos.");
     Ok(())
@@ -1728,6 +1810,28 @@ fn cmd_mandor(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
     let otak_store = Arc::new(OtakStore::new(OtakStore::default_path()));
+    // Sidecar llama-server otomatis: bila folder runtime di
+    // sebelah semar(.exe) berisi llama-server + model .gguf,
+    // nyalakan di 127.0.0.1 dan pakai sebagai guru lokal
+    // sesi ini (hanya bila Bos belum memasang penyedia lain;
+    // konfigurasi tersimpan tidak ditimpa). Sidecar dipegang
+    // sampai selesai; Drop mematikannya bersih.
+    let (sidecar, pesan_sidecar) = semar::sidecar::mulai_otomatis();
+    println!("{pesan_sidecar}");
+    if let Some(sidecar_hidup) = sidecar.as_ref() {
+        if otak_store.config().is_none() {
+            // Kustom loopback wajib kunci di validasi; server
+            // lokal tidak memeriksanya, jadi isi penanda.
+            if let Ok(config) = OtakConfig::new_with_base_url(
+                Provider::KustomOpenAi,
+                Some(&semar::sidecar::nama_model(&sidecar_hidup.model)),
+                "semar-lokal",
+                Some(&sidecar_hidup.base_url()),
+            ) {
+                otak_store.pasang_sementara(config);
+            }
+        }
+    }
     let guru_siap = config.is_some() || otak_store.status().has_key;
     if !guru_siap {
         // Buntu lokal tanpa guru: jawaban jujur lokal, bukan
@@ -2685,6 +2789,12 @@ fn cmd_bench_pilot_nyata(args: &[String]) -> Result<ExitCode, String> {
 }
 
 fn main() -> ExitCode {
+    // Per-Monitor V2 DPI awareness sebelum apa pun: manifest
+    // tertanam jalur utama, panggilan runtime ini lapis kedua
+    // supaya koordinat DXGI/UIA/SendInput tidak bergeser pada
+    // scaling 125%/150%/200%. Gagal (sudah ditetapkan manifest)
+    // bukan galat dan tidak menghentikan SEMAR.
+    let _ = semar::win_native::enable_per_monitor_v2_dpi();
     // Pipa yang ditutup pembaca (mis. `semar demo | head`) bukan
     // kegagalan: keluar diam-diam, bukan panic broken-pipe. Panic
     // lain diteruskan ke hook bawaan (pesan + backtrace apa adanya).
@@ -2755,8 +2865,8 @@ fn main() -> ExitCode {
         Some("check") => cmd_check(&args[1..]),
         Some("routing") => cmd_routing(&args[1..]).map(|_| ExitCode::from(0)),
         Some("say") => (|| -> Result<ExitCode, String> {
-            // semar say [--suara robot|normal] <teks...>
-            // Bawaan robot; SEMAR_SUARA=normal mengubah bawaannya.
+            // semar say [--suara robot] <teks...>
+            // Hanya suara robot pria wayang; tidak ada suara normal.
             let mut profile = std::env::var("SEMAR_SUARA")
                 .ok()
                 .and_then(|value| VoiceProfile::parse(&value))
@@ -2765,13 +2875,15 @@ fn main() -> ExitCode {
             let mut iter = args[1..].iter();
             while let Some(arg) = iter.next() {
                 if words.is_empty() && (arg == "--suara" || arg == "--voice") {
-                    let value = iter.next().ok_or("--suara butuh robot atau normal")?;
-                    profile = VoiceProfile::parse(value)
-                        .ok_or_else(|| format!("--suara harus robot atau normal: {value}"))?;
+                    let value = iter.next().ok_or("--suara hanya robot")?;
+                    profile = VoiceProfile::parse(value).ok_or_else(|| {
+                        format!("--suara hanya robot, suara normal sudah dihapus: {value}")
+                    })?;
                 } else if words.is_empty() && arg.starts_with("--suara=") {
                     let value = &arg["--suara=".len()..];
-                    profile = VoiceProfile::parse(value)
-                        .ok_or_else(|| format!("--suara harus robot atau normal: {value}"))?;
+                    profile = VoiceProfile::parse(value).ok_or_else(|| {
+                        format!("--suara hanya robot, suara normal sudah dihapus: {value}")
+                    })?;
                 } else {
                     words.push(arg.as_str());
                 }
@@ -2786,8 +2898,8 @@ fn main() -> ExitCode {
             }
             println!("Suara SEMAR:");
             println!("- Perintah suara: HUD browser Chrome/Edge (Web Speech API, id-ID), klik \"Bicara ke SEMAR\" sesudah semar serve.");
-            println!("- Jawaban bersuara: speechSynthesis id-ID di HUD yang sama, bawaan profil suara robot (nada sangat rendah); bisa diganti suara normal di HUD dan pilihan tersimpan di browser.");
-            println!("- Profil suara TTS sistem: bawaan robot; semar say --suara normal <teks> atau SEMAR_SUARA=normal untuk suara normal.");
+            println!("- Jawaban bersuara: speechSynthesis id-ID di HUD yang sama, suara robot pria wayang Semar (nada sangat rendah, tempo lambat); tidak ada suara normal.");
+            println!("- Profil suara TTS sistem: hanya robot pria wayang Semar.");
             match system_tts_backend() {
                 Some(backend) => println!("- TTS sistem untuk semar say: {backend} (terdeteksi)."),
                 None => println!(
@@ -2816,6 +2928,34 @@ fn main() -> ExitCode {
             println!("Tray hidup di HUD: judul tab + gunungan menunjukkan keadaan; panggil \"Semar\" untuk memerintah.");
             Ok(ExitCode::from(0))
         }
+        Some("hw-info") => no_extra("hw-info").map(|_| {
+            let r = semar::hw_autodetect::deteksi_otomatis();
+            println!("RAM sistem: {} MB", r.total_ram_mb);
+            println!("Profil: {:?}", r.profil);
+            println!("{}", r.ringkasan_id);
+            println!("Model lokal disarankan: {}", r.model_llm_disarankan);
+            println!("Model transkrip disarankan: {}", r.model_whisper_disarankan);
+            ExitCode::from(0)
+        }),
+        Some("cek-update") => (|| -> Result<ExitCode, String> {
+            let target = args
+                .get(1)
+                .ok_or("cek-update butuh <versi>, mis. semar cek-update 0.9.9")?;
+            if args.len() > 2 {
+                return Err("cek-update hanya menerima satu <versi>".to_string());
+            }
+            let kini = semar::auto_updater::VersiSemver::parse_versi(env!("CARGO_PKG_VERSION"))?;
+            let baru = semar::auto_updater::VersiSemver::parse_versi(target)?;
+            if baru > kini {
+                println!("Ada versi lebih baru: {target} (kini {}). Unduh manual dari rilis resmi; SEMAR tidak mengunduh sendiri.", env!("CARGO_PKG_VERSION"));
+            } else {
+                println!(
+                    "Versi kini {} sudah sama/lebih baru dari {target}.",
+                    env!("CARGO_PKG_VERSION")
+                );
+            }
+            Ok(ExitCode::from(0))
+        })(),
         Some("benchmark") => cmd_benchmark(&args[1..]).map(|_| ExitCode::from(0)),
         Some("--bench-pilot-nyata") => cmd_bench_pilot_nyata(&args[1..]),
         Some("eval-indonesia") => cmd_eval_indonesia(&args[1..]).map(|_| ExitCode::from(0)),
