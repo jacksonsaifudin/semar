@@ -15,7 +15,7 @@ Yang sudah diketahui dan dinyatakan terbuka di README (bagian
 "Residu dan batas jujur") bukan temuan baru, tetapi laporan yang
 memperluas atau membuktikan dampaknya tetap diterima.
 
-Versi yang didukung: rilis terbaru saja (saat ini 0.9.6).
+Versi yang didukung: rilis terbaru saja (saat ini 0.9.7).
 
 ## Model ancaman singkat
 
@@ -219,7 +219,7 @@ sampai tulisan atau hapus menyeluruh berikutnya. Batas kunci
 
 `deny(unsafe_code)` berlaku untuk seluruh crate (atribut di
 `src/lib.rs` dan lints di `Cargo.toml`). Pengecualiannya hanya
-FFI sistem operasi yang terisolasi di sepuluh berkas, total 193 blok,
+FFI sistem operasi yang terisolasi di sepuluh berkas, total 207 blok,
 masing-masing per-statement dan berkomentar SAFETY;
 jumlahnya disematkan tes statis supaya tidak berubah diam-diam.
 
@@ -231,10 +231,10 @@ jumlahnya disematkan tes statis supaya tidak berubah diam-diam.
 | `src/main.rs` | 11 | FFI keadaan proses Windows/Unix untuk kunci instans dan penangan Ctrl+C/SIGTERM |
 | `src/uia.rs` | 44 | FFI COM UI Automation Windows (ole32/oleaut32/user32): CoInitializeEx/CoCreateInstance, vtable IUIAutomation/Element/TreeWalker/pattern, BSTR/SAFEARRAY, jendela foreground |
 | `src/sembuh.rs` | 8 | FFI COM IVirtualDesktopManager Windows baca-saja: CoInitializeEx/CoCreateInstance, IsWindowOnCurrentVirtualDesktop, GetWindowDesktopId, Release/CoUninitialize berpasangan |
-| `src/daemon.rs` | 33 | FFI Windows daemon peristiwa: jendela pesan clipboard (RegisterClassExW/GetMessageW/AddClipboardFormatListener), GetForegroundWindow/GetWindowTextW, GetLastInputInfo/GetTickCount, event + overlapped I/O pemantauan direktori |
+| `src/daemon.rs` | 46 | FFI Windows daemon peristiwa + kill-switch pilot: jendela pesan clipboard (RegisterClassExW/GetMessageW/AddClipboardFormatListener), GetForegroundWindow/GetWindowTextW, GetLastInputInfo/GetTickCount, event + overlapped I/O pemantauan direktori, hook observasi WH_KEYBOARD_LL/WH_MOUSE_LL hanya selama tugas pilot (Esc tidak ditelan, tidak mencatat tombol lain) |
 | `src/mcp_transport.rs` | 1 | FFI Windows BCryptGenRandom untuk byte acak sesi MCP |
 | `src/visual2.rs` | 11 | FFI Windows GDI tangkap layar (GetDC/CreateCompatibleDC/Bitmap/SelectObject dan pelepasannya) |
-| `src/dxgi.rs` | 23 | FFI COM DXGI/D3D11 Desktop Duplication Windows (CreateDXGIFactory1/D3D11CreateDevice, vtable factory/adapter/output/duplication/texture/context, staging Map/Unmap, Release berpasangan) |
+| `src/dxgi.rs` | 24 | FFI COM DXGI/D3D11 Desktop Duplication Windows (CreateDXGIFactory1/D3D11CreateDevice, vtable factory/adapter/output/duplication/texture/context, staging Map/Unmap, Release berpasangan) |
 
 Di luar sepuluh berkas itu tidak ada blok unsafe sama
 sekali; tes inventaris mendaftarkan semua berkas

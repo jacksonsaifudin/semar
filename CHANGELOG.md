@@ -1,5 +1,78 @@
 # Catatan perubahan
 
+## 0.9.7 — 29 Desember 2026
+
+- Pilot multi-langkah: `/pilot/mulai` menerima field
+  `langkah` (array objek ketat maks 8: tujuan, target,
+  harapan wilayah_berubah/target_hilang/label_muncul/
+  sinyal_berubah, kebalikan, alternatif) selain bentuk
+  lama tujuan/target satu langkah. Orkestrator Plan ->
+  Act -> Verify -> Replan: harapan semantik per langkah
+  dikonfirmasi tangkapan kedua, klik terverifikasi wilayah
+  tetapi harapan tidak berlaku = langkah gagal (bukan
+  lanjut membabi buta), replan deterministik maks 2
+  (ulangi sekali, lalu label alternatif) hanya label
+  amplop rencana asli, maks 12 klik, deadline tugas,
+  perintah lain yang menyela di antara langkah
+  menghentikan tugas. Status pilot membawa langkah/total/
+  id tugas; pilot dan benchmark saling eksklusif.
+- Undo tugas: checkpoint klik pilot bergrup tugas dengan
+  snapshot fokus + clipboard awal langkah. Perintah
+  "batalkan tugas terakhir" mengklik kebalikan kompensasi
+  terdeklarasi urutan terbalik terverifikasi, lalu
+  memulihkan fokus/clipboard; langkah tanpa kebalikan
+  dilaporkan tidak terpulihkan (dampak internal aplikasi
+  dari klik jujur tidak bisa di-undo mesin). Selingan aksi
+  lain di atas grup menolak undo tugas.
+- Kill-switch tugas pilot (Windows): Esc 2x fisik, klik
+  mouse fisik, atau gerakan mouse besar (>=350 px/600 ms)
+  selama tugas berjalan membatalkan tugas saja lewat hook
+  observasi WH_KEYBOARD_LL + WH_MOUSE_LL — bukan Berhenti
+  Darurat penuh, jadi undo tugas tetap hidup. Esc tidak
+  pernah ditelan, input sintetis SEMAR dikenali dari flag
+  injected + penanda dwExtraInfo + posisi kursor yang
+  diharapkan. Di luar Windows status melaporkan
+  kill-switch tidak tersedia.
+- Multi-monitor: koordinat klik/gerak i32 ujung-ke-ujung
+  (parser menerima negatif -16384..=16384, validasi layar
+  virtual, xdotool `--`), DXGI memilih output primer
+  berrotasi identitas dari semua output terpasang,
+  geometri tangkapan eksplisit (perubahan geometri
+  membatalkan verifikasi menggantung), kandidat di luar
+  tangkapan tanpa jalur pola pindah capture layar virtual
+  GDI dan diamati ulang. Cooldown pilot tidak lagi menunda
+  palsu karena klik sintetis sendiri (tick input mentah).
+- Konversi suhu titik vs selisih: penanda perubahan
+  (naik/turun/selisih/...) mengikat angka menjadi interval
+  tanpa geseran +32/273,15; "X derajat di bawah nol" titik
+  negatif; titik di bawah nol mutlak ditolak.
+- Koreksi uji musuh sebelum rilis: patch replan menolak
+  label alternatif/kebalikan di luar amplop, gagal
+  verifikasi sesudah klik tidak di-replan (tidak ada klik
+  ulang), parser langkah menolak alias dobel dan label
+  berkode kontrol, eviksi/kedaluwarsa checkpoint membuang
+  grup lama utuh (undo tidak mengklaim separuh grup),
+  kill-switch tahan koordinat ekstrem dan lepas Esc
+  bersama Alt, konversi suhu konsisten tandanya dan
+  skala sumbernya, tes panel mengikuti label mikrofon
+  nyata (AKTIF/OFF).
+- Koreksi audit v0.9.7: abort Berhenti Darurat/kill-switch
+  di tengah kompensasi undo juga melewati fase snapshot
+  fokus/clipboard; sisa grup checkpoint kedaluwarsa di
+  bawah grup teratas dibuang utuh; selaan perintah lain di
+  tengah langkah terdeteksi (penanda hanya digeser aksi
+  luar tugas); arah suhu "ke <tujuan> dari <sumber>" tidak
+  terbalik; amplop replan memuat kebalikan asli; pemicu
+  kill-switch pertama tidak ditimpa; posisi kursor
+  diharapkan dikemas satu atomic; pegangan adapter DXGI
+  berpindah lewat Option/take (panic-safe); retry undo
+  membedakan kompensasi selesai dari tanpa kebalikan.
+- Residu jujur: perilaku Windows di atas (DXGI output
+  primer, hook kill-switch, DPI scaling multi-monitor,
+  latensi VLM) belum teruji fisik di laptop pemilik;
+  replan patch model belum disambung (deterministik saja);
+  duplikasi semua output + komposit ditunda.
+
 ## 0.9.6 — 29 Desember 2026
 
 - Pilot Loop nyata end-to-end: `MesinPilot` + `KlienVlm`

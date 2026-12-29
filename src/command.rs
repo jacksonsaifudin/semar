@@ -62,13 +62,13 @@ pub enum Action {
         combo: String,
     },
     MoveMouse {
-        x: u32,
-        y: u32,
+        x: i32,
+        y: i32,
     },
     ClickMouse {
         button: MouseButton,
         count: u32,
-        at: Option<(u32, u32)>,
+        at: Option<(i32, i32)>,
     },
     ScrollMouse {
         clicks: i32,
@@ -3447,22 +3447,25 @@ fn parse_allow_app_name(rest: &str, allow_apps: &BTreeSet<String>) -> Result<Str
     }
 }
 
-fn parse_coords(rest: &str) -> Result<(u32, u32), String> {
+fn parse_coords(rest: &str) -> Result<(i32, i32), String> {
     let mut parts = rest.split_whitespace();
     let x_raw = parts.next().ok_or("butuh koordinat x y")?;
     let y_raw = parts.next().ok_or("butuh koordinat x y")?;
     if parts.next().is_some() {
         return Err("koordinat hanya x y".to_string());
     }
-    let parse_one = |raw: &str| -> Result<u32, String> {
-        if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
-            return Err("koordinat harus angka 0-16384".to_string());
+    // Origin monitor kiri/atas bisa negatif: tanda minus sah,
+    // rentang layar virtual -16384..=16384 per sumbu.
+    let parse_one = |raw: &str| -> Result<i32, String> {
+        let digit = raw.strip_prefix('-').unwrap_or(raw);
+        if digit.is_empty() || !digit.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("koordinat harus angka -16384 sampai 16384".to_string());
         }
-        let value: u32 = raw
+        let value: i32 = raw
             .parse()
-            .map_err(|_| "koordinat harus angka 0-16384".to_string())?;
-        if value > 16384 {
-            return Err("koordinat harus angka 0-16384".to_string());
+            .map_err(|_| "koordinat harus angka -16384 sampai 16384".to_string())?;
+        if !(-16384..=16384).contains(&value) {
+            return Err("koordinat harus angka -16384 sampai 16384".to_string());
         }
         Ok(value)
     };

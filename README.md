@@ -60,7 +60,7 @@ dari jaringan dan tidak butuh berkas pendamping.
 
 ## Unduh
 
-Rilis saat ini **0.9.6**, tersedia di
+Rilis saat ini **0.9.7**, tersedia di
 [halaman rilis GitHub](https://github.com/jacksonsaifudin/semar/releases):
 binary Linux x86_64 (`.tar.gz`) dan pratinjau Windows x86_64
 (`.zip`, hasil cross-compile; uji terbatas di laptop Windows
@@ -153,12 +153,17 @@ plans are distilled back into local knowledge. By the
 owner's decision there are no permission prompts: exact
 commands run immediately, every action is audit-logged,
 and an Emergency Stop blocks new actions until reset.
-Version 0.9.6 adds the real Pilot Loop: UIA/DOM fast-path
-clicking, DXGI Desktop Duplication capture with honest GDI
-fallback on Windows, redacted Set-of-Marks crops to a
+Version 0.9.7 extends the real Pilot Loop to multi-step
+tasks (up to 8 verified clicks with per-step expectations,
+bounded deterministic replan inside the original label
+envelope, group checkpoint undo via "batalkan tugas
+terakhir"), a Windows kill-switch (double Esc / physical
+mouse cancels the task only, undo stays alive), negative-
+origin multi-monitor coordinates with primary-output DXGI
+selection and honest GDI virtual-screen fallback, UIA/DOM
+fast-path clicking, redacted Set-of-Marks crops to a
 local-only Ollama vision model when structural grounding
-is stuck, user-input cooldown, checkpoint/undo per click,
-and a `mock:false` latency benchmark
+is stuck, and a `mock:false` latency benchmark
 (`semar --bench-pilot-nyata`). Double-click `semar.exe` on
 Windows or run `./semar` on Linux; the panel opens itself.
 Apache-2.0.
@@ -961,10 +966,22 @@ Berkas audit sendiri tidak bisa dibaca/ditulis lewat perintah.
 
 ## Residu dan batas jujur
 
-- **Pilot Loop nyata (0.9.6) belum teruji di laptop
-  pemilik.** Capture DXGI Desktop Duplication (dirty rects
-  native, satu output primer) dengan fallback GDI jujur
-  saat RDP/lock screen/driver lama/rotasi bukan identitas;
+- **Pilot Loop nyata (0.9.7) belum teruji fisik di laptop
+  pemilik.** Tugas multi-langkah maks 8 klik terverifikasi
+  harapan per langkah + replan deterministik maks 2 amplop
+  label; undo tugas memulihkan fokus/clipboard dan
+  kebalikan kompensasi terdeklarasi saja — dampak internal
+  aplikasi dari klik tidak bisa di-undo mesin. Capture
+  DXGI Desktop Duplication memilih output primer
+  berrotasi identitas dari semua output terpasang (dirty
+  rects native) dengan fallback GDI layar virtual jujur
+  saat RDP/lock screen/driver lama/rotasi bukan identitas
+  atau target di monitor lain tanpa jalur pola; koordinat
+  origin negatif didukung dan divalidasi layar virtual,
+  tetapi keselarasan DPI scaling 125/150% multi-monitor
+  belum terverifikasi. Kill-switch Esc 2x/mouse fisik
+  (Windows, hook observasi hanya selama tugas) membatalkan
+  tugas saja; ambangnya usul awal belum dikalibrasi.
   VLM pilot hanya Ollama loopback lokal
   (`SEMAR_VLM_URL`/`SEMAR_VLM_MODEL`), tidak ada jalur VLM
   cloud, crop Set-of-Marks tetap teredaksi, Mode Privasi
@@ -972,8 +989,7 @@ Berkas audit sendiri tidak bisa dibaca/ditulis lewat perintah.
   `/eval/golden` field `pilot` tetap golden mock; bukti
   latensi nyata hanya dari `--bench-pilot-nyata` /
   `/eval/pilot-nyata` berlabel `mock:false` di mesin
-  pemilik. Klik koordinat monitor berorigin negatif belum
-  didukung. Berhenti Darurat membatalkan loop pilot dan
+  pemilik. Berhenti Darurat membatalkan loop pilot dan
   panggilan inferensi planner/VLM yang sedang jalan.
 - **TOCTOU:** di Linux/macOS baca/tulis sandbox membuka path
   bertingkat per komponen dengan `openat` + `O_NOFOLLOW`, jadi
