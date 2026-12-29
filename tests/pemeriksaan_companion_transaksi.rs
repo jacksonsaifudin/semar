@@ -419,6 +419,10 @@ fn checkpoint_rename(akar: &Path, kebalikan: Action) -> Checkpoint {
         syarat: Vec::new(),
         vonis: StatusPasca::Terverifikasi,
         kebalikan: vec![kebalikan],
+        grup: None,
+        kebalikan_label: None,
+        kompensasi_selesai: false,
+        label_langkah: None,
     }
 }
 

@@ -682,14 +682,14 @@ fn benchmark_otak_lokal_offline() {
             fn press_key(&self, _c: &str) -> Result<(), String> {
                 Ok(())
             }
-            fn move_mouse(&self, _x: u32, _y: u32) -> Result<(), String> {
+            fn move_mouse(&self, _x: i32, _y: i32) -> Result<(), String> {
                 Ok(())
             }
             fn click_mouse(
                 &self,
                 _b: semar::desktop::MouseButton,
                 _n: u32,
-                _at: Option<(u32, u32)>,
+                _at: Option<(i32, i32)>,
             ) -> Result<(), String> {
                 Ok(())
             }
