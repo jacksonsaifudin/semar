@@ -708,6 +708,311 @@ pub fn idle_ms_sekarang() -> Option<u64> {
     }
 }
 
+/// Tick mentah input terakhir OS (`dwTime` GetLastInputInfo,
+/// modulo 2^32); None di luar Windows/gagal. Pilot memakainya
+/// membedakan klik sintetisnya sendiri dari input Bos.
+pub fn last_input_tick() -> Option<u32> {
+    #[cfg(windows)]
+    {
+        windows_impl::last_input_tick()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Idle dari tick mentah, dengan penanda klik sendiri: selama
+/// tick OS masih sama dengan tick sesudah klik sintetis SEMAR,
+/// idle dianggap tidak diketahui (None = tidak ada cooldown
+/// palsu 1,5 dtk). Tick berubah lagi = input sungguhan
+/// sesudah klik kita, cooldown berlaku normal. Input Bos pada
+/// milidetik yang persis sama dengan klik sendiri tidak bisa
+/// dibedakan dari tick saja — batas jujur mekanisme ini.
+pub fn idle_dari_tick(
+    tick_kini_os: u32,
+    tick_input_terakhir: u32,
+    tick_klik_sendiri: Option<u32>,
+) -> Option<u64> {
+    if tick_klik_sendiri == Some(tick_input_terakhir) {
+        return None;
+    }
+    Some(tick_kini_os.wrapping_sub(tick_input_terakhir) as u64)
+}
+
+// ---------------------------------------------------------------------
+// Kill-switch tugas pilot (v0.9.7): Esc 2x fisik / klik mouse
+// fisik / gerakan mouse besar membatalkan TUGAS pilot saja,
+// bukan Berhenti Darurat penuh — checkpoint undo tugas tetap
+// hidup sesudahnya. Hook observasi WH_KEYBOARD_LL +
+// WH_MOUSE_LL hanya selama tugas berjalan, selalu meneruskan
+// kejadian (Esc tidak pernah ditelan), tidak mencatat tombol
+// lain, tidak menyimpan apa pun selain pemicunya.
+// ---------------------------------------------------------------------
+
+/// Jendela Esc kedua sesudah Esc pertama (ms).
+pub const JENDELA_ESC_DUA_KALI_MS: u64 = 600;
+/// Jendela akumulasi gerakan mouse ambil-alih (ms).
+pub const JENDELA_GERAK_MOUSE_MS: u64 = 600;
+/// Jarak gerak mouse fisik dalam jendela yang dianggap
+/// mengambil alih (px). Gerakan kecil = cooldown biasa.
+pub const AMBANG_GERAK_MOUSE_PX: f64 = 350.0;
+/// Toleransi posisi kursor yang diharapkan dari gerakan
+/// sintetis SEMAR sendiri (px per sumbu).
+pub const TOLERANSI_KURSOR_SENDIRI_PX: i32 = 24;
+
+/// Pemicu pembatalan tugas pilot oleh Bos.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PemicuBatalPilot {
+    EscDuaKali,
+    MouseTombol,
+    MouseGerak,
+}
+
+/// Catat pemicu kill-switch pertama saja: gerak mouse
+/// sesudah Esc 2x tidak menimpa pemicu di audit log.
+pub fn catat_pemicu_pertama(
+    slot: &std::sync::Mutex<Option<PemicuBatalPilot>>,
+    pemicu: PemicuBatalPilot,
+) {
+    slot.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert(pemicu);
+}
+
+impl PemicuBatalPilot {
+    pub fn label(&self) -> &'static str {
+        match self {
+            PemicuBatalPilot::EscDuaKali => "esc2x",
+            PemicuBatalPilot::MouseTombol => "mouse_tombol",
+            PemicuBatalPilot::MouseGerak => "mouse_gerak",
+        }
+    }
+}
+
+/// Penilai kill-switch murni (teruji di semua platform):
+/// hook Windows hanya meneruskan kejadian mentah ke sini.
+/// `injected` = flag OS untuk input sintetis; `penanda_semar`
+/// = dwExtraInfo milik SEMAR sendiri. Keduanya tidak pernah
+/// dihitung sebagai ambil-alih Bos.
+#[derive(Debug, Default)]
+pub struct PenilaiKillSwitch {
+    esc_pertama_ms: Option<u64>,
+    esc_sedang_ditekan: bool,
+    posisi_mouse_terakhir: Option<(i32, i32)>,
+    gerak: VecDeque<(u64, f64)>,
+}
+
+impl PenilaiKillSwitch {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Esc ditekan. Dua kali fisik dengan lepas di antaranya
+    /// (anti auto-repeat) dalam jendela = batalkan tugas.
+    pub fn esc_tekan(
+        &mut self,
+        sekarang: u64,
+        injected: bool,
+        penanda_semar: bool,
+    ) -> Option<PemicuBatalPilot> {
+        if injected || penanda_semar || self.esc_sedang_ditekan {
+            return None;
+        }
+        self.esc_sedang_ditekan = true;
+        match self.esc_pertama_ms {
+            Some(pertama) if sekarang.saturating_sub(pertama) <= JENDELA_ESC_DUA_KALI_MS => {
+                self.esc_pertama_ms = None;
+                Some(PemicuBatalPilot::EscDuaKali)
+            }
+            _ => {
+                self.esc_pertama_ms = Some(sekarang);
+                None
+            }
+        }
+    }
+
+    /// Esc dilepas (fisik saja yang membuka anti-repeat).
+    pub fn esc_lepas(&mut self, injected: bool, penanda_semar: bool) {
+        if !injected && !penanda_semar {
+            self.esc_sedang_ditekan = false;
+        }
+    }
+
+    /// Tombol mouse fisik turun = ambil alih seketika.
+    pub fn mouse_tombol(
+        &mut self,
+        injected: bool,
+        penanda_semar: bool,
+    ) -> Option<PemicuBatalPilot> {
+        if injected || penanda_semar {
+            None
+        } else {
+            Some(PemicuBatalPilot::MouseTombol)
+        }
+    }
+
+    /// Gerakan mouse: akumulasi jarak fisik dalam jendela;
+    /// gerak menuju/berada dalam toleransi posisi kursor
+    /// sintetis SEMAR yang diharapkan tidak dihitung (gerakan
+    /// SetCursorPos bertahap belum tentu terflag injected).
+    pub fn mouse_gerak(
+        &mut self,
+        sekarang: u64,
+        x: i32,
+        y: i32,
+        injected: bool,
+        penanda_semar: bool,
+        diharapkan: Option<(i32, i32)>,
+    ) -> Option<PemicuBatalPilot> {
+        if injected || penanda_semar {
+            self.posisi_mouse_terakhir = Some((x, y));
+            return None;
+        }
+        if let Some((hx, hy)) = diharapkan {
+            if (i64::from(x) - i64::from(hx)).abs() <= i64::from(TOLERANSI_KURSOR_SENDIRI_PX)
+                && (i64::from(y) - i64::from(hy)).abs() <= i64::from(TOLERANSI_KURSOR_SENDIRI_PX)
+            {
+                self.posisi_mouse_terakhir = Some((x, y));
+                self.gerak.clear();
+                return None;
+            }
+        }
+        let jarak = match self.posisi_mouse_terakhir {
+            Some((lx, ly)) => {
+                let dx = (i64::from(x) - i64::from(lx)) as f64;
+                let dy = (i64::from(y) - i64::from(ly)) as f64;
+                (dx * dx + dy * dy).sqrt()
+            }
+            None => 0.0,
+        };
+        self.posisi_mouse_terakhir = Some((x, y));
+        while let Some(&(waktu, _)) = self.gerak.front() {
+            if sekarang.saturating_sub(waktu) > JENDELA_GERAK_MOUSE_MS {
+                self.gerak.pop_front();
+            } else {
+                break;
+            }
+        }
+        if jarak > 0.0 {
+            self.gerak.push_back((sekarang, jarak));
+        }
+        let total: f64 = self.gerak.iter().map(|(_, j)| *j).sum();
+        if total >= AMBANG_GERAK_MOUSE_PX {
+            self.gerak.clear();
+            Some(PemicuBatalPilot::MouseGerak)
+        } else {
+            None
+        }
+    }
+}
+
+/// Pegangan pengawas kill-switch satu tugas pilot. Drop =
+/// hook dilepas dan thread pengawas berhenti; di luar tugas
+/// Esc/mouse Bos tidak diawasi sama sekali.
+pub struct PengawasKillSwitch {
+    pemicu: Arc<std::sync::Mutex<Option<PemicuBatalPilot>>>,
+    tersedia: bool,
+    alasan_tidak_tersedia: Option<String>,
+    #[cfg(windows)]
+    thread_id: Arc<std::sync::atomic::AtomicU32>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PengawasKillSwitch {
+    /// Hook benar-benar terpasang (Windows). Di platform lain
+    /// jujur false, bukan pura-pura ada.
+    pub fn tersedia(&self) -> bool {
+        self.tersedia
+    }
+
+    pub fn alasan_tidak_tersedia(&self) -> Option<&str> {
+        self.alasan_tidak_tersedia.as_deref()
+    }
+
+    /// Pemicu yang membatalkan tugas, bila ada.
+    pub fn pemicu(&self) -> Option<PemicuBatalPilot> {
+        *self.pemicu.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl Drop for PengawasKillSwitch {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        {
+            let id = self.thread_id.load(Ordering::SeqCst);
+            if id != 0 {
+                windows_impl::bangunkan_loop_pesan(&self.thread_id);
+            }
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Mulai pengawas kill-switch untuk satu tugas pilot:
+/// pemicu menyetel `abort_tugas` (bukan Berhenti Darurat).
+pub fn mulai_pengawas_kill_switch(abort_tugas: Arc<AtomicBool>) -> PengawasKillSwitch {
+    let pemicu: Arc<std::sync::Mutex<Option<PemicuBatalPilot>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    #[cfg(windows)]
+    {
+        let thread_id = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let (siap_tx, siap_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        let pemicu_thread = Arc::clone(&pemicu);
+        let thread_id_thread = Arc::clone(&thread_id);
+        let thread = std::thread::spawn(move || {
+            windows_impl::loop_hook_kill_switch(
+                abort_tugas,
+                pemicu_thread,
+                thread_id_thread,
+                siap_tx,
+            );
+        });
+        match siap_rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(Ok(())) => PengawasKillSwitch {
+                pemicu,
+                tersedia: true,
+                alasan_tidak_tersedia: None,
+                thread_id,
+                thread: Some(thread),
+            },
+            Ok(Err(alasan)) => {
+                let _ = thread.join();
+                PengawasKillSwitch {
+                    pemicu,
+                    tersedia: false,
+                    alasan_tidak_tersedia: Some(alasan),
+                    thread_id,
+                    thread: None,
+                }
+            }
+            Err(_) => PengawasKillSwitch {
+                pemicu,
+                tersedia: false,
+                alasan_tidak_tersedia: Some(
+                    "hook kill-switch tidak siap dalam 2 detik".to_string(),
+                ),
+                thread_id,
+                thread: Some(thread),
+            },
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = abort_tugas;
+        PengawasKillSwitch {
+            pemicu,
+            tersedia: false,
+            alasan_tidak_tersedia: Some(
+                "kill-switch Esc/mouse hanya Windows; di platform ini tidak tersedia".to_string(),
+            ),
+            thread: None,
+        }
+    }
+}
+
 /// Judul jendela fokus sekarang, bila terbaca.
 pub fn jendela_fokus_sekarang() -> Option<String> {
     #[cfg(windows)]
@@ -1033,6 +1338,7 @@ mod windows_impl {
         ) -> Handle;
         fn DestroyWindow(hwnd: Handle) -> i32;
         fn GetMessageW(msg: *mut Msg, hwnd: Handle, min: u32, max: u32) -> i32;
+        fn PeekMessageW(msg: *mut Msg, hwnd: Handle, min: u32, max: u32, remove: u32) -> i32;
         fn TranslateMessage(msg: *const Msg) -> i32;
         fn DispatchMessageW(msg: *const Msg) -> isize;
         fn DefWindowProcW(hwnd: Handle, msg: u32, w: usize, l: isize) -> isize;
@@ -1047,6 +1353,9 @@ mod windows_impl {
         ) -> Handle;
         fn UnhookWinEvent(hook: Handle) -> i32;
         fn PostThreadMessageW(thread: u32, msg: u32, w: usize, l: isize) -> i32;
+        fn SetWindowsHookExW(id: i32, proc: HookProc, instance: Handle, thread: u32) -> Handle;
+        fn UnhookWindowsHookEx(hook: Handle) -> i32;
+        fn CallNextHookEx(hook: Handle, code: i32, w: usize, l: isize) -> isize;
     }
 
     static URUTAN_CLIPBOARD: AtomicU32 = AtomicU32::new(0);
@@ -1101,6 +1410,274 @@ mod windows_impl {
         let kini = unsafe { GetTickCount64() } as u32;
         // Aritmetika modulo 2^32 sama dengan dwTime.
         Some(kini.wrapping_sub(info.dw_time) as u64)
+    }
+
+    // ---- Kill-switch tugas pilot: hook observasi LL ----
+    const WH_KEYBOARD_LL: i32 = 13;
+    const WH_MOUSE_LL: i32 = 14;
+    const WM_KEYDOWN: u32 = 0x0100;
+    const WM_KEYUP: u32 = 0x0101;
+    const WM_SYSKEYUP: u32 = 0x0105;
+    const WM_MOUSEMOVE: u32 = 0x0200;
+    const VK_ESCAPE: u32 = 0x1B;
+    const LLKHF_INJECTED: u32 = 0x10;
+    const LLMHF_INJECTED: u32 = 0x01;
+
+    #[repr(C)]
+    struct KbdLlHook {
+        vk_code: u32,
+        _scan_code: u32,
+        flags: u32,
+        _time: u32,
+        extra: usize,
+    }
+
+    #[repr(C)]
+    struct MouseLlHook {
+        pt_x: i32,
+        pt_y: i32,
+        _mouse_data: u32,
+        flags: u32,
+        _time: u32,
+        extra: usize,
+    }
+
+    type HookProc = extern "system" fn(i32, usize, isize) -> isize;
+
+    /// Keadaan hook di thread pengawas sendiri: callback LL
+    /// berjalan di thread yang memasang hook (loop pesannya),
+    /// jadi thread_local aman tanpa kunci lintas thread.
+    struct KeadaanHook {
+        penilai: super::PenilaiKillSwitch,
+        abort_tugas: Arc<AtomicBool>,
+        pemicu: Arc<std::sync::Mutex<Option<super::PemicuBatalPilot>>>,
+    }
+
+    thread_local! {
+        static KEADAAN_HOOK: std::cell::RefCell<Option<KeadaanHook>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    fn catat_pemicu(pemicu: Option<super::PemicuBatalPilot>) {
+        let Some(pemicu) = pemicu else { return };
+        KEADAAN_HOOK.with(|sel| {
+            if let Some(keadaan) = sel.borrow().as_ref() {
+                super::catat_pemicu_pertama(&keadaan.pemicu, pemicu);
+                // Batalkan TUGAS saja: Berhenti Darurat penuh
+                // tidak disentuh, undo tugas tetap hidup.
+                keadaan.abort_tugas.store(true, Ordering::SeqCst);
+            }
+        });
+    }
+
+    extern "system" fn hook_keyboard(code: i32, w: usize, l: isize) -> isize {
+        if code >= 0 && l != 0 {
+            // SAFETY: l adalah penunjuk KBDLLHOOKSTRUCT dari
+            // sistem selama callback ini; hanya dibaca.
+            #[allow(unsafe_code)]
+            let info = unsafe { &*(l as *const KbdLlHook) };
+            if info.vk_code == VK_ESCAPE {
+                let injected = info.flags & LLKHF_INJECTED != 0;
+                let penanda = info.extra == crate::desktop::PENANDA_INPUT_SEMAR;
+                let pesan = w as u32;
+                KEADAAN_HOOK.with(|sel| {
+                    if let Some(keadaan) = sel.borrow_mut().as_mut() {
+                        // Esc biasa saja: Alt+Esc datang
+                        // sebagai WM_SYSKEYDOWN dan tidak
+                        // membatalkan tugas.
+                        if pesan == WM_KEYDOWN {
+                            let pemicu =
+                                keadaan
+                                    .penilai
+                                    .esc_tekan(super::sekarang_ms(), injected, penanda);
+                            if let Some(pemicu) = pemicu {
+                                // Pemicu pertama yang menang di
+                                // audit log, tidak ditimpa gerak
+                                // mouse sesudahnya.
+                                super::catat_pemicu_pertama(&keadaan.pemicu, pemicu);
+                                keadaan.abort_tugas.store(true, Ordering::SeqCst);
+                            }
+                        } else if pesan == WM_KEYUP || pesan == WM_SYSKEYUP {
+                            // Lepas Esc saat Alt ikut ditekan
+                            // datang sebagai SYSKEYUP: tetap
+                            // lepas fisik, kalau tidak status
+                            // anti-repeat macet dan Esc ganda
+                            // berikutnya tidak membatalkan.
+                            keadaan.penilai.esc_lepas(injected, penanda);
+                        }
+                    }
+                });
+            }
+        }
+        // Observasi saja: Esc selalu diteruskan ke aplikasi.
+        // SAFETY: argumen persis dari sistem; hook berikutnya
+        // dalam rantai menerima kejadian yang sama.
+        #[allow(unsafe_code)]
+        unsafe {
+            CallNextHookEx(std::ptr::null_mut(), code, w, l)
+        }
+    }
+
+    extern "system" fn hook_mouse(code: i32, w: usize, l: isize) -> isize {
+        if code >= 0 && l != 0 {
+            // SAFETY: l adalah penunjuk MSLLHOOKSTRUCT dari
+            // sistem selama callback ini; hanya dibaca.
+            #[allow(unsafe_code)]
+            let info = unsafe { &*(l as *const MouseLlHook) };
+            let injected = info.flags & LLMHF_INJECTED != 0;
+            let penanda = info.extra == crate::desktop::PENANDA_INPUT_SEMAR;
+            let pesan = w as u32;
+            let pemicu = KEADAAN_HOOK.with(|sel| {
+                let mut pinjam = sel.borrow_mut();
+                let Some(keadaan) = pinjam.as_mut() else {
+                    return None;
+                };
+                if pesan == WM_MOUSEMOVE {
+                    keadaan.penilai.mouse_gerak(
+                        super::sekarang_ms(),
+                        info.pt_x,
+                        info.pt_y,
+                        injected,
+                        penanda,
+                        crate::desktop::posisi_kursor_diharapkan(),
+                    )
+                } else if matches!(
+                    pesan,
+                    0x0201 | 0x0204 | 0x0207 | 0x020B | 0x00A1 | 0x00A4 | 0x00A7
+                ) {
+                    // WM_L/R/M/XBUTTONDOWN + varian non-client.
+                    keadaan.penilai.mouse_tombol(injected, penanda)
+                } else {
+                    None
+                }
+            });
+            catat_pemicu(pemicu);
+        }
+        // Observasi saja: kejadian mouse selalu diteruskan.
+        // SAFETY: argumen persis dari sistem; hook berikutnya
+        // dalam rantai menerima kejadian yang sama.
+        #[allow(unsafe_code)]
+        unsafe {
+            CallNextHookEx(std::ptr::null_mut(), code, w, l)
+        }
+    }
+
+    /// Loop pesan pengawas kill-switch satu tugas: pasang
+    /// kedua hook LL, laporkan siap/gagal, tunggu WM_QUIT
+    /// dari Drop pegangan, lepas hook. Tidak bergantung
+    /// daemon peristiwa sedang jalan.
+    pub fn loop_hook_kill_switch(
+        abort_tugas: Arc<AtomicBool>,
+        pemicu: Arc<std::sync::Mutex<Option<super::PemicuBatalPilot>>>,
+        thread_id: Arc<AtomicU32>,
+        siap: std::sync::mpsc::Sender<Result<(), String>>,
+    ) {
+        // SAFETY: tanpa argumen; id thread ini sendiri untuk
+        // PostThreadMessageW(WM_QUIT) saat pegangan di-drop.
+        #[allow(unsafe_code)]
+        let id = unsafe { GetCurrentThreadId() };
+        thread_id.store(id, Ordering::SeqCst);
+        KEADAAN_HOOK.with(|sel| {
+            *sel.borrow_mut() = Some(KeadaanHook {
+                penilai: super::PenilaiKillSwitch::new(),
+                abort_tugas,
+                pemicu,
+            });
+        });
+        // SAFETY: proc ber-ABI system yang cocok; instance
+        // null + thread 0 = hook global LL di thread ini,
+        // yang menjalankan loop pesan di bawah.
+        #[allow(unsafe_code)]
+        let hook_keyboard_handle =
+            unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, hook_keyboard, std::ptr::null_mut(), 0) };
+        if hook_keyboard_handle.is_null() {
+            KEADAAN_HOOK.with(|sel| *sel.borrow_mut() = None);
+            let _ = siap.send(Err(
+                "SetWindowsHookExW WH_KEYBOARD_LL gagal; kill-switch tidak tersedia".to_string(),
+            ));
+            return;
+        }
+        // SAFETY: sama seperti hook keyboard di atas, untuk
+        // WH_MOUSE_LL dengan proc mouse-nya.
+        #[allow(unsafe_code)]
+        let hook_mouse_handle =
+            unsafe { SetWindowsHookExW(WH_MOUSE_LL, hook_mouse, std::ptr::null_mut(), 0) };
+        if hook_mouse_handle.is_null() {
+            // SAFETY: handle hook keyboard dari panggilan
+            // sukses di atas, dilepas tepat sekali.
+            #[allow(unsafe_code)]
+            unsafe {
+                UnhookWindowsHookEx(hook_keyboard_handle);
+            }
+            KEADAAN_HOOK.with(|sel| *sel.borrow_mut() = None);
+            let _ = siap.send(Err(
+                "SetWindowsHookExW WH_MOUSE_LL gagal; kill-switch tidak tersedia".to_string(),
+            ));
+            return;
+        }
+        let mut msg = Msg {
+            hwnd: std::ptr::null_mut(),
+            message: 0,
+            w_param: 0,
+            l_param: 0,
+            time: 0,
+            pt_x: 0,
+            pt_y: 0,
+            _private: 0,
+        };
+        // Paksa antrean pesan thread ini dibuat sekarang:
+        // tanpa ini PostThreadMessageW(WM_QUIT) dari Drop
+        // bisa hilang bila loop belum sempat jalan dan
+        // join menggantung.
+        // SAFETY: msg hidup di stack, PM_NOREMOVE (0) tidak
+        // mengambil pesan apa pun.
+        #[allow(unsafe_code)]
+        unsafe {
+            PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, 0);
+        }
+        let _ = siap.send(Ok(()));
+        let mut msg = Msg {
+            hwnd: std::ptr::null_mut(),
+            message: 0,
+            w_param: 0,
+            l_param: 0,
+            time: 0,
+            pt_x: 0,
+            pt_y: 0,
+            _private: 0,
+        };
+        loop {
+            // SAFETY: msg hidup di stack; hwnd null = semua
+            // pesan thread ini, termasuk WM_QUIT dari Drop.
+            #[allow(unsafe_code)]
+            let hasil = unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) };
+            if hasil <= 0 {
+                break;
+            }
+        }
+        // SAFETY: kedua handle dari SetWindowsHookExW sukses
+        // di thread ini, masing-masing dilepas tepat sekali.
+        #[allow(unsafe_code)]
+        unsafe {
+            UnhookWindowsHookEx(hook_keyboard_handle);
+        }
+        // SAFETY: handle hook mouse yang sama, dilepas sekali.
+        #[allow(unsafe_code)]
+        unsafe {
+            UnhookWindowsHookEx(hook_mouse_handle);
+        }
+        KEADAAN_HOOK.with(|sel| *sel.borrow_mut() = None);
+    }
+
+    pub fn last_input_tick() -> Option<u32> {
+        let mut info = LastInputInfo {
+            cb_size: std::mem::size_of::<LastInputInfo>() as u32,
+            dw_time: 0,
+        };
+        // SAFETY: info hidup, cb_size persis ukuran struct-nya.
+        #[allow(unsafe_code)]
+        let ok = unsafe { GetLastInputInfo(&mut info) };
+        (ok != 0).then_some(info.dw_time)
     }
 
     pub fn judul_fokus() -> Option<String> {

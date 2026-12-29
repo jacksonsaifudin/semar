@@ -17,11 +17,14 @@
 //! ulang. Sumber capture selalu dilaporkan apa adanya
 //! ("dxgi"/"gdi"), tidak pernah diklaim DXGI bila GDI.
 //!
-//! Batas jujur: satu output primer terpasang yang diduplikasi
-//! (multi-monitor: monitor lain tidak ikut frame DXGI;
-//! fallback GDI menangkap layar virtual utuh). Belum teruji
-//! di laptop pemilik sampai benchmark nyata dijalankan di
-//! sana.
+//! Batas jujur: satu output yang diduplikasi — output
+//! primer (desktop_coordinates memuat (0,0)) berrotasi
+//! identitas dipilih dari semua output terpasang; monitor
+//! lain tidak ikut frame DXGI, target di sana memakai jalur
+//! pola UIA/DOM atau fallback GDI layar virtual utuh
+//! (origin negatif sah). Duplikasi semua output + komposit
+//! ditunda sampai terbukti perlu. Belum teruji di laptop
+//! pemilik sampai benchmark nyata dijalankan di sana.
 
 use std::time::Instant;
 
@@ -31,6 +34,33 @@ use crate::visual2::Rect2;
 /// Sesi capture pilot: pegangan duplikasi DXGI dipertahankan
 /// antar iterasi (membuat ulang tiap frame membuang manfaat
 /// dirty-rect), frame terakhir disimpan untuk timeout.
+/// Satu output terpasang hasil enumerasi DXGI (diagnostik
+/// status multi-monitor; tanpa nama perangkat).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutputCapture {
+    pub origin_x: i32,
+    pub origin_y: i32,
+    pub lebar: u32,
+    pub tinggi: u32,
+    pub rotasi: u32,
+    pub primer: bool,
+}
+
+/// Pilih output duplikasi dari calon terpasang
+/// (left, top, right, bottom, rotasi): primer (memuat
+/// (0,0)) berrotasi identitas dulu, lalu output identitas
+/// pertama; rotasi non-identitas tidak pernah dipilih
+/// selama ada calon identitas lain.
+pub fn pilih_output(calon: &[(i32, i32, i32, i32, u32)]) -> Option<usize> {
+    const ROTASI_IDENTITAS: u32 = 1;
+    let identitas = |c: &(i32, i32, i32, i32, u32)| c.4 == ROTASI_IDENTITAS;
+    let primer = |c: &(i32, i32, i32, i32, u32)| c.0 <= 0 && 0 < c.2 && c.1 <= 0 && 0 < c.3;
+    calon
+        .iter()
+        .position(|c| identitas(c) && primer(c))
+        .or_else(|| calon.iter().position(identitas))
+}
+
 #[derive(Default)]
 pub struct SesiCapture {
     #[cfg(windows)]
@@ -38,6 +68,7 @@ pub struct SesiCapture {
     #[cfg(windows)]
     dxgi_gagal: Option<String>,
     terakhir: Option<crate::visual2::RgbaImage>,
+    output: Vec<OutputCapture>,
 }
 
 impl SesiCapture {
@@ -55,7 +86,10 @@ impl SesiCapture {
         {
             if self.dxgi.is_none() && self.dxgi_gagal.is_none() {
                 match windows_dxgi::Duplikasi::buat() {
-                    Ok(duplikasi) => self.dxgi = Some(duplikasi),
+                    Ok(duplikasi) => {
+                        self.output = duplikasi.output.clone();
+                        self.dxgi = Some(duplikasi);
+                    }
                     Err(alasan) => self.dxgi_gagal = Some(alasan),
                 }
             }
@@ -87,25 +121,29 @@ impl SesiCapture {
                         // Desktop/mode berubah: buat ulang sekali.
                         self.dxgi = None;
                         match windows_dxgi::Duplikasi::buat() {
-                            Ok(mut baru) => match baru.frame(timeout_ms.max(500)) {
-                                Ok(windows_dxgi::HasilFrame::Baru { gambar, dirty }) => {
-                                    self.terakhir = Some(gambar.clone());
-                                    self.dxgi = Some(baru);
-                                    return Ok(TangkapanPilot {
-                                        gambar,
-                                        dirty_native: dirty_native_frame_baru(dirty),
-                                        sumber: "dxgi".to_string(),
-                                        capture_ms: mulai.elapsed().as_secs_f64() * 1000.0,
-                                    });
+                            Ok(mut baru) => {
+                                self.output = baru.output.clone();
+                                match baru.frame(timeout_ms.max(500)) {
+                                    Ok(windows_dxgi::HasilFrame::Baru { gambar, dirty }) => {
+                                        self.terakhir = Some(gambar.clone());
+                                        self.dxgi = Some(baru);
+                                        return Ok(TangkapanPilot {
+                                            gambar,
+                                            dirty_native: dirty_native_frame_baru(dirty),
+                                            sumber: "dxgi".to_string(),
+                                            capture_ms: mulai.elapsed().as_secs_f64() * 1000.0,
+                                        });
+                                    }
+                                    Ok(windows_dxgi::HasilFrame::TidakBerubah) => {
+                                        self.dxgi = Some(baru);
+                                    }
+                                    Err(_) => {
+                                        self.dxgi_gagal = Some(
+                                            "DXGI access lost dan buat ulang gagal".to_string(),
+                                        );
+                                    }
                                 }
-                                Ok(windows_dxgi::HasilFrame::TidakBerubah) => {
-                                    self.dxgi = Some(baru);
-                                }
-                                Err(_) => {
-                                    self.dxgi_gagal =
-                                        Some("DXGI access lost dan buat ulang gagal".to_string());
-                                }
-                            },
+                            }
                             Err(alasan) => self.dxgi_gagal = Some(alasan),
                         }
                     }
@@ -138,6 +176,26 @@ impl SesiCapture {
             sumber: "gdi".to_string(),
             capture_ms: mulai.elapsed().as_secs_f64() * 1000.0,
         })
+    }
+
+    /// Daftar output terpasang dari enumerasi DXGI terakhir
+    /// (kosong sebelum DXGI dicoba / di luar Windows).
+    pub fn daftar_output(&self) -> &[OutputCapture] {
+        &self.output
+    }
+
+    /// Pindah sesi ini ke fallback GDI layar virtual utuh
+    /// (target pilot di luar tangkapan DXGI tanpa jalur
+    /// pola). Frame terakhir dibuang: geometri berubah,
+    /// pengamatan segar wajib.
+    pub fn paksa_gdi(&mut self) {
+        #[cfg(windows)]
+        {
+            self.dxgi = None;
+            self.dxgi_gagal =
+                Some("target di luar tangkapan DXGI; pindah layar virtual GDI".to_string());
+        }
+        self.terakhir = None;
     }
 
     /// Alasan DXGI tidak dipakai (untuk status/diagnostik),
@@ -204,7 +262,7 @@ pub fn rect_native_ke_rect2(
 
 #[cfg(windows)]
 mod windows_dxgi {
-    use super::rect_native_ke_rect2;
+    use super::{pilih_output, rect_native_ke_rect2, OutputCapture};
     use crate::visual2::{bgra_to_rgba, Rect2, RgbaImage};
     use std::ffi::c_void;
 
@@ -218,7 +276,6 @@ mod windows_dxgi {
     const D3D11_USAGE_STAGING: u32 = 3;
     const D3D11_CPU_ACCESS_READ: u32 = 0x0002_0000;
     const D3D11_MAP_READ: u32 = 1;
-    const ROTASI_IDENTITAS: u32 = 1;
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -442,6 +499,8 @@ mod windows_dxgi {
         origin_y: i32,
         lebar: u32,
         tinggi: u32,
+        /// Semua output terpasang saat enumerasi (diagnostik).
+        pub output: Vec<OutputCapture>,
     }
 
     impl Duplikasi {
@@ -455,10 +514,16 @@ mod windows_dxgi {
             if hr < 0 || !factory.ada() {
                 return Err(galat("CreateDXGIFactory1", hr));
             }
-            // Cari adapter+output pertama yang terpasang desktop.
-            let mut terpilih: Option<(ComPtr, ComPtr, RectNative, u32)> = None;
+            // Enumerasi SEMUA adapter+output terpasang, lalu
+            // pilih output primer berrotasi identitas (urutan
+            // enumerasi DXGI tidak menjamin primer pertama).
+            let mut calon: Vec<(ComPtr, ComPtr, RectNative, u32)> = Vec::new();
             for indeks_adapter in 0..16u32 {
-                let mut adapter = ComPtr::kosong();
+                // Option + take(): kepemilikan pegangan adapter
+                // berpindah ke calon pertama tanpa mem::forget,
+                // dan panic di tengah loop tetap Release tepat
+                // sekali lewat Drop.
+                let mut adapter = Some(ComPtr::kosong());
                 // SAFETY: factory hidup; EnumAdapters1 slot 12
                 // IDXGIFactory1 menulis pointer adapter baru
                 // atau DXGI_ERROR_NOT_FOUND di akhir enumerasi.
@@ -466,14 +531,27 @@ mod windows_dxgi {
                 let hr = unsafe {
                     panggil::<unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32>(
                         factory.0, 12,
-                    )(factory.0, indeks_adapter, &mut adapter.0)
+                    )(
+                        factory.0,
+                        indeks_adapter,
+                        &mut adapter.as_mut().expect("adapter baru").0,
+                    )
                 };
                 if hr == DXGI_ERROR_NOT_FOUND {
                     break;
                 }
-                if hr < 0 || !adapter.ada() {
+                let Some(adapter_ptr) = adapter.as_ref().filter(|a| a.ada()).map(|a| a.0) else {
+                    continue;
+                };
+                if hr < 0 {
                     continue;
                 }
+                // Adapter yang sama bisa memiliki beberapa
+                // output: tiap calon butuh pegangan adapter
+                // sendiri, jadi adapter di-AddRef per output
+                // tambahan (slot 1 IUnknown); pegangan asli
+                // berpindah (take) ke calon pertama.
+                let mut adapter_terpakai = false;
                 for indeks_output in 0..16u32 {
                     let mut output = ComPtr::kosong();
                     // SAFETY: adapter hidup; EnumOutputs slot 7
@@ -483,8 +561,8 @@ mod windows_dxgi {
                     let hr = unsafe {
                         panggil::<
                             unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32,
-                        >(adapter.0, 7)(
-                            adapter.0, indeks_output, &mut output.0
+                        >(adapter_ptr, 7)(
+                            adapter_ptr, indeks_output, &mut output.0
                         )
                     };
                     if hr == DXGI_ERROR_NOT_FOUND {
@@ -509,23 +587,64 @@ mod windows_dxgi {
                             output.0, 7,
                         )(output.0, &mut desc)
                     };
-                    if hr >= 0 && desc.attached_to_desktop != 0 {
-                        terpilih = Some((adapter, output, desc.desktop_coordinates, desc.rotation));
-                        break;
+                    if hr < 0 || desc.attached_to_desktop == 0 {
+                        continue;
                     }
+                    let pegangan_adapter = if adapter_terpakai {
+                        // SAFETY: adapter hidup; AddRef slot 1
+                        // IUnknown menaikkan hitungan referensi
+                        // untuk pegangan calon tambahan ini,
+                        // dilepas Drop ComPtr-nya tepat sekali.
+                        #[allow(unsafe_code)]
+                        unsafe {
+                            panggil::<unsafe extern "system" fn(*mut c_void) -> u32>(
+                                adapter_ptr,
+                                1,
+                            )(adapter_ptr);
+                        }
+                        ComPtr(adapter_ptr)
+                    } else {
+                        adapter_terpakai = true;
+                        adapter.take().expect("pegangan adapter asli")
+                    };
+                    calon.push((
+                        pegangan_adapter,
+                        output,
+                        desc.desktop_coordinates,
+                        desc.rotation,
+                    ));
                 }
-                if terpilih.is_some() {
-                    break;
-                }
+                // Adapter tanpa output terpasang: pegangan
+                // asli masih di Option dan dilepas drop di
+                // sini. Bila terpakai, Option sudah kosong
+                // (take ke calon pertama): tidak ada Release
+                // dobel, dan panic pun tetap aman.
+                drop(adapter);
             }
-            let Some((adapter, output, koordinat, rotasi)) = terpilih else {
+            if calon.is_empty() {
                 return Err("tidak ada output DXGI terpasang desktop (RDP/lock?)".to_string());
-            };
-            if rotasi != ROTASI_IDENTITAS {
-                return Err(format!(
-                    "rotasi layar DXGI {rotasi} bukan identitas; fallback GDI"
-                ));
             }
+            let ringkasan: Vec<(i32, i32, i32, i32, u32)> = calon
+                .iter()
+                .map(|(_, _, k, rotasi)| (k.left, k.top, k.right, k.bottom, *rotasi))
+                .collect();
+            let daftar_output: Vec<OutputCapture> = ringkasan
+                .iter()
+                .map(|&(left, top, right, bottom, rotasi)| OutputCapture {
+                    origin_x: left,
+                    origin_y: top,
+                    lebar: u32::try_from(i64::from(right) - i64::from(left)).unwrap_or(0),
+                    tinggi: u32::try_from(i64::from(bottom) - i64::from(top)).unwrap_or(0),
+                    rotasi,
+                    primer: left <= 0 && 0 < right && top <= 0 && 0 < bottom,
+                })
+                .collect();
+            let Some(indeks_terpilih) = pilih_output(&ringkasan) else {
+                return Err("semua output DXGI berrotasi bukan identitas; fallback GDI".to_string());
+            };
+            let (adapter, output, koordinat, _rotasi) = calon.swap_remove(indeks_terpilih);
+            // Calon lain dilepas drop (Release) di sini.
+            drop(calon);
             let mut output1 = ComPtr::kosong();
             // SAFETY: output hidup; QueryInterface slot 0
             // IUnknown dengan IID IDXGIOutput1 statis menulis
@@ -604,6 +723,7 @@ mod windows_dxgi {
                 origin_y: koordinat.top,
                 lebar: desc.mode_desc.width,
                 tinggi: desc.mode_desc.height,
+                output: daftar_output,
             })
         }
 

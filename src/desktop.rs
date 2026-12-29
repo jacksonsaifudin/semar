@@ -34,6 +34,47 @@
 //! berpindah desktop atau memindahkan jendela.
 
 use crate::catalog::RadioTarget;
+
+/// Penanda `dwExtraInfo` input sintetis SEMAR (SendInput):
+/// pengawas kill-switch pilot mengenali input milik sendiri
+/// persis dari penanda ini, bukan hanya flag injected OS.
+pub const PENANDA_INPUT_SEMAR: usize = 0x5345_4D41; // "SEMA"
+
+/// Posisi kursor yang sedang dituju gerakan sintetis SEMAR
+/// (SetCursorPos bertahap belum tentu terflag injected di
+/// hook mouse): pengawas kill-switch mengabaikan gerak yang
+/// berada dalam toleransi posisi ini selama jendelanya hidup.
+/// (x, y) dikemas satu AtomicU64 supaya hook mouse tidak
+/// pernah membaca pasangan torn (X baru, Y lama).
+static KURSOR_DIHARAPKAN_XY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static KURSOR_DIHARAPKAN_SAMPAI_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn sekarang_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Catat tujuan gerakan kursor sintetis SEMAR (jendela 750 ms,
+/// diperbarui tiap langkah gerakan halus).
+pub fn catat_posisi_kursor_diharapkan(x: i32, y: i32) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let kemas = (u64::from(x as u32) << 32) | u64::from(y as u32);
+    KURSOR_DIHARAPKAN_XY.store(kemas, SeqCst);
+    KURSOR_DIHARAPKAN_SAMPAI_MS.store(sekarang_ms().saturating_add(750), SeqCst);
+}
+
+/// Tujuan gerakan sintetis yang jendelanya masih hidup.
+pub fn posisi_kursor_diharapkan() -> Option<(i32, i32)> {
+    use std::sync::atomic::Ordering::SeqCst;
+    if sekarang_ms() > KURSOR_DIHARAPKAN_SAMPAI_MS.load(SeqCst) {
+        return None;
+    }
+    let kemas = KURSOR_DIHARAPKAN_XY.load(SeqCst);
+    Some(((kemas >> 32) as u32 as i32, kemas as u32 as i32))
+}
 use crate::desktop_state::{ElementIdentity, ElementSnapshot, VolumeStatus, WindowSnapshot};
 use crate::grounding::GroundingElement;
 
@@ -169,12 +210,12 @@ pub trait Desktop: Send + Sync {
     fn type_text(&self, text: &str) -> Result<(), String>;
     /// Combo kanonik seperti `enter`, `ctrl+c`, `alt+tab`, `f5`.
     fn press_key(&self, combo: &str) -> Result<(), String>;
-    fn move_mouse(&self, x: u32, y: u32) -> Result<(), String>;
+    fn move_mouse(&self, x: i32, y: i32) -> Result<(), String>;
     fn click_mouse(
         &self,
         button: MouseButton,
         count: u32,
-        at: Option<(u32, u32)>,
+        at: Option<(i32, i32)>,
     ) -> Result<(), String>;
     /// Positif = gulir ke bawah, negatif = ke atas (satuan klik roda).
     fn scroll(&self, clicks: i32) -> Result<(), String>;
@@ -448,7 +489,7 @@ pub struct SystemDesktop;
 /// tiap klik. Posisi yang tidak terbaca menolak sebelum kursor
 /// bergerak sama sekali.
 pub fn click_with_cursor_restore<Save, Move, Restore, Guard, Click>(
-    at: Option<(u32, u32)>,
+    at: Option<(i32, i32)>,
     count: u32,
     save: Save,
     mut move_to: Move,
@@ -458,7 +499,7 @@ pub fn click_with_cursor_restore<Save, Move, Restore, Guard, Click>(
 ) -> Result<(), String>
 where
     Save: FnOnce() -> Result<(i32, i32), String>,
-    Move: FnMut(u32, u32) -> Result<(), String>,
+    Move: FnMut(i32, i32) -> Result<(), String>,
     Restore: FnMut(i32, i32) -> Result<(), String>,
     Guard: FnMut() -> Result<(), String>,
     Click: FnMut() -> Result<(), String>,
@@ -1437,19 +1478,21 @@ impl Desktop for SystemDesktop {
         }
         run_fixed("xdotool", &["key", "--clearmodifiers", &xdotool_key(combo)])
     }
-    fn move_mouse(&self, x: u32, y: u32) -> Result<(), String> {
+    fn move_mouse(&self, x: i32, y: i32) -> Result<(), String> {
         reject_wayland("gerak kursor")?;
+        catat_posisi_kursor_diharapkan(x, y);
         run_fixed(
             "xdotool",
             // Tanpa --sync: xdotool menunggu selamanya bila posisi tak berubah.
-            &["mousemove", &x.to_string(), &y.to_string()],
+            // `--`: koordinat negatif bukan flag xdotool.
+            &["mousemove", "--", &x.to_string(), &y.to_string()],
         )
     }
     fn click_mouse(
         &self,
         button: MouseButton,
         count: u32,
-        at: Option<(u32, u32)>,
+        at: Option<(i32, i32)>,
     ) -> Result<(), String> {
         // Klik tengah (tempel clipboard) BERISIKO (label audit) langsung jalan aksi
         // persis; backend menjalankannya langsung.
@@ -2073,14 +2116,14 @@ impl Desktop for SystemDesktop {
             ],
         )
     }
-    fn move_mouse(&self, _x: u32, _y: u32) -> Result<(), String> {
+    fn move_mouse(&self, _x: i32, _y: i32) -> Result<(), String> {
         Err("kontrol mouse macOS belum tersedia di SEMAR".to_string())
     }
     fn click_mouse(
         &self,
         _button: MouseButton,
         _count: u32,
-        _at: Option<(u32, u32)>,
+        _at: Option<(i32, i32)>,
     ) -> Result<(), String> {
         Err("kontrol mouse macOS belum tersedia di SEMAR".to_string())
     }
@@ -2261,14 +2304,14 @@ impl Desktop for SystemDesktop {
     fn press_key(&self, _combo: &str) -> Result<(), String> {
         Err("kontrol desktop belum tersedia di platform ini".to_string())
     }
-    fn move_mouse(&self, _x: u32, _y: u32) -> Result<(), String> {
+    fn move_mouse(&self, _x: i32, _y: i32) -> Result<(), String> {
         Err("kontrol desktop belum tersedia di platform ini".to_string())
     }
     fn click_mouse(
         &self,
         _button: MouseButton,
         _count: u32,
-        _at: Option<(u32, u32)>,
+        _at: Option<(i32, i32)>,
     ) -> Result<(), String> {
         Err("kontrol desktop belum tersedia di platform ini".to_string())
     }
@@ -2887,7 +2930,7 @@ mod windows_impl {
                     scan,
                     flags,
                     time: 0,
-                    extra: 0,
+                    extra: super::PENANDA_INPUT_SEMAR,
                 }),
             },
         }
@@ -2903,7 +2946,7 @@ mod windows_impl {
                     mouse_data: data,
                     flags,
                     time: 0,
-                    extra: 0,
+                    extra: super::PENANDA_INPUT_SEMAR,
                 }),
             },
         }
@@ -3016,10 +3059,8 @@ mod windows_impl {
         send(&inputs)
     }
 
-    pub fn move_mouse(x: u32, y: u32) -> Result<(), String> {
+    pub fn move_mouse(x: i32, y: i32) -> Result<(), String> {
         aborted()?;
-        let x = i32::try_from(x).map_err(|_| "koordinat kursor di luar jangkauan".to_string())?;
-        let y = i32::try_from(y).map_err(|_| "koordinat kursor di luar jangkauan".to_string())?;
         // Gerakan halus bertahap mengikuti interpolasi murni
         // `mouse_path`; berhenti darurat dicek tiap langkah.
         // Posisi awal tak terbaca: lompat langsung, jangan gagal.
@@ -3039,6 +3080,7 @@ mod windows_impl {
     }
 
     fn set_cursor_pos(x: i32, y: i32) -> Result<(), String> {
+        super::catat_posisi_kursor_diharapkan(x, y);
         // SAFETY: SetCursorPos hanya menerima dua koordinat i32.
         #[allow(unsafe_code)]
         let ok = unsafe { SetCursorPos(x, y) };
@@ -3052,7 +3094,7 @@ mod windows_impl {
     pub fn click_mouse(
         button: MouseButton,
         count: u32,
-        at: Option<(u32, u32)>,
+        at: Option<(i32, i32)>,
     ) -> Result<(), String> {
         // Klik tengah BERISIKO (label audit) langsung jalan aksi persis.
         let (down, up) = match button {
@@ -3072,13 +3114,7 @@ mod windows_impl {
             move_mouse,
             set_cursor_pos,
             || {
-                if let Some((x, y)) = at {
-                    let target = (
-                        i32::try_from(x)
-                            .map_err(|_| "koordinat kursor di luar jangkauan".to_string())?,
-                        i32::try_from(y)
-                            .map_err(|_| "koordinat kursor di luar jangkauan".to_string())?,
-                    );
+                if let Some(target) = at {
                     let actual = cursor_pos()?;
                     if !super::cursor_arrived(actual, target) {
                         return Err(format!(
@@ -3702,14 +3738,14 @@ impl Desktop for SystemDesktop {
     fn press_key(&self, combo: &str) -> Result<(), String> {
         windows_impl::press_key(combo)
     }
-    fn move_mouse(&self, x: u32, y: u32) -> Result<(), String> {
+    fn move_mouse(&self, x: i32, y: i32) -> Result<(), String> {
         windows_impl::move_mouse(x, y)
     }
     fn click_mouse(
         &self,
         button: MouseButton,
         count: u32,
-        at: Option<(u32, u32)>,
+        at: Option<(i32, i32)>,
     ) -> Result<(), String> {
         windows_impl::click_mouse(button, count, at)
     }
