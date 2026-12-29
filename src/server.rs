@@ -19,7 +19,9 @@ use crate::mandor::{
     execute_plan_replan, fetch_plan_routed, plan_display, HttpPlanner, MandorConfig,
     MandorReplanHook, Plan, Planner,
 };
-use crate::otak::{test_connection, CurlTransport, OtakConfig, OtakPlanner, OtakStore, Provider};
+use crate::otak::{
+    test_connection_abortable, CurlTransport, OtakConfig, OtakPlanner, OtakStore, Provider,
+};
 use crate::routing::ModelTier;
 use crate::sha256::{constant_time_eq, random_hex};
 use crate::voice::{is_urgent_voice, spoken_summary, voice_cooldown_key, CommandSource};
@@ -496,8 +498,9 @@ fn bump_generation(state: &mut MandorState) {
 /// thread kolektornya), kanal peristiwanya dikosongkan,
 /// remote companion saklar-mati + semua sesinya dicabut, dan
 /// generasi dinaikkan supaya hasil operasi lama tidak
-/// menimpa panel. Satu-satunya jalur untuk ini: `/stop` dan
-/// `/command` yang berakhir dalam keadaan berhenti darurat
+/// menimpa panel. Satu-satunya jalur untuk ini: `/stop`,
+/// `/command`, dan jalur lokal `/muse`|`/mandor` yang berakhir
+/// dalam keadaan berhenti darurat
 /// (mis. frasa suara "berhenti") sama-sama memanggilnya,
 /// jadi tidak ada jalur berhenti yang meninggalkan daemon/
 /// companion tetap jalan. Keadaan panel dibersihkan di bawah
@@ -636,7 +639,9 @@ impl Server {
     /// Bind dengan upgrade kepintaran tertanam: kunci dari panel (tersimpan
     /// lokal) langsung dipakai, tanpa bridge/Python/token manual.
     pub fn bind_with_otak(engine: Arc<Engine>, store: Arc<OtakStore>) -> std::io::Result<Self> {
-        let planner = Arc::new(OtakPlanner::new(Arc::clone(&store)));
+        let planner = Arc::new(
+            OtakPlanner::new(Arc::clone(&store)).dengan_bendera_abort(engine.bendera_berhenti()),
+        );
         let label = planner
             .label()
             .map(|label| format!("Upgrade kepintaran {label}"));
@@ -1693,10 +1698,11 @@ fn handle_otak_route(engine: &Engine, brain: &Brain, path: &str, body: &str) -> 
                 Err(reason) => return (200, status_json(false, &reason)),
             };
             if path == "/otak/tes" {
-                return match test_connection(
+                return match test_connection_abortable(
                     &config,
                     &(std::sync::Arc::new(CurlTransport::default())
                         as std::sync::Arc<dyn crate::otak::Transport>),
+                    Some(&engine.bendera_berhenti()),
                 ) {
                     Ok(message) => (200, status_json(true, &message)),
                     Err(reason) => (200, status_json(false, &reason)),
@@ -1713,7 +1719,10 @@ fn handle_otak_route(engine: &Engine, brain: &Brain, path: &str, body: &str) -> 
                             ),
                         )
                     } else {
-                        let planner = Arc::new(OtakPlanner::new(Arc::clone(store)));
+                        let planner = Arc::new(
+                            OtakPlanner::new(Arc::clone(store))
+                                .dengan_bendera_abort(engine.bendera_berhenti()),
+                        );
                         *brain.planner.lock().unwrap_or_else(|e| e.into_inner()) =
                             Some(planner as Arc<dyn Planner + Send + Sync>);
                         *brain.label.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!(
@@ -2521,13 +2530,17 @@ fn handle_pilar56_route(
         }
         "/eval/golden" => {
             let laporan = crate::fase4::jalankan_golden_semar();
+            // Golden pilot mock (sintetis, dilabeli mock di
+            // JSON-nya) ikut sebagai field pilot + ringkasan.
+            let pilot = crate::pilot::golden_pilot_mock();
             (
                 200,
                 format!(
-                    "{{\"ok\":{},\"message\":{},\"golden\":{}}}",
-                    laporan.semua_lulus(),
-                    escape_json(&laporan.ringkasan()),
-                    laporan.json()
+                    "{{\"ok\":{},\"message\":{},\"golden\":{},\"pilot\":{}}}",
+                    laporan.semua_lulus() && pilot.selesai && pilot.latensi.p95_total() < 2000.0,
+                    escape_json(&format!("{}; {}", laporan.ringkasan(), pilot.ringkasan())),
+                    laporan.json(),
+                    pilot.json()
                 ),
             )
         }
@@ -2918,6 +2931,12 @@ fn handle_connection(
                 set_fase(mandor_state, crate::pilar::FaseKerja::Bertindak);
                 let outcome = engine.handle_command(&goal);
                 set_fase(mandor_state, crate::pilar::FaseKerja::Selesai);
+                if engine.is_stopped() {
+                    // Sama persis /command: berhenti lewat jalur
+                    // lokal /muse|/mandor (mis. frasa "berhenti")
+                    // mematikan layanan latar juga.
+                    hentikan_layanan_latar(mandor_state);
+                }
                 let local_done = outcome.miss.as_ref().is_none_or(|miss| !miss.offer_bridge);
                 if local_done {
                     let classification = outcome.classification.clone();
@@ -3202,9 +3221,11 @@ fn handle_connection(
             respond(&mut stream, 200, "application/json", &json, None)
         }
         "/stop" => {
-            // Pilar 5+6: Berhenti Darurat juga mematikan daemon
-            // peristiwa dan remote companion (kill-switch),
-            // lewat helper tunggal yang sama dengan /command.
+            // Berhenti Darurat engine DULU (bendera abort
+            // inferensi terpicu seketika, aksi baru tertutup),
+            // baru layanan latar dimatikan lewat helper tunggal
+            // yang sama dengan /command.
+            engine.emergency_stop();
             hentikan_layanan_latar(mandor_state);
             {
                 let mut state = mandor_state.lock().unwrap_or_else(|e| e.into_inner());
@@ -3212,7 +3233,6 @@ fn handle_connection(
                 state.panel.fase = crate::pilar::FaseKerja::Selesai.label().to_string();
                 state.panel.stop_reason = "berhenti darurat aktif".to_string();
             }
-            engine.emergency_stop();
             let message = "Berhenti darurat aktif. Aksi baru diblokir sampai reset.".to_string();
             let json = with_panel(
                 outcome_json("berhenti", "SEPELE", &message),

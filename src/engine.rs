@@ -1083,6 +1083,12 @@ pub struct Engine {
     /// epoch awal dan berhenti bila berubah di tengah jalan.
     stop_epoch: std::sync::atomic::AtomicU64,
     stopped: Arc<Mutex<bool>>,
+    /// Cermin atomik `stopped` untuk jalur inferensi abortable:
+    /// planner/VLM memegang Arc ini dan membatalkan panggilan
+    /// curl yang sedang jalan begitu Berhenti Darurat terpicu,
+    /// tanpa perlu mengunci mutex engine. Selalu diubah
+    /// bersamaan dengan `stopped` (preempt/stop/reset).
+    stopped_atomic: Arc<std::sync::atomic::AtomicBool>,
     /// Gerbang serial: perintah tidak balapan satu sama lain.
     gate: Mutex<()>,
     notifications: Arc<Mutex<Vec<String>>>,
@@ -2386,6 +2392,7 @@ impl Engine {
             audit_lock: Mutex::new(()),
             stop_epoch: std::sync::atomic::AtomicU64::new(0),
             stopped,
+            stopped_atomic: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             gate: Mutex::new(()),
             notifications,
             launcher,
@@ -2770,6 +2777,21 @@ impl Engine {
 
     pub fn is_stopped(&self) -> bool {
         *self.stopped.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Bendera Berhenti Darurat yang bisa dipegang jalur
+    /// inferensi (planner guru, VLM pilot): true persis selama
+    /// berhenti darurat aktif, false lagi sesudah reset.
+    pub fn bendera_berhenti(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        Arc::clone(&self.stopped_atomic)
+    }
+
+    fn set_stopped(&self, nilai: bool) {
+        // Atomik dulu: pembatalan inferensi tidak menunggu
+        // kunci mutex mana pun.
+        self.stopped_atomic
+            .store(nilai, std::sync::atomic::Ordering::SeqCst);
+        *self.stopped.lock().unwrap_or_else(|e| e.into_inner()) = nilai;
     }
 
     pub fn has_voice_profile(&self) -> bool {
@@ -6014,7 +6036,7 @@ impl Engine {
             .stop_epoch
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
             .saturating_add(1);
-        *self.stopped.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.set_stopped(true);
         self.desktop.abort();
         // Rujukan sebelum berhenti darurat tidak boleh hidup lagi
         // sesudah reset: "batalkan"/"ulangi" tidak merujuk keadaan
@@ -6024,7 +6046,7 @@ impl Engine {
 
     fn stop_locked(&self) {
         let was_stopped = self.is_stopped();
-        *self.stopped.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.set_stopped(true);
         self.desktop.abort();
         self.clear_context_refs(self.stop_epoch());
         // Stop pertama episode ini tercatat utuh; stop berikutnya
@@ -6065,7 +6087,7 @@ impl Engine {
         // ringkasan audit; aksinya sendiri tidak dibatasi.
         let changed =
             self.is_stopped() || self.receipt_count() > 0 || self.context_snapshot().updated_ms > 0;
-        *self.stopped.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        self.set_stopped(false);
         *self
             .stop_audit_recorded
             .lock()
@@ -6869,7 +6891,7 @@ impl Engine {
                     .stop_epoch
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
                     .saturating_add(1);
-                *self.stopped.lock().unwrap_or_else(|e| e.into_inner()) = false;
+                self.set_stopped(false);
                 *self
                     .stop_audit_recorded
                     .lock()
