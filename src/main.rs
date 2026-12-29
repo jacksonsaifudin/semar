@@ -66,6 +66,9 @@ fn print_help() {
          \x20 semar eval-indonesia [--jsonl BERKAS]  (eval ratusan skenario Indonesia headless)\n\
          \x20 semar mcp --sandbox DIR          (server MCP JSON-RPC stdio)\n\
          \x20 semar ocr-layar                  (baca teks layar, OCR lokal)\n\
+         \x20 semar --bench-pilot-nyata [--sampel N] [model...]\n\
+         \x20       (benchmark VLM Ollama lokal nyata mock:false, p50/p95;\n\
+         \x20        contoh: semar --bench-pilot-nyata qwen2.5vl:3b qwen2.5vl:7b)\n\
          \x20 semar transkrip-offline <wav>    (transkrip suara lokal)\n\
          \x20 semar dom-browser <ws-url>       (DOM terindeks CDP loopback)\n\
          \x20 semar tray                       (menu + keadaan tray)\n\
@@ -2625,6 +2628,62 @@ fn cmd_dom_browser(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Benchmark Pilot Loop nyata di mesin ini: capture DXGI/GDI,
+/// warm-up keep_alive, crop 512, num_predict 48-64, p50/p95
+/// per tahap per model. Berlabel mock:false; tanpa Ollama/
+/// layar hasilnya galat jujur, bukan angka karangan.
+fn cmd_bench_pilot_nyata(args: &[String]) -> Result<ExitCode, String> {
+    let mut sampel = 5usize;
+    let mut model: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--sampel" => {
+                i += 1;
+                sampel = args
+                    .get(i)
+                    .ok_or("--sampel butuh angka")?
+                    .parse::<usize>()
+                    .map_err(|_| "--sampel harus angka".to_string())?
+                    .clamp(1, 50);
+            }
+            other if other.starts_with("--sampel=") => {
+                sampel = other["--sampel=".len()..]
+                    .parse::<usize>()
+                    .map_err(|_| "--sampel harus angka".to_string())?
+                    .clamp(1, 50);
+            }
+            other if other.starts_with('-') => {
+                return Err(format!(
+                    "argumen --bench-pilot-nyata tidak dikenal: {other}"
+                ));
+            }
+            other => model.push(other.to_string()),
+        }
+        i += 1;
+    }
+    if model.len() > 4 {
+        return Err("maksimum 4 model dibandingkan sekali jalan".to_string());
+    }
+    let abort = std::sync::atomic::AtomicBool::new(false);
+    let laporan = semar::pilot_runtime::bench_pilot_nyata(
+        &semar::pilot::KonfigVlm::dari_env(),
+        &model,
+        sampel,
+        "klik tombol yang paling menonjol",
+        &abort,
+    );
+    println!("{}", laporan.ringkasan());
+    println!("{}", laporan.json());
+    Ok(
+        if laporan.galat.is_none() && laporan.model.iter().all(|m| m.galat.is_none()) {
+            ExitCode::from(0)
+        } else {
+            ExitCode::from(1)
+        },
+    )
+}
+
 fn main() -> ExitCode {
     // Pipa yang ditutup pembaca (mis. `semar demo | head`) bukan
     // kegagalan: keluar diam-diam, bukan panic broken-pipe. Panic
@@ -2680,6 +2739,7 @@ fn main() -> ExitCode {
                 | "ocr-layar"
                 | "transkrip-offline"
                 | "dom-browser"
+                | "--bench-pilot-nyata"
         )
     ) && matches!(args.get(1).map(|s| s.as_str()), Some("--help" | "-h"))
     {
@@ -2757,6 +2817,7 @@ fn main() -> ExitCode {
             Ok(ExitCode::from(0))
         }
         Some("benchmark") => cmd_benchmark(&args[1..]).map(|_| ExitCode::from(0)),
+        Some("--bench-pilot-nyata") => cmd_bench_pilot_nyata(&args[1..]),
         Some("eval-indonesia") => cmd_eval_indonesia(&args[1..]).map(|_| ExitCode::from(0)),
         Some("mcp") => cmd_mcp(&args[1..]).map(|_| ExitCode::from(0)),
         Some("ocr-layar") => cmd_ocr_layar(&args[1..]).map(|_| ExitCode::from(0)),

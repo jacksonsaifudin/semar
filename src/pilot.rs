@@ -1,4 +1,4 @@
-//! Pilot Loop Diff-Based Hybrid (v0.9.5).
+//! Pilot Loop Diff-Based Hybrid (v0.9.5, dihidupkan v0.9.6).
 //!
 //! Loop kendali layar hemat: tangkapan layar yang sudah ada
 //! dibandingkan per blok (dirty-rect) dan digabung sinyal
@@ -11,13 +11,16 @@
 //! jalur VLM cloud sama sekali, jadi Mode Privasi nyala pun
 //! gambar tidak keluar mesin (tetap diredaksi label sensitif).
 //!
-//! Jujur soal batasnya: belum ada DXGI Desktop Duplication,
-//! diff blok berjalan dari capture yang sudah ada; VLM nyata
-//! belum teruji di laptop Bos, yang teruji di sini logika
-//! murni + transport mock. Modul ini tidak menjalankan klik
-//! apa pun dan tidak menambah BLOCK/izin baru: ia hanya
-//! memberi keputusan, pemanggil yang mengeksekusi lewat jalur
-//! aksi yang sudah ada (dan Berhenti Darurat tetap menang).
+//! v0.9.6 menyambungkan keputusan ini ke eksekutor nyata
+//! (`jalankan_pilot_nyata` + sumber nyata di engine): capture
+//! DXGI Desktop Duplication dengan fallback GDI jujur,
+//! kandidat UIA/DOM jalur cepat, fallback crop SoM ke VLM
+//! Ollama loopback, klik lewat jalur aksi SEMAR yang sudah
+//! ada (checkpoint/undo/audit ikut), cooldown input Bos, dan
+//! Berhenti Darurat memutus loop + inferensi seketika. Tidak
+//! ada BLOCK/izin baru. Latensi VLM nyata hanya diklaim dari
+//! runner benchmark berlabel `mock:false` di mesin pemilik;
+//! angka golden tetap mock dan dilabeli begitu.
 
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -654,6 +657,12 @@ pub fn titik_ke_asal(crop: &CropPilot, x: u32, y: u32) -> (i32, i32) {
 pub struct KonfigVlm {
     pub url: String,
     pub model: String,
+    /// keep_alive Ollama (detik): model tetap di memori antar
+    /// iterasi supaya cold start 5-10 detik tidak berulang.
+    pub keep_alive_detik: i64,
+    /// Plafon token jawaban VLM (dijepit 48..=64 saat kirim):
+    /// cukup untuk JSON mark, tanpa celoteh.
+    pub num_predict: u32,
 }
 
 impl Default for KonfigVlm {
@@ -661,6 +670,8 @@ impl Default for KonfigVlm {
         Self {
             url: "http://127.0.0.1:11434".to_string(),
             model: "qwen2.5vl:7b".to_string(),
+            keep_alive_detik: 300,
+            num_predict: 64,
         }
     }
 }
@@ -678,6 +689,14 @@ impl KonfigVlm {
                 .ok()
                 .filter(|v| !v.trim().is_empty())
                 .unwrap_or(bawaan.model),
+            keep_alive_detik: std::env::var("SEMAR_VLM_KEEP_ALIVE")
+                .ok()
+                .and_then(|v| v.trim().parse::<i64>().ok())
+                .unwrap_or(bawaan.keep_alive_detik),
+            num_predict: std::env::var("SEMAR_VLM_NUM_PREDICT")
+                .ok()
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .unwrap_or(bawaan.num_predict),
         }
     }
 }
@@ -893,6 +912,15 @@ pub fn parse_jawaban_vlm(
 /// curl bawaan supaya Ollama lambat tidak menggantung loop.
 pub const TIMEOUT_VLM_PILOT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// Watchdog warm-up VLM lokal: cold start memuat model bisa
+/// puluhan detik di laptop kecil.
+pub const TIMEOUT_HANGATKAN_VLM: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// --max-time curl warm-up: wajib di atas watchdog 120 detik
+/// (margin 10 detik), kalau tidak curl bawaan 16 detik
+/// memotong cold start sebelum watchdog-nya sendiri habis.
+pub const MAX_TIME_HANGATKAN_VLM_DETIK: u64 = 130;
+
 pub struct KlienVlm {
     konfig: KonfigVlm,
     transport: Arc<dyn Transport>,
@@ -928,6 +956,55 @@ impl KlienVlm {
         self
     }
 
+    pub fn konfig(&self) -> &KonfigVlm {
+        &self.konfig
+    }
+
+    /// Panaskan model di memori Ollama (keep_alive) supaya
+    /// iterasi pilot pertama tidak membayar cold start.
+    /// Mengembalikan latensi warm-up ms. Gagal jujur bila
+    /// Ollama/model tidak ada; pemanggil boleh tetap mencoba
+    /// jalur cepat UIA/DOM tanpa VLM.
+    pub fn hangatkan(&self, abort: &AtomicBool) -> Result<f64, String> {
+        let endpoint = validasi_url_vlm(&self.konfig.url)?;
+        if self.konfig.model.trim().is_empty() {
+            return Err("model VLM kosong (SEMAR_VLM_MODEL)".to_string());
+        }
+        let body = format!(
+            "{{\"model\":{},\"messages\":[{{\"role\":\"user\",\"content\":\"ok\"}}],\"stream\":false,\"keep_alive\":{},\"options\":{{\"temperature\":0,\"num_predict\":1}}}}",
+            escape_json(&self.konfig.model),
+            self.konfig.keep_alive_detik,
+        );
+        let spec = HttpRequestSpec {
+            method: "POST",
+            url: endpoint,
+            headers: vec![("Content-Type".to_string(), "application/json".to_string())],
+            body,
+            max_time_detik: Some(MAX_TIME_HANGATKAN_VLM_DETIK),
+        };
+        let mulai = Instant::now();
+        // Cold start memuat model bisa puluhan detik di laptop
+        // kecil: watchdog warm-up jauh lebih longgar dari
+        // watchdog iterasi, tetap abortable Berhenti Darurat.
+        match crate::otak::send_watchdog_flag(
+            &self.transport,
+            &spec,
+            TIMEOUT_HANGATKAN_VLM,
+            "VLM lokal (warm-up)",
+            abort,
+        ) {
+            Ok((200..=299, _)) => Ok(mulai.elapsed().as_secs_f64() * 1000.0),
+            Ok((kode, _)) => Err(format!(
+                "warm-up VLM lokal HTTP {kode}; periksa Ollama/model {} di komputer ini",
+                self.konfig.model
+            )),
+            Err(alasan) => Err(alasan
+                .strip_prefix("TIMEOUT:")
+                .unwrap_or(&alasan)
+                .to_string()),
+        }
+    }
+
     /// Tanya VLM lokal atas paket SoM crop. URL divalidasi
     /// loopback sebelum apa pun dikirim; abort Berhenti
     /// Darurat membatalkan panggilan di tengah jalan.
@@ -952,18 +1029,23 @@ impl KlienVlm {
             crop.gambar.width, crop.gambar.height, paket.daftar_tanda
         );
         let body = format!(
-            "{{\"model\":{},\"messages\":[{{\"role\":\"system\",\"content\":{}}},{{\"role\":\"user\",\"content\":{},\"images\":[{}]}}],\"stream\":false,\"format\":{},\"options\":{{\"temperature\":0}}}}",
+            "{{\"model\":{},\"messages\":[{{\"role\":\"system\",\"content\":{}}},{{\"role\":\"user\",\"content\":{},\"images\":[{}]}}],\"stream\":false,\"keep_alive\":{},\"format\":{},\"options\":{{\"temperature\":0,\"num_predict\":{}}}}}",
             escape_json(&self.konfig.model),
             escape_json("VLM penunjuk elemen SEMAR. Jawab hanya JSON sesuai skema."),
             escape_json(&user),
             escape_json(&paket.png_base64),
+            self.konfig.keep_alive_detik,
             skema,
+            self.konfig.num_predict.clamp(48, 64),
         );
         let spec = HttpRequestSpec {
             method: "POST",
             url: endpoint,
             headers: vec![("Content-Type".to_string(), "application/json".to_string())],
             body,
+            // --max-time tidak boleh di bawah watchdog klien
+            // (dengan_timeout bisa menaikkannya melewati 16).
+            max_time_detik: Some(self.timeout.as_secs().saturating_add(5).max(16)),
         };
         match crate::otak::send_watchdog_flag(
             &self.transport,
@@ -1243,6 +1325,41 @@ mod tests {
 
     fn gambar(w: u32, h: u32) -> RgbaImage {
         RgbaImage::filled(w, h, [10, 10, 10, 255]).unwrap()
+    }
+
+    #[test]
+    fn hangatkan_max_time_curl_di_atas_watchdog_120() {
+        // Regresi: watchdog warm-up 120 detik dulu terpotong
+        // --max-time curl bawaan 16 detik. Spec warm-up kini
+        // membawa max_time sendiri dan argumen curl membuktikannya.
+        use std::sync::Mutex;
+        struct Perekam(Mutex<Option<HttpRequestSpec>>);
+        impl crate::otak::Transport for Perekam {
+            fn send(&self, spec: &HttpRequestSpec) -> Result<(u16, String), String> {
+                *self.0.lock().unwrap() = Some(spec.clone());
+                Ok((200, "{}".to_string()))
+            }
+        }
+        let perekam = Arc::new(Perekam(Mutex::new(None)));
+        let klien = KlienVlm::new(
+            KonfigVlm::default(),
+            Arc::clone(&perekam) as Arc<dyn crate::otak::Transport>,
+        );
+        klien.hangatkan(&AtomicBool::new(false)).unwrap();
+        let spec = perekam.0.lock().unwrap().clone().expect("spec terkirim");
+        assert_eq!(spec.max_time_detik, Some(MAX_TIME_HANGATKAN_VLM_DETIK));
+        const { assert!(MAX_TIME_HANGATKAN_VLM_DETIK >= 120) };
+        let args = crate::otak::CurlTransport::args_untuk(&spec);
+        let posisi = args.iter().position(|a| a == "--max-time").unwrap();
+        assert_eq!(args[posisi + 1], MAX_TIME_HANGATKAN_VLM_DETIK.to_string());
+        // Panggilan biasa tanpa max_time khusus tetap 16 detik.
+        let biasa = HttpRequestSpec {
+            max_time_detik: None,
+            ..spec
+        };
+        let args = crate::otak::CurlTransport::args_untuk(&biasa);
+        let posisi = args.iter().position(|a| a == "--max-time").unwrap();
+        assert_eq!(args[posisi + 1], "16");
     }
 
     #[test]

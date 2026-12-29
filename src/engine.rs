@@ -1070,6 +1070,333 @@ impl crate::mcp_transport::DesktopBackend for EngineMcpBackend {
     }
 }
 
+/// Margin minimum skor kandidat terbaik atas runner-up
+/// supaya jalur cepat boleh klik tanpa VLM.
+pub const MARGIN_AMBIGUITAS_KANDIDAT_MILLI: u16 = 100;
+
+/// Skor jalur cepat yang aman dari ambiguitas: bila runner-up
+/// juga mencapai ambang jalur cepat dan marginnya dekat
+/// (label kembar seri/dekat, mis. dua tombol "Hapus" skor
+/// 1000), skor terbaik didemosi ke bawah ambang sehingga
+/// pilot jatuh ke VLM crop, bukan klik diam-diam salah satu.
+/// Runner-up di bawah ambang atau margin lebar = skor utuh.
+pub fn skor_kandidat_tidak_ambigu(skor_terbaik: u16, skor_runner_up: u16) -> u16 {
+    let ambang = crate::pilot::KonfigPilot::default().ambang_yakin_uia_milli;
+    if skor_runner_up >= ambang
+        && skor_terbaik.saturating_sub(skor_runner_up) < MARGIN_AMBIGUITAS_KANDIDAT_MILLI
+    {
+        skor_terbaik.min(ambang.saturating_sub(1))
+    } else {
+        skor_terbaik
+    }
+}
+
+/// Sumber nyata pilot di atas engine: capture DXGI/GDI,
+/// kandidat UIA (pohon elemen desktop) + DOM (sesi CDP bila
+/// tersambung), tanda UIA+OCR/blob, klik ber-checkpoint.
+struct SumberPilotEngine<'a> {
+    engine: &'a Engine,
+    sesi: crate::dxgi::SesiCapture,
+    elemen_terakhir: Vec<crate::desktop_state::ElementSnapshot>,
+    origin_x: i32,
+    origin_y: i32,
+}
+
+impl SumberPilotEngine<'_> {
+    /// Eksekusi klik non-koordinat (UIA/DOM) dengan checkpoint
+    /// transaksi yang sama seperti perintah klik biasa, supaya
+    /// "batalkan langkah terakhir" mengenalnya.
+    fn klik_bercheckpoint(
+        &self,
+        label: &str,
+        exec: impl FnOnce() -> Result<String, String>,
+    ) -> Result<String, String> {
+        if self.engine.is_stopped() {
+            return Err("SEMAR sedang berhenti darurat; klik pilot dibatalkan".to_string());
+        }
+        let aksi = Action::ClickMouse {
+            button: crate::desktop::MouseButton::Left,
+            count: 1,
+            at: None,
+        };
+        let sebelum = self.engine.snapshot_ringan(std::slice::from_ref(&aksi));
+        let syarat = self
+            .engine
+            .syarat_rencana(std::slice::from_ref(&aksi), &sebelum);
+        let before = self.engine.capture_state(&aksi);
+        let hasil = exec()?;
+        let sesudah = self.engine.snapshot_ringan(std::slice::from_ref(&aksi));
+        let vonis = crate::transaksi::verifikasi_pasca(&syarat, &sesudah);
+        let kebalikan = self
+            .engine
+            .kebalikan_dari(&aksi, &before)
+            .into_iter()
+            .collect();
+        self.engine
+            .catat_checkpoint(vec![aksi], sebelum, &sesudah, syarat, &vonis, kebalikan);
+        self.engine.audit_best_effort(
+            "pilot_klik",
+            &format!(
+                "label_hash={}",
+                &crate::sha256::sha256_hex(label.as_bytes())[..12]
+            ),
+        );
+        Ok(hasil)
+    }
+}
+
+impl crate::pilot_runtime::SumberPilot for SumberPilotEngine<'_> {
+    fn tangkap(&mut self, timeout_ms: u32) -> Result<crate::pilot_runtime::TangkapanPilot, String> {
+        let tangkapan = self.sesi.tangkap(timeout_ms)?;
+        self.origin_x = tangkapan.gambar.origin_x;
+        self.origin_y = tangkapan.gambar.origin_y;
+        Ok(tangkapan)
+    }
+
+    fn kandidat(
+        &mut self,
+        target_label: &str,
+    ) -> (
+        Option<crate::pilot_runtime::KandidatPilot>,
+        Option<crate::pilot::SinyalUia>,
+    ) {
+        use crate::pilot_runtime::KandidatPilot;
+        let mut terbaik: Option<KandidatPilot> = None;
+        // Skor pesaing terkuat: label kembar seri/dekat tidak
+        // boleh diklik jalur cepat diam-diam (demosi di akhir).
+        let mut skor_runner_up: u16 = 0;
+        let catat = |terbaik: &mut Option<KandidatPilot>,
+                     skor_runner_up: &mut u16,
+                     kandidat: KandidatPilot| {
+            let skor = kandidat.kandidat.skor_milli;
+            match terbaik {
+                Some(t) if skor <= t.kandidat.skor_milli => {
+                    *skor_runner_up = (*skor_runner_up).max(skor);
+                }
+                _ => {
+                    if let Some(t) = terbaik.take() {
+                        *skor_runner_up = (*skor_runner_up).max(t.kandidat.skor_milli);
+                    }
+                    *terbaik = Some(kandidat);
+                }
+            }
+        };
+        let mut sidik_bahan = String::new();
+        // UIA/AT-SPI: elemen aktif+terlihat berbatas, skor dari
+        // penilai label grounding yang sama dengan jalur cepat.
+        if let Ok(elemen) = self.engine.desktop.elements() {
+            for el in &elemen {
+                sidik_bahan.push_str(&el.identity().digest_short());
+                if !el.enabled || !el.visible {
+                    continue;
+                }
+                let Some(bounds) = el.bounds else { continue };
+                let skor = crate::visual2::label_match_milli(target_label, &el.name);
+                if skor == 0 {
+                    continue;
+                }
+                let kandidat = KandidatPilot {
+                    kandidat: crate::pilot::KandidatUia {
+                        label: el.name.clone(),
+                        rect: crate::visual2::Rect2 {
+                            x: bounds.x - self.origin_x,
+                            y: bounds.y - self.origin_y,
+                            w: bounds.width,
+                            h: bounds.height,
+                        },
+                        skor_milli: skor,
+                        sumber: "uia".to_string(),
+                    },
+                    dom_index: None,
+                };
+                catat(&mut terbaik, &mut skor_runner_up, kandidat);
+            }
+            self.elemen_terakhir = elemen;
+        }
+        // DOM CDP bila sesi browser tersambung: kliknya lewat
+        // click_index terverifikasi identitas, jadi label
+        // persis boleh mencapai ambang jalur cepat. Rect-nya
+        // koordinat viewport (bukan layar) sehingga pilot
+        // memverifikasi klik DOM dari perubahan sinyal
+        // DOM/UIA, bukan wilayah piksel rect itu.
+        {
+            let mut browser = self
+                .engine
+                .browser
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(session) = browser.as_mut() {
+                if let Ok(snap) = session.snapshot_dom() {
+                    for el in &snap.elements {
+                        let label = if !el.name.is_empty() {
+                            &el.name
+                        } else if !el.text.is_empty() {
+                            &el.text
+                        } else {
+                            &el.placeholder
+                        };
+                        sidik_bahan.push_str(label);
+                        let skor = crate::visual2::label_match_milli(target_label, label);
+                        if skor == 0 || el.w <= 0.0 || el.h <= 0.0 {
+                            continue;
+                        }
+                        let kandidat = KandidatPilot {
+                            kandidat: crate::pilot::KandidatUia {
+                                label: label.clone(),
+                                rect: crate::visual2::Rect2 {
+                                    x: el.x.max(0.0) as i32,
+                                    y: el.y.max(0.0) as i32,
+                                    w: el.w as u32,
+                                    h: el.h as u32,
+                                },
+                                skor_milli: skor,
+                                sumber: "dom".to_string(),
+                            },
+                            dom_index: Some(el.index),
+                        };
+                        catat(&mut terbaik, &mut skor_runner_up, kandidat);
+                    }
+                }
+            }
+        }
+        if let Some(t) = terbaik.as_mut() {
+            t.kandidat.skor_milli =
+                skor_kandidat_tidak_ambigu(t.kandidat.skor_milli, skor_runner_up);
+        }
+        let sinyal = crate::pilot::SinyalUia {
+            hash_pohon: crate::sha256::sha256_hex(sidik_bahan.as_bytes()),
+            hash_elemen: crate::sha256::sha256_hex(
+                terbaik
+                    .as_ref()
+                    .map(|k| k.kandidat.label.as_str())
+                    .unwrap_or("")
+                    .as_bytes(),
+            ),
+            jumlah_elemen: self.elemen_terakhir.len(),
+        };
+        (terbaik, Some(sinyal))
+    }
+
+    fn marks(&mut self, gambar: &crate::visual2::RgbaImage) -> Vec<crate::visual2::Mark> {
+        // Tanda dari elemen UIA berbatas (label persis) digabung
+        // OCR/blob visual; fusi menomori ulang deterministik.
+        let mut candidates: Vec<crate::visual2::Candidate2> = Vec::new();
+        for el in &self.elemen_terakhir {
+            if !el.visible {
+                continue;
+            }
+            let Some(bounds) = el.bounds else { continue };
+            let rect = crate::visual2::Rect2 {
+                x: bounds.x - gambar.origin_x,
+                y: bounds.y - gambar.origin_y,
+                w: bounds.width,
+                h: bounds.height,
+            };
+            if rect
+                .intersection(crate::visual2::Rect2 {
+                    x: 0,
+                    y: 0,
+                    w: gambar.width,
+                    h: gambar.height,
+                })
+                .is_none()
+            {
+                continue;
+            }
+            candidates.push(crate::visual2::Candidate2::structural(
+                rect,
+                el.name.clone(),
+                900,
+            ));
+        }
+        let ocr = crate::visual2::recognize_text2(gambar);
+        candidates.extend(crate::visual2::candidates_from_ocr(&ocr.words));
+        candidates.extend(crate::visual2::detect_blobs(gambar));
+        crate::visual2::fuse_candidates(
+            candidates,
+            gambar.width,
+            gambar.height,
+            &crate::visual2::FuseConfig::default(),
+        )
+    }
+
+    fn klik_koordinat(&mut self, x: i32, y: i32, _label: &str) -> Result<String, String> {
+        if x < 0 || y < 0 {
+            return Err(format!(
+                "titik klik ({x},{y}) di monitor berorigin negatif belum didukung jalur klik koordinat"
+            ));
+        }
+        // Perintah klik biasa: audit, receipt, checkpoint/undo,
+        // dan penjaga jendela di bawah kursor ikut semua.
+        let outcome = self.engine.handle_command(&format!("klik kiri {x} {y}"));
+        if outcome.failed {
+            Err(outcome.message)
+        } else {
+            Ok(outcome.message)
+        }
+    }
+
+    fn klik_kandidat(
+        &mut self,
+        kandidat: &crate::pilot_runtime::KandidatPilot,
+    ) -> Result<String, String> {
+        if let Some(index) = kandidat.dom_index {
+            let engine = self.engine;
+            return self.klik_bercheckpoint(&kandidat.kandidat.label, || {
+                let mut browser = engine.browser.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(session) = browser.as_mut() else {
+                    return Err("sesi DOM CDP tidak tersambung lagi".to_string());
+                };
+                session.click_index(index)
+            });
+        }
+        // UIA: cari ulang elemen persis dari snapshot terakhir,
+        // aktivasi pola tanpa fokus dulu (Invoke/SelectionItem/
+        // Toggle), cadangan aktivasi biasa pra-aksi.
+        let elemen = self
+            .elemen_terakhir
+            .iter()
+            .find(|el| {
+                el.name == kandidat.kandidat.label
+                    && el.bounds.is_some_and(|b| {
+                        b.x - self.origin_x == kandidat.kandidat.rect.x
+                            && b.y - self.origin_y == kandidat.kandidat.rect.y
+                    })
+            })
+            .cloned();
+        match elemen {
+            Some(el) => {
+                let identity = el.identity();
+                let desktop = Arc::clone(&self.engine.desktop);
+                self.klik_bercheckpoint(&kandidat.kandidat.label, move || {
+                    // Verifikasi ulang elemen hidup sebelum aksi.
+                    let segar = desktop.elements()?;
+                    let ditemukan =
+                        segar.iter().find(|e| identity.matches(e)).ok_or_else(|| {
+                            crate::elements::ElementBackendError::gone("elemen pilot").to_string()
+                        })?;
+                    aktifkan_elemen_fokus_bebas_dulu(&*desktop, &ditemukan.identity())
+                        .map(|jalur| format!("klik UIA jalur={jalur}"))
+                })
+            }
+            None => {
+                let (cx, cy) = kandidat.kandidat.rect.center();
+                self.klik_koordinat(
+                    cx + self.origin_x,
+                    cy + self.origin_y,
+                    &kandidat.kandidat.label,
+                )
+            }
+        }
+    }
+
+    fn idle_ms(&self) -> Option<u64> {
+        // GetLastInputInfo di Windows (daemon), None jujur di
+        // platform lain.
+        crate::daemon::idle_ms_sekarang()
+    }
+}
+
 pub struct Engine {
     sandbox: Sandbox,
     apps: BTreeMap<String, AllowApp>,
@@ -1201,6 +1528,12 @@ pub struct Engine {
     konsolidasi: Mutex<KeadaanKonsolidasi>,
     /// Cap ms perintah Bos terakhir: dasar deteksi idle.
     aktivitas_terakhir_ms: Mutex<u64>,
+    /// Status Pilot Loop nyata untuk /pilot/status.
+    pilot_status: Mutex<crate::pilot_runtime::StatusPilot>,
+    /// Satu tugas pilot pada satu waktu.
+    pilot_berjalan: std::sync::atomic::AtomicBool,
+    /// Satu benchmark pilot nyata pada satu waktu.
+    bench_pilot_berjalan: std::sync::atomic::AtomicBool,
 }
 
 /// Keadaan konsolidasi memori idle yang hidup selama engine
@@ -2439,6 +2772,9 @@ impl Engine {
             vonis_langkah_rencana: Mutex::new(Vec::new()),
             konsolidasi: Mutex::new(konsolidasi_awal),
             aktivitas_terakhir_ms: Mutex::new(now_ms()),
+            pilot_status: Mutex::new(crate::pilot_runtime::StatusPilot::default()),
+            pilot_berjalan: std::sync::atomic::AtomicBool::new(false),
+            bench_pilot_berjalan: std::sync::atomic::AtomicBool::new(false),
         };
         let scheduled: Vec<ReminderEntry> = engine
             .reminders
@@ -3842,6 +4178,181 @@ impl Engine {
             ),
         );
         Some(paket)
+    }
+
+    // ----------------------------------------------------------
+    // Pilot Loop nyata (v0.9.6): MesinPilot + KlienVlm loopback
+    // tersambung eksekutor sungguhan. Capture DXGI dengan
+    // fallback GDI, kandidat UIA/DOM jalur cepat, fallback crop
+    // SoM teredaksi ke VLM Ollama lokal, klik ber-checkpoint,
+    // cooldown GetLastInputInfo, Berhenti Darurat memutus loop
+    // + inferensi. Tanpa BLOCK/izin baru.
+    // ----------------------------------------------------------
+
+    /// Status pilot terakhir/sedang jalan untuk `/pilot/status`.
+    pub fn pilot_status(&self) -> crate::pilot_runtime::StatusPilot {
+        self.pilot_status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Ada tugas pilot yang sedang berjalan (untuk 409
+    /// `/pilot/mulai` tanpa menunggu loop selesai).
+    pub fn pilot_sedang_berjalan(&self) -> bool {
+        self.pilot_berjalan
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Ada benchmark pilot nyata yang sedang berjalan
+    /// (untuk 409 `/eval/pilot-nyata` tanpa menyentuh HUD).
+    pub fn bench_sedang_berjalan(&self) -> bool {
+        self.bench_pilot_berjalan
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Penanda jalan pilot/benchmark untuk tes rute server.
+    #[cfg(test)]
+    pub(crate) fn tandai_pilot_berjalan_untuk_uji(&self, pilot: bool, bench: bool) {
+        self.pilot_berjalan
+            .store(pilot, std::sync::atomic::Ordering::SeqCst);
+        self.bench_pilot_berjalan
+            .store(bench, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Jalankan satu tugas pilot nyata: klik target berlabel
+    /// sekali, terverifikasi perubahan layar. Tujuan bebas
+    /// dipakai sebagai konteks VLM; label target diturunkan
+    /// dari `target_label` eksplisit atau tujuan itu sendiri.
+    pub fn jalankan_pilot(
+        &self,
+        tujuan: &str,
+        target_label: &str,
+    ) -> Result<crate::pilot_runtime::LaporanPilotNyata, String> {
+        use std::sync::atomic::Ordering;
+        if self.is_stopped() {
+            return Err("SEMAR sedang berhenti darurat; pilot dibekukan sampai reset.".to_string());
+        }
+        let tujuan = tujuan.trim();
+        let target = if target_label.trim().is_empty() {
+            tujuan
+        } else {
+            target_label.trim()
+        };
+        if tujuan.is_empty() || target.is_empty() {
+            return Err("tujuan dan label target pilot wajib diisi".to_string());
+        }
+        if self
+            .pilot_berjalan
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err(
+                "pilot lain sedang berjalan; tunggu selesai atau Berhenti Darurat".to_string(),
+            );
+        }
+        struct PenjagaPilot<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for PenjagaPilot<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+        let _penjaga = PenjagaPilot(&self.pilot_berjalan);
+        let checkpoint_sebelum = self.transaksi_ringkasan().last().map(|(id, ..)| *id);
+        let klien = crate::pilot::KlienVlm::nyata(crate::pilot::KonfigVlm::dari_env());
+        let mut sumber = SumberPilotEngine {
+            engine: self,
+            sesi: crate::dxgi::SesiCapture::new(),
+            elemen_terakhir: Vec::new(),
+            origin_x: 0,
+            origin_y: 0,
+        };
+        let abort = self.bendera_berhenti();
+        let privasi = self.privacy_state().on;
+        let mut laporan = crate::pilot_runtime::jalankan_pilot_nyata(
+            &mut sumber,
+            &klien,
+            tujuan,
+            target,
+            crate::pilot::KonfigPilot::default(),
+            &abort,
+            privasi,
+            &mut |status| {
+                *self.pilot_status.lock().unwrap_or_else(|e| e.into_inner()) = status.clone();
+            },
+        );
+        // Checkpoint klik pilot: entri transaksi terbaru yang
+        // lahir selama loop (klik lewat perintah biasa maupun
+        // aktivasi UIA/DOM sama-sama mencatatnya).
+        laporan.checkpoint_id = self
+            .transaksi_ringkasan()
+            .last()
+            .map(|(id, ..)| *id)
+            .filter(|id| Some(*id) != checkpoint_sebelum);
+        self.audit_best_effort(
+            "pilot_nyata",
+            &format!(
+                "selesai={} iterasi={} jalur_cepat={} vlm={} klik={} capture={} checkpoint={:?}",
+                u8::from(laporan.selesai),
+                laporan.iterasi,
+                laporan.jalur_cepat,
+                laporan.vlm,
+                laporan.klik,
+                laporan.sumber_capture,
+                laporan.checkpoint_id
+            ),
+        );
+        Ok(laporan)
+    }
+
+    /// Benchmark VLM lokal nyata (mock:false) dari engine:
+    /// capture + warm-up + sampel per model, abort terikat
+    /// Berhenti Darurat.
+    pub fn bench_pilot_nyata(
+        &self,
+        model_banding: &[String],
+        sampel: usize,
+        tujuan: &str,
+    ) -> crate::pilot_runtime::LaporanBenchPilot {
+        // Single-flight: benchmark kedua ditolak jujur, tidak
+        // antre diam-diam dan tidak berebut capture/Ollama.
+        if self
+            .bench_pilot_berjalan
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .is_err()
+        {
+            return crate::pilot_runtime::LaporanBenchPilot {
+                sumber_capture: "tidak_ada".to_string(),
+                galat: Some(
+                    "benchmark pilot nyata lain sedang berjalan; tunggu selesai".to_string(),
+                ),
+                model: Vec::new(),
+            };
+        }
+        struct PenjagaBench<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for PenjagaBench<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let _penjaga = PenjagaBench(&self.bench_pilot_berjalan);
+        let abort = self.bendera_berhenti();
+        crate::pilot_runtime::bench_pilot_nyata(
+            &crate::pilot::KonfigVlm::dari_env(),
+            model_banding,
+            sampel.clamp(1, 50),
+            if tujuan.trim().is_empty() {
+                "klik tombol yang paling menonjol"
+            } else {
+                tujuan.trim()
+            },
+            &abort,
+        )
     }
 
     // ----------------------------------------------------------

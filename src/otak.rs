@@ -1308,6 +1308,11 @@ pub struct HttpRequestSpec {
     pub url: String,
     pub headers: Vec<(String, String)>,
     pub body: String,
+    /// Batas `--max-time` curl khusus panggilan ini (detik).
+    /// None = bawaan 16 detik. Panggilan ber-watchdog panjang
+    /// (warm-up VLM lokal 120 detik) wajib mengisinya di atas
+    /// watchdog-nya, kalau tidak curl memotong duluan.
+    pub max_time_detik: Option<u64>,
 }
 
 /// Bentuk permintaan persis per penyedia. Semua preset selain
@@ -1431,6 +1436,7 @@ pub fn build_request(
     let url = config.endpoint();
     match config.provider.format() {
         ApiFormat::Anthropic => HttpRequestSpec {
+            max_time_detik: None,
             method: "POST",
             url,
             headers: vec![
@@ -1466,6 +1472,7 @@ pub fn build_request(
                 config.model.as_str()
             };
             HttpRequestSpec {
+                max_time_detik: None,
                 method: "POST",
                 url,
                 headers,
@@ -1586,6 +1593,7 @@ fn structured_openai_spec(
         None => escape_json(user),
     };
     HttpRequestSpec {
+        max_time_detik: None,
         method: "POST",
         url,
         headers,
@@ -1621,6 +1629,7 @@ pub fn build_structured_request(
                 None => escape_json(user),
             };
             HttpRequestSpec {
+                max_time_detik: None,
                 method: "POST",
                 url: config.endpoint(),
                 headers: vec![
@@ -1683,6 +1692,7 @@ pub fn build_structured_request(
                 None => format!("[{{\"text\":{}}}]", escape_json(user)),
             };
             HttpRequestSpec {
+                max_time_detik: None,
                 method: "POST",
                 url,
                 headers: vec![
@@ -1717,6 +1727,7 @@ pub fn build_structured_request(
                 None => String::new(),
             };
             HttpRequestSpec {
+                max_time_detik: None,
                 method: "POST",
                 url,
                 headers,
@@ -1868,6 +1879,17 @@ impl CurlTransport {
     /// localhost (dipasang sebelum `-K -`).
     pub fn args_untuk(spec: &HttpRequestSpec) -> Vec<String> {
         let mut args: Vec<String> = Self::args().into_iter().map(str::to_string).collect();
+        // --max-time per panggilan: warm-up VLM lokal butuh
+        // >=120 detik (cold start model), panggilan biasa
+        // tetap 16 detik. Dijepit 1..=600 supaya nilai liar
+        // tidak menggantung curl tanpa batas.
+        if let Some(detik) = spec.max_time_detik {
+            if let Some(posisi) = args.iter().position(|a| a == "--max-time") {
+                if let Some(nilai) = args.get_mut(posisi + 1) {
+                    *nilai = detik.clamp(1, 600).to_string();
+                }
+            }
+        }
         if let Some(pin) = Self::pin_localhost(&spec.url) {
             let posisi = args.len().saturating_sub(2);
             args.insert(posisi, "--resolve".to_string());

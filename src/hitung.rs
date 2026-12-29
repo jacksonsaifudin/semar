@@ -338,6 +338,9 @@ const SATUAN: &[(&str, f64, &str)] = &[
     ("liter", 1.0, "volume"),
     ("galon", 3.78541, "volume"),
     ("detik", 1.0, "waktu"),
+    // Sinonim baku detik; bentuk yang ditanyakan digemakan
+    // apa adanya pada jawaban.
+    ("sekon", 1.0, "waktu"),
     ("menit", 60.0, "waktu"),
     ("jam", 3600.0, "waktu"),
     ("hari", 86_400.0, "waktu"),
@@ -406,6 +409,8 @@ const SATUAN_PERSEGI: &[(&str, &str, f64)] = &[
 const SATUAN_KECEPATAN: &[(&[&str], &str, f64)] = &[
     (&["meter", "per", "detik"], "meter per detik", 1.0),
     (&["m", "per", "detik"], "m per detik", 1.0),
+    (&["meter", "per", "sekon"], "meter per sekon", 1.0),
+    (&["m", "per", "sekon"], "m per sekon", 1.0),
     (&["meter", "/", "detik"], "meter/detik", 1.0),
     (&["m", "/", "detik"], "m/detik", 1.0),
     (&["m", "/", "s"], "m/s", 1.0),
@@ -607,50 +612,272 @@ enum Kuantitas {
     BukanPola,
 }
 
-/// Penjumlahan/pengurangan dua kuantitas bersatuan
+/// Kata pengisi yang boleh mendahului pola kuantitas
+/// bersatuan ("tolong dua jam ditambah ...").
+const PENGISI_AWAL: &[&str] = &[
+    "tolong",
+    "hitung",
+    "hitunglah",
+    "hitungkan",
+    "coba",
+    "semar",
+    "bos",
+    "kak",
+    "bang",
+    "please",
+    "plis",
+    "kalau",
+];
+
+/// Kata pengisi yang boleh mengakhiri pola kuantitas
+/// bersatuan, termasuk terselip di sisa sesudah suku
+/// terakhir ("... berapa menit dong").
+const PENGISI_AKHIR: &[&str] = &[
+    "bos",
+    "dong",
+    "ya",
+    "sih",
+    "nih",
+    "deh",
+    "semar",
+    "tolong",
+    "please",
+    "plis",
+    "hasilnya",
+    "hasil",
+    "jawabannya",
+    "jawaban",
+    "jadi",
+];
+
+/// Satu suku rantai kuantitas: nilai, nama satuan seperti
+/// ditanyakan, faktor ke basis kelompoknya, dan kelompoknya.
+struct SukuKuantitas {
+    nilai: f64,
+    nama: &'static str,
+    faktor: f64,
+    kelompok: &'static str,
+}
+
+/// Batas suku rantai tambah/kurang; rantai lebih panjang dari
+/// ini ditolak, bukan dijawab sebagian.
+const MAKS_SUKU_RANTAI: usize = 8;
+
+/// Operator tambah/kurang antar suku: Some(true) untuk
+/// tambah, Some(false) untuk kurang, None untuk kata lain.
+fn operator_tambah_kurang(kata: &str) -> Option<bool> {
+    match kata {
+        "ditambah" | "tambah" | "tambahkan" | "ditambahkan" | "plus" | "+" => Some(true),
+        "dikurangi" | "dikurang" | "kurang" | "kurangkan" | "dikurangkan" | "minus" | "-" => {
+            Some(false)
+        }
+        _ => None,
+    }
+}
+
+/// Operator kali/bagi antar suku bersatuan tidak didukung;
+/// bentuk itu harus ditolak supaya tidak bocor ke konversi
+/// yang hanya membaca satuan pertama dan terakhir.
+fn operator_kali_bagi(kata: &str) -> bool {
+    matches!(
+        kata,
+        "kali" | "dikali" | "x" | "*" | "bagi" | "dibagi" | "/"
+    )
+}
+
+/// Apakah sesudah operator kali/bagi benar-benar ada operand:
+/// kuantitas bersatuan ("kali tiga puluh menit") atau
+/// kuantitas polos sampai akhir/"berapa" ("kali tiga berapa
+/// menit"). Kata lain sesudahnya ("kali ini") bukan operand,
+/// jadi bukan jebakan kali/bagi.
+fn operand_kali_bagi_sah(tokens: &[String], awal: usize) -> bool {
+    for pos in awal + 1..tokens.len() {
+        if urai_satuan_di(tokens, pos).is_some() && evaluasi(&tokens[awal..pos].join(" ")).is_some()
+        {
+            return true;
+        }
+    }
+    let akhir = tokens[awal..]
+        .iter()
+        .position(|t| t == "berapa")
+        .map_or(tokens.len(), |p| awal + p);
+    akhir > awal && evaluasi(&tokens[awal..akhir].join(" ")).is_some()
+}
+
+/// Satuan hasil dari sisa sesudah suku terakhir: kosong atau
+/// "berapa" saja berarti satuan suku pertama, "berapa
+/// <satuan>" berarti satuan itu. Sisa lain bukan pola.
+fn satuan_hasil_dari_sisa(
+    tokens: &[String],
+    sesudah: usize,
+    pertama: &SukuKuantitas,
+) -> Option<(&'static str, f64, &'static str)> {
+    let sisa: Vec<&str> = tokens[sesudah..]
+        .iter()
+        .map(String::as_str)
+        .filter(|t| !PENGISI_AKHIR.contains(t))
+        .collect();
+    match sisa.as_slice() {
+        [] | ["berapa"] => Some((pertama.nama, pertama.faktor, pertama.kelompok)),
+        ["berapa", ..] => {
+            let sisa_tokens: Vec<String> = sisa[1..].iter().map(|t| t.to_string()).collect();
+            match urai_satuan_di(&sisa_tokens, 0) {
+                Some((nama, faktor, kelompok, terpakai)) if terpakai == sisa_tokens.len() => {
+                    Some((nama, faktor, kelompok))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Urai suku berikutnya rantai mulai dari token `awal`
+/// (awal kuantitasnya). `suku` dan `operator` memuat suku
+/// yang sudah terurai beserta operator sesudah tiap suku
+/// itu, jadi keduanya sama panjang saat fungsi ini masuk;
+/// suku pertama dikenali dari `suku` yang masih kosong.
+///
+/// Satuan dicari dengan memindai posisi token dari kiri dan
+/// kuantitas di depannya harus terurai utuh sebagai
+/// ekspresi. Cara ini yang membuat kuantitas yang mengandung
+/// kata tambah/kurang sendiri ("dua tambah dua jam") dan
+/// satuan multi-kata di tengah rantai ("kilometer per jam",
+/// "meter persegi", "meter kubik") tidak terpotong: satuan
+/// multi-kata ditelan utuh oleh `urai_satuan_di`, dan kata
+/// satuan di dalam kuantitas membuat ekspresinya gagal,
+/// sehingga kandidat satuan yang benar adalah satu-satunya
+/// yang lolos. Kandidat yang sisa sesudahnya tidak cocok
+/// dilewati dan pemindaian lanjut, sama seperti perilaku
+/// dua suku sebelumnya.
+fn urai_suku_rantai(
+    tokens: &[String],
+    awal: usize,
+    suku: &mut Vec<SukuKuantitas>,
+    operator: &mut Vec<bool>,
+) -> Kuantitas {
+    for pos in awal + 1..tokens.len() {
+        let Some((nama, faktor, kelompok, terpakai)) = urai_satuan_di(tokens, pos) else {
+            continue;
+        };
+        let Some(nilai) = evaluasi(&tokens[awal..pos].join(" ")) else {
+            continue;
+        };
+        let sesudah = pos + terpakai;
+        let berikutnya = tokens.get(sesudah).map(String::as_str);
+        if let Some(tambah) = berikutnya.and_then(operator_tambah_kurang) {
+            // Rantai lanjut ke suku berikutnya; melewati batas
+            // suku berarti pola rantai yang kepanjangan, jadi
+            // ditolak, bukan diserahkan ke konversi.
+            if suku.len() + 1 >= MAKS_SUKU_RANTAI {
+                return Kuantitas::Tolak;
+            }
+            suku.push(SukuKuantitas {
+                nilai,
+                nama,
+                faktor,
+                kelompok,
+            });
+            operator.push(tambah);
+            let hasil = urai_suku_rantai(tokens, sesudah + 1, suku, operator);
+            suku.pop();
+            operator.pop();
+            if !matches!(hasil, Kuantitas::BukanPola) {
+                return hasil;
+            }
+            continue;
+        }
+        if berikutnya.is_some_and(operator_kali_bagi) {
+            // Kali/bagi sesudah suku bersatuan hanya sah
+            // sebagai jebakan bila operandnya nyata; selain
+            // itu kandidat ini dilewati seperti sisa tak
+            // dikenal lainnya.
+            if operand_kali_bagi_sah(tokens, sesudah + 1) {
+                return Kuantitas::Tolak;
+            }
+            continue;
+        }
+        if suku.is_empty() {
+            // Suku pertama tanpa operator sesudahnya bukan
+            // rantai; itu wilayah konversi biasa.
+            continue;
+        }
+        // Suku terakhir: sisa sesudahnya menentukan satuan
+        // hasil, atau menggagalkan kandidat ini.
+        let Some(satuan_hasil) = satuan_hasil_dari_sisa(tokens, sesudah, &suku[0]) else {
+            continue;
+        };
+        // Pola utuh cocok; kelompok beda di suku mana pun
+        // atau pada satuan hasil berarti tolak total, bukan
+        // serahkan ke konversi.
+        if kelompok != suku[0].kelompok
+            || suku.iter().any(|s| s.kelompok != suku[0].kelompok)
+            || satuan_hasil.2 != suku[0].kelompok
+        {
+            return Kuantitas::Tolak;
+        }
+        // Hitung kiri ke kanan dalam basis kelompoknya.
+        let mut basis = suku[0].nilai * suku[0].faktor;
+        for (i, s) in suku.iter().enumerate().skip(1) {
+            if operator[i - 1] {
+                basis += s.nilai * s.faktor;
+            } else {
+                basis -= s.nilai * s.faktor;
+            }
+        }
+        if *operator.last().unwrap() {
+            basis += nilai * faktor;
+        } else {
+            basis -= nilai * faktor;
+        }
+        let hasil = basis / satuan_hasil.1;
+        if !hasil.is_finite() {
+            return Kuantitas::Tolak;
+        }
+        let mut jawaban = format!("{} {}", format_angka(suku[0].nilai), suku[0].nama);
+        for (i, s) in suku.iter().enumerate().skip(1) {
+            jawaban.push_str(if operator[i - 1] {
+                " ditambah "
+            } else {
+                " dikurangi "
+            });
+            jawaban.push_str(&format!("{} {}", format_angka(s.nilai), s.nama));
+        }
+        jawaban.push_str(if *operator.last().unwrap() {
+            " ditambah "
+        } else {
+            " dikurangi "
+        });
+        jawaban.push_str(&format!(
+            "{} {} = {} {}, Bos.",
+            format_angka(nilai),
+            nama,
+            format_angka(hasil),
+            satuan_hasil.0
+        ));
+        return Kuantitas::Jawab(HasilHitung {
+            nilai: hasil,
+            jawaban,
+        });
+    }
+    Kuantitas::BukanPola
+}
+
+/// Penjumlahan/pengurangan rantai kuantitas bersatuan
 /// sekelompok: "<kuantitas> <satuan> ditambah/dikurangi
-/// <kuantitas> <satuan> [berapa <satuan hasil>]". Kuantitas
-/// bisa kata, digit, pecahan, atau bilangan campuran
-/// ("setengah jam", "satu tiga perempat hektar", "dua ribu
-/// lima ratus meter persegi") karena diurai parser ekspresi
-/// yang sama. Hasil dalam satuan sesudah "berapa" bila
-/// disebut, selain itu satuan suku pertama. Kelompok beda
-/// ("dua meter ditambah tiga kilogram") ditolak, bukan
-/// dijawab. Wajib dicoba sebelum konversi: konversi membaca
-/// satuan pertama dan terakhir saja, jadi bentuk ini akan
-/// salah tafsir sebagai konversi biasa.
+/// <kuantitas> <satuan> [ditambah/dikurangi ...] [berapa
+/// <satuan hasil>]", dihitung kiri ke kanan. Kuantitas bisa
+/// kata, digit, pecahan, atau bilangan campuran ("setengah
+/// jam", "satu tiga perempat hektar", "dua ribu lima ratus
+/// meter persegi") karena diurai parser ekspresi yang sama.
+/// Hasil dalam satuan sesudah "berapa" bila disebut, selain
+/// itu satuan suku pertama. Kelompok beda di suku mana pun
+/// ("dua meter ditambah tiga kilogram ditambah empat
+/// meter") ditolak, bukan dijawab, begitu pula kali/bagi
+/// antar suku bersatuan. Wajib dicoba sebelum konversi:
+/// konversi membaca satuan pertama dan terakhir saja, jadi
+/// bentuk ini akan salah tafsir sebagai konversi biasa.
 fn jawab_kuantitas(teks: &str) -> Kuantitas {
-    const PENGISI_AWAL: &[&str] = &[
-        "tolong",
-        "hitung",
-        "hitunglah",
-        "hitungkan",
-        "coba",
-        "semar",
-        "bos",
-        "kak",
-        "bang",
-        "please",
-        "plis",
-        "kalau",
-    ];
-    const PENGISI_AKHIR: &[&str] = &[
-        "bos",
-        "dong",
-        "ya",
-        "sih",
-        "nih",
-        "deh",
-        "semar",
-        "tolong",
-        "please",
-        "plis",
-        "hasilnya",
-        "hasil",
-        "jawabannya",
-        "jawaban",
-        "jadi",
-    ];
     let mut tokens = token(teks);
     while tokens
         .first()
@@ -664,86 +891,35 @@ fn jawab_kuantitas(teks: &str) -> Kuantitas {
     {
         tokens.pop();
     }
-    // Suku pertama: kuantitas utuh, satuan, lalu operator.
-    // Satuan dicari dari kiri; kuantitas di depannya harus
-    // terurai utuh sebagai ekspresi ("dua tambah dua jam"
-    // kuantitasnya 4 jam), kata lain di depannya menggagalkan
-    // kandidat itu.
-    for pos1 in 1..tokens.len() {
-        let Some((nama1, faktor1, kelompok1, terpakai1)) = urai_satuan_di(&tokens, pos1) else {
-            continue;
-        };
-        let pos_op = pos1 + terpakai1;
-        let tambah = match tokens.get(pos_op).map(String::as_str) {
-            Some("ditambah" | "tambah" | "tambahkan" | "ditambahkan" | "plus" | "+") => true,
-            Some(
-                "dikurangi" | "dikurang" | "kurang" | "kurangkan" | "dikurangkan" | "minus" | "-",
-            ) => false,
-            _ => continue,
-        };
-        let Some(nilai1) = evaluasi(&tokens[..pos1].join(" ")) else {
-            continue;
-        };
-        // Suku kedua: kuantitas utuh lalu satuan, sesudahnya
-        // hanya boleh "berapa" dan/atau satuan hasil.
-        for pos2 in pos_op + 2..tokens.len() {
-            let Some((nama2, faktor2, kelompok2, terpakai2)) = urai_satuan_di(&tokens, pos2) else {
-                continue;
-            };
-            let Some(nilai2) = evaluasi(&tokens[pos_op + 1..pos2].join(" ")) else {
-                continue;
-            };
-            let sisa: Vec<&str> = tokens[pos2 + terpakai2..]
-                .iter()
-                .map(String::as_str)
-                .filter(|t| !PENGISI_AKHIR.contains(t))
-                .collect();
-            let satuan_hasil = match sisa.as_slice() {
-                [] | ["berapa"] => (nama1, faktor1, kelompok1),
-                ["berapa", ..] => {
-                    let sisa_tokens: Vec<String> =
-                        sisa[1..].iter().map(|t| t.to_string()).collect();
-                    match urai_satuan_di(&sisa_tokens, 0) {
-                        Some((nama, faktor, kelompok, terpakai))
-                            if terpakai == sisa_tokens.len() =>
-                        {
-                            (nama, faktor, kelompok)
-                        }
-                        _ => continue,
-                    }
-                }
-                _ => continue,
-            };
-            // Pola utuh cocok; kelompok beda berarti tolak
-            // total, bukan serahkan ke konversi.
-            if kelompok2 != kelompok1 || satuan_hasil.2 != kelompok1 {
-                return Kuantitas::Tolak;
-            }
-            let basis = if tambah {
-                nilai1 * faktor1 + nilai2 * faktor2
-            } else {
-                nilai1 * faktor1 - nilai2 * faktor2
-            };
-            let hasil = basis / satuan_hasil.1;
-            if !hasil.is_finite() {
-                return Kuantitas::Tolak;
-            }
-            return Kuantitas::Jawab(HasilHitung {
-                nilai: hasil,
-                jawaban: format!(
-                    "{} {} {} {} {} = {} {}, Bos.",
-                    format_angka(nilai1),
-                    nama1,
-                    if tambah { "ditambah" } else { "dikurangi" },
-                    format_angka(nilai2),
-                    nama2,
-                    format_angka(hasil),
-                    satuan_hasil.0
-                ),
-            });
-        }
+    match urai_suku_rantai(&tokens, 0, &mut Vec::new(), &mut Vec::new()) {
+        Kuantitas::BukanPola if tampak_rantai_gagal(&tokens) => Kuantitas::Tolak,
+        hasil => hasil,
     }
-    Kuantitas::BukanPola
+}
+
+/// Bentuk yang tampak rantai kuantitas tetapi gagal terurai
+/// utuh: ada satuan sebelum operator tambah/kurang/kali/bagi
+/// dan satuan lain sesudahnya ("dua jam ditambah kurang
+/// lebih tiga puluh menit berapa menit", "2 jam kali ini
+/// ditambah 30 menit berapa menit", "2 jam ditambah 30
+/// berapa menit"). Bentuk itu ditolak total; menyerahkannya
+/// ke konversi akan menjawab satuan pertama ke satuan
+/// terakhir sambil mengabaikan suku di tengahnya. Operator
+/// sebelum satuan pertama ("tambah dua jam berapa menit",
+/// "dua tambah dua jam berapa menit") bukan rantai, jadi
+/// tidak ikut ditolak.
+fn tampak_rantai_gagal(tokens: &[String]) -> bool {
+    let posisi_satuan: Vec<usize> = (0..tokens.len())
+        .filter(|&i| urai_satuan_di(tokens, i).is_some())
+        .collect();
+    tokens.iter().enumerate().any(|(i, t)| {
+        // Simbol garis miring dan bintang tidak ikut: garis
+        // miring adalah bagian satuan kecepatan ("km/jam
+        // berapa m/detik" konversi sah, bukan rantai gagal).
+        let operator = operator_tambah_kurang(t).is_some()
+            || matches!(t.as_str(), "kali" | "dikali" | "bagi" | "dibagi");
+        operator && posisi_satuan.iter().any(|&s| s < i) && posisi_satuan.iter().any(|&s| s > i)
+    })
 }
 
 /// Apakah teks tampak pertanyaan hitung.
