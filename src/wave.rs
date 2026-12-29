@@ -776,10 +776,28 @@ impl WaveState {
             .skills()
             .values()
             .map(|skill| {
+                // Tampilkan nilai asal, bukan penanda slot mentah:
+                // "siapkan chrome" / "buka chrome", bukan slotapp.
+                let (app_asal, angka_asal) = self
+                    .skill_const
+                    .get(&skill.name)
+                    .cloned()
+                    .unwrap_or((None, None));
+                let isi = |teks: &str| {
+                    let mut out = teks.to_string();
+                    if let Some(app) = &app_asal {
+                        out = out.replace("slotapp", app).replace("{app}", app);
+                    }
+                    if let Some(angka) = &angka_asal {
+                        out = out.replace("slotangka", angka).replace("{angka}", angka);
+                    }
+                    out
+                };
+                let langkah: Vec<String> = skill.steps.iter().map(|l| isi(l)).collect();
                 (
-                    skill.name.clone(),
+                    isi(&skill.name),
                     crate::pilar::meta_skill(&skill.name, &skill.steps, apps),
-                    skill.steps.clone(),
+                    langkah,
                 )
             })
             .collect()
@@ -788,6 +806,30 @@ impl WaveState {
     /// Hapus fisik satu skill cache + konstanta + cermin
     /// semantiknya, lalu persist + gosok karantina.
     pub fn hapus_skill(&mut self, nama: &str) -> bool {
+        // Nama tampil terisi nilai asal ("siapkan chrome");
+        // kunci tersimpan termasker ("siapkan slotapp").
+        let nama = self
+            .learn
+            .skills()
+            .keys()
+            .find(|kunci| {
+                let (app, angka) = self
+                    .skill_const
+                    .get(*kunci)
+                    .cloned()
+                    .unwrap_or((None, None));
+                let mut tampil = (*kunci).clone();
+                if let Some(app) = app {
+                    tampil = tampil.replace("slotapp", &app);
+                }
+                if let Some(angka) = angka {
+                    tampil = tampil.replace("slotangka", &angka);
+                }
+                tampil == nama || *kunci == nama
+            })
+            .cloned()
+            .unwrap_or_else(|| nama.to_string());
+        let nama = nama.as_str();
         let terhapus = self.learn.hapus_skill(nama);
         if !terhapus {
             return false;

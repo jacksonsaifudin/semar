@@ -6,9 +6,11 @@
 //! Ini penyaring "suara siapa yang terdengar", BUKAN autentikasi
 //! kriptografis: rekaman suara Bos yang diputar di ruangan yang sama
 //! masih bisa lolos, dan mikrofon/ruangan yang sangat berbeda bisa
-//! menolak Bos sendiri. Karena itu profil hanya mempersempit siapa
-//! yang boleh memerintah lewat suara; suara tidak cocok gagal
-//! jujur dan teks/HUD tetap jalan seperti biasa.
+//! menolak Bos sendiri. Secara bawaan profil TIDAK menahan perintah
+//! siapa pun (mode Bebas, aturan pemilik tanpa izin); profil baru
+//! menjadi gerbang bila pemilik sendiri menyalakan
+//! `SEMAR_VOICE_GATE=terkunci` (lihat `voice_gate`), dan saat itu
+//! pun teks/HUD serta berhenti darurat tetap jalan seperti biasa.
 //!
 //! Aturan keras:
 //! - Pendaftaran butuh minimal 3 contoh yang saling mirip; contoh

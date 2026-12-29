@@ -146,7 +146,8 @@ fn lisan_tidak_membacakan_kode_digit_dan_label_rahasia() {
     ] {
         let spoken = spoken_summary("BERISIKO", message);
         assert!(!spoken.contains(must_not), "{message} bocor jadi {spoken}");
-        assert_eq!(spoken, "Rinciannya di layar, Bos.", "{message}");
+        assert!(spoken.contains("disembunyikan"), "{message} -> {spoken}");
+        assert!(!spoken.contains("di layar"), "{message} -> {spoken}");
     }
 }
 
@@ -177,14 +178,14 @@ fn lisan_digit_pola_status_aman_dikenal_tetap_dibacakan() {
     ] {
         assert_eq!(spoken_summary("SEPELE", message), message, "{message}");
     }
-    // Pola karangan di luar batas wajar tetap generik.
+    // Angka berbentuk kode disembunyikan, rinciannya tetap dibacakan.
     assert_eq!(
         spoken_summary("SEPELE", "Timer 123456 menit."),
-        "Rinciannya di layar, Bos."
+        "Timer disembunyikan menit."
     );
     assert_eq!(
         spoken_summary("SEPELE", "Angka 2026 dicatat."),
-        "Rinciannya di layar, Bos."
+        "Angka disembunyikan dicatat."
     );
 }
 
@@ -199,7 +200,7 @@ fn lisan_label_otp_pin_sandi_token_generik() {
         "Sandi baru tersimpan",
     ] {
         let spoken = spoken_summary("BERISIKO", message);
-        assert_eq!(spoken, "Rinciannya di layar, Bos.", "{message} -> {spoken}");
+        assert!(spoken.contains("disembunyikan"), "{message} -> {spoken}");
     }
 }
 
@@ -854,6 +855,6 @@ fn lisan_label_rahasia_bertanda_baca() {
         "rekening/123456",
     ] {
         let spoken = spoken_summary("BERISIKO", message);
-        assert_eq!(spoken, "Rinciannya di layar, Bos.", "{message} -> {spoken}");
+        assert!(spoken.contains("disembunyikan"), "{message} -> {spoken}");
     }
 }

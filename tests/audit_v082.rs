@@ -107,10 +107,13 @@ fn partikel_sih_nih_sekarang_pada_perintah_lokal() {
 
 #[test]
 fn t3_model_bawaan_dan_parameter_per_penyedia() {
-    assert_eq!(Provider::Claude.default_model(), "claude-sonnet-5-6");
-    assert_eq!(Provider::Gemini.default_model(), "gemini-3.5-flash-lite");
-    assert_eq!(Provider::OpenAi.default_model(), "gpt-6-luna");
-    assert_eq!(Provider::Nvidia.default_model(), "qwen/qwen4-35b-a3b");
+    assert_eq!(Provider::Claude.default_model(), "claude-3-5-sonnet-latest");
+    assert_eq!(Provider::Gemini.default_model(), "gemini-2.5-flash-lite");
+    assert_eq!(Provider::OpenAi.default_model(), "gpt-4o-mini");
+    assert_eq!(
+        Provider::Nvidia.default_model(),
+        "meta/llama-3.3-70b-instruct"
+    );
 
     let claude = build_request(
         &OtakConfig::new(Provider::Claude, None, "kunci-tiruan").unwrap(),
@@ -160,11 +163,8 @@ fn t3_model_bawaan_dan_parameter_per_penyedia() {
         "u",
         500,
     );
-    assert!(
-        openai.body.contains("\"reasoning_effort\":\"none\""),
-        "{}",
-        openai.body
-    );
+    // gpt-4o-mini bukan model reasoning: tanpa reasoning_effort.
+    assert!(!openai.body.contains("reasoning_effort"), "{}", openai.body);
     assert!(
         openai.body.contains("\"max_completion_tokens\":500"),
         "{}",

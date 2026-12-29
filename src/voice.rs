@@ -164,7 +164,7 @@ pub fn voice_cooldown_key(raw: &str) -> String {
     }
 }
 
-const MAX_SPOKEN_CHARS: usize = 220;
+const MAX_SPOKEN_CHARS: usize = 4000;
 
 fn truncate_spoken(text: &str) -> String {
     if text.chars().count() <= MAX_SPOKEN_CHARS {
@@ -389,14 +389,45 @@ fn spoken_word_is_plain(word: &str, prev: Option<&str>, next: Option<&str>) -> b
         ))
 }
 
-/// Baris hanya dibacakan apa adanya bila SEMUA katanya polos,
-/// dinilai dengan konteks kata tetangganya (pola digit aman).
-fn spoken_line_is_plain(line: &str) -> bool {
+/// Rincian lisan: SEMAR membacakan rincian jawaban di layar,
+/// bukan cuma bilang "rinciannya di layar" (perintah Bos).
+/// Seluruh baris jawaban dibacakan, termasuk kegagalan,
+/// klarifikasi, daftar, dan isi yang diminta Bos. Yang tetap
+/// disembunyikan hanya kata berbentuk rahasia (token, kata
+/// sandi, OTP, URL, path, hash): kata itu diganti
+/// "disembunyikan", sisa rinciannya tetap dibacakan utuh.
+/// Teks yang diketik tidak dibacakan ulang (bisa kata sandi).
+pub fn spoken_summary(classification: &str, message: &str) -> String {
+    let bersih: Vec<String> = message
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(spoken_line_redacted)
+        .collect();
+    if bersih.is_empty() {
+        return "Tidak ada rincian, Bos.".to_string();
+    }
+    let mut out = bersih.join("\n");
+    let first_lower = out.to_lowercase();
+    if classification == "KLARIFIKASI" && !first_lower.starts_with("belum jalan") {
+        out = format!("Belum jalan, Bos. {out}");
+    } else if classification == "GAGAL" && !first_lower.starts_with("gagal") {
+        out = format!("Gagal, Bos. {out}");
+    }
+    truncate_spoken(&out)
+}
+
+/// Satu baris rincian siap dibacakan: kata polos apa adanya,
+/// kata berbentuk rahasia diganti "disembunyikan" (berurutan
+/// digabung satu), pasangan angka berurutan (bentuk OTP/kartu
+/// terpecah spasi) ikut disembunyikan.
+fn spoken_line_redacted(line: &str) -> String {
+    if line.strip_prefix("Mengetik").is_some_and(|rest| {
+        rest.is_empty() || rest.starts_with(|c: char| c.is_whitespace() || c == ':')
+    }) {
+        return "Teks sudah diketik, Bos.".to_string();
+    }
     let words: Vec<&str> = line.split_whitespace().collect();
-    // Dua token angka berurutan atau lebih adalah bentuk
-    // OTP/nomor kartu yang dipecah spasi ("kode 12 34 56",
-    // "4111 1111"), walau tiap tokennya sendiri pendek dan
-    // tampak polos. Satu angka dalam kalimat status tetap boleh.
     let numeric = |word: &str| {
         let core = word
             .trim_matches(|c| matches!(c, '.' | ',' | ':' | ';' | '!' | '?' | '(' | ')'))
@@ -406,134 +437,46 @@ fn spoken_line_is_plain(line: &str) -> bool {
             });
         !core.is_empty() && core.chars().all(|c| c.is_ascii_digit())
     };
-    if words
-        .windows(2)
-        .any(|pair| numeric(pair[0]) && numeric(pair[1]))
-    {
-        return false;
+    let mut out: Vec<&str> = Vec::new();
+    let mut sembunyikan_berikutnya = false;
+    for (i, word) in words.iter().enumerate() {
+        let prev = i.checked_sub(1).and_then(|j| words.get(j)).copied();
+        let next = words.get(i + 1).copied();
+        let pair_numeric =
+            numeric(word) && (prev.is_some_and(numeric) || next.is_some_and(numeric));
+        let polos = !pair_numeric && spoken_word_is_plain(word, prev, next);
+        if polos && !sembunyikan_berikutnya {
+            out.push(word);
+        } else if out.last() != Some(&"disembunyikan") {
+            out.push("disembunyikan");
+        }
+        // Kata sesudah label rahasia murni huruf ("pasword
+        // kucing", "token abc") adalah nilai rahasianya sendiri:
+        // ikut disembunyikan walau bentuknya kata biasa.
+        let inti =
+            word.trim_matches(|c| matches!(c, '.' | ',' | ':' | ';' | '!' | '?' | '(' | ')'));
+        sembunyikan_berikutnya =
+            !polos && !inti.is_empty() && inti.chars().all(|c| c.is_alphabetic());
     }
-    !words.is_empty()
-        && words.iter().enumerate().all(|(i, word)| {
-            spoken_word_is_plain(
-                word,
-                i.checked_sub(1).and_then(|j| words.get(j)).copied(),
-                words.get(i + 1).copied(),
-            )
-        })
+    out.join(" ")
 }
 
-/// Ringkasan lisan yang aman dibacakan keras-keras: tidak pernah
-/// membacakan isi berkas, daftar berkas, teks notifikasi, URL, hash,
-/// atau token. Speaker adalah kanal publik di ruangan.
-pub fn spoken_summary(classification: &str, message: &str) -> String {
-    // Alasan penolakan/kegagalan bisa memuat kata yang diketik atau
-    // diucapkan pengguna (termasuk kata sandi yang salah tempat) dan
-    // nama dari backend. Speaker adalah kanal publik: generik saja,
-    // rincian persisnya tetap tampil di layar.
-    let first_line = message.lines().next().unwrap_or("").trim();
-    let first_lower = first_line.to_lowercase();
-    if classification == "KLARIFIKASI" || first_lower.starts_with("belum jalan") {
-        return "Belum jalan, Bos. Perlu disebut lebih persis; rinciannya di layar.".to_string();
-    }
-    if classification == "GAGAL" || first_lower.starts_with("gagal") {
-        return "Gagal, Bos. Rinciannya di layar.".to_string();
-    }
-    // Hanya klasifikasi yang dikenal yang boleh dibacakan; label
-    // asing diperlakukan generik.
-    if !matches!(classification, "SEPELE" | "BERISIKO") {
-        return "Rinciannya di layar, Bos.".to_string();
-    }
-    // Judul jendela, nama elemen, isi berkas, teks notifikasi, dan
-    // path tangkapan layar tidak pernah dibacakan: speaker adalah
-    // kanal publik di ruangan. Awalan yang dikenal ini diganti
-    // kalimat generik yang tetap memberi tahu Bos hasilnya.
-    let generic = if first_line.starts_with("Fakta")
-        && first_line[5..].starts_with(|c: char| c.is_whitespace() || c == ':')
-        || first_line.starts_with("Memori")
-            && first_line[6..]
-                .starts_with(|c: char| c.is_whitespace() || c == ':' || c == '[' || c == '\'')
-    {
-        // Isi fakta/memori tersimpan adalah data pemilik yang
-        // bisa memuat apa pun dengan kata yang tampak polos;
-        // jangan pernah dibacakan keras-keras.
-        Some("Catatan tersimpan tampil di layar, Bos.")
-    } else if first_line.starts_with("Isi sandbox") || first_line.starts_with("Sandbox kosong") {
-        Some("Daftar berkas sandbox sudah tampil di layar, Bos.")
-    } else if first_line.starts_with("Isi ") || first_line.starts_with("Isi:") {
-        Some("Isi berkas sudah tampil di layar, Bos.")
-    } else if first_line.starts_with("Notifikasi") {
-        Some("Notifikasi dicatat, Bos.")
-    } else if first_line.starts_with("Daftar jendela") || first_line.starts_with("Jendela aktif") {
-        Some("Keadaan jendela sudah tampil di layar, Bos.")
-    } else if first_line.starts_with("Daftar elemen") {
-        Some("Daftar elemen sudah tampil di layar, Bos.")
-    } else if first_line.starts_with("Selesai: tombol") {
-        Some("Tombol sudah diaktifkan, Bos. Rinciannya di layar.")
-    } else if first_line.starts_with("Dijalankan tetapi tidak terverifikasi: tombol") {
-        Some("Tombol dijalankan tetapi belum terverifikasi, Bos. Periksa layar.")
-    } else if first_line.strip_prefix("Mengetik").is_some_and(|rest| {
-        rest.is_empty() || rest.starts_with(|c: char| c.is_whitespace() || c == ':')
-    }) {
-        // Teks yang diketik tidak pernah dibacakan ulang: bisa kata
-        // sandi/frasa yang seluruh katanya tampak polos.
-        Some("Teks sudah diketik, Bos.")
-    } else if first_line.starts_with("Selesai: teks diketik di kolom") {
-        Some("Teks sudah diketik di kolom, Bos.")
-    } else if first_line.starts_with("Dijalankan tetapi tidak terverifikasi: teks") {
-        Some("Teks dijalankan tetapi belum terverifikasi, Bos. Periksa layar.")
-    } else if first_line.starts_with("Selesai: file") {
-        Some("Berkas sudah dibuat di sandbox, Bos.")
-    } else if first_line.starts_with("Selesai: membuka") {
-        Some("Halaman sudah dibuka, Bos.")
-    } else if first_line.starts_with("Selesai: tangkapan layar") {
-        Some("Tangkapan layar tersimpan di sandbox, Bos.")
-    } else if first_line.starts_with("Dijalankan tetapi tidak terverifikasi: tangkapan") {
-        Some("Tangkapan layar belum terverifikasi, Bos. Periksa layar.")
-    } else if first_line.starts_with("Volume bisu/nyala") {
-        // Label sah satu-satunya yang mengandung garis miring;
-        // garis miring lain tetap dianggap path.
-        Some(if first_line.contains("Tidak terverifikasi") {
-            "Volume bisu atau nyala diubah tetapi belum terverifikasi, Bos. Periksa layar."
-        } else {
-            "Volume bisu atau nyala diubah, Bos."
-        })
-    } else if first_line.starts_with("Dijalankan tetapi tidak terverifikasi: tutup aplikasi") {
-        Some("Aplikasi dijalankan untuk ditutup tetapi belum terverifikasi, Bos. Periksa layar.")
-    } else {
-        None
-    };
-    if let Some(text) = generic {
-        return text.to_string();
-    }
-    // Allowlist: baris dibacakan apa adanya hanya bila setiap
-    // katanya kata/angka kalimat biasa (mis. "Volume dinaikkan.",
-    // "Firefox dibuka."). Satu kata berisiko saja — path Windows,
-    // email, domain, nama berkas, token — mengganti SELURUH baris
-    // menjadi generik, supaya sisa kalimat tidak membocorkan
-    // konteks rahasianya.
-    if !spoken_line_is_plain(first_line) {
-        return "Rinciannya di layar, Bos.".to_string();
-    }
-    truncate_spoken(first_line)
-}
-
-/// Profil suara SEMAR. Bawaan robot: nada rendah dan tempo
-/// sedikit lambat seperti mesin yang bicara, tetap jelas.
-/// Normal adalah suara TTS apa adanya. Pilihan HUD tersimpan
-/// di browser; TTS sistem dipilih lewat `semar say --suara`
-/// atau variabel SEMAR_SUARA.
+/// Profil suara SEMAR. Bawaan robot pria wayang Semar: nada
+/// sangat rendah dan tempo lambat berwibawa, tetap jelas.
+/// Bukan suara perempuan: pemilih suara HUD/SAPI mengutamakan
+/// suara pria Indonesia (Andika/Ardi) dan menghindari suara
+/// perempuan (Gadis dan sejenisnya). Suara normal dihapus
+/// total (perintah Bos): tidak ada pilihan suara lain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum VoiceProfile {
     #[default]
     Robot,
-    Normal,
 }
 
 impl VoiceProfile {
     pub fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "robot" => Some(Self::Robot),
-            "normal" => Some(Self::Normal),
             _ => None,
         }
     }
@@ -541,7 +484,6 @@ impl VoiceProfile {
     pub fn label(self) -> &'static str {
         match self {
             Self::Robot => "robot",
-            Self::Normal => "normal",
         }
     }
 
@@ -552,29 +494,22 @@ impl VoiceProfile {
     /// plus bunyi servo WebAudio pendamping yang sangat pendek.
     pub fn hud_pitch(self) -> f32 {
         match self {
-            Self::Robot => 0.3,
-            Self::Normal => 0.9,
+            Self::Robot => 0.1,
         }
     }
 
     /// Tempo speechSynthesis HUD (1 = normal).
     pub fn hud_rate(self) -> f32 {
         match self {
-            Self::Robot => 0.88,
-            Self::Normal => 0.98,
+            Self::Robot => 0.72,
         }
     }
 
     pub fn settings(self) -> TtsSettings {
         match self {
             Self::Robot => TtsSettings {
-                rate_wpm: 138,
-                pitch: 12,
-                profile: self,
-            },
-            Self::Normal => TtsSettings {
-                rate_wpm: 165,
-                pitch: 50,
+                rate_wpm: 115,
+                pitch: 5,
                 profile: self,
             },
         }
@@ -607,7 +542,7 @@ impl TtsSettings {
         let settings = Self {
             rate_wpm,
             pitch,
-            profile: VoiceProfile::Normal,
+            profile: VoiceProfile::Robot,
         };
         settings.validate()?;
         Ok(settings)
@@ -769,7 +704,7 @@ fn windows_powershell_path() -> Option<std::path::PathBuf> {
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 #[cfg_attr(target_os = "windows", allow(dead_code))]
 fn powershell_tts_script(sapi_rate: i32) -> String {
-    powershell_tts_script_profile(sapi_rate, VoiceProfile::Normal)
+    powershell_tts_script_profile(sapi_rate, VoiceProfile::Robot)
 }
 
 /// Skrip SAPI per profil. Robot memakai SSML prosody nada
@@ -777,20 +712,24 @@ fn powershell_tts_script(sapi_rate: i32) -> String {
 /// sendiri (SecurityElement.Escape) sebelum masuk SSML, jadi
 /// teks tidak pernah menjadi markup. Teks tetap dari stdin.
 fn powershell_tts_script_profile(sapi_rate: i32, profile: VoiceProfile) -> String {
-    let speak = match profile {
-        VoiceProfile::Normal => "$s.Speak($t)".to_string(),
-        VoiceProfile::Robot => "$e=[System.Security.SecurityElement]::Escape($t); \
+    let _ = profile;
+    let speak = "$e=[System.Security.SecurityElement]::Escape($t); \
              $s.SpeakSsml(\"<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' \
-             xml:lang='id-ID'><prosody pitch='x-low' rate='-15%'>$e</prosody></speak>\")"
-            .to_string(),
-    };
+             xml:lang='id-ID'><prosody pitch='x-low' rate='-30%'>$e</prosody></speak>\")"
+        .to_string();
     format!(
         "[Console]::InputEncoding=[System.Text.Encoding]::UTF8; \
          $t=[Console]::In.ReadToEnd(); Add-Type -AssemblyName System.Speech; \
          $s=New-Object System.Speech.Synthesis.SpeechSynthesizer; $s.Rate={sapi_rate}; \
+         $pilih=$null; $cadangan=$null; \
          foreach($v in $s.GetInstalledVoices()){{ \
-           if($v.VoiceInfo.Culture.Name -like 'id*'){{ $s.SelectVoice($v.VoiceInfo.Name); break }} \
-         }}; {speak}"
+           $n=$v.VoiceInfo.Name; \
+           if($v.VoiceInfo.Culture.Name -like 'id*'){{ \
+             if($n -match 'Andika|Ardi'){{ $pilih=$n; break }} \
+             if(-not $cadangan){{ $cadangan=$n }} \
+           }} \
+         }}; \
+         if($pilih){{ $s.SelectVoice($pilih) }} elseif($cadangan){{ $s.SelectVoice($cadangan) }}; {speak}"
     )
 }
 
@@ -896,11 +835,7 @@ pub fn speak_system_with(text: &str, settings: TtsSettings) -> Result<(), String
     // ini ditambah sesudah sanitasi teks pemilik (markup dari
     // teks pemilik sendiri sudah dibuang sanitasi).
     #[cfg(target_os = "macos")]
-    let text = if settings.profile == VoiceProfile::Robot {
-        format!("[[pbas 25]] {text}")
-    } else {
-        text
-    };
+    let text = format!("[[pbas 15]] {text}");
     #[cfg(target_os = "windows")]
     let mut command = {
         let Some(powershell) = windows_powershell_path() else {
@@ -935,11 +870,7 @@ pub fn speak_system_with(text: &str, settings: TtsSettings) -> Result<(), String
             // sangat rendah. Varian tak dikenal diabaikan
             // espeak-ng dengan aman (tetap bicara), jadi mesin
             // tanpa data varian tidak kehilangan suara.
-            let voice = if settings.profile == VoiceProfile::Robot {
-                "id+m1"
-            } else {
-                "id"
-            };
+            let voice = "id+m1";
             cmd.args([
                 "-v",
                 voice,

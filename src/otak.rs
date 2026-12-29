@@ -3,13 +3,16 @@
 //! tanpa token bersama manual.
 //!
 //! Bos menempel API key sekali di panel. Kunci tersimpan lokal
-//! (0600 di Unix; ACL pengguna di Windows sejauh bisa), tidak
+//! (0600 di Unix; di Windows terenkripsi DPAPI per-pengguna
+//! plus ACL pengguna sejauh bisa; berkas plaintext lama tetap
+//! terbaca dan dimigrasikan ke bungkus DPAPI saat dimuat), tidak
 //! pernah ditampilkan lagi, dan bisa diganti/dihapus dari panel.
 //! Panggilan HTTPS memakai curl bawaan OS (curl.exe di Windows,
 //! curl di Linux) sebagai subprocess; kunci dikirim lewat stdin
 //! (berkas konfigurasi curl), tidak pernah lewat argumen proses.
 //!
 //! Penyedia preset: NVIDIA, Gemini, OpenAI, OpenRouter, Groq,
+//! Cloudflare Workers AI (butuh Account ID + API token),
 //! Cerebras, Together, DeepSeek, Mistral, dan xAI lewat format
 //! kompatibel OpenAI; Claude lewat Anthropic Messages API; Lokal
 //! (Ollama/llama.cpp/LM Studio di komputer Bos sendiri,
@@ -30,7 +33,7 @@ use crate::mandor::{
 use crate::routing::ModelTier;
 
 /// Batas keras anti-menggantung. Uji live 27 Des 2026 (prompt
-/// satu kata): model bawaan NVIDIA qwen/qwen4-35b-a3b menjawab
+/// satu kata): model NVIDIA sebelumnya menjawab
 /// HTTP 200 dalam 3.580 ms, sedangkan bawaan lama
 /// z-ai/glm-5.3-flash timeout pada 35.070 ms. Batas 15 detik
 /// per percobaan memberi ruang jaringan lambat
@@ -41,7 +44,21 @@ use crate::routing::ModelTier;
 pub const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(15);
 pub const PLAN_DEADLINE: Duration = Duration::from_secs(25);
 pub const PATCH_DEADLINE: Duration = Duration::from_secs(15);
-pub const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// Batas membuka sambungan curl. Dulu 5 detik: di laptop Bos
+/// sambungan ke Groq putus pada 5.011 ms padahal pesan galat
+/// mengklaim 16 detik (itu --max-time total). 10 detik memberi
+/// ruang jaringan lambat; timeout sambungan diulang sekali
+/// karena sambungan belum terbuka (belum ada yang terkirim).
+pub const CONNECT_TIMEOUT_CURL_DETIK: u64 = 10;
+/// Batas total satu panggilan curl biasa (--max-time).
+pub const MAX_TIME_CURL_DETIK: u64 = 16;
+/// Total tes sambungan: 2 percobaan (retry sekali khusus
+/// timeout sambungan/429/5xx) + jeda, tetap berbatas.
+pub const TEST_TIMEOUT: Duration = Duration::from_secs(35);
+/// Watchdog satu percobaan tes: sedikit di atas --max-time
+/// curl supaya pesan curl yang jujur yang tampil, bukan
+/// watchdog yang memotong duluan.
+pub const TEST_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(17);
 pub const PLAN_MAX_TOKENS: u32 = 500;
 pub const PATCH_MAX_TOKENS: u32 = 400;
 
@@ -106,6 +123,10 @@ pub enum Provider {
     DeepSeek,
     Mistral,
     Xai,
+    /// Cloudflare Workers AI: endpoint OpenAI-compatible
+    /// per akun, jadi selain API token wajib Account ID
+    /// (kolom tersendiri di panel, bukan base URL bebas).
+    Cloudflare,
     /// Base URL + model + kunci isi Bos, format kompatibel OpenAI.
     KustomOpenAi,
     /// Base URL + model + kunci isi Bos, format Anthropic
@@ -132,6 +153,9 @@ impl Provider {
             "deepseek" => Some(Self::DeepSeek),
             "mistral" | "mistral ai" => Some(Self::Mistral),
             "xai" | "x.ai" | "grok" => Some(Self::Xai),
+            "cloudflare" | "workers ai" | "cloudflare workers ai" | "workers-ai" => {
+                Some(Self::Cloudflare)
+            }
             "kustom" | "kustom-openai" | "custom" | "custom-openai" => Some(Self::KustomOpenAi),
             "kustom-anthropic" | "custom-anthropic" => Some(Self::KustomAnthropic),
             "lokal" | "ollama" | "llama.cpp" | "lm studio" | "lmstudio" | "lm-studio" => {
@@ -154,6 +178,7 @@ impl Provider {
             Self::DeepSeek => "deepseek",
             Self::Mistral => "mistral",
             Self::Xai => "xai",
+            Self::Cloudflare => "cloudflare",
             Self::KustomOpenAi => "kustom-openai",
             Self::KustomAnthropic => "kustom-anthropic",
             Self::Lokal => "lokal",
@@ -173,6 +198,7 @@ impl Provider {
             Self::DeepSeek => "DeepSeek",
             Self::Mistral => "Mistral",
             Self::Xai => "xAI",
+            Self::Cloudflare => "Cloudflare Workers AI",
             Self::KustomOpenAi => "Kustom (OpenAI-compatible)",
             Self::KustomAnthropic => "Kustom (Anthropic-compatible)",
             Self::Lokal => "Lokal (Ollama)",
@@ -181,21 +207,83 @@ impl Provider {
 
     pub fn default_model(self) -> &'static str {
         match self {
-            Self::Nvidia => "qwen/qwen4-35b-a3b",
-            Self::Gemini => "gemini-3.5-flash-lite",
-            Self::OpenAi => "gpt-6-luna",
-            Self::Claude => "claude-sonnet-5-6",
-            Self::OpenRouter => "openrouter/auto",
-            Self::Groq => "llama-3.3-70b-versatile",
-            Self::Cerebras => "llama-3.3-70b",
+            Self::Nvidia => "meta/llama-3.3-70b-instruct",
+            Self::Gemini => "gemini-2.5-flash-lite",
+            Self::OpenAi => "gpt-4o-mini",
+            Self::Claude => "claude-3-5-sonnet-latest",
+            Self::OpenRouter => "openrouter/free",
+            // llama-3.3-70b-versatile dimatikan Groq 16 Agu 2026
+            // untuk tier gratis/developer; pengganti resmi
+            // docs Groq: openai/gpt-oss-120b (produksi).
+            Self::Groq => "openai/gpt-oss-120b",
+            Self::Cerebras => "gpt-oss-120b",
             Self::Together => "meta-llama/Llama-3.3-70B-Instruct-Turbo",
             Self::DeepSeek => "deepseek-chat",
             Self::Mistral => "mistral-small-latest",
             Self::Xai => "grok-4",
+            // Nama persis katalog resmi Cloudflare Workers AI
+            // (developers.cloudflare.com/workers-ai/models).
+            Self::Cloudflare => "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
             // Kustom tidak punya model bawaan: Bos wajib mengisi.
             Self::KustomOpenAi | Self::KustomAnthropic => "",
             Self::Lokal => "llama3.2",
         }
+    }
+
+    /// Model gratisan (tier gratis/trial resmi penyedia) urut
+    /// prioritas failover. Kosong = penyedia tidak punya
+    /// gratisan permanen (OpenAI/Claude/Together/DeepSeek/xAI/
+    /// kustom): panel menandainya jujur, bawaan tetap model
+    /// termurah yang sah. Daftar ini juga sumber dropdown
+    /// panel; katalog gratis berputar, failover menutup yang mati.
+    pub fn free_models(self) -> &'static [&'static str] {
+        match self {
+            Self::Nvidia => &[
+                "meta/llama-3.3-70b-instruct",
+                "meta/llama-3.1-8b-instruct",
+                "nvidia/llama-3.1-nemotron-70b-instruct",
+            ],
+            Self::Gemini => &["gemini-2.5-flash-lite", "gemini-2.5-flash"],
+            Self::OpenRouter => &[
+                "openrouter/free",
+                "nvidia/nemotron-3-ultra-550b-a55b:free",
+                "google/gemma-4-26b-a4b-it:free",
+                "cohere/north-mini-code:free",
+            ],
+            Self::Groq => &[
+                "openai/gpt-oss-120b",
+                "openai/gpt-oss-20b",
+                "qwen/qwen3.8-27b",
+            ],
+            // Cerebras: trial $5 (kartu wajib, 30 hari), bukan
+            // gratis permanen; model lama llama-3.3-70b mati.
+            Self::Cerebras => &["gpt-oss-120b", "qwen-3.8-27b"],
+            Self::Mistral => &["mistral-small-latest"],
+            Self::Cloudflare => &[
+                "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+                "@cf/meta/llama-3.1-8b-instruct",
+            ],
+            Self::Lokal => &["llama3.2", "qwen2.5:3b", "llama3.2:1b"],
+            Self::OpenAi
+            | Self::Claude
+            | Self::Together
+            | Self::DeepSeek
+            | Self::Xai
+            | Self::KustomOpenAi
+            | Self::KustomAnthropic => &[],
+        }
+    }
+
+    /// Kandidat failover: model terkonfigurasi dulu, lalu model
+    /// gratis lain penyedia yang sama (satu kunci yang sama).
+    pub fn kandidat_model(self, terkonfigurasi: &str) -> Vec<String> {
+        let mut hasil = vec![terkonfigurasi.to_string()];
+        for model in self.free_models() {
+            if *model != terkonfigurasi {
+                hasil.push((*model).to_string());
+            }
+        }
+        hasil
     }
 
     pub fn endpoint(self) -> &'static str {
@@ -213,6 +301,12 @@ impl Provider {
             Self::DeepSeek => "https://api.deepseek.com/v1/chat/completions",
             Self::Mistral => "https://api.mistral.ai/v1/chat/completions",
             Self::Xai => "https://api.x.ai/v1/chat/completions",
+            // Templat: {account_id} diganti Account ID Bos di
+            // OtakConfig::endpoint; tanpa itu URL ini tidak
+            // pernah dipanggil apa adanya.
+            Self::Cloudflare => {
+                "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1/chat/completions"
+            }
             // Kustom: endpoint diturunkan dari base URL Bos
             // (OtakConfig::endpoint); tidak ada bawaan.
             Self::KustomOpenAi | Self::KustomAnthropic => "",
@@ -232,6 +326,12 @@ impl Provider {
 
     pub fn is_custom(self) -> bool {
         matches!(self, Self::KustomOpenAi | Self::KustomAnthropic)
+    }
+
+    /// Preset yang endpoint-nya per akun sehingga wajib
+    /// Account ID selain API token (Cloudflare Workers AI).
+    pub fn needs_account_id(self) -> bool {
+        matches!(self, Self::Cloudflare)
     }
 
     /// Format kabel penyedia: menentukan header auth, bentuk
@@ -254,7 +354,7 @@ impl Provider {
     /// Semua preset tetap (endpoint + model bawaan diketahui).
     /// Kustom tidak ikut: ia butuh base URL + model dari Bos,
     /// jadi tidak bisa dibangun dari preset saja.
-    pub fn all() -> [Provider; 12] {
+    pub fn all() -> [Provider; 13] {
         [
             Self::Nvidia,
             Self::Gemini,
@@ -267,12 +367,13 @@ impl Provider {
             Self::DeepSeek,
             Self::Mistral,
             Self::Xai,
+            Self::Cloudflare,
             Self::Lokal,
         ]
     }
 
     /// Preset tetap + dua kustom: daftar pilihan panel.
-    pub fn all_with_custom() -> [Provider; 14] {
+    pub fn all_with_custom() -> [Provider; 15] {
         [
             Self::Nvidia,
             Self::Gemini,
@@ -285,6 +386,7 @@ impl Provider {
             Self::DeepSeek,
             Self::Mistral,
             Self::Xai,
+            Self::Cloudflare,
             Self::Lokal,
             Self::KustomOpenAi,
             Self::KustomAnthropic,
@@ -746,12 +848,49 @@ pub fn custom_endpoint(format: ApiFormat, base_url: &str) -> Result<String, Stri
     }
 }
 
+/// Validasi Account ID Cloudflare: hanya huruf/angka/`-`/`_`
+/// (Account ID asli 32 heksadesimal), tanpa `/`, `.`, spasi,
+/// atau tanda lain, karena nilai ini disubstitusi ke jalur
+/// URL endpoint. Bos yang menempel URL penuh
+/// `.../accounts/<id>/ai/v1` atau `{<id>}` tetap diterima:
+/// id-nya diambil, sisanya dibuang.
+pub fn validasi_account_id(raw: Option<&str>) -> Result<String, String> {
+    let mentah = raw.map(str::trim).filter(|a| !a.is_empty());
+    let Some(mentah) = mentah else {
+        return Err(
+            "Account ID Cloudflare belum diisi, Bos. Isi kolom Account ID (di dashboard Cloudflare, Workers & Pages), lalu tekan Tes sambungan."
+                .to_string(),
+        );
+    };
+    let kandidat = match mentah.split_once("/accounts/") {
+        Some((_, ekor)) => ekor.split('/').next().unwrap_or(""),
+        None => mentah,
+    };
+    let kandidat = kandidat.trim().trim_matches(['{', '}']);
+    if kandidat.is_empty()
+        || kandidat.eq_ignore_ascii_case("account_id")
+        || kandidat.len() > 64
+        || !kandidat
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        return Err(
+            "Account ID Cloudflare tidak sah, Bos. Isi hanya Account ID-nya (huruf/angka, contoh 32 karakter heksadesimal dari dashboard Cloudflare), bukan URL atau API token."
+                .to_string(),
+        );
+    }
+    Ok(kandidat.to_string())
+}
+
 pub struct OtakConfig {
     pub provider: Provider,
     pub model: String,
     /// Base URL kustom isi Bos (sudah tervalidasi); None untuk
     /// preset tetap. Bukan rahasia: boleh tampil di panel.
     pub base_url: Option<String>,
+    /// Account ID Cloudflare (bukan rahasia, boleh tampil di
+    /// panel); hanya untuk preset Cloudflare Workers AI.
+    pub account_id: Option<String>,
     key: Vec<u8>,
     /// Hanya untuk tes penyedia tiruan lokal; tidak pernah
     /// disimpan ke berkas.
@@ -769,6 +908,7 @@ impl Clone for OtakConfig {
             provider: self.provider,
             model: self.model.clone(),
             base_url: self.base_url.clone(),
+            account_id: self.account_id.clone(),
             key: self.key.clone(),
             endpoint_override: self.endpoint_override.clone(),
             usaha: self.usaha,
@@ -782,6 +922,7 @@ impl std::fmt::Debug for OtakConfig {
             .field("provider", &self.provider)
             .field("model", &self.model)
             .field("base_url", &self.base_url)
+            .field("account_id", &self.account_id)
             .field("key", &"[REDACTED]")
             .finish()
     }
@@ -790,6 +931,35 @@ impl std::fmt::Debug for OtakConfig {
 impl Drop for OtakConfig {
     fn drop(&mut self) {
         crate::sha256::zeroize_bytes(&mut self.key);
+    }
+}
+
+/// Model Groq yang sudah dimatikan untuk tier gratis/developer
+/// (docs Groq deprecations): konfigurasi lama Bos yang masih
+/// menyimpan nama ini dimigrasikan ke pengganti resmi, bukan
+/// dibiarkan 404. Nama lain tidak diubah.
+pub fn normalisasi_model_groq(model: &str) -> &str {
+    match model.trim() {
+        "llama-3.3-70b-versatile" | "groq/compound" | "groq/compound-mini" | "qwen/qwen3.6-27b" => {
+            "openai/gpt-oss-120b"
+        }
+        "llama-3.1-8b-instant" => "openai/gpt-oss-20b",
+        lain => lain,
+    }
+}
+
+/// Nama model lama yang sudah mati/berbayar dimigrasikan ke
+/// bawaan gratisan saat dimuat/dites/disimpan.
+pub fn normalisasi_model_mati(provider: Provider, model: &str) -> &str {
+    match provider {
+        Provider::Groq => normalisasi_model_groq(model),
+        Provider::OpenRouter if model.trim() == "openrouter/auto" => "openrouter/free",
+        Provider::Cerebras
+            if matches!(model.trim(), "llama-3.3-70b" | "llama3.1-8b" | "qwen-3-32b") =>
+        {
+            "gpt-oss-120b"
+        }
+        _ => model.trim(),
     }
 }
 
@@ -808,6 +978,19 @@ impl OtakConfig {
         model: Option<&str>,
         key: &str,
         base_url: Option<&str>,
+    ) -> Result<Self, String> {
+        Self::new_lengkap(provider, model, key, base_url, None)
+    }
+
+    /// Seperti `new_with_base_url`, plus Account ID untuk
+    /// preset per akun (Cloudflare Workers AI wajib; preset
+    /// lain mengabaikannya).
+    pub fn new_lengkap(
+        provider: Provider,
+        model: Option<&str>,
+        key: &str,
+        base_url: Option<&str>,
+        account_id: Option<&str>,
     ) -> Result<Self, String> {
         let key = key.trim();
         // Kunci kosong hanya sah untuk penyedia lokal; cloud
@@ -838,6 +1021,11 @@ impl OtakConfig {
         } else {
             None
         };
+        let account_id = if provider.needs_account_id() {
+            Some(validasi_account_id(account_id)?)
+        } else {
+            None
+        };
         let model = model.map(str::trim).filter(|m| !m.is_empty());
         if provider.is_custom() && model.is_none() {
             return Err(format!(
@@ -849,12 +1037,12 @@ impl OtakConfig {
             Some(model) => {
                 if model.len() > 128
                     || !model.chars().all(|c| {
-                        c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':')
+                        c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':' | '@')
                     })
                 {
                     return Err(if provider.is_custom() {
                         format!(
-                            "Nama model tidak valid: {model}. Isi nama model persis dari penyedianya (huruf, angka, - _ . / :)."
+                            "Nama model tidak valid: {model}. Isi nama model persis dari penyedianya (huruf, angka, - _ . / : @)."
                         )
                     } else {
                         format!(
@@ -863,7 +1051,7 @@ impl OtakConfig {
                         )
                     });
                 }
-                model.to_string()
+                normalisasi_model_mati(provider, model).to_string()
             }
             None => provider.default_model().to_string(),
         };
@@ -871,6 +1059,7 @@ impl OtakConfig {
             provider,
             model,
             base_url,
+            account_id,
             key: key.as_bytes().to_vec(),
             endpoint_override: None,
             usaha: UsahaOtak::Cepat,
@@ -907,7 +1096,37 @@ impl OtakConfig {
             None if provider.is_custom() && self.provider == provider => Some(self.model.as_str()),
             None => None,
         };
-        Self::new_with_base_url(provider, model, self.key_str(), base)
+        self.retarget_lengkap(provider, model, base, None)
+    }
+
+    /// Seperti `retarget_with_base_url`, plus Account ID baru
+    /// bila diberikan; kosong saat penyedia sama = Account ID
+    /// tersimpan dipakai lagi.
+    pub fn retarget_lengkap(
+        &self,
+        provider: Provider,
+        model: Option<&str>,
+        base_url: Option<&str>,
+        account_id: Option<&str>,
+    ) -> Result<Self, String> {
+        let base = match base_url.map(str::trim).filter(|b| !b.is_empty()) {
+            Some(base) => Some(base),
+            None if provider.is_custom() && self.provider == provider => self.base_url.as_deref(),
+            None => None,
+        };
+        let model = match model.map(str::trim).filter(|m| !m.is_empty()) {
+            Some(model) => Some(model),
+            None if provider.is_custom() && self.provider == provider => Some(self.model.as_str()),
+            None => None,
+        };
+        let account = match account_id.map(str::trim).filter(|a| !a.is_empty()) {
+            Some(account) => Some(account),
+            None if provider.needs_account_id() && self.provider == provider => {
+                self.account_id.as_deref()
+            }
+            None => None,
+        };
+        Self::new_lengkap(provider, model, self.key_str(), base, account)
     }
 
     pub fn label(&self) -> String {
@@ -919,6 +1138,15 @@ impl OtakConfig {
     pub fn endpoint(&self) -> String {
         if let Some(url) = &self.endpoint_override {
             return url.clone();
+        }
+        if self.provider.needs_account_id() {
+            // Account ID sudah tervalidasi ketat saat konfigurasi
+            // dibangun, jadi substitusi ini tidak bisa menyuntik
+            // jalur/host lain ke URL.
+            return match &self.account_id {
+                Some(account) => self.provider.endpoint().replace("{account_id}", account),
+                None => String::new(),
+            };
         }
         if self.provider.is_custom() {
             if let Some(base) = &self.base_url {
@@ -984,11 +1212,14 @@ pub fn config_untuk_tier(
     if let Some(model) = pilihan.map(str::trim).filter(|m| {
         !m.is_empty()
             && m.len() <= 128
-            && m.chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':'))
+            && m.chars().all(|c| {
+                c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':' | '@')
+            })
     }) {
         hasil.model = if config.provider == Provider::Gemini {
             normalisasi_model_gemini(model).to_string()
+        } else if config.provider != Provider::Gemini {
+            normalisasi_model_mati(config.provider, model).to_string()
         } else {
             model.to_string()
         };
@@ -1027,6 +1258,9 @@ pub struct OtakStatus {
     pub is_local: bool,
     /// Base URL kustom terpasang (kosong untuk preset tetap).
     pub base_url: String,
+    /// Account ID Cloudflare terpasang (kosong selain preset
+    /// Cloudflare Workers AI).
+    pub account_id: String,
 }
 
 impl OtakStatus {
@@ -1057,7 +1291,24 @@ pub struct OtakStore {
 
 impl OtakStore {
     pub fn new(path: PathBuf) -> Self {
-        let loaded = load_config(&path);
+        let (loaded, plaintext_lama) = load_config(&path);
+        // Migrasi jujur: berkas plaintext lama di Windows
+        // langsung ditulis ulang terbungkus DPAPI begitu
+        // berhasil dimuat, supaya kunci tidak menunggu simpan
+        // berikutnya untuk terenkripsi. Gagal migrasi tidak
+        // membatalkan muat; dicatat apa adanya.
+        #[cfg(windows)]
+        if plaintext_lama {
+            if let Some(config) = &loaded {
+                if let Err(alasan) = write_config(&path, config) {
+                    eprintln!(
+                        "SEMAR: peringatan, migrasi kunci lama ke enkripsi DPAPI gagal ({alasan}); kunci tetap dipakai sesi ini dan dicoba lagi pada simpan berikutnya"
+                    );
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = plaintext_lama;
         Self {
             path,
             state: Mutex::new(loaded),
@@ -1116,6 +1367,7 @@ impl OtakStore {
                 has_key: true,
                 is_local: config.is_local_provider(),
                 base_url: config.base_url.clone().unwrap_or_default(),
+                account_id: config.account_id.clone().unwrap_or_default(),
             },
             None => OtakStatus {
                 provider: None,
@@ -1123,12 +1375,21 @@ impl OtakStore {
                 has_key: false,
                 is_local: false,
                 base_url: String::new(),
+                account_id: String::new(),
             },
         }
     }
 
     pub fn config(&self) -> Option<OtakConfig> {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Pasang konfigurasi hanya di memori sesi ini, tanpa
+    /// menulis berkas: dipakai sidecar llama-server otomatis
+    /// supaya konfigurasi tersimpan Bos tidak ditimpa dan
+    /// tidak basi bila folder runtime kelak dihapus.
+    pub fn pasang_sementara(&self, config: OtakConfig) {
+        *self.state.lock().unwrap_or_else(|e| e.into_inner()) = Some(config);
     }
 
     pub fn save(&self, config: OtakConfig) -> Result<OtakStatus, String> {
@@ -1154,16 +1415,54 @@ impl OtakStore {
     }
 }
 
-fn load_config(path: &std::path::Path) -> Option<OtakConfig> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let provider = Provider::parse(&json_string_after(&text, "provider")?)?;
+/// Muat konfigurasi tersimpan. Mengembalikan konfigurasi dan
+/// apakah berkasnya masih plaintext lama (belum terbungkus
+/// DPAPI) supaya pemanggil Windows bisa memigrasikannya.
+fn load_config(path: &std::path::Path) -> (Option<OtakConfig>, bool) {
+    let Some(mentah) = std::fs::read_to_string(path).ok() else {
+        return (None, false);
+    };
+    let (text, plaintext_lama) = match crate::win_security::buka_bungkus_dpapi(&mentah) {
+        Some(Ok(bytes)) => match String::from_utf8(bytes) {
+            Ok(text) => (text, false),
+            Err(_) => {
+                eprintln!(
+                    "SEMAR: peringatan, isi berkas kunci terbungkus DPAPI bukan teks sah; kunci dianggap belum terpasang"
+                );
+                return (None, false);
+            }
+        },
+        Some(Err(alasan)) => {
+            eprintln!(
+                "SEMAR: peringatan, berkas kunci tidak bisa dibuka ({alasan}); kunci dianggap belum terpasang, simpan ulang dari panel bila perlu"
+            );
+            return (None, false);
+        }
+        // Plaintext lama: tetap jalan, dimigrasikan pemanggil.
+        None => (mentah, true),
+    };
+    let Some(provider) = json_string_after(&text, "provider").and_then(|id| Provider::parse(&id))
+    else {
+        return (None, plaintext_lama);
+    };
     let model = json_string_after(&text, "model");
     // Kunci boleh tidak ada/kosong khusus penyedia lokal;
     // untuk cloud OtakConfig::new menolaknya dan konfigurasi
     // dianggap belum terpasang.
     let key = json_string_after(&text, "key").unwrap_or_default();
     let base_url = json_string_after(&text, "base_url");
-    OtakConfig::new_with_base_url(provider, model.as_deref(), &key, base_url.as_deref()).ok()
+    let account_id = json_string_after(&text, "account_id");
+    (
+        OtakConfig::new_lengkap(
+            provider,
+            model.as_deref(),
+            &key,
+            base_url.as_deref(),
+            account_id.as_deref(),
+        )
+        .ok(),
+        plaintext_lama,
+    )
 }
 
 fn write_config(path: &std::path::Path, config: &OtakConfig) -> Result<(), String> {
@@ -1188,13 +1487,23 @@ fn write_config(path: &std::path::Path, config: &OtakConfig) -> Result<(), Strin
         std::process::id(),
         crate::sha256::random_hex(8)
     ));
-    let content = format!(
-        "{{\"provider\":{},\"model\":{},\"key\":{},\"base_url\":{}}}\n",
+    let plaintext = format!(
+        "{{\"provider\":{},\"model\":{},\"key\":{},\"base_url\":{},\"account_id\":{}}}\n",
         escape_json(config.provider.id()),
         escape_json(&config.model),
         escape_json(config.key_str()),
-        escape_json(config.base_url.as_deref().unwrap_or(""))
+        escape_json(config.base_url.as_deref().unwrap_or("")),
+        escape_json(config.account_id.as_deref().unwrap_or(""))
     );
+    // Windows: isi berkas adalah bungkus DPAPI per-pengguna,
+    // bukan plaintext; ACL tmp tetap dibatasi sebelum rename
+    // di bawah. Platform lain: plaintext berizin 0600.
+    #[cfg(windows)]
+    let content = crate::win_security::bungkus_dpapi(plaintext.as_bytes()).map_err(|alasan| {
+        format!("Tidak bisa menyimpan kunci terenkripsi: {alasan}. Coba lagi sebentar.")
+    })?;
+    #[cfg(not(windows))]
+    let content = plaintext;
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -1228,11 +1537,20 @@ fn write_config(path: &std::path::Path, config: &OtakConfig) -> Result<(), Strin
     Ok(())
 }
 
-/// Batasi ACL berkas kunci ke pengguna saat ini sejauh bisa
-/// (icacls bawaan Windows). Kegagalan tidak membatalkan simpan,
-/// tetapi dicatat sebagai residu jujur di catatan rilis.
+/// Batasi ACL berkas kunci ke pengguna saat ini sejauh bisa:
+/// jalur native `SetNamedSecurityInfoW` dulu
+/// (`win_security::batasi_acl_berkas_pemilik`), fallback icacls
+/// bawaan Windows bila native gagal. Kegagalan ACL tidak pernah
+/// membatalkan simpan dan tidak memblokir pemilik; dicatat
+/// sebagai peringatan jujur.
 #[cfg(windows)]
 fn restrict_windows_acl(path: &std::path::Path) {
+    match crate::win_security::batasi_acl_berkas_pemilik(path) {
+        Ok(()) => return,
+        Err(alasan) => eprintln!(
+            "SEMAR: peringatan, ACL native berkas kunci gagal ({alasan}); mencoba icacls, kunci tetap tersimpan"
+        ),
+    }
     // Sanitasi prinsipal seperti windows_acl_principal di
     // main.rs: tolak karakter penyuntik argumen icacls.
     let clean = |value: &str| -> Option<String> {
@@ -1843,8 +2161,10 @@ impl CurlTransport {
             // pengguna yang bisa mengubah perilaku curl diam-diam.
             "-q",
             "-sS",
+            // Nilai ini wajib sama dengan
+            // CONNECT_TIMEOUT_CURL_DETIK / MAX_TIME_CURL_DETIK.
             "--connect-timeout",
-            "5",
+            "10",
             "--max-time",
             "16",
             // Respons raksasa ditolak curl sendiri (keluar 63),
@@ -1926,6 +2246,35 @@ impl CurlTransport {
         }
         out
     }
+}
+
+/// Milidetik pada frasa curl "timed out after N milliseconds".
+fn ms_timeout_curl(stderr: &[u8]) -> Option<u64> {
+    let teks = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    let posisi = teks.find("after ")? + "after ".len();
+    let angka: String = teks[posisi..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if angka.is_empty() || !teks[posisi + angka.len()..].starts_with(" milliseconds") {
+        return None;
+    }
+    angka.parse().ok()
+}
+
+/// "5011" -> "5,0" (detik satu desimal, koma Indonesia).
+fn format_detik_ms(ms: u64) -> String {
+    let persepuluh = (ms + 50) / 100;
+    format!("{},{}", persepuluh / 10, persepuluh % 10)
+}
+
+/// Apakah stderr curl exit 28 ini timeout MEMBUKA sambungan
+/// (bukan timeout menunggu jawaban sesudah tersambung)?
+fn timeout_sambungan_curl(stderr: &[u8]) -> bool {
+    let teks = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    teks.contains("connection timed out")
+        || teks.contains("connection timeout")
+        || (teks.contains("failed to connect") && teks.contains("timed out"))
 }
 
 /// Cuplikan stderr curl yang aman ditampilkan: nilai rahasia
@@ -2182,20 +2531,58 @@ impl CurlTransport {
         }
         if code == 0 {
             let exit = output.status.code().unwrap_or(-1);
-            let sebab = match exit {
-                6 => "nama host penyedia tidak terurai (DNS)",
-                7 => "sambungan ke penyedia ditolak/gagal dibuka",
-                28 => "timeout: penyedia tidak menjawab dalam 16 detik",
-                35 | 60 => "jabat tangan TLS ke penyedia gagal",
-                47 => "pengalihan berlebih dari penyedia",
-                52 => "penyedia menutup sambungan tanpa balasan",
-                56 => "sambungan ke penyedia terputus di tengah jalan",
-                _ => "curl gagal sebelum ada balasan HTTP",
+            // Exit 28 punya dua sebab yang angkanya beda:
+            // timeout membuka sambungan (--connect-timeout)
+            // dan timeout total (--max-time). Pesan wajib
+            // menyebut angka yang benar-benar terjadi dari
+            // stderr curl, bukan selalu mengklaim batas total.
+            let sambungan = exit == 28 && timeout_sambungan_curl(&output.stderr);
+            let sebab: String = match exit {
+                6 => "nama host penyedia tidak terurai (DNS)".to_string(),
+                7 => "sambungan ke penyedia ditolak/gagal dibuka".to_string(),
+                28 if sambungan => {
+                    let batas = CONNECT_TIMEOUT_CURL_DETIK
+                        .min(spec.max_time_detik.unwrap_or(MAX_TIME_CURL_DETIK));
+                    match ms_timeout_curl(&output.stderr) {
+                        Some(ms) => format!(
+                            "timeout sambungan: sambungan ke penyedia tidak terbuka dalam {} detik (batas sambungan {batas} detik)",
+                            format_detik_ms(ms)
+                        ),
+                        None => format!(
+                            "timeout sambungan: sambungan ke penyedia tidak terbuka (batas sambungan {batas} detik)"
+                        ),
+                    }
+                }
+                28 => {
+                    let batas = spec.max_time_detik.unwrap_or(MAX_TIME_CURL_DETIK);
+                    match ms_timeout_curl(&output.stderr) {
+                        Some(ms) => format!(
+                            "timeout: penyedia tidak selesai menjawab dalam {} detik (batas total {batas} detik)",
+                            format_detik_ms(ms)
+                        ),
+                        None => format!(
+                            "timeout: penyedia tidak selesai menjawab (batas total {batas} detik)"
+                        ),
+                    }
+                }
+                35 | 60 => "jabat tangan TLS ke penyedia gagal".to_string(),
+                47 => "pengalihan berlebih dari penyedia".to_string(),
+                52 => "penyedia menutup sambungan tanpa balasan".to_string(),
+                56 => "sambungan ke penyedia terputus di tengah jalan".to_string(),
+                _ => "curl gagal sebelum ada balasan HTTP".to_string(),
             };
-            // Exit 28 = timeout curl: wajib berawalan TIMEOUT:
-            // supaya pemanggil tidak mengulang sia-sia dan pesan
-            // akhirnya jujur soal timeout, bukan jaringan umum.
-            let prefix = if exit == 28 { "TIMEOUT:" } else { "" };
+            // Timeout total berawalan TIMEOUT: (tidak diulang,
+            // penyedia menggantung tidak jadi lebih cepat).
+            // Timeout sambungan berawalan TIMEOUT_SAMBUNGAN:
+            // sambungan belum terbuka dan belum ada permintaan
+            // terkirim, jadi pemanggil boleh mengulang sekali.
+            let prefix = if sambungan {
+                "TIMEOUT_SAMBUNGAN:"
+            } else if exit == 28 {
+                "TIMEOUT:"
+            } else {
+                ""
+            };
             let cuplikan = cuplikan_stderr_aman(&output.stderr, &rahasia_header(&spec.headers));
             let rincian = if cuplikan.is_empty() {
                 String::new()
@@ -2722,11 +3109,109 @@ fn is_timeout(reason: &str) -> bool {
     reason.starts_with("TIMEOUT:")
 }
 
+/// Timeout membuka sambungan: belum ada permintaan terkirim,
+/// aman diulang sekali (beda dari timeout total).
+fn is_timeout_sambungan(reason: &str) -> bool {
+    reason.starts_with("TIMEOUT_SAMBUNGAN:")
+}
+
 fn strip_timeout(reason: &str) -> String {
     reason
-        .strip_prefix("TIMEOUT:")
+        .strip_prefix("TIMEOUT_SAMBUNGAN:")
+        .or_else(|| reason.strip_prefix("TIMEOUT:"))
         .unwrap_or(reason)
         .to_string()
+}
+
+/// Kegagalan yang layak failover ke model gratis berikutnya:
+/// model mati (404), kuota/rate-limit (429), server sibuk
+/// (5xx), timeout. Kunci salah (401/403) tidak: model lain
+/// dengan kunci sama pasti gagal juga.
+fn layak_failover(reason: &str) -> bool {
+    if is_abort(reason) {
+        return false;
+    }
+    reason.contains("HTTP 404")
+        || reason.contains("HTTP 429")
+        || reason.contains("HTTP 500")
+        || reason.contains("HTTP 502")
+        || reason.contains("HTTP 503")
+        || reason.contains("HTTP 504")
+        || reason.contains("tidak menjawab")
+        || reason.contains("tidak terjangkau")
+        || is_timeout_sambungan(reason)
+}
+
+fn kandidat_config(config: &OtakConfig) -> Vec<OtakConfig> {
+    let kandidat: Vec<OtakConfig> = config
+        .provider
+        .kandidat_model(&config.model)
+        .into_iter()
+        .map(|model| {
+            let mut kandidat = config.clone();
+            kandidat.model = model;
+            kandidat
+        })
+        .collect();
+    urutkan_kandidat_router(kandidat)
+}
+
+/// Status router EWMA + circuit breaker per kandidat
+/// (penyedia:model), hidup selama proses. Urutan awal kandidat
+/// adalah urutan konfigurasi (EWMA awal sama); hasil percobaan
+/// berikutnya menggeser urutan failover ke kandidat sehat
+/// tercepat, dan kandidat gagal 3x beruntun turun ke akhir
+/// selama istirahat 10 menit (tidak pernah dibuang).
+fn status_router(
+) -> &'static std::sync::Mutex<std::collections::BTreeMap<String, crate::router_pro::StatusProvider>>
+{
+    static STATUS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::BTreeMap<String, crate::router_pro::StatusProvider>>,
+    > = std::sync::OnceLock::new();
+    STATUS.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
+}
+
+fn kunci_router(config: &OtakConfig) -> String {
+    format!("{}:{}", config.provider.id(), config.model)
+}
+
+fn urutkan_kandidat_router(kandidat: Vec<OtakConfig>) -> Vec<OtakConfig> {
+    if kandidat.len() < 2 {
+        return kandidat;
+    }
+    let status: Vec<crate::router_pro::StatusProvider> = {
+        let peta = status_router().lock().unwrap_or_else(|e| e.into_inner());
+        kandidat
+            .iter()
+            .map(|k| {
+                peta.get(&kunci_router(k))
+                    .cloned()
+                    .unwrap_or_else(|| crate::router_pro::StatusProvider::baru(kunci_router(k)))
+            })
+            .collect()
+    };
+    let urutan = crate::router_pro::urutan_failover(&status, Instant::now());
+    let mut slot: Vec<Option<OtakConfig>> = kandidat.into_iter().map(Some).collect();
+    urutan
+        .into_iter()
+        .filter_map(|i| slot.get_mut(i).and_then(|s| s.take()))
+        .collect()
+}
+
+/// Catat hasil satu percobaan kandidat ke router. Kegagalan
+/// hanya dicatat bila layak failover (404/429/5xx/timeout);
+/// kunci salah/abort tidak menghukum modelnya.
+fn catat_hasil_router(config: &OtakConfig, mulai: Instant, hasil: &Result<String, String>) {
+    let kunci = kunci_router(config);
+    let mut peta = status_router().lock().unwrap_or_else(|e| e.into_inner());
+    let status = peta
+        .entry(kunci.clone())
+        .or_insert_with(|| crate::router_pro::StatusProvider::baru(kunci));
+    match hasil {
+        Ok(_) => status.catat_sukses(mulai.elapsed().as_secs_f64() * 1000.0),
+        Err(reason) if layak_failover(reason) => status.catat_gagal(Instant::now()),
+        Err(_) => {}
+    }
 }
 
 /// Panggil penyedia AI: coba ulang maks 3x HANYA untuk kegagalan
@@ -2770,18 +3255,42 @@ pub fn call_ai_deadline_abortable(
     deadline: Instant,
     abort: Option<&Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<String, String> {
-    let spec = build_request(config, system, user, max_tokens);
-    call_spec_deadline(
-        config,
-        transport,
-        &spec,
-        false,
-        retry_delay,
-        attempt_timeout,
-        deadline,
-        abort,
-    )
-    .map_err(|(reason, _)| reason)
+    let mut terakhir = String::new();
+    for kandidat in kandidat_config(config) {
+        let spec = build_request(&kandidat, system, user, max_tokens);
+        let mulai = Instant::now();
+        let hasil = call_spec_deadline(
+            &kandidat,
+            transport,
+            &spec,
+            false,
+            retry_delay,
+            attempt_timeout,
+            deadline,
+            abort,
+        );
+        catat_hasil_router(
+            &kandidat,
+            mulai,
+            &match &hasil {
+                Ok(reply) => Ok(reply.clone()),
+                Err((reason, _)) => Err(reason.clone()),
+            },
+        );
+        match hasil {
+            Ok(reply) => return Ok(reply),
+            Err((reason, _)) => {
+                let lanjut = layak_failover(&reason)
+                    && Instant::now() < deadline
+                    && !abort.is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst));
+                terakhir = reason;
+                if !lanjut {
+                    break;
+                }
+            }
+        }
+    }
+    Err(terakhir)
 }
 
 /// Apakah penolakan HTTP ini soal bentuk structured native
@@ -2848,7 +3357,7 @@ pub fn call_ai_structured_deadline(
 
 /// Sama `call_ai_structured_deadline` + bendera abort engine.
 #[allow(clippy::too_many_arguments)]
-pub fn call_ai_structured_deadline_abortable(
+fn call_ai_structured_sekali(
     config: &OtakConfig,
     transport: &Arc<dyn Transport>,
     system: &str,
@@ -2891,6 +3400,53 @@ pub fn call_ai_structured_deadline_abortable(
         }
         Err((reason, _)) => Err(reason),
     }
+}
+
+/// Structured + failover model gratis: 404/429/5xx/timeout
+/// pindah kandidat berikutnya, deadline bersama.
+#[allow(clippy::too_many_arguments)]
+pub fn call_ai_structured_deadline_abortable(
+    config: &OtakConfig,
+    transport: &Arc<dyn Transport>,
+    system: &str,
+    user: &str,
+    max_tokens: u32,
+    skema: SkemaKeluaran,
+    gambar_png_base64: Option<&str>,
+    retry_delay: Duration,
+    attempt_timeout: Duration,
+    deadline: Instant,
+    abort: Option<&Arc<std::sync::atomic::AtomicBool>>,
+) -> Result<String, String> {
+    let mut terakhir = String::new();
+    for kandidat in kandidat_config(config) {
+        let mulai = Instant::now();
+        let hasil = call_ai_structured_sekali(
+            &kandidat,
+            transport,
+            system,
+            user,
+            max_tokens,
+            skema,
+            gambar_png_base64,
+            retry_delay,
+            attempt_timeout,
+            deadline,
+            abort,
+        );
+        catat_hasil_router(&kandidat, mulai, &hasil);
+        match hasil {
+            Ok(reply) => return Ok(reply),
+            Err(reason) => {
+                let lanjut = layak_failover(&reason) && Instant::now() < deadline;
+                terakhir = reason;
+                if !lanjut {
+                    break;
+                }
+            }
+        }
+    }
+    Err(terakhir)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2953,18 +3509,20 @@ fn call_spec_deadline(
             }
             Ok((code, body)) => {
                 last_error = http_error_message_body(config, code, &body);
-                if code != 429 && code < 500 {
-                    return Err((last_error, Some(code)));
-                }
+                // 404/429/5xx: jangan ulang model yang sama
+                // (buang kuota); failover pindah model gratis.
+                return Err((last_error, Some(code)));
             }
             Err(reason) => {
                 if is_abort(&reason) {
                     // Berhenti Darurat tidak pernah diulang.
                     return Err((reason, None));
                 }
-                if is_timeout(&reason) {
+                if is_timeout(&reason) && !is_timeout_sambungan(&reason) {
                     return Err((strip_timeout(&reason), None));
                 }
+                // Timeout sambungan jatuh ke sini: diulang
+                // dalam batas percobaan/deadline yang sama.
                 last_error = reason;
             }
         }
@@ -3003,7 +3561,7 @@ pub fn test_connection(
 }
 
 /// Sama `test_connection` + bendera abort engine.
-pub fn test_connection_abortable(
+fn test_connection_sekali(
     config: &OtakConfig,
     transport: &Arc<dyn Transport>,
     abort: Option<&Arc<std::sync::atomic::AtomicBool>>,
@@ -3012,16 +3570,26 @@ pub fn test_connection_abortable(
     let started = Instant::now();
     let deadline = started + TEST_TIMEOUT;
     let mut last_error = String::new();
-    for attempt in 0..1 {
-        let _ = attempt;
+    let mut percobaan = 0usize;
+    // Retry sekali: timeout sambungan (belum terkirim apa pun)
+    // dan kegagalan cepat 429/5xx. Timeout total/kunci salah
+    // tidak diulang.
+    for attempt in 0..2 {
+        if attempt > 0 {
+            if abort.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst)) {
+                return Err(strip_abort(PESAN_ABORT));
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             break;
         }
+        percobaan += 1;
         match send_watchdog(
             transport,
             &spec,
-            TEST_TIMEOUT.min(remaining),
+            TEST_ATTEMPT_TIMEOUT.min(remaining),
             config.provider.label(),
             abort,
         ) {
@@ -3068,14 +3636,54 @@ pub fn test_connection_abortable(
                 if is_abort(&reason) {
                     return Err(strip_abort(&reason));
                 }
-                if is_timeout(&reason) {
+                if is_timeout(&reason) && !is_timeout_sambungan(&reason) {
                     return Err(strip_timeout(&reason));
                 }
                 last_error = reason;
             }
         }
     }
-    Err(strip_abort(&strip_timeout(&last_error)))
+    let pesan = strip_abort(&strip_timeout(&last_error));
+    if percobaan > 1 && !pesan.is_empty() {
+        Err(format!(
+            "{pesan} Sudah dicoba {percobaan} kali dalam {} ms.",
+            started.elapsed().as_millis()
+        ))
+    } else {
+        Err(pesan)
+    }
+}
+
+/// Tes sambungan + failover: model terkonfigurasi 404/429/
+/// timeout -> coba model gratis berikutnya; pesan sukses
+/// menyebut model yang benar-benar menjawab.
+pub fn test_connection_abortable(
+    config: &OtakConfig,
+    transport: &Arc<dyn Transport>,
+    abort: Option<&Arc<std::sync::atomic::AtomicBool>>,
+) -> Result<String, String> {
+    let mut terakhir = String::new();
+    for kandidat in kandidat_config(config) {
+        let mulai = Instant::now();
+        let hasil = test_connection_sekali(&kandidat, transport, abort);
+        catat_hasil_router(&kandidat, mulai, &hasil);
+        match hasil {
+            Ok(pesan) => return Ok(pesan),
+            Err(reason) => {
+                // Timeout sambungan = host penyedia tidak
+                // terjangkau; model lain di host yang sama tidak
+                // akan membantu dan hanya melipatgandakan waktu
+                // tunggu tes. Failover tes hanya untuk model
+                // mati/kuota/server sibuk.
+                let lanjut = layak_failover(&reason) && !reason.contains("timeout sambungan");
+                terakhir = reason;
+                if !lanjut {
+                    break;
+                }
+            }
+        }
+    }
+    Err(terakhir)
 }
 
 const SYSTEM_PLAN: &str = "Otak AI SEMAR. Balas HANYA JSON {\"summary\":\"maks 8 kata\",\"steps\":[\"...\"]} tanpa teks lain. \
@@ -3488,10 +4096,30 @@ mod tests {
 
     #[test]
     fn model_dan_endpoint_bawaan_empat_penyedia() {
-        assert_eq!(Provider::Nvidia.default_model(), "qwen/qwen4-35b-a3b");
-        assert_eq!(Provider::Gemini.default_model(), "gemini-3.5-flash-lite");
-        assert_eq!(Provider::OpenAi.default_model(), "gpt-6-luna");
-        assert_eq!(Provider::Claude.default_model(), "claude-sonnet-5-6");
+        assert_eq!(
+            Provider::Nvidia.default_model(),
+            "meta/llama-3.3-70b-instruct"
+        );
+        assert_eq!(Provider::Gemini.default_model(), "gemini-2.5-flash-lite");
+        assert_eq!(Provider::OpenAi.default_model(), "gpt-4o-mini");
+        assert_eq!(Provider::Claude.default_model(), "claude-3-5-sonnet-latest");
+        // Groq mematikan llama-3.3-70b-versatile 16 Agu 2026
+        // (tier gratis/developer, 404); bawaan + migrasi nama
+        // lama tersimpan ke pengganti resmi.
+        assert_eq!(Provider::Groq.default_model(), "openai/gpt-oss-120b");
+        for (lama, baru) in [
+            ("llama-3.3-70b-versatile", "openai/gpt-oss-120b"),
+            ("llama-3.1-8b-instant", "openai/gpt-oss-20b"),
+            ("groq/compound", "openai/gpt-oss-120b"),
+            ("groq/compound-mini", "openai/gpt-oss-120b"),
+            ("qwen/qwen3.6-27b", "openai/gpt-oss-120b"),
+        ] {
+            let config = OtakConfig::new(Provider::Groq, Some(lama), "kunci-uji").unwrap();
+            assert_eq!(config.model, baru, "{lama}");
+        }
+        let config =
+            OtakConfig::new(Provider::Groq, Some("openai/gpt-oss-20b"), "kunci-uji").unwrap();
+        assert_eq!(config.model, "openai/gpt-oss-20b");
         assert!(Provider::Gemini
             .endpoint()
             .contains("generativelanguage.googleapis.com/v1beta/openai"));
@@ -3499,6 +4127,76 @@ mod tests {
             Provider::Claude.endpoint(),
             "https://api.anthropic.com/v1/messages"
         );
+    }
+
+    #[test]
+    fn failover_model_gratis_404_429_dan_bawaan_gratisan() {
+        // Bawaan penyedia bergratisan = model gratis pertama.
+        for provider in Provider::all() {
+            if let Some(pertama) = provider.free_models().first() {
+                assert_eq!(provider.default_model(), *pertama, "{provider:?}");
+            }
+        }
+        assert!(Provider::OpenAi.free_models().is_empty());
+        assert!(Provider::Claude.free_models().is_empty());
+        // Transport: model pertama 404, kedua 429, ketiga sukses.
+        struct FailoverTransport {
+            calls: std::sync::atomic::AtomicUsize,
+            models: std::sync::Mutex<Vec<String>>,
+        }
+        impl Transport for FailoverTransport {
+            fn send(&self, spec: &HttpRequestSpec) -> Result<(u16, String), String> {
+                let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.models.lock().unwrap().push(spec.body.clone());
+                Ok(match n {
+                    0 => (404, "{\"error\":{\"message\":\"model not found\"}}".into()),
+                    1 => (429, "{\"error\":{\"message\":\"rate limited\"}}".into()),
+                    _ => (
+                        200,
+                        "{\"choices\":[{\"message\":{\"content\":\"siap\"}}]}".into(),
+                    ),
+                })
+            }
+        }
+        let fake = Arc::new(FailoverTransport {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            models: std::sync::Mutex::new(Vec::new()),
+        });
+        let transport: Arc<dyn Transport> = fake.clone();
+        let reply = call_ai(
+            &config(Provider::Groq),
+            &transport,
+            "sistem",
+            "halo",
+            10,
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert_eq!(reply, "siap");
+        let bodies = fake.models.lock().unwrap().join(" ");
+        assert!(bodies.contains("openai/gpt-oss-120b"), "{bodies}");
+        assert!(bodies.contains("openai/gpt-oss-20b"), "{bodies}");
+        assert!(bodies.contains("qwen/qwen3.8-27b"), "{bodies}");
+        // 401 kunci salah: tidak failover.
+        struct TolakTransport(std::sync::atomic::AtomicUsize);
+        impl Transport for TolakTransport {
+            fn send(&self, _spec: &HttpRequestSpec) -> Result<(u16, String), String> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok((401, "{\"error\":{\"message\":\"bad key\"}}".into()))
+            }
+        }
+        let fake = Arc::new(TolakTransport(std::sync::atomic::AtomicUsize::new(0)));
+        let transport: Arc<dyn Transport> = fake.clone();
+        assert!(call_ai(
+            &config(Provider::Groq),
+            &transport,
+            "s",
+            "u",
+            10,
+            Duration::ZERO
+        )
+        .is_err());
+        assert_eq!(fake.0.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -3561,6 +4259,89 @@ mod tests {
         assert!(err.starts_with("TIMEOUT:"), "{err}");
         assert!(is_timeout(&err));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn curl_timeout_sambungan_angka_jujur_bukan_16_detik() {
+        use std::os::unix::fs::PermissionsExt;
+        // Argumen: connect-timeout naik 5 -> 10 detik.
+        let args = CurlTransport::args().join(" ");
+        assert!(args.contains("--connect-timeout 10"), "{args}");
+        assert!(args.contains("--max-time 16"), "{args}");
+        assert_eq!(CONNECT_TIMEOUT_CURL_DETIK, 10);
+        assert_eq!(MAX_TIME_CURL_DETIK, 16);
+        let dir = std::env::temp_dir().join(format!(
+            "semar-curl-sambungan-{}-{}",
+            std::process::id(),
+            crate::sha256::random_hex(6)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("curl-palsu");
+        std::fs::write(
+            &fake,
+            "#!/bin/sh\ncat >/dev/null\necho 'curl: (28) Connection timed out after 10011 milliseconds' >&2\nexit 28\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let transport = CurlTransport::with_program(fake.to_string_lossy().into_owned());
+        let spec = build_request(&config(Provider::Groq), "s", "u", 10);
+        let err = transport.send(&spec).unwrap_err();
+        assert!(err.starts_with("TIMEOUT_SAMBUNGAN:"), "{err}");
+        assert!(is_timeout_sambungan(&err));
+        assert!(!is_timeout(&err), "{err}");
+        let pesan = strip_timeout(&err);
+        assert!(pesan.contains("tidak terbuka dalam 10,0 detik"), "{pesan}");
+        assert!(pesan.contains("batas sambungan 10 detik"), "{pesan}");
+        assert!(!pesan.contains("tidak menjawab dalam 16 detik"), "{pesan}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct SambunganTransport {
+        calls: AtomicUsize,
+        fail_first: usize,
+    }
+
+    impl Transport for SambunganTransport {
+        fn send(&self, _spec: &HttpRequestSpec) -> Result<(u16, String), String> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n < self.fail_first {
+                return Err(
+                    "TIMEOUT_SAMBUNGAN:Penyedia AI tidak terjangkau (curl keluar 28: timeout sambungan: sambungan ke penyedia tidak terbuka dalam 10,0 detik (batas sambungan 10 detik))."
+                        .to_string(),
+                );
+            }
+            Ok((
+                200,
+                r#"{"choices":[{"message":{"content":"ok"}}]}"#.to_string(),
+            ))
+        }
+    }
+
+    #[test]
+    fn tes_sambungan_timeout_sambungan_diulang_sekali_lalu_berhasil() {
+        let fake = Arc::new(SambunganTransport {
+            calls: AtomicUsize::new(0),
+            fail_first: 1,
+        });
+        let transport: Arc<dyn Transport> = fake.clone();
+        let pesan = test_connection(&config(Provider::Groq), &transport).unwrap();
+        assert!(pesan.contains("berhasil"), "{pesan}");
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn tes_sambungan_timeout_sambungan_dua_kali_pesan_jujur() {
+        let fake = Arc::new(SambunganTransport {
+            calls: AtomicUsize::new(0),
+            fail_first: 99,
+        });
+        let transport: Arc<dyn Transport> = fake.clone();
+        let err = test_connection(&config(Provider::Groq), &transport).unwrap_err();
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 2);
+        assert!(err.contains("batas sambungan 10 detik"), "{err}");
+        assert!(err.contains("Sudah dicoba 2 kali"), "{err}");
+        assert!(!err.contains("TIMEOUT"), "{err}");
     }
 
     #[test]
@@ -3665,7 +4446,7 @@ mod tests {
         assert_eq!(store2.status().provider, Some(Provider::Claude));
         // Ganti penyedia.
         store2.save(config(Provider::Nvidia)).unwrap();
-        assert_eq!(store2.status().model, "qwen/qwen4-35b-a3b");
+        assert_eq!(store2.status().model, "meta/llama-3.3-70b-instruct");
         // Hapus.
         let status = store2.delete().unwrap();
         assert!(!status.has_key);
@@ -3704,14 +4485,92 @@ mod tests {
         )
         .unwrap();
         let dimuat = OtakStore::new(path.clone());
-        assert_eq!(dimuat.status().model, "qwen/qwen4-35b-a3b");
-        // Thinking-off berlaku untuk bawaan baru.
+        assert_eq!(dimuat.status().model, "meta/llama-3.3-70b-instruct");
+        // Bawaan baru (Llama) bukan model thinking Qwen/GLM:
+        // tidak ada enable_thinking tebakan, temperature 0 saja.
         let spec = build_request(&dimuat.config().unwrap(), "s", "u", 10);
-        assert!(
-            spec.body.contains("\"enable_thinking\":false"),
-            "{}",
-            spec.body
-        );
+        assert!(!spec.body.contains("enable_thinking"), "{}", spec.body);
+        assert!(spec.body.contains("\"temperature\":0"), "{}", spec.body);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plaintext_lama_tetap_dimuat_dan_bungkus_rusak_jujur() {
+        let dir = std::env::temp_dir().join(format!(
+            "semar-otak-dpapi-{}-{}",
+            std::process::id(),
+            crate::sha256::random_hex(6)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("otak.json");
+        // Berkas plaintext format lama: tetap terbaca apa adanya.
+        std::fs::write(
+            &path,
+            "{\"provider\":\"groq\",\"model\":\"\",\"key\":\"kunci-lama-123\"}\n",
+        )
+        .unwrap();
+        let store = OtakStore::new(path.clone());
+        assert!(store.status().has_key);
+        assert_eq!(store.status().provider, Some(Provider::Groq));
+        #[cfg(windows)]
+        {
+            // Di Windows muat plaintext lama langsung bermigrasi:
+            // isi berkas sesudahnya bungkus DPAPI tanpa kunci polos.
+            let isi = std::fs::read_to_string(&path).unwrap();
+            assert!(crate::win_security::adalah_bungkus_dpapi(&isi), "{isi}");
+            assert!(!isi.contains("kunci-lama-123"));
+            // Simpan baru juga terbungkus dan tetap bisa dimuat.
+            store.save(config(Provider::Groq)).unwrap();
+            let isi = std::fs::read_to_string(&path).unwrap();
+            assert!(crate::win_security::adalah_bungkus_dpapi(&isi));
+            assert!(!isi.contains("kunci-rahasia"));
+            assert!(OtakStore::new(path.clone()).status().has_key);
+        }
+        // Bungkus rusak: tidak dimuat, tidak crash, jujur kosong.
+        std::fs::write(&path, "{\"semar_dpapi\":1,\"data\":\"!!!\"}\n").unwrap();
+        assert!(!OtakStore::new(path.clone()).status().has_key);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn router_ewma_menurunkan_kandidat_gagal_beruntun() {
+        // Model unik supaya status router global tidak mencemari
+        // tes lain: kandidat pertama konfigurasi ini gagal 3x
+        // layak-failover, lalu turun ke urutan terakhir.
+        let config = OtakConfig::new(
+            Provider::Mistral,
+            Some("model-router-uji-unik"),
+            "kunci-uji",
+        )
+        .unwrap();
+        let awal = kandidat_config(&config);
+        assert_eq!(awal[0].model, "model-router-uji-unik");
+        assert!(awal.len() > 1);
+        for _ in 0..3 {
+            catat_hasil_router(&config, Instant::now(), &Err("HTTP 503 sibuk".to_string()));
+        }
+        let sesudah = kandidat_config(&config);
+        assert_eq!(sesudah.len(), awal.len(), "kandidat tidak dibuang");
+        assert_eq!(
+            sesudah.last().unwrap().model,
+            "model-router-uji-unik",
+            "yang istirahat turun ke akhir: {:?}",
+            sesudah.iter().map(|k| &k.model).collect::<Vec<_>>()
+        );
+        // Kegagalan kunci salah tidak menghukum model.
+        let lain = OtakConfig::new(
+            Provider::Mistral,
+            Some("model-router-uji-lain"),
+            "kunci-uji",
+        )
+        .unwrap();
+        for _ in 0..3 {
+            catat_hasil_router(
+                &lain,
+                Instant::now(),
+                &Err("HTTP 401 kunci ditolak".to_string()),
+            );
+        }
+        assert_eq!(kandidat_config(&lain)[0].model, "model-router-uji-lain");
     }
 }

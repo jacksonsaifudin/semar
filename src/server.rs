@@ -108,6 +108,16 @@ struct MandorState {
     manifest: Vec<crate::kapabilitas::ManifestKapabilitas>,
     /// Pilar 6: remote companion LAN/Tailscale berjalan.
     companion: Option<crate::kapabilitas::CompanionHandle>,
+    /// Tiket SSE sekali pakai (EventSource tidak bisa mengirim
+    /// header token; tiket pendek ini diterbitkan lewat POST
+    /// bertoken supaya token sesi tidak masuk URL).
+    sse_tickets: Vec<(String, Instant)>,
+    /// Koneksi SSE aktif (dibatasi supaya tidak menghabiskan
+    /// kuota thread server).
+    sse_active: usize,
+    /// Jembatan subsistem v0.9.8 (workflow/autopilot/overlay/
+    /// shadow/swarm/termux/pembaruan) untuk rute wiring HUD.
+    jembatan_v098: Arc<crate::v098_wiring::JembatanV098>,
 }
 
 /// Status loop observasi tertutup yang ditampilkan HUD: langkah ke
@@ -528,7 +538,8 @@ fn hentikan_layanan_latar(mandor_state: &Mutex<MandorState>) {
 fn rate_route(path: &str, urgent_stop: bool) -> Option<&'static str> {
     match path {
         "/command" if urgent_stop => None,
-        "/command" | "/mcp" | "/skill/hapus" | "/episode/hapus" => Some("command"),
+        "/command" | "/mcp" | "/skill/hapus" | "/episode/hapus" | "/events/ticket"
+        | "/shadow/buka" | "/shadow/jendela" | "/overlay/aktifkan" => Some("command"),
         "/muse" | "/mandor" | "/otak/tes" | "/otak/simpan" | "/pencarian/simpan" => Some("mandor"),
         "/pilot/mulai" | "/eval/pilot-nyata" => Some("mandor"),
         // /pilot/status baca-saja dipolling HUD: bebas ember command.
@@ -1648,9 +1659,9 @@ fn outcome_json(transcript: &str, classification: &str, message: &str) -> String
     outcome_json_speak(transcript, classification, message, None)
 }
 
-/// Seperti `outcome_json`, ringkasan lisan bisa dipaksa generik.
-/// Rencana guru kepintaran memakainya: ringkasan/isi langkah AI tidak pernah
-/// dibacakan keras-keras, speaker adalah kanal publik di ruangan.
+/// Seperti `outcome_json`, ucapan bisa dipaksa dari luar.
+/// Bawaan tanpa paksaan: rincian jawaban dibacakan utuh lewat
+/// `spoken_summary` (kata rahasia saja yang disembunyikan).
 /// Tidak ada field pending: tidak ada yang menunggu izin.
 fn outcome_json_speak(
     transcript: &str,
@@ -1767,19 +1778,20 @@ fn handle_otak_route(engine: &Engine, brain: &Brain, path: &str, body: &str) -> 
             .iter()
             .map(|p| {
                 format!(
-                    "{{\"id\":{},\"label\":{},\"model\":{},\"local\":{},\"requires_key\":{},\"custom\":{},\"format\":{}}}",
+                    "{{\"id\":{},\"label\":{},\"model\":{},\"local\":{},\"requires_key\":{},\"custom\":{},\"needs_account_id\":{},\"format\":{}}}",
                     escape_json(p.id()),
                     escape_json(p.label()),
                     escape_json(p.default_model()),
                     p.is_local(),
                     p.requires_api_key(),
                     p.is_custom(),
+                    p.needs_account_id(),
                     escape_json(p.format().id())
                 )
             })
             .collect();
         format!(
-            "{{\"ok\":{},\"message\":{},\"provider\":{},\"model\":{},\"has_key\":{},\"is_local\":{},\"base_url\":{},\"bridge_locked\":{},\"providers\":[{}]}}",
+            "{{\"ok\":{},\"message\":{},\"provider\":{},\"model\":{},\"has_key\":{},\"is_local\":{},\"base_url\":{},\"account_id\":{},\"bridge_locked\":{},\"providers\":[{}]}}",
             ok,
             escape_json(message),
             escape_json(status.provider.map(|p| p.id()).unwrap_or("")),
@@ -1787,6 +1799,7 @@ fn handle_otak_route(engine: &Engine, brain: &Brain, path: &str, body: &str) -> 
             status.has_key,
             status.is_local,
             escape_json(&status.base_url),
+            escape_json(&status.account_id),
             brain.bridge_locked,
             providers.join(",")
         )
@@ -1844,6 +1857,12 @@ fn handle_otak_route(engine: &Engine, brain: &Brain, path: &str, body: &str) -> 
             } else {
                 Some(base_url.as_str())
             };
+            let account_id = json_string_field(body, "account_id").unwrap_or_default();
+            let account_opt = if account_id.trim().is_empty() {
+                None
+            } else {
+                Some(account_id.as_str())
+            };
             // Mode Privasi menahan egress tes ke penyedia cloud;
             // lokal/kustom-loopback bukan egress keluar, jadi
             // tesnya tetap boleh saat privasi nyala. Base URL
@@ -1865,7 +1884,7 @@ fn handle_otak_route(engine: &Engine, brain: &Brain, path: &str, body: &str) -> 
             } else if key.trim().is_empty() {
                 match store.config() {
                     Some(existing) if existing.provider == provider => {
-                        existing.retarget_with_base_url(provider, model_opt, base_opt)
+                        existing.retarget_lengkap(provider, model_opt, base_opt, account_opt)
                     }
                     _ => Err(format!(
                         "Tempel API key {} dulu, Bos, lalu tekan Tes sambungan.",
@@ -1873,7 +1892,7 @@ fn handle_otak_route(engine: &Engine, brain: &Brain, path: &str, body: &str) -> 
                     )),
                 }
             } else {
-                OtakConfig::new_with_base_url(provider, model_opt, &key, base_opt)
+                OtakConfig::new_lengkap(provider, model_opt, &key, base_opt, account_opt)
             };
             let config = match config {
                 Ok(config) => config,
@@ -2892,6 +2911,102 @@ fn handle_pilar56_route(
     }
 }
 
+/// Payload status panel yang sama untuk POST /poll (cadangan)
+/// dan SSE GET /events: notifikasi jatuh tempo, watcher,
+/// peristiwa daemon, panel loop otoritatif, dan status pilot.
+/// Menguras notifikasi: hanya satu jalur yang boleh menguras
+/// pada satu waktu (HUD memakai SSE, polling hanya cadangan
+/// saat SSE putus).
+fn kumpulkan_status_panel(engine: &Engine, mandor_state: &Mutex<MandorState>) -> String {
+    let mut notes = engine.drain_notifications();
+    let fase_sebelum = fase_sekarang(mandor_state);
+    if !engine.watcher_daftar().is_empty() {
+        set_fase(mandor_state, crate::pilar::FaseKerja::Bertindak);
+    }
+    notes.extend(engine.watcher_poll());
+    {
+        let mut state = mandor_state.lock().unwrap_or_else(|e| e.into_inner());
+        notes.extend(kuras_daemon(&mut state));
+    }
+    {
+        let mut state = mandor_state.lock().unwrap_or_else(|e| e.into_inner());
+        state.panel.fase = if fase_sebelum.is_empty()
+            || fase_sebelum == crate::pilar::FaseKerja::Selesai.label()
+        {
+            crate::pilar::FaseKerja::Selesai.label().to_string()
+        } else {
+            fase_sebelum
+        };
+    }
+    let items: Vec<String> = notes.iter().map(|note| escape_json(note)).collect();
+    let pilot = engine.pilot_status().json(engine.is_stopped());
+    with_panel(
+        format!(
+            "{{\"notifications\":[{}],\"pilot\":{}}}",
+            items.join(","),
+            pilot
+        ),
+        &panel_snapshot(engine, mandor_state),
+    )
+}
+
+/// Penjaga hitungan koneksi SSE aktif.
+struct SseGuard<'a>(&'a Mutex<MandorState>);
+
+impl Drop for SseGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.sse_active = state.sse_active.saturating_sub(1);
+    }
+}
+
+/// Layani satu koneksi SSE `GET /events` bertiket sekali pakai:
+/// kirim payload panel segera, lalu tiap perubahan (cek 1 detik)
+/// sebagai `event: panel`, heartbeat komentar tiap 15 detik
+/// tanpa perubahan. Berakhir jujur saat klien putus (tulis
+/// gagal); HUD menyambung ulang dengan tiket baru dan memakai
+/// polling cadangan selama SSE putus.
+fn layani_sse(
+    stream: &mut TcpStream,
+    engine: &Arc<Engine>,
+    mandor_state: &Mutex<MandorState>,
+) -> std::io::Result<()> {
+    let head = "HTTP/1.1 200 OK\r\n\
+         Content-Type: text/event-stream; charset=utf-8\r\n\
+         Cache-Control: no-store\r\n\
+         X-Content-Type-Options: nosniff\r\n\
+         Referrer-Policy: no-referrer\r\n\
+         Content-Security-Policy: default-src 'none'; frame-ancestors 'none'\r\n\
+         Connection: close\r\n\r\n";
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    stream.write_all(head.as_bytes())?;
+    stream.flush()?;
+    let mut terakhir = String::new();
+    let mut diam_detik: u32 = 0;
+    loop {
+        let payload = kumpulkan_status_panel(engine, mandor_state);
+        if payload != terakhir {
+            // Data SSE satu baris JSON (escape_json tidak pernah
+            // menghasilkan newline mentah di dalam string).
+            let bingkai = format!("event: panel\ndata: {payload}\n\n");
+            if stream.write_all(bingkai.as_bytes()).is_err() || stream.flush().is_err() {
+                return Ok(());
+            }
+            terakhir = payload;
+            diam_detik = 0;
+        } else {
+            diam_detik += 1;
+            if diam_detik >= 15 {
+                if stream.write_all(b": ping\n\n").is_err() || stream.flush().is_err() {
+                    return Ok(());
+                }
+                diam_detik = 0;
+            }
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_connection(
     mut stream: TcpStream,
@@ -2977,6 +3092,53 @@ fn handle_connection(
         };
         if let Some(bytes) = hud_asset {
             return respond_bytes(&mut stream, 200, "image/webp", bytes);
+        }
+        if path_only == "/events" {
+            // SSE panel: tiket sekali pakai dari POST
+            // /events/ticket (bertoken sesi). Token sesi sendiri
+            // tidak pernah masuk URL.
+            let tiket = request
+                .path
+                .split_once('?')
+                .and_then(|(_, query)| {
+                    query.split('&').find_map(|pasangan| {
+                        pasangan.strip_prefix("ticket=").map(|v| v.to_string())
+                    })
+                })
+                .unwrap_or_default();
+            let sah = {
+                let mut state = mandor_state.lock().unwrap_or_else(|e| e.into_inner());
+                state
+                    .sse_tickets
+                    .retain(|(_, dibuat)| dibuat.elapsed() < Duration::from_secs(30));
+                let posisi = state
+                    .sse_tickets
+                    .iter()
+                    .position(|(t, _)| constant_time_eq(t.as_bytes(), tiket.as_bytes()));
+                match posisi {
+                    Some(i) => {
+                        state.sse_tickets.remove(i);
+                        if state.sse_active >= 4 {
+                            false
+                        } else {
+                            state.sse_active += 1;
+                            true
+                        }
+                    }
+                    None => false,
+                }
+            };
+            if !sah {
+                return respond(
+                    &mut stream,
+                    401,
+                    "application/json",
+                    "{\"error\":\"tiket events tidak sah atau kedaluwarsa\"}",
+                    None,
+                );
+            }
+            let _guard = SseGuard(mandor_state);
+            return layani_sse(&mut stream, engine, mandor_state);
         }
         if path_only == "/avatar/aksara.woff2" {
             return respond_bytes(&mut stream, 200, "font/woff2", avatar_font());
@@ -3088,6 +3250,23 @@ fn handle_connection(
                 None,
             );
         }
+    }
+
+    // Rute wiring v0.9.8: token sesi + JSON sudah diverifikasi
+    // di atas, pola yang sama dengan rute HUD lain. Tanpa
+    // gerbang konfirmasi baru untuk pemegang token.
+    let jembatan_v098 = {
+        let state = mandor_state.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(&state.jembatan_v098)
+    };
+    if let Some(resp) = jembatan_v098.tangani_rute_http(path_only, &body) {
+        return respond(
+            &mut stream,
+            resp.status_code,
+            "application/json",
+            &resp.body,
+            None,
+        );
     }
 
     match path_only {
@@ -3452,9 +3631,7 @@ fn handle_connection(
                                 &goal,
                                 classification,
                                 &format!("{plan_text}\n{}", report.display()),
-                                Some(
-                                    "Rencana guru selesai dijalankan dan sudah saya pelajari, Bos. Rinciannya di layar.",
-                                ),
+                                None,
                             );
                             let base =
                                 format!("{},\"sumber\":\"guru\"}}", base.trim_end_matches('}'));
@@ -3542,45 +3719,29 @@ fn handle_connection(
                 None => respond(&mut stream, 202, "application/json", "", None),
             }
         }
+        "/events/ticket" => {
+            // Tiket SSE sekali pakai berumur 30 detik. EventSource
+            // tidak bisa mengirim header token sesi, jadi tiket
+            // pendek ini yang masuk URL /events, bukan tokennya.
+            let tiket = random_hex(16);
+            {
+                let mut state = mandor_state.lock().unwrap_or_else(|e| e.into_inner());
+                state
+                    .sse_tickets
+                    .retain(|(_, dibuat)| dibuat.elapsed() < Duration::from_secs(30));
+                while state.sse_tickets.len() >= 16 {
+                    state.sse_tickets.remove(0);
+                }
+                state.sse_tickets.push((tiket.clone(), Instant::now()));
+            }
+            let json = format!("{{\"ticket\":{}}}", escape_json(&tiket));
+            respond(&mut stream, 200, "application/json", &json, None)
+        }
         "/poll" => {
-            // Notifikasi jatuh tempo/terlewat untuk HUD terautentikasi.
-            // Label pemilik hanya tampil di sini, tidak masuk audit.
-            let mut notes = engine.drain_notifications();
-            // Watcher yang bekerja tampil sebagai fase
-            // bertindak selama poll, lalu fase operasi lain
-            // yang sedang berjalan dipulihkan apa adanya
-            // (poll tidak boleh menimpa berpikir/bertindak
-            // run guru yang masih jalan).
-            let fase_sebelum = fase_sekarang(mandor_state);
-            if !engine.watcher_daftar().is_empty() {
-                set_fase(mandor_state, crate::pilar::FaseKerja::Bertindak);
-            }
-            notes.extend(engine.watcher_poll());
-            // Pilar 5: peristiwa daemon dikuras tiap poll;
-            // hanya yang lolos anggaran interupsi yang
-            // mengganggu HUD, sisanya kartu persiapan diam.
-            {
-                let mut state = mandor_state.lock().unwrap_or_else(|e| e.into_inner());
-                notes.extend(kuras_daemon(&mut state));
-            }
-            {
-                let mut state = mandor_state.lock().unwrap_or_else(|e| e.into_inner());
-                state.panel.fase = if fase_sebelum.is_empty()
-                    || fase_sebelum == crate::pilar::FaseKerja::Selesai.label()
-                {
-                    crate::pilar::FaseKerja::Selesai.label().to_string()
-                } else {
-                    fase_sebelum
-                };
-            }
-            let items: Vec<String> = notes.iter().map(|note| escape_json(note)).collect();
-            // Panel ikut poll: indikator privasi HUD selalu dari
-            // state otoritatif engine, tidak basi sesudah saklar
-            // diubah dari jalur lain.
-            let json = with_panel(
-                format!("{{\"notifications\":[{}]}}", items.join(",")),
-                &panel_snapshot(engine, mandor_state),
-            );
+            // Cadangan polling bila SSE putus: payload yang sama
+            // persis dengan event SSE. Label pemilik hanya tampil
+            // di sini, tidak masuk audit.
+            let json = kumpulkan_status_panel(engine, mandor_state);
             respond(&mut stream, 200, "application/json", &json, None)
         }
         "/stop" => {
@@ -3635,7 +3796,7 @@ fn handle_connection(
             match engine.enroll_voice(&samples) {
                 Ok(count) => {
                     let json = outcome_json("", "SEPELE",
-                        &format!("Sidik suara tersimpan dari {count} contoh. Catatan jujur: sidik suara tidak menahan perintah siapa pun; suara yang terdengar langsung bisa memerintah."));
+                        &format!("Sidik suara tersimpan dari {count} contoh. Catatan jujur: secara bawaan sidik suara tidak menahan perintah siapa pun; suara yang terdengar langsung bisa memerintah. Gerbang suara hanya aktif bila Bos sendiri menyalakan SEMAR_VOICE_GATE=terkunci sebelum SEMAR dimulai."));
                     respond(&mut stream, 200, "application/json", &json, None)
                 }
                 Err(reason) => {
@@ -5111,11 +5272,7 @@ fn hud_page(nonce: &str) -> String {
     </div>
     <label class="saklar"><input type="checkbox" id="speak-toggle" checked> Jawaban SEMAR dibacakan (TTS)</label>
     <label class="saklar"><input type="checkbox" id="wake-toggle"> Mode panggilan &quot;Semar&quot; saja (wake word)</label>
-    <label for="voice-profile">Profil suara</label>
-    <select id="voice-profile">
-      <option value="robot" selected>Robot</option>
-      <option value="normal">Normal</option>
-    </select>
+    <p class="hint">Suara SEMAR: robot pria wayang Semar (satu-satunya suara).</p>
     <p class="hint" id="voice-privacy">Mikrofon: mode cloud mengirim audio ke layanan pengenalan suara browser. Mode privasi nyala mematikan mikrofon cloud seketika.</p>
     <label>Tampilan avatar</label>
     <label for="av-sat">Saturasi <span id="av-sat-val">100%</span></label>
@@ -5133,6 +5290,11 @@ fn hud_page(nonce: &str) -> String {
       <p id="token-usage"></p>
       <p id="wave-status"></p>
       <p id="wave-suggestion"></p>
+      <p id="status-v098"></p>
+    </div>
+    <div class="row">
+      <button id="cek-pembaruan" type="button">Cek Pembaruan</button>
+      <button id="status-v098-tombol" type="button">Status Subsistem v0.9.8</button>
     </div>
   </section>
   <section class="card" id="otak-card">
@@ -5149,16 +5311,22 @@ fn hud_page(nonce: &str) -> String {
       <option value="deepseek">DeepSeek</option>
       <option value="mistral">Mistral</option>
       <option value="xai">xAI</option>
+      <option value="cloudflare">Cloudflare Workers AI</option>
       <option value="lokal">Lokal (Ollama, tanpa kunci)</option>
       <option value="kustom-openai">Kustom (OpenAI-compatible)</option>
       <option value="kustom-anthropic">Kustom (Anthropic-compatible)</option>
     </select>
     <input type="text" id="otak-base-url" autocomplete="off"
       placeholder="Base URL (khusus Kustom, contoh https://api.contoh.com/v1)">
+    <input type="text" id="otak-account-id" autocomplete="off"
+      placeholder="Account ID (khusus Cloudflare Workers AI)">
     <input type="password" id="otak-key" autocomplete="off"
       placeholder="Tempel API key (Lokal: kosongkan)">
+    <select id="otak-model-gratis">
+      <option value="">Model gratis bawaan (otomatis failover)</option>
+    </select>
     <input type="text" id="otak-model" autocomplete="off"
-      placeholder="Model (kosong = bawaan)">
+      placeholder="Model (kosong = bawaan gratis; atau ketik manual)">
     <div class="row">
       <button id="otak-tes" type="button">Tes sambungan</button>
       <button id="otak-simpan" type="button">Simpan</button>
@@ -5409,7 +5577,26 @@ function post(path, payload) {{
 
 // Panel upgrade kepintaran: pilih penyedia, tempel kunci sekali, tes, simpan.
 // Kunci tidak pernah diminta balik dari server.
-var otakDefaults = {{ nvidia: 'qwen/qwen4-35b-a3b', gemini: 'gemini-3.5-flash-lite', openai: 'gpt-6-luna', claude: 'claude-sonnet-5-6', openrouter: 'openrouter/auto', groq: 'llama-3.3-70b-versatile', cerebras: 'llama-3.3-70b', together: 'meta-llama/Llama-3.3-70B-Instruct-Turbo', deepseek: 'deepseek-chat', mistral: 'mistral-small-latest', xai: 'grok-4', lokal: 'llama3.2', 'kustom-openai': 'nama model dari penyedia', 'kustom-anthropic': 'nama model dari penyedia' }};
+var otakDefaults = {{ nvidia: 'meta/llama-3.3-70b-instruct', gemini: 'gemini-2.5-flash-lite', openai: 'gpt-4o-mini (berbayar)', claude: 'claude-3-5-sonnet-latest (berbayar)', openrouter: 'openrouter/free', groq: 'openai/gpt-oss-120b', cerebras: 'gpt-oss-120b (trial)', together: 'meta-llama/Llama-3.3-70B-Instruct-Turbo (berbayar)', deepseek: 'deepseek-chat (berbayar)', mistral: 'mistral-small-latest', xai: 'grok-4 (berbayar)', cloudflare: '@cf/meta/llama-3.3-70b-instruct-fp8-fast', lokal: 'llama3.2', 'kustom-openai': 'nama model dari penyedia', 'kustom-anthropic': 'nama model dari penyedia' }};
+var otakFreeModels = {{ nvidia: ['meta/llama-3.3-70b-instruct','meta/llama-3.1-8b-instruct','nvidia/llama-3.1-nemotron-70b-instruct'], gemini: ['gemini-2.5-flash-lite','gemini-2.5-flash'], openai: [], claude: [], openrouter: ['openrouter/free','nvidia/nemotron-3-ultra-550b-a55b:free','google/gemma-4-26b-a4b-it:free','cohere/north-mini-code:free'], groq: ['openai/gpt-oss-120b','openai/gpt-oss-20b','qwen/qwen3.8-27b'], cerebras: ['gpt-oss-120b','qwen-3.8-27b'], together: [], deepseek: [], mistral: ['mistral-small-latest'], xai: [], cloudflare: ['@cf/meta/llama-3.3-70b-instruct-fp8-fast','@cf/meta/llama-3.1-8b-instruct'], lokal: ['llama3.2','qwen2.5:3b','llama3.2:1b'], 'kustom-openai': [], 'kustom-anthropic': [] }};
+function otakIsiModelGratis(provider) {{
+  var sel = document.getElementById('otak-model-gratis');
+  if (!sel) return;
+  sel.innerHTML = '';
+  var daftar = otakFreeModels[provider] || [];
+  var awal = document.createElement('option');
+  awal.value = '';
+  awal.textContent = daftar.length
+    ? 'Model gratis bawaan (otomatis failover)'
+    : 'Penyedia ini tidak punya model gratis permanen';
+  sel.appendChild(awal);
+  daftar.forEach(function (model) {{
+    var opt = document.createElement('option');
+    opt.value = model;
+    opt.textContent = 'Gratis: ' + model;
+    sel.appendChild(opt);
+  }});
+}}
 function otakShow(text) {{
   var el = document.getElementById('otak-status');
   if (el) el.textContent = text;
@@ -5419,7 +5606,8 @@ function otakPayload() {{
     provider: document.getElementById('otak-provider').value,
     key: document.getElementById('otak-key').value,
     model: document.getElementById('otak-model').value,
-    base_url: document.getElementById('otak-base-url').value
+    base_url: document.getElementById('otak-base-url').value,
+    account_id: document.getElementById('otak-account-id').value
   }};
 }}
 function otakCall(path, payload, busyText) {{
@@ -5428,10 +5616,12 @@ function otakCall(path, payload, busyText) {{
     if (data.message) otakShow(data.message);
     if (data.provider) {{
       document.getElementById('otak-provider').value = data.provider;
+      otakIsiModelGratis(data.provider);
       document.getElementById('otak-key').placeholder = data.is_local
         ? 'Tanpa API key (Ollama di komputer ini)'
         : 'Tempel API key (Lokal: kosongkan)';
       if (data.base_url) document.getElementById('otak-base-url').value = data.base_url;
+      if (data.account_id) document.getElementById('otak-account-id').value = data.account_id;
       if (data.model) document.getElementById('otak-model').placeholder = data.model;
     }}
     if (data.has_key && data.model) {{
@@ -5442,6 +5632,8 @@ function otakCall(path, payload, busyText) {{
 }}
 document.getElementById('otak-provider').addEventListener('change', function () {{
   var provider = document.getElementById('otak-provider').value;
+  document.getElementById('otak-model').value = '';
+  otakIsiModelGratis(provider);
   document.getElementById('otak-model').placeholder = otakDefaults[provider] || 'model bawaan';
   document.getElementById('otak-key').placeholder = provider === 'lokal'
     ? 'Tanpa API key (Ollama di komputer ini)'
@@ -5450,7 +5642,16 @@ document.getElementById('otak-provider').addEventListener('change', function () 
     provider.indexOf('kustom') === 0
       ? 'Base URL wajib, contoh https://api.contoh.com/v1'
       : 'Base URL (khusus Kustom, contoh https://api.contoh.com/v1)';
+  document.getElementById('otak-account-id').placeholder =
+    provider === 'cloudflare'
+      ? 'Account ID Cloudflare wajib (dashboard Cloudflare, Workers & Pages)'
+      : 'Account ID (khusus Cloudflare Workers AI)';
 }});
+document.getElementById('otak-model-gratis').addEventListener('change', function () {{
+  document.getElementById('otak-model').value =
+    document.getElementById('otak-model-gratis').value;
+}});
+otakIsiModelGratis(document.getElementById('otak-provider').value);
 document.getElementById('otak-tes').addEventListener('click', function () {{
   otakCall('/otak/tes', otakPayload(), 'Mengetes sambungan ke penyedia AI…');
 }});
@@ -5498,6 +5699,35 @@ document.getElementById('cari-simpan').addEventListener('click', function () {{
   }});
 }});
 if (tokenInput.value.trim()) cariCall('/pencarian/status', {{}});
+// Wiring v0.9.8: tombol Cek Pembaruan + status subsistem,
+// lewat post() bertoken sesi yang sama dengan rute lain.
+function tampilV098(teks) {{
+  var el = document.getElementById('status-v098');
+  if (el) el.textContent = teks;
+}}
+document.getElementById('cek-pembaruan').addEventListener('click', function () {{
+  tampilV098('Mengecek kesiapan pembaruan…');
+  post('/perbarui/lepas', {{}}).then(function (d) {{
+    if (d && d.ok) {{
+      tampilV098('SEMAR v' + d.versi_saat_ini + ' (' + d.saluran + ') · verifikasi SHA-256 ' +
+        (d.verifikasi_sha256 ? 'aktif' : 'nonaktif') + '. ' + (d.catatan || ''));
+    }} else {{
+      tampilV098('Cek pembaruan gagal: ' + ((d && d.error) || 'respons tidak dikenal'));
+    }}
+  }}).catch(function (err) {{ tampilV098('Cek pembaruan gagal: ' + err); }});
+}});
+document.getElementById('status-v098-tombol').addEventListener('click', function () {{
+  tampilV098('Membaca status subsistem v0.9.8…');
+  post('/v098/status', {{}}).then(function (d) {{
+    if (d && d.ok) {{
+      tampilV098('Subsistem v' + d.versi + ' · RAM ' + d.ram_mb + ' MB · pekerja swarm ' +
+        d.pekerja_swarm + ' · shadow ' + (d.shadow_aktif ? 'aktif' : 'siaga') +
+        ' · overlay ' + (d.overlay_aktif ? 'aktif' : 'siaga') + '.');
+    }} else {{
+      tampilV098('Status subsistem gagal: ' + ((d && d.error) || 'respons tidak dikenal'));
+    }}
+  }}).catch(function (err) {{ tampilV098('Status subsistem gagal: ' + err); }});
+}});
 function ringkasDaftar(data) {{
   if (!data) return '';
   if (data.message) return data.message;
@@ -5658,29 +5888,78 @@ function fail(err) {{
   ackStatus(text);
   if (typeof speakAloud === 'function') speakAloud(text);
 }}
-// Poll notifikasi timer/alarm/pengingat jatuh tempo. Teks masuk
-// lewat textContent saja. Poll pertama langsung saat HUD dibuka
-// supaya panel otoritatif (termasuk keadaan privasi) tiba
-// sebelum Bos menekan mikrofon, bukan menunggu interval.
+// Status panel real-time lewat SSE (EventSource /events):
+// notifikasi timer/alarm/pengingat, panel loop, privasi, dan
+// status pilot tiba sebagai event, tanpa polling interval.
+// Tiket sekali pakai diambil lewat POST bertoken supaya token
+// sesi tidak masuk URL. Bila SSE gagal/putus, polling /poll
+// 3 detik menjadi cadangan sampai SSE tersambung lagi. Teks
+// masuk lewat textContent saja.
+function terimaStatusPanel(data) {{
+  renderLoopPanel(data);
+  if (data && data.pilot && typeof window.__semarPilStatus === 'function') {{
+    window.__semarPilStatus(data.pilot);
+  }}
+  if (data && data.notifications && data.notifications.length) {{
+    show(data.notifications.join('\\n'));
+    speakAloud('Pengingat jatuh tempo, Bos. ' + data.notifications.join('. '));
+  }}
+}}
 function pollPanel() {{
   if (!tokenInput.value.trim()) return;
-  post('/poll', {{}}).then(function (data) {{
-    renderLoopPanel(data);
-    if (data.notifications && data.notifications.length) {{
-      show(data.notifications.join('\n'));
-      speakAloud('Pengingat jatuh tempo, Bos. Rinciannya di layar.');
-    }}
-  }}).catch(function () {{}});
+  post('/poll', {{}}).then(terimaStatusPanel).catch(function () {{}});
 }}
-setInterval(pollPanel, 3000);
-pollPanel();
-var pollRetry = setInterval(function () {{
-  if (typeof privacyKnown !== 'undefined' && privacyKnown) {{
-    clearInterval(pollRetry);
+var pollCadanganTimer = null;
+function mulaiPollingCadangan() {{
+  if (pollCadanganTimer) return;
+  pollPanel();
+  pollCadanganTimer = setInterval(pollPanel, 3000);
+}}
+function hentikanPollingCadangan() {{
+  if (pollCadanganTimer) {{
+    clearInterval(pollCadanganTimer);
+    pollCadanganTimer = null;
+  }}
+}}
+var sseSumber = null;
+var sseSambungUlangTimer = null;
+function jadwalkanSambungUlangSse() {{
+  if (sseSambungUlangTimer) return;
+  sseSambungUlangTimer = setTimeout(function () {{
+    sseSambungUlangTimer = null;
+    mulaiSse();
+  }}, 5000);
+}}
+function mulaiSse() {{
+  if (!tokenInput.value.trim() || typeof EventSource === 'undefined') {{
+    mulaiPollingCadangan();
+    jadwalkanSambungUlangSse();
     return;
   }}
-  pollPanel();
-}}, 1000);
+  post('/events/ticket', {{}}).then(function (data) {{
+    if (!data || !data.ticket) throw new Error('tiket events kosong');
+    if (sseSumber) sseSumber.close();
+    sseSumber = new EventSource('/events?ticket=' + encodeURIComponent(data.ticket));
+    sseSumber.addEventListener('panel', function (ev) {{
+      hentikanPollingCadangan();
+      try {{ terimaStatusPanel(JSON.parse(ev.data)); }} catch (e) {{}}
+    }});
+    sseSumber.onerror = function () {{
+      if (sseSumber) sseSumber.close();
+      sseSumber = null;
+      mulaiPollingCadangan();
+      jadwalkanSambungUlangSse();
+    }};
+  }}).catch(function () {{
+    mulaiPollingCadangan();
+    jadwalkanSambungUlangSse();
+  }});
+}}
+// Poll pertama langsung saat HUD dibuka supaya panel otoritatif
+// (termasuk keadaan privasi) tiba sebelum Bos menekan mikrofon,
+// lalu SSE mengambil alih.
+pollPanel();
+mulaiSse();
 
 document.getElementById('send').addEventListener('click', function () {{
   cancelDelayed();
@@ -6175,23 +6454,8 @@ function setVisual(state) {{
 }}
 var hushBtn = mustEl('hush');
 var speakToggle = mustEl('speak-toggle');
-var voiceProfile = mustEl('voice-profile');
-// Pilihan profil suara persisten di browser ini saja (bukan
-// token/rahasia): bawaan robot, nilai tak dikenal kembali robot.
-try {{
-  var savedProfile = window.localStorage.getItem('semar.voice.profile');
-  if (savedProfile === 'robot' || savedProfile === 'normal') {{
-    voiceProfile.value = savedProfile;
-  }}
-}} catch (e) {{}}
-voiceProfile.addEventListener('change', function () {{
-  try {{
-    window.localStorage.setItem('semar.voice.profile', voiceProfile.value);
-  }} catch (e) {{}}
-  speakAloud(voiceProfile.value === 'robot'
-    ? 'Suara robot aktif, Bos.' : 'Suara normal aktif, Bos.');
-}});
-function robotVoice() {{ return voiceProfile.value !== 'normal'; }}
+// Suara normal dihapus total: SEMAR hanya robot pria wayang.
+function robotVoice() {{ return true; }}
 // Bunyi servo WebAudio sangat pendek pendamping suara robot.
 // Ini bunyi antarmuka lokal, bukan efek atas audio TTS (audio
 // speechSynthesis tidak tersedia sebagai sumber WebAudio).
@@ -6284,25 +6548,50 @@ document.addEventListener('visibilitychange', function () {{
 
 function setVoiceStatus(text) {{ voiceStatus.textContent = text; }}
 
+// SEMAR adalah pria wayang: profil robot WAJIB suara pria.
+// Suara Indonesia pertama di Windows/Chrome umumnya perempuan
+// (Microsoft Gadis / Google Bahasa Indonesia) dan pitch sering
+// diabaikan suara jarak jauh, jadi dulu SEMAR terdengar cewek.
+// Skor: bahasa Indonesia paling berat (pelafalan benar), lalu
+// pria diutamakan dan perempuan dihindari pada profil robot,
+// suara lokal diutamakan karena pitch-nya benar-benar diterapkan
+// mesin SAPI, bukan diabaikan seperti sebagian suara online.
+var SUARA_PRIA = ['andika', 'ardi', 'male', 'pria', 'laki-laki',
+  'david', 'daniel', 'james', 'ryan', 'christopher', 'eric',
+  'guy', 'brian', 'roger', 'steffan', 'yunxi', 'yunjian'];
+var SUARA_WANITA = ['gadis', 'siti', 'female', 'wanita',
+  'perempuan', 'zira', 'aria', 'jenny', 'michelle', 'ana',
+  'sari', 'damayanti', 'kartika', 'putri', 'dewi', 'google bahasa indonesia'];
+function skorSuaraSemar(v) {{
+  var nama = String(v.name || '').toLowerCase();
+  var skor = 0;
+  if (v.lang && v.lang.toLowerCase().indexOf('id') === 0) skor += 120;
+  if (v.localService) skor += 30;
+  if (v.default) skor += 5;
+  {{
+    for (var i = 0; i < SUARA_PRIA.length; i++) {{
+      if (nama.indexOf(SUARA_PRIA[i]) >= 0) {{ skor += 50; break; }}
+    }}
+    for (var j = 0; j < SUARA_WANITA.length; j++) {{
+      if (nama.indexOf(SUARA_WANITA[j]) >= 0) {{ skor -= 50; break; }}
+    }}
+  }}
+  return skor;
+}}
 function pickIndonesianVoice() {{
   if (!('speechSynthesis' in window)) return null;
   var voices = window.speechSynthesis.getVoices();
-  var idVoices = voices.filter(function (v) {{
-    return v.lang && v.lang.toLowerCase().indexOf('id') === 0;
-  }});
-  for (var i = 0; i < idVoices.length; i++) {{
-    if (idVoices[i].localService) return idVoices[i];
-  }}
   // Mode privasi nyala: hanya suara lokal; suara jarak jauh
   // browser bisa mengirim teks ke layanan vendor.
-  if (privacyOn) {{
-    var local = voices.filter(function (v) {{ return v.localService; }});
-    return local[0] || null;
+  if (privacyOn) voices = voices.filter(function (v) {{ return v.localService; }});
+  if (!voices.length) return null;
+  var terbaik = voices[0];
+  var skorTerbaik = skorSuaraSemar(terbaik);
+  for (var i = 1; i < voices.length; i++) {{
+    var skor = skorSuaraSemar(voices[i]);
+    if (skor > skorTerbaik) {{ terbaik = voices[i]; skorTerbaik = skor; }}
   }}
-  // Tanpa suara Indonesia (umum di Windows: suara online saja
-  // atau tidak ada): suara bawaan browser tetap bunyi, robot
-  // dari pitch/rate. Diam bukan pilihan.
-  return idVoices[0] || voices.filter(function (v) {{ return v.default; }})[0] || voices[0] || null;
+  return terbaik;
 }}
 
 // Potong teks ucapan jadi potongan <=180 karakter TANPA
@@ -6391,7 +6680,7 @@ function speakAloud(text) {{
   // dan mikrofon yang mati tidak dibuka sampai jeda pengaman
   // sesudah bicara lewat. Suara SEMAR sendiri tidak pernah
   // masuk lagi sebagai perintah.
-  if (robotVoice()) servoBlip();
+  servoBlip();
   var done = 0;
   var finishSpeaking = function () {{
     clearSpeakWatchdog();
@@ -6404,7 +6693,7 @@ function speakAloud(text) {{
       // Bos berikutnya tidak tertelan jalur selaan.
       avatarFallbackText = avatarChunks.join(' ');
       avatarFallbackStart = performance.now();
-      var cps = 13.5 * (robotVoice() ? 0.88 : 0.98);
+      var cps = 13.5 * 0.72;
       avatarFallbackUntil = avatarFallbackStart + Math.min(30000,
         avatarFallbackText.length / cps * 1000);
     }}
@@ -6437,13 +6726,8 @@ function speakAloud(text) {{
   chunks.forEach(function (chunk, chunkIndex) {{
     var utter = new SpeechSynthesisUtterance(chunk);
     utter.lang = 'id-ID';
-    if (robotVoice()) {{
-      utter.rate = 0.88;
-      utter.pitch = 0.3;
-    }} else {{
-      utter.rate = 0.98;
-      utter.pitch = 0.9;
-    }}
+    utter.rate = 0.72;
+    utter.pitch = 0.1;
     if (voice) utter.voice = voice;
     utter.onstart = function () {{
       if (gen !== speakGen) return;
@@ -7179,7 +7463,7 @@ maybeAutoMic();
       startAt = avatarFallbackStart;
     }} else return 0;
     if (!text) return 0;
-    var rate = robotVoice() ? 0.88 : 0.98;
+    var rate = 0.72;
     var charsPerSec = 13.5 * rate;
     var pos = (now - startAt) / 1000 * charsPerSec;
     var i = Math.floor(pos);
@@ -7928,9 +8212,7 @@ maybeAutoMic();
       otakUpgradeAktif = Boolean(d && (d.has_key || d.aktif));
     }}).catch(function () {{}});
   }}
-  function segarkanStatus() {{
-    if (document.hidden) return;
-    post('/pilot/status', {{}}).then(function (d) {{
+  function renderPilStatus(d) {{
       var pil = document.getElementById('pil-sistem');
       var teks = document.getElementById('pil-sistem-teks');
       var berhenti = !!(d && (d.berhenti_darurat || d.stopped)) ||
@@ -7954,7 +8236,13 @@ maybeAutoMic();
       }} else {{
         ai.textContent = adaKunci ? 'AI CORE: OPTIMAL' : 'AI CORE: LOKAL';
       }}
-    }}).catch(function (err) {{
+  }}
+  // SSE panel mendorong status pilot yang sama; polling
+  // /pilot/status hanya untuk muat pertama.
+  window.__semarPilStatus = renderPilStatus;
+  function segarkanStatus() {{
+    if (document.hidden) return;
+    post('/pilot/status', {{}}).then(renderPilStatus).catch(function (err) {{
       if (err && err._diam) return;
       var pil = document.getElementById('pil-sistem');
       var teks = document.getElementById('pil-sistem-teks');
@@ -7964,7 +8252,6 @@ maybeAutoMic();
   }}
   cekOtak();
   segarkanStatus();
-  setInterval(segarkanStatus, 3000);
   setInterval(cekOtak, 15000);
 
   // 4. Waveform Analisis Suara nyata (Web Audio API: garis datar + SIAGA saat mic mati)
@@ -8025,7 +8312,14 @@ maybeAutoMic();
       }}
     }}
   }}
-  setInterval(gambarWaveform, 60);
+  // Waveform digambar per frame layar (requestAnimationFrame),
+  // bukan interval: halus mengikuti refresh monitor dan berhenti
+  // sendiri saat tab disembunyikan browser.
+  function putaranWaveform() {{
+    gambarWaveform();
+    requestAnimationFrame(putaranWaveform);
+  }}
+  requestAnimationFrame(putaranWaveform);
 
   // 5. Modal In-Panel untuk Aksi Cepat (menggantikan window.prompt)
   var modal = document.getElementById('semar-modal');
@@ -8671,7 +8965,6 @@ mod loop_panel_tests {
             "id=\"ptt\"",
             "id=\"hush\"",
             "id=\"speak-toggle\"",
-            "id=\"voice-profile\"",
             "id=\"wake-toggle\"",
             "id=\"enroll\"",
             "id=\"privacy-status\"",
