@@ -4831,20 +4831,21 @@ spoken_case!(
     "Jendela aktif: [firefox] Judul Rahasia",
     "Rahasia"
 );
+// Rincian daftar elemen dibacakan utuh (perintah Bos).
 spoken_case!(
     lisan_daftar_elemen_3_tombol_si,
     "Daftar elemen (3):\n- tombol Simpan",
-    "Simpan"
+    "di layar"
 );
 spoken_case!(
     lisan_selesai_tombol_simpan_diaktif,
     "Selesai: tombol Simpan diaktifkan. Terverifikasi: x",
-    "Simpan"
+    "di layar"
 );
 spoken_case!(
     lisan_selesai_teks_diketik_di_kolom,
     "Selesai: teks diketik di kolom Nama. Terverifikasi: x",
-    "Nama"
+    "di layar"
 );
 spoken_case!(
     lisan_selesai_tangkapan_layar_tersi,

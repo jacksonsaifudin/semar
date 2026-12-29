@@ -52,8 +52,8 @@ fn parse_alias_lokal_dan_openrouter() {
     for provider in Provider::all() {
         assert_eq!(Provider::parse(provider.id()), Some(provider));
     }
-    assert_eq!(Provider::all().len(), 12);
-    assert_eq!(Provider::all_with_custom().len(), 14);
+    assert_eq!(Provider::all().len(), 13);
+    assert_eq!(Provider::all_with_custom().len(), 15);
 }
 
 #[test]
@@ -67,7 +67,7 @@ fn endpoint_dan_model_bawaan() {
         Provider::OpenRouter.endpoint(),
         "https://openrouter.ai/api/v1/chat/completions"
     );
-    assert_eq!(Provider::OpenRouter.default_model(), "openrouter/auto");
+    assert_eq!(Provider::OpenRouter.default_model(), "openrouter/free");
     // Endpoint lokal benar-benar loopback; cloud tidak.
     assert!(endpoint_is_loopback(Provider::Lokal.endpoint()));
     for provider in Provider::all() {
@@ -137,7 +137,7 @@ fn header_auth_hanya_bila_kunci_ada() {
         .headers
         .iter()
         .any(|(n, v)| n == "Authorization" && v == "Bearer kunci-or-1"));
-    assert!(spec.body.contains("\"openrouter/auto\""), "{}", spec.body);
+    assert!(spec.body.contains("\"openrouter/free\""), "{}", spec.body);
     assert!(!openrouter.is_local_provider());
 }
 
@@ -357,6 +357,15 @@ fn config_tiap_penyedia(provider: Provider) -> OtakConfig {
         .unwrap()
     } else if provider.is_local() {
         OtakConfig::new(provider, None, "").unwrap()
+    } else if provider.needs_account_id() {
+        OtakConfig::new_lengkap(
+            provider,
+            None,
+            "kunci-rahasia-xyz",
+            None,
+            Some("0123456789abcdef0123456789abcdef"),
+        )
+        .unwrap()
     } else {
         OtakConfig::new(provider, None, "kunci-rahasia-xyz").unwrap()
     }
@@ -364,41 +373,41 @@ fn config_tiap_penyedia(provider: Provider) -> OtakConfig {
 
 #[test]
 fn mock_tiap_preset_endpoint_format_auth() {
-    let harapan: [(Provider, &str, &str); 14] = [
+    let harapan: [(Provider, &str, &str); 15] = [
         (
             Provider::Nvidia,
             "https://integrate.api.nvidia.com/v1/chat/completions",
-            "qwen/qwen4-35b-a3b",
+            "meta/llama-3.3-70b-instruct",
         ),
         (
             Provider::Gemini,
             "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
-            "gemini-3.5-flash-lite",
+            "gemini-2.5-flash-lite",
         ),
         (
             Provider::OpenAi,
             "https://api.openai.com/v1/chat/completions",
-            "gpt-6-luna",
+            "gpt-4o-mini",
         ),
         (
             Provider::Claude,
             "https://api.anthropic.com/v1/messages",
-            "claude-sonnet-5-6",
+            "claude-3-5-sonnet-latest",
         ),
         (
             Provider::OpenRouter,
             "https://openrouter.ai/api/v1/chat/completions",
-            "openrouter/auto",
+            "openrouter/free",
         ),
         (
             Provider::Groq,
             "https://api.groq.com/openai/v1/chat/completions",
-            "llama-3.3-70b-versatile",
+            "openai/gpt-oss-120b",
         ),
         (
             Provider::Cerebras,
             "https://api.cerebras.ai/v1/chat/completions",
-            "llama-3.3-70b",
+            "gpt-oss-120b",
         ),
         (
             Provider::Together,
@@ -419,6 +428,11 @@ fn mock_tiap_preset_endpoint_format_auth() {
             Provider::Xai,
             "https://api.x.ai/v1/chat/completions",
             "grok-4",
+        ),
+        (
+            Provider::Cloudflare,
+            "https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/ai/v1/chat/completions",
+            "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
         ),
         (
             Provider::Lokal,
@@ -822,5 +836,112 @@ fn panel_simpan_kustom_dan_tolak_base_url_jahat() {
 
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     let _ = handle.join();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cloudflare_workers_ai_wajib_account_id_dan_endpoint_per_akun() {
+    // Preset + model bawaan persis katalog resmi Cloudflare.
+    assert_eq!(Provider::parse("cloudflare"), Some(Provider::Cloudflare));
+    assert_eq!(
+        Provider::parse("Cloudflare Workers AI"),
+        Some(Provider::Cloudflare)
+    );
+    assert_eq!(Provider::Cloudflare.id(), "cloudflare");
+    assert!(Provider::Cloudflare.needs_account_id());
+    assert_eq!(
+        Provider::Cloudflare.default_model(),
+        "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
+    );
+    assert_eq!(
+        Provider::Cloudflare.endpoint(),
+        "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1/chat/completions"
+    );
+
+    // Tanpa Account ID ditolak jujur, bukan gagal di server.
+    let err = OtakConfig::new(Provider::Cloudflare, None, "token-uji-123").unwrap_err();
+    assert!(err.contains("Account ID"), "{err}");
+    // Account ID suntikan jalur/host ditolak.
+    for jahat in [
+        "../evil",
+        "abc/def",
+        "abc.example",
+        "abc def",
+        "abc?x=1",
+        "{account_id}",
+        "",
+    ] {
+        assert!(
+            OtakConfig::new_lengkap(
+                Provider::Cloudflare,
+                None,
+                "token-uji-123",
+                None,
+                Some(jahat)
+            )
+            .is_err(),
+            "{jahat}"
+        );
+    }
+
+    // Sah: endpoint tersubstitusi, model @cf diterima juga
+    // bila diketik manual, format OpenAI + Bearer.
+    let config = OtakConfig::new_lengkap(
+        Provider::Cloudflare,
+        Some("@cf/meta/llama-3.3-70b-instruct-fp8-fast"),
+        "token-uji-123",
+        None,
+        Some("0123456789abcdef0123456789abcdef"),
+    )
+    .unwrap();
+    assert_eq!(config.model, "@cf/meta/llama-3.3-70b-instruct-fp8-fast");
+    assert_eq!(
+        config.endpoint(),
+        "https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/ai/v1/chat/completions"
+    );
+    assert!(!config.is_local_provider());
+    let spec = build_test_request(&config);
+    assert_eq!(spec.url, config.endpoint());
+    assert!(spec
+        .headers
+        .iter()
+        .any(|(n, v)| n == "Authorization" && v == "Bearer token-uji-123"));
+    assert!(spec
+        .body
+        .contains("@cf/meta/llama-3.3-70b-instruct-fp8-fast"));
+
+    // Tempel URL penuh / kurung kurawal: id diambil bersih.
+    let dari_url = OtakConfig::new_lengkap(
+        Provider::Cloudflare,
+        None,
+        "token-uji-123",
+        None,
+        Some(
+            "https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/ai/v1",
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        dari_url.account_id.as_deref(),
+        Some("0123456789abcdef0123456789abcdef")
+    );
+
+    // Retarget tanpa Account ID baru memakai yang tersimpan;
+    // simpan/muat berkas mempertahankan account_id.
+    let retarget = config
+        .retarget_lengkap(Provider::Cloudflare, None, None, None)
+        .unwrap();
+    assert_eq!(retarget.endpoint(), config.endpoint());
+    let dir = temp_dir("cloudflare");
+    let store = OtakStore::new(dir.join("otak.json"));
+    store.save(config).unwrap();
+    let status = store.status();
+    assert_eq!(status.provider, Some(Provider::Cloudflare));
+    assert_eq!(status.account_id, "0123456789abcdef0123456789abcdef");
+    let muat = OtakStore::new(dir.join("otak.json"));
+    assert_eq!(
+        muat.config().unwrap().endpoint(),
+        "https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/ai/v1/chat/completions"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

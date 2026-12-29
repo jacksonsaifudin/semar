@@ -365,7 +365,8 @@ fn daftar_elemen_tanpa_isi_kolom() {
     assert!(out.message.contains("kolom Nama"));
     assert!(!out.message.contains("isi-rahasia-kolom"));
     assert!(!audit_text(&dir).contains("Simpan"));
-    assert!(!out.speak.contains("Simpan"));
+    assert!(out.speak.contains("tombol Simpan"), "{}", out.speak);
+    assert!(!out.speak.contains("isi-rahasia-kolom"));
 }
 
 #[test]

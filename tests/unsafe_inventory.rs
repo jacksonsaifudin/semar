@@ -1,6 +1,6 @@
 //! Inventaris unsafe yang disematkan: jumlah blok dan izin per
 //! berkas tidak boleh berubah diam-diam. Unsafe hanya untuk FFI
-//! sistem operasi di sepuluh berkas, tiap blok langsung jalan
+//! sistem operasi di delapan belas berkas, tiap blok langsung jalan
 //! per-statement dan berkomentar SAFETY; di tempat lain
 //! `deny(unsafe_code)` berlaku (lib.rs dan lints Cargo).
 //! Semua berkas `src/*.rs` terdaftar di sini, termasuk yang
@@ -75,7 +75,7 @@ const INVENTORY: &[(&str, &str, usize, usize)] = &[
     ("layar.rs", include_str!("../src/layar.rs"), 0, 0),
     ("learn.rs", include_str!("../src/learn.rs"), 0, 0),
     ("lib.rs", include_str!("../src/lib.rs"), 0, 0),
-    ("main.rs", include_str!("../src/main.rs"), 11, 11),
+    ("main.rs", include_str!("../src/main.rs"), 14, 14),
     ("mandor.rs", include_str!("../src/mandor.rs"), 0, 0),
     ("mcp.rs", include_str!("../src/mcp.rs"), 0, 0),
     (
@@ -121,12 +121,14 @@ const INVENTORY: &[(&str, &str, usize, usize)] = &[
         0,
     ),
     ("receipt.rs", include_str!("../src/receipt.rs"), 0, 0),
+    ("router_pro.rs", include_str!("../src/router_pro.rs"), 0, 0),
     ("routing.rs", include_str!("../src/routing.rs"), 0, 0),
     ("sandbox.rs", include_str!("../src/sandbox.rs"), 10, 10),
     ("semantic.rs", include_str!("../src/semantic.rs"), 0, 0),
     ("sembuh.rs", include_str!("../src/sembuh.rs"), 8, 8),
     ("server.rs", include_str!("../src/server.rs"), 0, 0),
     ("sha256.rs", include_str!("../src/sha256.rs"), 1, 1),
+    ("sidecar.rs", include_str!("../src/sidecar.rs"), 0, 0),
     ("transaksi.rs", include_str!("../src/transaksi.rs"), 0, 0),
     ("tray.rs", include_str!("../src/tray.rs"), 0, 0),
     ("uia.rs", include_str!("../src/uia.rs"), 44, 44),
@@ -140,9 +142,110 @@ const INVENTORY: &[(&str, &str, usize, usize)] = &[
         0,
         0,
     ),
+    ("voice_gate.rs", include_str!("../src/voice_gate.rs"), 0, 0),
     ("voiceprint.rs", include_str!("../src/voiceprint.rs"), 0, 0),
     ("wake.rs", include_str!("../src/wake.rs"), 0, 0),
     ("wave.rs", include_str!("../src/wave.rs"), 0, 0),
+    ("win_native.rs", include_str!("../src/win_native.rs"), 7, 7),
+    (
+        "win_security.rs",
+        include_str!("../src/win_security.rs"),
+        14,
+        14,
+    ),
+    ("win_tray.rs", include_str!("../src/win_tray.rs"), 27, 27),
+    (
+        "auto_updater.rs",
+        include_str!("../src/auto_updater.rs"),
+        0,
+        0,
+    ),
+    (
+        "fase2_pipeline.rs",
+        include_str!("../src/fase2_pipeline.rs"),
+        0,
+        0,
+    ),
+    (
+        "hw_autodetect.rs",
+        include_str!("../src/hw_autodetect.rs"),
+        1,
+        1,
+    ),
+    (
+        "local_swarm.rs",
+        include_str!("../src/local_swarm.rs"),
+        0,
+        0,
+    ),
+    (
+        "proactive_autopilot.rs",
+        include_str!("../src/proactive_autopilot.rs"),
+        16,
+        16,
+    ),
+    (
+        "self_debug_loop.rs",
+        include_str!("../src/self_debug_loop.rs"),
+        0,
+        0,
+    ),
+    (
+        "shadow_desktop.rs",
+        include_str!("../src/shadow_desktop.rs"),
+        15,
+        15,
+    ),
+    (
+        "skill_distill.rs",
+        include_str!("../src/skill_distill.rs"),
+        0,
+        0,
+    ),
+    ("sse_hub.rs", include_str!("../src/sse_hub.rs"), 0, 0),
+    (
+        "termux_bridge.rs",
+        include_str!("../src/termux_bridge.rs"),
+        0,
+        0,
+    ),
+    (
+        "tray_hotkey_win.rs",
+        include_str!("../src/tray_hotkey_win.rs"),
+        7,
+        7,
+    ),
+    (
+        "vram_orchestrator.rs",
+        include_str!("../src/vram_orchestrator.rs"),
+        0,
+        0,
+    ),
+    ("wake_word.rs", include_str!("../src/wake_word.rs"), 0, 0),
+    (
+        "wayang_overlay.rs",
+        include_str!("../src/wayang_overlay.rs"),
+        21,
+        21,
+    ),
+    (
+        "whisper_sidecar.rs",
+        include_str!("../src/whisper_sidecar.rs"),
+        0,
+        0,
+    ),
+    (
+        "v098_wiring.rs",
+        include_str!("../src/v098_wiring.rs"),
+        0,
+        0,
+    ),
+    (
+        "workflow_compiler.rs",
+        include_str!("../src/workflow_compiler.rs"),
+        0,
+        0,
+    ),
 ];
 
 #[test]
@@ -174,8 +277,8 @@ fn inventaris_unsafe_per_berkas_tetap() {
         total_blocks += blocks;
         total_allows += allows;
     }
-    assert_eq!(total_blocks, 207);
-    assert_eq!(total_allows, 207);
+    assert_eq!(total_blocks, 318);
+    assert_eq!(total_allows, 318);
 }
 
 #[test]
@@ -217,14 +320,22 @@ fn deny_unsafe_berlaku_di_luar_berkas_ffi() {
         "`src/desktop.rs` | 51",
         "`src/sandbox.rs` | 10",
         "`src/sha256.rs` | 1",
-        "`src/main.rs` | 11",
+        "`src/main.rs` | 14",
         "`src/uia.rs` | 44",
         "`src/sembuh.rs` | 8",
         "`src/daemon.rs` | 46",
         "`src/mcp_transport.rs` | 1",
         "`src/visual2.rs` | 11",
         "`src/dxgi.rs` | 24",
-        "207 blok",
+        "`src/win_native.rs` | 7",
+        "`src/win_security.rs` | 14",
+        "`src/win_tray.rs` | 27",
+        "`src/hw_autodetect.rs` | 1",
+        "`src/proactive_autopilot.rs` | 16",
+        "`src/shadow_desktop.rs` | 15",
+        "`src/tray_hotkey_win.rs` | 7",
+        "`src/wayang_overlay.rs` | 21",
+        "318 blok",
     ] {
         assert!(security.contains(claim), "SECURITY.md menyebut {claim}");
     }

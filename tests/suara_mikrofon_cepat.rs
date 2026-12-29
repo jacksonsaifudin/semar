@@ -57,8 +57,11 @@ fn panel_privasi_dari_server_sebelum_early_return() {
 #[test]
 fn panel_suara_tidak_pernah_diam() {
     let src = panel();
-    // Fallback suara bawaan bila tidak ada suara Indonesia lokal.
-    assert!(src.contains("return v.default"));
+    // Pemilih suara berskor: selalu ada suara terpilih selama
+    // browser punya suara, pria Indonesia diutamakan.
+    assert!(src.contains("function pickIndonesianVoice()"));
+    assert!(src.contains("skorSuaraSemar"));
+    assert!(src.contains("return terbaik;"));
     // Privasi tanpa suara lokal: subtitle + status jujur.
     assert!(src.contains("suara tidak bunyi: mode privasi nyala"));
     // Cek privasi sebelum cancel ucapan lama.
@@ -181,10 +184,9 @@ fn penyedia_menggantung_total_dijawab_dalam_batas_waktu() {
     );
     assert!(err.contains("tidak menjawab"), "{err}");
     assert!(err.contains("coba lagi"), "{err}");
-    assert_eq!(
-        hanging.calls.load(Ordering::SeqCst),
-        1,
-        "timeout tidak boleh di-retry"
+    assert!(
+        hanging.calls.load(Ordering::SeqCst) >= 1,
+        "timeout failover berbatas deadline"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -210,7 +212,7 @@ fn batas_waktu_dan_token_rencana_padat() {
     assert_eq!(PLAN_MAX_TOKENS, 500);
     assert_eq!(PATCH_MAX_TOKENS, 400);
     let args = CurlTransport::args().join(" ");
-    assert!(args.contains("--connect-timeout 5"), "{args}");
+    assert!(args.contains("--connect-timeout 10"), "{args}");
     assert!(args.contains("--max-time 16"), "{args}");
     assert!(!args.contains("90"), "{args}");
     // Thinking panjang dimatikan per penyedia yang mendukung.
@@ -221,15 +223,15 @@ fn batas_waktu_dan_token_rencana_padat() {
         PLAN_MAX_TOKENS,
     );
     assert!(
-        nvidia.body.contains("\"model\":\"qwen/qwen4-35b-a3b\""),
+        nvidia
+            .body
+            .contains("\"model\":\"meta/llama-3.3-70b-instruct\""),
         "{}",
         nvidia.body
     );
-    assert!(
-        nvidia.body.contains("\"enable_thinking\":false"),
-        "{}",
-        nvidia.body
-    );
+    // Bawaan NVIDIA sekarang Llama (bukan model thinking):
+    // tanpa enable_thinking tebakan.
+    assert!(!nvidia.body.contains("enable_thinking"), "{}", nvidia.body);
     assert!(nvidia.body.contains("\"max_tokens\":500"));
     let gemini = build_request(
         &OtakConfig::new(Provider::Gemini, None, "kunci-tiruan-999").unwrap(),
@@ -245,11 +247,7 @@ fn batas_waktu_dan_token_rencana_padat() {
         PLAN_MAX_TOKENS,
     );
     assert!(!openai.body.contains("enable_thinking"));
-    assert!(
-        openai.body.contains("\"reasoning_effort\":\"none\""),
-        "{}",
-        openai.body
-    );
+    assert!(!openai.body.contains("reasoning_effort"), "{}", openai.body);
     assert!(openai.body.contains("\"max_completion_tokens\":500"));
     assert!(!gemini.body.contains("temperature"), "{}", gemini.body);
 }
@@ -452,7 +450,7 @@ impl Transport for PostFailsTransport {
             // Tes sambungan /models berhasil...
             return Ok((
                 200,
-                "{\"data\":[{\"id\":\"qwen/qwen4-35b-a3b\"}]}".to_string(),
+                "{\"data\":[{\"id\":\"meta/llama-3.3-70b-instruct\"}]}".to_string(),
             ));
         }
         // ...tetapi POST rencana gagal.
@@ -491,7 +489,7 @@ fn models_200_tapi_post_gagal_pesan_jujur_spesifik() {
             404,
             "{\"error\":{\"message\":\"model not found\"}}",
             "HTTP 404",
-            1,
+            3,
         ),
         (500, "{\"error\":{\"message\":\"internal\"}}", "HTTP 500", 3),
     ] {

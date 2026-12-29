@@ -222,7 +222,18 @@ fn empat_penyedia_format_permintaan_ke_tiruan_lokal() {
         let (endpoint, captured) = mock_provider(provider);
         let dir = temp_dir("otak");
         let store = Arc::new(OtakStore::new(dir.join("otak.json")));
-        let mut config = OtakConfig::new(provider, None, "kunci-tiruan-999").unwrap();
+        let mut config = if provider.needs_account_id() {
+            OtakConfig::new_lengkap(
+                provider,
+                None,
+                "kunci-tiruan-999",
+                None,
+                Some("0123456789abcdef0123456789abcdef"),
+            )
+            .unwrap()
+        } else {
+            OtakConfig::new(provider, None, "kunci-tiruan-999").unwrap()
+        };
         config.endpoint_override = Some(endpoint.clone());
         // Tes sambungan = POST memanggil model terpilih (bukan GET models).
         let message = test_connection(
@@ -360,7 +371,7 @@ fn rute_panel_otak_simpan_status_hapus_tanpa_menampilkan_kunci() {
         "{\"provider\":\"nvidia\",\"key\":\"kunci-panel-rahasia\",\"model\":\"\"}",
     );
     assert!(saved.contains("\"has_key\":true"), "{saved}");
-    assert!(saved.contains("qwen/qwen4-35b-a3b"), "{saved}");
+    assert!(saved.contains("meta/llama-3.3-70b-instruct"), "{saved}");
     assert!(!saved.contains("z-ai/glm-5.3-flash"), "{saved}");
     assert!(
         !saved.contains("kunci-panel-rahasia"),

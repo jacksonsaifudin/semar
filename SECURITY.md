@@ -15,7 +15,7 @@ Yang sudah diketahui dan dinyatakan terbuka di README (bagian
 "Residu dan batas jujur") bukan temuan baru, tetapi laporan yang
 memperluas atau membuktikan dampaknya tetap diterima.
 
-Versi yang didukung: rilis terbaru saja (saat ini 0.9.7).
+Versi yang didukung: rilis terbaru saja (saat ini 0.9.8).
 
 ## Model ancaman singkat
 
@@ -43,8 +43,13 @@ semua aksi dan Berhenti Darurat (memblokir aksi baru sampai
 reset, reset langsung jalan) tetap ada. Siapa pun yang
 memegang token HUD, atau suara siapa pun yang terdengar, bisa
 memerintah apa pun: jangan bagikan token HUD. Sidik suara
-tersimpan tidak menahan perintah siapa pun dan bukan
-autentikasi. Kunci penghubung bridge satu per mesin (berkas
+tersimpan secara bawaan tidak menahan perintah siapa pun dan
+bukan autentikasi; gerbang suara hanya aktif bila pemilik
+sendiri menyalakan `SEMAR_VOICE_GATE=terkunci` (teks dan
+berhenti darurat tidak pernah digerbang). Kunci API tersimpan
+di Windows terenkripsi DPAPI per-pengguna plus ACL pengguna
+(berkas plaintext lama dimigrasi saat dimuat); di Linux izin
+0600. Kunci penghubung bridge satu per mesin (berkas
 token menang atas lingkungan, waktu tetap, kunci lemah
 ditolak, rotasi/pencabutan lewat konfigurasi bridge, gagal
 tertutup sesudah autentikasi ditolak); ringkasan kegagalan ke
@@ -62,11 +67,15 @@ klik berkoordinat yang gagal di tujuan memulihkan posisi kursor
 lama, begitu juga pemindahan yang gagal. Berkas token wajib berkas biasa,
 bukan symlink/hardlink/FIFO: di Unix izin berkas 0600, di Windows
 dibuka tanpa mengikuti reparse point dan hardlink-nya ditolak
-pada handle yang terbuka, sedangkan ACL berkas adalah tanggung
-jawab pemilik (SEMAR tidak memeriksa atau mengatur ACL Windows);
+pada handle yang terbuka, sedangkan ACL berkas token adalah
+tanggung jawab pemilik (SEMAR tidak memeriksa/mengatur ACL
+berkas token; `otak.json` berbeda: ACL dibatasi + DPAPI);
 token lewat `--token` di baris perintah ditolak. Kunci satu instans adalah direktori di dalam sandbox;
-di Windows/macOS sesudah crash folder kunci itu dihapus manual
-bila yakin tidak ada instans berjalan. Semua combo tombol sah
+kunci yatim sesudah crash dibersihkan otomatis di
+Windows/Linux/macOS berdasarkan identitas proses pemiliknya
+(PID + waktu mulai/creation time), instans yang hidup tetap
+menolak instans kedua, dan berkas asing di tempat kunci tidak
+dihapus diam-diam. Semua combo tombol sah
 langsung jalan, termasuk DevTools/konsol, `shift+esc`,
 tempel clipboard, dan pindah jendela; isi clipboard yang
 ditempel tidak terlihat sebelum tempel. Modul wake/tahan-untuk-bicara Rust adalah mesin
@@ -219,7 +228,7 @@ sampai tulisan atau hapus menyeluruh berikutnya. Batas kunci
 
 `deny(unsafe_code)` berlaku untuk seluruh crate (atribut di
 `src/lib.rs` dan lints di `Cargo.toml`). Pengecualiannya hanya
-FFI sistem operasi yang terisolasi di sepuluh berkas, total 207 blok,
+FFI sistem operasi yang terisolasi di delapan belas berkas, total 318 blok,
 masing-masing per-statement dan berkomentar SAFETY;
 jumlahnya disematkan tes statis supaya tidak berubah diam-diam.
 
@@ -228,15 +237,23 @@ jumlahnya disematkan tes statis supaya tidak berubah diam-diam.
 | `src/desktop.rs` | 51 | FFI Windows user32/kernel32/advapi32: SendInput, jendela foreground/di bawah kursor, proses dan integritasnya, clipboard CF_UNICODETEXT (salin/baca aktif) |
 | `src/sandbox.rs` | 10 | FFI Unix `open`/`openat`/`close` per komponen path sandbox, `kill` grup proses shell, dan FFI Windows informasi berkas/path akhir dari handle |
 | `src/sha256.rs` | 1 | FFI Windows `BCryptGenRandom` untuk byte acak sistem |
-| `src/main.rs` | 11 | FFI keadaan proses Windows/Unix untuk kunci instans dan penangan Ctrl+C/SIGTERM |
+| `src/main.rs` | 14 | FFI keadaan proses Windows/Unix untuk kunci instans (termasuk WaitForSingleObject anti kode-keluar-259) dan penangan Ctrl+C/SIGTERM |
 | `src/uia.rs` | 44 | FFI COM UI Automation Windows (ole32/oleaut32/user32): CoInitializeEx/CoCreateInstance, vtable IUIAutomation/Element/TreeWalker/pattern, BSTR/SAFEARRAY, jendela foreground |
 | `src/sembuh.rs` | 8 | FFI COM IVirtualDesktopManager Windows baca-saja: CoInitializeEx/CoCreateInstance, IsWindowOnCurrentVirtualDesktop, GetWindowDesktopId, Release/CoUninitialize berpasangan |
 | `src/daemon.rs` | 46 | FFI Windows daemon peristiwa + kill-switch pilot: jendela pesan clipboard (RegisterClassExW/GetMessageW/AddClipboardFormatListener), GetForegroundWindow/GetWindowTextW, GetLastInputInfo/GetTickCount, event + overlapped I/O pemantauan direktori, hook observasi WH_KEYBOARD_LL/WH_MOUSE_LL hanya selama tugas pilot (Esc tidak ditelan, tidak mencatat tombol lain) |
 | `src/mcp_transport.rs` | 1 | FFI Windows BCryptGenRandom untuk byte acak sesi MCP |
 | `src/visual2.rs` | 11 | FFI Windows GDI tangkap layar (GetDC/CreateCompatibleDC/Bitmap/SelectObject dan pelepasannya) |
 | `src/dxgi.rs` | 24 | FFI COM DXGI/D3D11 Desktop Duplication Windows (CreateDXGIFactory1/D3D11CreateDevice, vtable factory/adapter/output/duplication/texture/context, staging Map/Unmap, Release berpasangan) |
+| `src/win_native.rs` | 7 | FFI Windows user32/kernel32: SetProcessDpiAwarenessContext Per-Monitor V2, OpenProcess/GetExitCodeProcess keberadaan PID, GetForegroundWindow/GetWindowThreadProcessId identitas fokus |
+| `src/win_security.rs` | 14 | FFI Windows crypt32/kernel32/advapi32: CryptProtectData/CryptUnprotectData DPAPI per-pengguna untuk bungkus `otak.json`, LocalFree buffer hasil, dan DACL berkas kunci ke SID pengguna saat ini lewat SetNamedSecurityInfoW (fallback icacls di `otak.rs` bila gagal; kegagalan ACL tidak membatalkan simpan) |
+| `src/win_tray.rs` | 27 | FFI Windows user32/shell32/kernel32: jendela tray tersembunyi + loop pesan thread terpisah, Shell_NotifyIconW, RegisterHotKey Ctrl+Alt+S, menu popup klik-kanan |
+| `src/hw_autodetect.rs` | 1 | FFI Windows kernel32 GlobalMemoryStatusEx untuk total RAM |
+| `src/proactive_autopilot.rs` | 16 | FFI Windows kernel32/user32: pemantauan direktori (CreateFileW/ReadDirectoryChangesW/CancelIoEx) dan baca clipboard CF_UNICODETEXT; modul perpustakaan, belum di-wiring ke loop utama |
+| `src/shadow_desktop.rs` | 15 | FFI Windows user32/kernel32: CreateDesktopW/CreateProcessW desktop bayangan, EnumDesktopWindows, handle proses; ter-wiring lewat rute HUD `/shadow/status` + `/shadow/buka` (`v098_wiring.rs`) |
+| `src/tray_hotkey_win.rs` | 7 | FFI Windows shell32/user32: Shell_NotifyIconW + RegisterHotKey tray/hotkey; modul perpustakaan, belum di-wiring |
+| `src/wayang_overlay.rs` | 21 | FFI Windows user32/gdi32: jendela overlay wayang tembus klik, paint, pesan; ter-wiring lewat rute HUD `/overlay/status` + `/overlay/aktifkan` (`v098_wiring.rs`) |
 
-Di luar sepuluh berkas itu tidak ada blok unsafe sama
+Di luar delapan belas berkas itu tidak ada blok unsafe sama
 sekali; tes inventaris mendaftarkan semua berkas
 `src/*.rs` termasuk yang nol.
 Pohon elemen semantik fase 4 (`src/fase4.rs`) menyusun elemen

@@ -417,7 +417,7 @@ fn spoken_tolak_angka_berurutan_dan_stem_baru() {
         "Debit otomatis aktif.",
     ] {
         let spoken = spoken_summary("SEPELE", message);
-        assert_eq!(spoken, "Rinciannya di layar, Bos.", "{message}");
+        assert!(spoken.contains("disembunyikan"), "{message} -> {spoken}");
     }
     // Satu angka status dan kata biasa "selamat" tetap dibacakan.
     assert_eq!(
@@ -428,11 +428,11 @@ fn spoken_tolak_angka_berurutan_dan_stem_baru() {
         spoken_summary("SEPELE", "Selamat pagi Bos."),
         "Selamat pagi Bos."
     );
-    // Awalan Fakta/Memori tidak dibacakan isinya.
+    // Rincian Fakta/Memori yang diminta Bos dibacakan utuh.
     let spoken = spoken_summary("SEPELE", "Fakta tercatat: warna kesukaan biru");
-    assert!(!spoken.contains("biru"), "{spoken}");
+    assert!(spoken.contains("biru"), "{spoken}");
     let spoken = spoken_summary("SEPELE", "Memori [preferensi] warna = biru");
-    assert!(!spoken.contains("biru"), "{spoken}");
+    assert!(spoken.contains("biru"), "{spoken}");
 }
 
 fn pola_dasar() -> Vec<f64> {

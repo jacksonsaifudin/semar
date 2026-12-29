@@ -48,19 +48,20 @@ kedipan, dan arah pandang iris. Di atas panggung hanya ada dua
 penanda: indikator **Mikrofon ON/OFF** dan **subtitle** ucapan
 SEMAR; tidak ada teks lain di panggung.
 
-Tampilan bawaan panggung: saturasi 150%, bayangan 130%, dan
-kontras 150%. Panel saat ini ringkas: kotak perintah,
+Tampilan bawaan panggung: saturasi 100%, bayangan 100%, dan
+kontras 100%. Panel saat ini ringkas: kotak perintah,
 mikrofon, Berhenti Darurat/reset, dan Upgrade kepintaran
-(opsional). Slider tampilan avatar, tombol tahan-untuk-bicara,
-pemilih profil suara, dan tombol daftarkan sidik suara belum
-tampil di panel versi ini (mesinnya ada, kontrol panelnya
-belum) — residu jujur, bukan fitur panel saat ini. Aset gambar dan font aksara Jawa
+(opsional) dan tombol daftarkan/hapus
+sidik suara. Status panel tiba real-time lewat SSE
+(`GET /events`, tiket sekali pakai; polling hanya cadangan
+bila SSE putus) dan waveform digambar `requestAnimationFrame`.
+Aset gambar dan font aksara Jawa
 tertanam di dalam binary, jadi panel tidak mengambil sumber daya
 dari jaringan dan tidak butuh berkas pendamping.
 
 ## Unduh
 
-Rilis saat ini **0.9.7**, tersedia di
+Versi saat ini **0.9.8**, tersedia di
 [halaman rilis GitHub](https://github.com/jacksonsaifudin/semar/releases):
 binary Linux x86_64 (`.tar.gz`) dan pratinjau Windows x86_64
 (`.zip`, hasil cross-compile; uji terbatas di laptop Windows
@@ -94,9 +95,11 @@ bagian **Upgrade kepintaran (opsional)**, pilih penyedia
 **Tes sambungan** lalu **Simpan**: guru itu mengajari otak
 lokal hal yang belum bisa, lalu kalimat serupa dikerjakan
 lokal sendiri. Kunci
-tersimpan aman hanya di komputer itu (`%LOCALAPPDATA%\SEMAR\otak.json`),
-tidak pernah ditampilkan lagi, dan bisa diganti/dihapus dari
-panel.
+tersimpan hanya di komputer itu (Windows:
+`%LOCALAPPDATA%` folder SEMAR, berkas `otak.json` terenkripsi
+DPAPI per-pengguna plus ACL pengguna; berkas plaintext lama
+dimigrasi otomatis saat dimuat), tidak
+pernah ditampilkan lagi, dan bisa diganti/dihapus dari panel.
 
 Di Linux, sebagian aksi desktop butuh program bantu eksternal:
 `xdotool`, `xprop`, `xwininfo` (keyboard/mouse/klik), `wmctrl`
@@ -107,6 +110,31 @@ jelas, bukan dijalankan setengah. Suara butuh Chrome atau Edge.
 Membangun dari sumber: lihat "Cara pakai" di bawah. Catatan
 perubahan ada di `CHANGELOG.md`, cara melapor celah di
 `SECURITY.md`.
+
+## Model lokal tanpa instal: folder runtime (opsional)
+
+Mau guru AI lokal tanpa instal Ollama dan tanpa API key?
+Taruh di sebelah `semar.exe` (atau biner `semar`):
+
+```
+runtime/
+  llama-server.exe      (dari rilis llama.cpp)
+  Qwen2.5-3B-Instruct-Q4_K_M.gguf   (model pilihanmu)
+```
+
+Model .gguf juga boleh di `runtime/models/`. Saat SEMAR
+dibuka, ia menyalakan `llama-server` sendiri di
+`127.0.0.1:18080`, memakainya sebagai guru lokal sesi itu
+(bila belum ada penyedia lain terpasang; konfigurasi
+tersimpan tidak ditimpa), dan mematikannya bersih saat
+SEMAR ditutup. SEMAR tidak mengunduh runtime/model:
+berkas .gguf biasanya 1-4 GB jadi tidak ikut paket.
+Bila folder `runtime/` tidak ada, SEMAR tetap jalan dengan
+otak lokalnya dan menyatakan apa yang kurang.
+Pengaturan: `SEMAR_NO_SIDECAR=1` mematikan,
+`SEMAR_LLAMA_SERVER`/`SEMAR_MODEL_GGUF` mengarahkan path,
+`SEMAR_LLAMA_PORT` mengganti port. Log server ada di
+`runtime/llama-server.log`.
 
 ## Pilot Loop nyata + Ollama lokal (opsional)
 
@@ -153,7 +181,19 @@ plans are distilled back into local knowledge. By the
 owner's decision there are no permission prompts: exact
 commands run immediately, every action is audit-logged,
 and an Emergency Stop blocks new actions until reset.
-Version 0.9.7 extends the real Pilot Loop to multi-step
+Version 0.9.8 (unreleased) adds a Per-Monitor V2 DPI
+manifest plus runtime DPI awareness and Control Flow Guard on
+Windows, DPAPI encryption for the stored API key file
+(plaintext files migrate on load), an owner opt-in voice gate
+(`SEMAR_VOICE_GATE=terkunci`; free by default), a native
+Windows tray icon with a Ctrl+Alt+S global hotkey, real-time
+SSE panel updates with polling fallback, crash-safe instance
+lock recovery, EWMA/circuit-breaker ordering for model
+failover, and token-authenticated HUD routes wiring the
+v0.9.8 subsystems (local workflow matching, clipboard
+classification, wayang overlay, shadow desktop, swarm and
+Termux status, update readiness) with no new confirmation
+gate for the owner. Version 0.9.7 extends the real Pilot Loop to multi-step
 tasks (up to 8 verified clicks with per-step expectations,
 bounded deterministic replan inside the original label
 envelope, group checkpoint undo via "batalkan tugas
@@ -208,9 +248,12 @@ keberhasilannya didistilasi jadi pelajaran lokal:
 1. Jalankan SEMAR (klik dua kali `semar.exe`, atau `./semar`).
    Panel terbuka sendiri.
 2. Di panel bagian **Upgrade kepintaran (opsional)**, pilih penyedia: **NVIDIA**
-   (model bawaan `qwen/qwen4-35b-a3b`), **Gemini**
-   (`gemini-3.5-flash-lite`), **OpenAI** (`gpt-6-luna`), atau
-   **Claude** (`claude-sonnet-5-6`). Model bisa diganti di
+   (model bawaan `meta/llama-3.3-70b-instruct`), **Gemini**
+   (`gemini-2.5-flash`), **OpenAI** (`gpt-4o-mini`), atau
+   **Claude** (`claude-3-5-sonnet-latest`), atau **Cloudflare
+   Workers AI** (`@cf/meta/llama-3.3-70b-instruct-fp8-fast`;
+   khusus Cloudflare isi juga kolom **Account ID** dari
+   dashboard Cloudflare selain API token). Model bisa diganti di
    kolom model; kosongkan untuk model bawaan. Model yang
    sudah tersimpan tidak ditimpa otomatis saat model bawaan
    berubah; untuk pindah ke bawaan baru, kosongkan kolom
@@ -218,7 +261,10 @@ keberhasilannya didistilasi jadi pelajaran lokal:
    perlu menempel ulang API key).
 3. Tempel API key sekali, tekan **Tes sambungan**, lalu
    **Simpan**. Kunci tersimpan lokal saja (Windows:
-   `%LOCALAPPDATA%\SEMAR\otak.json` dengan ACL pengguna; Linux:
+   `%LOCALAPPDATA%\SEMAR\otak.json` terenkripsi DPAPI
+   per-pengguna dengan ACL pengguna; berkas plaintext lama
+   tetap terbaca dan dimigrasi ke bungkus DPAPI saat dimuat;
+   Linux:
    `~/.config/semar/otak.json` izin 0600), tidak pernah
    ditampilkan lagi, dan bisa diganti/dihapus dari panel.
    Tidak ada Python, terminal kedua, atau token bersama manual:
@@ -400,14 +446,16 @@ browser yang sama, Bahasa Indonesia, tanpa API key:
    suara `id` di Linux, SAPI di Windows, `say` di macOS);
    `semar voice-check` melaporkan kesiapan suara di mesin ini.
 
-**Suara robot adalah bawaan.** SEMAR menjawab dengan nada sangat
-rendah dan tempo mesin: di HUD `speechSynthesis` pitch 0,3 dan
-rate 0,88 plus bunyi servo WebAudio sangat pendek; di TTS sistem
-espeak-ng varian `id+m1` nada 12 tempo 138 kata/menit, SAPI
-Windows SSML prosody `pitch='x-low'`, `say` macOS nada dasar
-rendah. Ganti ke suara normal lewat pemilih **"Profil suara
-SEMAR"** di HUD (pilihan tersimpan di browser itu) atau
-`semar say --suara normal <teks>` / `SEMAR_SUARA=normal`.
+**Suara SEMAR hanya robot pria wayang, bukan perempuan.** SEMAR menjawab dengan nada sangat rendah dan tempo
+lambat berwibawa: di HUD `speechSynthesis` pitch 0,1 dan rate
+0,72 plus bunyi servo WebAudio sangat pendek, dan pemilih suara
+mengutamakan suara pria Indonesia (Andika/Ardi) sambil
+menghindari suara perempuan (Gadis/Google Bahasa Indonesia);
+di TTS sistem espeak-ng varian `id+m1` nada 5 tempo 115
+kata/menit, SAPI Windows memilih suara pria Indonesia bila ada
+dengan SSML prosody `pitch='x-low' rate='-30%'`, `say` macOS nada dasar
+rendah. Suara normal sudah dihapus total: tidak ada pemilih
+profil suara, SEMAR hanya bersuara robot pria wayang.
 Jujur soal batasnya: audio keluaran `speechSynthesis` browser
 tidak bisa diakses WebAudio, jadi efek ring modulator/filter
 atas suara TTS HUD memang mustahil; karakter robot HUD datang
@@ -442,20 +490,26 @@ Panggilan dan sidik suara:
   lalu panggil lagi. "berhenti" selalu lolos tanpa panggilan.
   Selama SEMAR bicara, ucapan diabaikan supaya ia tidak memerintah
   dirinya sendiri.
-- **Sidik suara Bos** (opsional, mesinnya ada; tombol
-  pendaftarannya belum tampil di panel versi ini): HUD
-  mengambil ciri spektral kasar
+- **Sidik suara Bos** (opsional, tombol daftar/hapus ada di
+  panel): HUD mengambil ciri spektral kasar
   (16 pita frekuensi) selama mikrofon aktif — yang dikirim vektor
   angka, bukan audio — dan profilnya disimpan privat di sandbox
-  dengan checksum. Profil tersimpan itu tidak menahan perintah
-  siapa pun: sidik suara bukan gerbang izin dan bukan
-  autentikasi. Suara siapa pun yang terdengar bisa memerintah
-  apa pun, termasuk reset.
-- **Tray**: judul tab dan gunungan HUD menunjukkan keadaan
-  (diam/mendengar/berhenti), baris status tray di HUD, dan
-  `semar tray` mencetak menu tray. Ikon tray native sistem operasi
-  belum ada; HUD yang terbuka adalah wajahnya, tab tertutup berarti
-  mikrofon mati.
+  dengan checksum. Secara bawaan profil tersimpan itu tidak
+  menahan perintah siapa pun: sidik suara bukan gerbang izin
+  dan bukan autentikasi, suara siapa pun yang terdengar bisa
+  memerintah apa pun termasuk reset. Pemilik bisa menyalakan
+  gerbang suara sendiri dengan `SEMAR_VOICE_GATE=terkunci`
+  sebelum SEMAR dimulai; saat itu perintah suara wajib cocok
+  sidik suara terdaftar, sedangkan teks panel dan berhenti
+  darurat tidak pernah digerbang.
+- **Tray**: di Windows ada ikon tray native
+  (`Shell_NotifyIconW`) plus hotkey global **Ctrl+Alt+S** untuk
+  membuka panel dari mana pun; klik ikon/menu tray membuka
+  panel yang sama. Kegagalan tray/hotkey (mis. hotkey sudah
+  dipakai aplikasi lain) dilaporkan jujur dan SEMAR tetap
+  jalan. Judul tab dan gunungan HUD tetap menunjukkan keadaan
+  (diam/mendengar/berhenti), dan `semar tray` mencetak menu
+  tray. Tab tertutup tetap berarti mikrofon mati.
 
 Privasi audio: HUD mencoba mode pengenalan suara lokal
 (on-device, paket bahasa `id-ID`) lebih dulu di browser yang
@@ -802,6 +856,12 @@ Butuh Rust (cargo). Tidak ada dependensi crate eksternal; program bantu runtime 
 ```sh
 cargo build --release
 
+# Windows (di Windows, atau cross-compile dari Linux):
+# manifest DPI tertanam lewat build.rs; linker butuh mt.exe
+# (Windows SDK, atau llvm-mt disymlink sebagai mt.exe di PATH
+# untuk cross-compile cargo-xwin).
+cargo xwin build --release --target x86_64-pc-windows-msvc
+
 # Jalankan HUD lokal. Folder sandbox dibuat bila belum ada.
 ./target/release/semar serve --sandbox ~/semar-sandbox \
     --allow-app firefox=/usr/bin/firefox \
@@ -824,6 +884,12 @@ SEMAR_BRIDGE_TOKEN=<token-bersama> ./target/release/semar mandor \
 # SEMAR membacakan teks lewat TTS sistem / cek kesiapan suara:
 ./target/release/semar say "Halo Bos, saya Semar."
 ./target/release/semar voice-check
+
+# Info perangkat keras + profil model yang disarankan:
+./target/release/semar hw-info
+
+# Bandingkan versi ini dengan versi lain (hanya cek, tidak mengunduh):
+./target/release/semar cek-update 0.9.9
 
 # Kendali HUD yang sedang berjalan: salin token sesi dari tautan
 # HUD keluaran serve ke berkas token.txt (satu baris), lalu
@@ -966,7 +1032,29 @@ Berkas audit sendiri tidak bisa dibaca/ditulis lewat perintah.
 
 ## Residu dan batas jujur
 
-- **Pilot Loop nyata (0.9.7) belum teruji fisik di laptop
+- **Modul v0.9.8 ter-wiring sebagian, sisanya perpustakaan.**
+  Enam belas modul baru (pipeline fase 2, wake word, distilasi
+  skill, loop debug mandiri, broker SSE, sidecar transkrip,
+  orkestrator VRAM, detektor perangkat keras, pemeriksa
+  pembaruan, jembatan Termux, tray/hotkey Windows, overlay
+  wayang, desktop bayangan, autopilot proaktif, swarm lokal,
+  penyusun alur kerja) terkompilasi dan teruji unit. Yang
+  tersambung ke jalur utama: `semar hw-info`,
+  `semar cek-update <versi>` (cek saja, tanpa unduhan otomatis),
+  dan rute HUD bertoken sesi `/v098/status`, `/workflow/cocok`
+  (pencocokan lokal saja, eksekusi DAG belum lewat rute ini),
+  `/autopilot/clipboard`, `/overlay/status`,
+  `/overlay/aktifkan`, `/shadow/status`, `/shadow/buka`,
+  `/shadow/jendela`,
+  `/swarm/status`, `/termux/status` (belum terhubung ke HP mana
+  pun), `/perbarui/lepas` (cek kesiapan saja) plus tombol Cek
+  Pembaruan di panel. Overlay/desktop bayangan/ACL native
+  `SetNamedSecurityInfoW` belum teruji fisik di laptop Windows
+  pemilik; biner Windows masih subsystem console dan belum
+  ditandatangani. Tidak ada satu pun yang menjadi gerbang
+  penolak perintah pemilik.
+
+- **Pilot Loop nyata (0.9.8) belum teruji fisik di laptop
   pemilik.** Tugas multi-langkah maks 8 klik terverifikasi
   harapan per langkah + replan deterministik maks 2 amplop
   label; undo tugas memulihkan fokus/clipboard dan
@@ -978,8 +1066,10 @@ Berkas audit sendiri tidak bisa dibaca/ditulis lewat perintah.
   saat RDP/lock screen/driver lama/rotasi bukan identitas
   atau target di monitor lain tanpa jalur pola; koordinat
   origin negatif didukung dan divalidasi layar virtual,
-  tetapi keselarasan DPI scaling 125/150% multi-monitor
-  belum terverifikasi. Kill-switch Esc 2x/mouse fisik
+  manifest Per-Monitor V2 DPI tertanam di `semar.exe` plus
+  `SetProcessDpiAwarenessContext` di awal proses, tetapi
+  keselarasan koordinat pada scaling 125/150% multi-monitor
+  belum terverifikasi fisik di laptop pemilik. Kill-switch Esc 2x/mouse fisik
   (Windows, hook observasi hanya selama tugas) membatalkan
   tugas saja; ambangnya usul awal belum dikalibrasi.
   VLM pilot hanya Ollama loopback lokal
@@ -1062,10 +1152,12 @@ Berkas audit sendiri tidak bisa dibaca/ditulis lewat perintah.
   Wayland tidak didukung jalur X11 ini dan gagal teknis dengan
   pesan jelas (xdotool hanya melihat jendela XWayland, jadi
   injeksi ke jendela Wayland asli memang tidak sampai; terminal
-  langsung jalan). Windows/macOS belum punya
-  pembacaan jendela/elemen/volume/tangkapan layar (gagal jujur
-  dengan pesan jelas), dan belum ada aplikasi tray/Tauri — HUD
-  browser adalah antarmukanya.
+  langsung jalan). macOS belum punya pembacaan
+  jendela/elemen/volume/tangkapan layar (gagal jujur dengan
+  pesan jelas); Windows punya UIA/DXGI/clipboard/baterai/kunci
+  layar dan tray native, tetapi belum teruji menyeluruh di
+  laptop pemilik. Tidak ada aplikasi Tauri — HUD browser
+  adalah antarmukanya, tray Windows hanya pembuka panel.
 - **Nama elemen dan kelas jendela dinyatakan aplikasi sendiri.**
   Aplikasi jahat bisa menyamar dengan nama/kesamaan yang menipu;
   label risiko nama berbahaya dan pencocokan persis bukan jaminan
@@ -1081,11 +1173,15 @@ Berkas audit sendiri tidak bisa dibaca/ditulis lewat perintah.
   (`/dev/urandom`, atau BCryptGenRandom di Windows) dan berhenti
   bila tidak tersedia; tidak ada cadangan yang bisa ditebak.
 - **Kunci satu instans sesudah crash.** Satu sandbox hanya dilayani
-  satu instans SEMAR. Di Windows/macOS folder kunci
-  `.semar-instance.lock` di dalam sandbox tidak dibuang otomatis
-  sesudah proses mati mendadak (crash/listrik padam), supaya instans
-  yang sebenarnya masih hidup tidak pernah ditimpa: bila yakin tidak
-  ada SEMAR berjalan, hapus folder kunci itu manual lalu mulai lagi.
+  satu instans SEMAR. Folder kunci `.semar-instance.lock` yatim
+  sesudah proses mati mendadak (crash/listrik padam) dibersihkan
+  otomatis di Windows/Linux/macOS berdasarkan identitas proses
+  pemiliknya (PID + waktu mulai/creation time; di Windows
+  `OpenProcess` + `WaitForSingleObject`, jadi proses yang keluar
+  dengan kode 259 pun terbaca mati), lalu SEMAR langsung mulai
+  tanpa hapus manual. Instans yang benar-benar hidup tetap
+  menolak instans kedua; berkas asing/rusak di tempat kunci
+  tidak dihapus diam-diam dan dilaporkan jujur.
 - **Modul wake dan tahan-untuk-bicara Rust adalah mesin acuan.**
   Logika panggilan "Semar" dan tahan-untuk-bicara di modul Rust-nya
   lengkap dan teruji, tetapi belum terhubung ke runtime: yang
@@ -1253,8 +1349,10 @@ lihat `src/avatar/OFL.txt`.
   berkas biasa, bukan symlink/hardlink/FIFO, maksimum 4096 byte:
   di Unix langsung jalan tidak lebih terbuka dari 0600; di Windows
   dibuka tanpa mengikuti reparse point, hardlink ditolak pada
-  handle yang terbuka, dan ACL berkas adalah tanggung jawab
-  pemilik (SEMAR tidak memeriksa/mengatur ACL Windows).
+  handle yang terbuka, dan ACL berkas token itu tanggung jawab
+  pemilik (SEMAR tidak memeriksa/mengatur ACL berkas token;
+  berbeda dengan `otak.json` yang ACL-nya dibatasi SEMAR dan
+  isinya terenkripsi DPAPI di Windows).
   `--token` di baris perintah dihapus dan ditolak tanpa
   memantulkan nilainya. Alternatifnya variabel lingkungan
   `SEMAR_TOKEN` / `SEMAR_BRIDGE_TOKEN`.

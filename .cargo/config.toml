@@ -1,0 +1,15 @@
+# Hardening biner Windows x86_64: aktifkan Control Flow Guard (GUARD_CF = True)
+# dan optimasi ukuran/kecepatan untuk rilis produksi SEMAR v0.9.8.
+
+[target.x86_64-pc-windows-msvc]
+rustflags = [
+  "-C", "control-flow-guard",
+  "-C", "target-feature=+crt-static",
+]
+
+[target.x86_64-pc-windows-gnu]
+rustflags = [
+  "-C", "link-arg=-Wl,--nxcompat",
+  "-C", "link-arg=-Wl,--dynamicbase",
+  "-C", "link-arg=-Wl,--high-entropy-va",
+]

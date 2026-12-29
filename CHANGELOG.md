@@ -1,5 +1,147 @@
 # Catatan perubahan
 
+## 0.9.8 — 30 Desember 2026
+
+- Koreksi nama model bawaan: nama yang tertulis pada catatan
+  0.8.1/0.8.2 untuk beberapa penyedia ternyata tidak ada di
+  penyedianya, jadi sambungan gagal walau kuncinya benar.
+  Bawaan sekarang memakai nama yang benar-benar tersedia,
+  pilihan model gratis bisa dipilih dari daftar di panel, dan
+  kegagalan 404/429/timeout berpindah otomatis ke model
+  gratis berikutnya dari penyedia yang sama.
+
+- Wiring subsistem v0.9.8 ke HUD (`v098_wiring.rs`): rute POST
+  bertoken sesi yang sama dengan rute lain — `/v098/status`,
+  `/workflow/cocok` (pencocokan intent lokal 0 token; eksekusi
+  DAG belum lewat rute ini), `/autopilot/clipboard` (rahasia
+  disensor dari ringkasan), `/overlay/status` +
+  `/overlay/aktifkan` (jendela overlay wayang native di thread
+  khusus pemiliknya), `/shadow/status`, `/shadow/buka`, `/shadow/jendela`
+  (desktop bayangan terisolasi), `/swarm/status`,
+  `/termux/status` (modul siap, belum terhubung ke HP mana
+  pun), dan `/perbarui/lepas` (cek kesiapan saja, tidak
+  mengunduh/memasang sendiri) dengan tombol **Cek Pembaruan**
+  dan **Status Subsistem v0.9.8** di panel. Tanpa gerbang
+  konfirmasi baru: aturan tanpa BLOCK/izin untuk pemilik tetap
+  mutlak. ACL berkas kunci Windows kini jalur native
+  `SetNamedSecurityInfoW` (DACL hanya SID pengguna saat ini,
+  warisan diputus) dengan fallback icacls; kegagalan ACL tidak
+  membatalkan simpan. Residu jujur: overlay/shadow/ACL native
+  belum teruji fisik di laptop Windows pemilik, suara HUD
+  tetap Web Speech browser + polling `cekOtak` berkala, biner
+  Windows masih subsystem console dan belum ditandatangani.
+
+- Suara SEMAR diperbaiki jadi robot pria wayang Semar, bukan
+  perempuan: pemilih suara HUD/SAPI mengutamakan suara pria
+  Indonesia (Andika/Ardi) dan menghindari Gadis/Google Bahasa
+  Indonesia, HUD pitch 0,1 rate 0,72, TTS sistem 115 kata/menit
+  nada 5, SAPI prosody `pitch='x-low' rate='-30%'`.
+- SEMAR membacakan rincian jawaban di layar utuh (semua baris,
+  termasuk kegagalan, klarifikasi, daftar, isi yang diminta,
+  hasil rencana guru, dan isi pengingat), bukan cuma bilang
+  rinciannya di layar. Kata berbentuk rahasia (token, kata
+  sandi, OTP, URL, path) tetap diganti "disembunyikan".
+- Suara normal dihapus total: pemilih profil suara HUD dan
+  `--suara normal`/`SEMAR_SUARA=normal` tidak ada lagi, SEMAR
+  hanya bersuara robot pria wayang Semar.
+
+- Kesadaran DPI Windows Per-Monitor V2: `semar.manifest`
+  tertanam ke `semar.exe` lewat `build.rs`, ditambah
+  `SetProcessDpiAwarenessContext` di awal `main`, dan Control
+  Flow Guard + CRT statis lewat `.cargo/config.toml`, supaya
+  koordinat DXGI/UIA/SendInput tidak bergeser pada scaling
+  125%/150%/200%.
+- Kunci API `otak.json` di Windows kini terenkripsi DPAPI
+  per-pengguna (`CryptProtectData`, format bungkus terdeteksi)
+  dengan ACL pengguna tetap dibatasi sebelum rename; berkas
+  plaintext lama tetap terbaca dan dimigrasi otomatis saat
+  dimuat. Linux tetap izin 0600.
+- Gerbang suara opt-in pemilik: bawaan Bebas persis seperti
+  sebelumnya (suara siapa pun jalan, tanpa BLOCK/izin);
+  `SEMAR_VOICE_GATE=terkunci` membuat perintah suara wajib
+  cocok sidik suara terdaftar. Teks dan berhenti darurat tidak
+  pernah digerbang.
+- Tray native Windows (`Shell_NotifyIconW`, menu klik-kanan)
+  plus hotkey global Ctrl+Alt+S membuka panel, di thread
+  terpisah; gagal jujur tanpa crash, kill-switch Esc 2x tetap.
+- HUD real-time lewat SSE `GET /events` (tiket sekali pakai
+  dari POST bertoken, token sesi tidak masuk URL) menggantikan
+  interval `pollPanel`/`segarkanStatus`; polling `/poll` hanya
+  cadangan saat SSE putus, waveform `requestAnimationFrame`.
+- Kunci instans sesudah crash: keadaan proses Windows kini
+  juga memakai `WaitForSingleObject`, jadi pemilik kunci yang
+  keluar dengan kode 259 (sama dengan STILL_ACTIVE) terbaca
+  mati dan kunci yatim dibersihkan otomatis tanpa hapus manual.
+- Router model EWMA + circuit breaker tersambung ke failover:
+  urutan kandidat mengutamakan yang sehat tercepat, kandidat
+  gagal 3x beruntun istirahat 10 menit di urutan terakhir
+  (tidak dibuang); kunci salah/abort tidak menghukum model.
+- Enam belas modul perpustakaan baru terkompilasi + teruji unit:
+  pipeline fase 2 (wake word, distilasi skill, loop debug mandiri,
+  broker SSE), sidecar transkrip lokal, orkestrator VRAM, detektor
+  perangkat keras, pemeriksa pembaruan (SemVer + verifikasi
+  SHA-256 + URL rilis resmi), jembatan Termux ber-HMAC, tray/hotkey
+  Windows, overlay wayang, desktop bayangan, autopilot proaktif,
+  swarm lokal, dan penyusun alur kerja. Yang tersambung ke jalur
+  utama hanya yang aman: `semar hw-info` (info perangkat keras +
+  profil disarankan) dan `semar cek-update <versi>` (banding versi
+  saja, tidak mengunduh apa pun). Sisanya belum di-wiring ke loop
+  utama — terutama tidak ada gerbang baru yang menolak pemilik:
+  aturan tanpa BLOCK/izin tetap mutlak, modul berkonfirmasi hanya
+  model perpustakaan. `build.rs` kini juga menanam manifest DPI
+  pada target GNU lewat windres; jalur MSVC tidak berubah.
+
+- Model bawaan gratisan + failover otomatis: bawaan
+  Gemini `gemini-2.5-flash-lite`, OpenRouter
+  `openrouter/free` (bukan `openrouter/auto` berbayar),
+  Cerebras `gpt-oss-120b` (lama mati), Groq
+  `openai/gpt-oss-120b`. Panel punya dropdown model
+  gratis per penyedia (ketik manual tetap bisa);
+  penyedia tanpa gratisan permanen (OpenAI, Claude,
+  Together, DeepSeek, xAI) ditandai jujur. Bila model
+  kena 404/429/5xx/timeout, SEMAR otomatis pindah ke
+  model gratis berikutnya penyedia yang sama dalam
+  deadline yang sama; kunci salah (401) tidak diulang.
+  Rencana guru yang sukses terverifikasi penuh tetap
+  didistilasi ke otak lokal (skill cache), jadi tugas
+  serupa berikutnya jalan tanpa API.
+
+- Model bawaan Groq diganti `llama-3.3-70b-versatile`
+  (dimatikan Groq 16 Agustus 2026 untuk tier
+  gratis/developer, balas 404) menjadi pengganti resmi
+  `openai/gpt-oss-120b`. Konfigurasi tersimpan yang masih
+  memakai nama lama Groq yang sudah mati
+  (`llama-3.3-70b-versatile`, `llama-3.1-8b-instant`,
+  `groq/compound`, `groq/compound-mini`,
+  `qwen/qwen3.6-27b`) dimigrasikan otomatis ke pengganti
+  resminya saat dimuat/dites/disimpan.
+
+- Preset Cloudflare Workers AI di Upgrade kepintaran:
+  endpoint OpenAI-compatible per akun
+  (`api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1`),
+  model bawaan `@cf/meta/llama-3.3-70b-instruct-fp8-fast`,
+  kolom Account ID tersendiri di panel (wajib, tervalidasi
+  ketat sebelum disubstitusi ke URL; tempel URL penuh pun
+  id-nya diambil). Account ID ikut tersimpan lokal bersama
+  konfigurasi penyedia.
+
+- Sidecar llama-server otomatis: bila folder `runtime/` di
+  sebelah semar(.exe) berisi `llama-server(.exe)` + model
+  `.gguf` (atau di `runtime/models/`), SEMAR menyalakannya
+  di 127.0.0.1:18080 saat mulai, memakainya sebagai guru
+  lokal sesi itu bila belum ada penyedia lain terpasang
+  (konfigurasi tersimpan tidak ditimpa), dan mematikannya
+  bersih saat tutup. Tanpa runtime/model SEMAR tetap jalan
+  dan menyatakan apa yang kurang; SEMAR tidak mengunduh
+  model. `SEMAR_NO_SIDECAR=1` mematikan.
+
+- Tes sambungan penyedia AI: batas membuka sambungan curl
+  naik 5 -> 10 detik dan timeout sambungan diulang sekali
+  (belum ada permintaan terkirim). Pesan galat membedakan
+  timeout sambungan dari timeout total dan menyebut angka
+  yang benar-benar terjadi dari curl, bukan selalu 16 detik.
+
+
 ## 0.9.7 — 29 Desember 2026
 
 - Pilot multi-langkah: `/pilot/mulai` menerima field

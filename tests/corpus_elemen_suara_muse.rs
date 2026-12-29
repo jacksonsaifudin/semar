@@ -12524,12 +12524,12 @@ fn profil_parse_1058() {
 
 #[test]
 fn profil_parse_1059() {
-    assert_eq!(VoiceProfile::parse("normal"), Some(VoiceProfile::Normal));
+    assert_eq!(VoiceProfile::parse("normal"), None);
 }
 
 #[test]
 fn profil_parse_1060() {
-    assert_eq!(VoiceProfile::parse("Normal"), Some(VoiceProfile::Normal));
+    assert_eq!(VoiceProfile::parse("Normal"), None);
 }
 
 #[test]
@@ -12561,31 +12561,29 @@ fn profil_tolak_1065() {
 fn profil_bawaan_robot_1066() {
     assert_eq!(VoiceProfile::default(), VoiceProfile::Robot);
     assert_eq!(TtsSettings::default().profile, VoiceProfile::Robot);
-    assert_eq!(TtsSettings::default().pitch, 12);
-    assert_eq!(TtsSettings::default().rate_wpm, 138);
+    assert_eq!(TtsSettings::default().pitch, 5);
+    assert_eq!(TtsSettings::default().rate_wpm, 115);
 }
 
 #[test]
 fn profil_robot_hud_1067() {
-    assert_eq!(VoiceProfile::Robot.hud_pitch(), 0.3);
-    assert_eq!(VoiceProfile::Robot.hud_rate(), 0.88);
-    assert!(VoiceProfile::Robot.hud_pitch() < VoiceProfile::Normal.hud_pitch());
+    assert_eq!(VoiceProfile::Robot.hud_pitch(), 0.1);
+    assert_eq!(VoiceProfile::Robot.hud_rate(), 0.72);
 }
 
 #[test]
 fn profil_normal_hud_1068() {
-    assert_eq!(VoiceProfile::Normal.hud_pitch(), 0.9);
-    assert_eq!(VoiceProfile::Normal.hud_rate(), 0.98);
-    assert_eq!(VoiceProfile::Normal.settings().pitch, 50);
-    assert_eq!(VoiceProfile::Normal.settings().rate_wpm, 165);
+    // Suara normal dihapus total: hanya robot pria wayang.
+    assert_eq!(VoiceProfile::parse("normal"), None);
+    assert_eq!(VoiceProfile::default(), VoiceProfile::Robot);
 }
 
 #[test]
 fn profil_robot_spd_1069() {
     let robot = VoiceProfile::Robot.settings();
-    assert_eq!(robot.spd_pitch(), -76);
+    assert_eq!(robot.spd_pitch(), -90);
     assert!(robot.spd_rate() < 0);
-    let normal = VoiceProfile::Normal.settings();
+    let normal = TtsSettings::new(165, 50).unwrap();
     assert_eq!(normal.spd_pitch(), 0);
     assert_eq!(normal.spd_rate(), 0);
 }
@@ -12595,7 +12593,7 @@ fn tts_sah_1070() {
     let s = TtsSettings::new(80, 0).unwrap();
     assert_eq!(s.rate_wpm, 80);
     assert_eq!(s.pitch, 0);
-    assert_eq!(s.profile, VoiceProfile::Normal);
+    assert_eq!(s.profile, VoiceProfile::Robot);
 }
 
 #[test]
@@ -12603,7 +12601,7 @@ fn tts_sah_1071() {
     let s = TtsSettings::new(80, 12).unwrap();
     assert_eq!(s.rate_wpm, 80);
     assert_eq!(s.pitch, 12);
-    assert_eq!(s.profile, VoiceProfile::Normal);
+    assert_eq!(s.profile, VoiceProfile::Robot);
 }
 
 #[test]
@@ -12611,7 +12609,7 @@ fn tts_sah_1072() {
     let s = TtsSettings::new(80, 50).unwrap();
     assert_eq!(s.rate_wpm, 80);
     assert_eq!(s.pitch, 50);
-    assert_eq!(s.profile, VoiceProfile::Normal);
+    assert_eq!(s.profile, VoiceProfile::Robot);
 }
 
 #[test]
@@ -12619,7 +12617,7 @@ fn tts_sah_1073() {
     let s = TtsSettings::new(80, 99).unwrap();
     assert_eq!(s.rate_wpm, 80);
     assert_eq!(s.pitch, 99);
-    assert_eq!(s.profile, VoiceProfile::Normal);
+    assert_eq!(s.profile, VoiceProfile::Robot);
 }
 
 #[test]
@@ -12627,7 +12625,7 @@ fn tts_sah_1074() {
     let s = TtsSettings::new(100, 0).unwrap();
     assert_eq!(s.rate_wpm, 100);
     assert_eq!(s.pitch, 0);
-    assert_eq!(s.profile, VoiceProfile::Normal);
+    assert_eq!(s.profile, VoiceProfile::Robot);
 }
 
 #[test]
@@ -12635,7 +12633,7 @@ fn tts_sah_1075() {
     let s = TtsSettings::new(100, 12).unwrap();
     assert_eq!(s.rate_wpm, 100);
     assert_eq!(s.pitch, 12);
-    assert_eq!(s.profile, VoiceProfile::Normal);
+    assert_eq!(s.profile, VoiceProfile::Robot);
 }
 
 #[test]
@@ -12643,7 +12641,7 @@ fn tts_sah_1076() {
     let s = TtsSettings::new(100, 50).unwrap();
     assert_eq!(s.rate_wpm, 100);
     assert_eq!(s.pitch, 50);
-    assert_eq!(s.profile, VoiceProfile::Normal);
+    assert_eq!(s.profile, VoiceProfile::Robot);
 }
 
 #[test]
@@ -12651,7 +12649,7 @@ fn tts_sah_1077() {
     let s = TtsSettings::new(100, 99).unwrap();
     assert_eq!(s.rate_wpm, 100);
     assert_eq!(s.pitch, 99);
-    assert_eq!(s.profile, VoiceProfile::Normal);
+    assert_eq!(s.profile, VoiceProfile::Robot);
 }
 
 #[test]
@@ -12659,7 +12657,7 @@ fn tts_sah_1078() {
     let s = TtsSettings::new(138, 0).unwrap();
     assert_eq!(s.rate_wpm, 138);
     assert_eq!(s.pitch, 0);
-    assert_eq!(s.profile, VoiceProfile::Normal);
+    assert_eq!(s.profile, VoiceProfile::Robot);
 }
 
 #[test]
@@ -12667,7 +12665,7 @@ fn tts_sah_1079() {
     let s = TtsSettings::new(138, 12).unwrap();
     assert_eq!(s.rate_wpm, 138);
     assert_eq!(s.pitch, 12);
-    assert_eq!(s.profile, VoiceProfile::Normal);
+    assert_eq!(s.profile, VoiceProfile::Robot);
 }
 
 #[test]
@@ -12675,7 +12673,7 @@ fn tts_sah_1080() {
     let s = TtsSettings::new(138, 50).unwrap();
     assert_eq!(s.rate_wpm, 138);
     assert_eq!(s.pitch, 50);
-    assert_eq!(s.profile, VoiceProfile::Normal);
+    assert_eq!(s.profile, VoiceProfile::Robot);
 }
 
 #[test]
@@ -12683,7 +12681,7 @@ fn tts_sah_1081() {
     let s = TtsSettings::new(138, 99).unwrap();
     assert_eq!(s.rate_wpm, 138);
     assert_eq!(s.pitch, 99);
-    assert_eq!(s.profile, VoiceProfile::Normal);
+    assert_eq!(s.profile, VoiceProfile::Robot);
 }
 
 #[test]
@@ -12691,7 +12689,7 @@ fn tts_sah_1082() {
     let s = TtsSettings::new(165, 0).unwrap();
     assert_eq!(s.rate_wpm, 165);
     assert_eq!(s.pitch, 0);
-    assert_eq!(s.profile, VoiceProfile::Normal);
+    assert_eq!(s.profile, VoiceProfile::Robot);
 }
 
 #[test]
@@ -12699,7 +12697,7 @@ fn tts_sah_1083() {
     let s = TtsSettings::new(165, 12).unwrap();
     assert_eq!(s.rate_wpm, 165);
     assert_eq!(s.pitch, 12);
-    assert_eq!(s.profile, VoiceProfile::Normal);
+    assert_eq!(s.profile, VoiceProfile::Robot);
 }
 
 #[test]
@@ -12707,7 +12705,7 @@ fn tts_sah_1084() {
     let s = TtsSettings::new(165, 50).unwrap();
     assert_eq!(s.rate_wpm, 165);
     assert_eq!(s.pitch, 50);
-    assert_eq!(s.profile, VoiceProfile::Normal);
+    assert_eq!(s.profile, VoiceProfile::Robot);
 }
 
 #[test]
@@ -12715,7 +12713,7 @@ fn tts_sah_1085() {
     let s = TtsSettings::new(165, 99).unwrap();
     assert_eq!(s.rate_wpm, 165);
     assert_eq!(s.pitch, 99);
-    assert_eq!(s.profile, VoiceProfile::Normal);
+    assert_eq!(s.profile, VoiceProfile::Robot);
 }
 
 #[test]
@@ -12723,7 +12721,7 @@ fn tts_sah_1086() {
     let s = TtsSettings::new(200, 0).unwrap();
     assert_eq!(s.rate_wpm, 200);
     assert_eq!(s.pitch, 0);
-    assert_eq!(s.profile, VoiceProfile::Normal);
+    assert_eq!(s.profile, VoiceProfile::Robot);
 }
 
 #[test]
@@ -12731,7 +12729,7 @@ fn tts_sah_1087() {
     let s = TtsSettings::new(200, 12).unwrap();
     assert_eq!(s.rate_wpm, 200);
     assert_eq!(s.pitch, 12);
-    assert_eq!(s.profile, VoiceProfile::Normal);
+    assert_eq!(s.profile, VoiceProfile::Robot);
 }
 
 #[test]
@@ -12739,7 +12737,7 @@ fn tts_sah_1088() {
     let s = TtsSettings::new(200, 50).unwrap();
     assert_eq!(s.rate_wpm, 200);
     assert_eq!(s.pitch, 50);
-    assert_eq!(s.profile, VoiceProfile::Normal);
+    assert_eq!(s.profile, VoiceProfile::Robot);
 }
 
 #[test]
@@ -12747,7 +12745,7 @@ fn tts_sah_1089() {
     let s = TtsSettings::new(200, 99).unwrap();
     assert_eq!(s.rate_wpm, 200);
     assert_eq!(s.pitch, 99);
-    assert_eq!(s.profile, VoiceProfile::Normal);
+    assert_eq!(s.profile, VoiceProfile::Robot);
 }
 
 #[test]
@@ -12755,7 +12753,7 @@ fn tts_sah_1090() {
     let s = TtsSettings::new(300, 0).unwrap();
     assert_eq!(s.rate_wpm, 300);
     assert_eq!(s.pitch, 0);
-    assert_eq!(s.profile, VoiceProfile::Normal);
+    assert_eq!(s.profile, VoiceProfile::Robot);
 }
 
 #[test]
@@ -12763,7 +12761,7 @@ fn tts_sah_1091() {
     let s = TtsSettings::new(300, 12).unwrap();
     assert_eq!(s.rate_wpm, 300);
     assert_eq!(s.pitch, 12);
-    assert_eq!(s.profile, VoiceProfile::Normal);
+    assert_eq!(s.profile, VoiceProfile::Robot);
 }
 
 #[test]
@@ -12771,7 +12769,7 @@ fn tts_sah_1092() {
     let s = TtsSettings::new(300, 50).unwrap();
     assert_eq!(s.rate_wpm, 300);
     assert_eq!(s.pitch, 50);
-    assert_eq!(s.profile, VoiceProfile::Normal);
+    assert_eq!(s.profile, VoiceProfile::Robot);
 }
 
 #[test]
@@ -12779,7 +12777,7 @@ fn tts_sah_1093() {
     let s = TtsSettings::new(300, 99).unwrap();
     assert_eq!(s.rate_wpm, 300);
     assert_eq!(s.pitch, 99);
-    assert_eq!(s.profile, VoiceProfile::Normal);
+    assert_eq!(s.profile, VoiceProfile::Robot);
 }
 
 #[test]
@@ -12787,7 +12785,7 @@ fn tts_sah_1094() {
     let s = TtsSettings::new(450, 0).unwrap();
     assert_eq!(s.rate_wpm, 450);
     assert_eq!(s.pitch, 0);
-    assert_eq!(s.profile, VoiceProfile::Normal);
+    assert_eq!(s.profile, VoiceProfile::Robot);
 }
 
 #[test]
@@ -12795,7 +12793,7 @@ fn tts_sah_1095() {
     let s = TtsSettings::new(450, 12).unwrap();
     assert_eq!(s.rate_wpm, 450);
     assert_eq!(s.pitch, 12);
-    assert_eq!(s.profile, VoiceProfile::Normal);
+    assert_eq!(s.profile, VoiceProfile::Robot);
 }
 
 #[test]
@@ -12803,7 +12801,7 @@ fn tts_sah_1096() {
     let s = TtsSettings::new(450, 50).unwrap();
     assert_eq!(s.rate_wpm, 450);
     assert_eq!(s.pitch, 50);
-    assert_eq!(s.profile, VoiceProfile::Normal);
+    assert_eq!(s.profile, VoiceProfile::Robot);
 }
 
 #[test]
@@ -12811,7 +12809,7 @@ fn tts_sah_1097() {
     let s = TtsSettings::new(450, 99).unwrap();
     assert_eq!(s.rate_wpm, 450);
     assert_eq!(s.pitch, 99);
-    assert_eq!(s.profile, VoiceProfile::Normal);
+    assert_eq!(s.profile, VoiceProfile::Robot);
 }
 
 #[test]

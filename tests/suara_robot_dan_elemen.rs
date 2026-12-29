@@ -196,16 +196,26 @@ fn routing_elemen_bernomor_sah_lokal_cacat_diteruskan() {
 #[test]
 fn hud_suara_robot_bawaan_dan_bisa_dipilih() {
     let server = include_str!("../src/server.rs");
-    // Pilihan robot/normal di HUD, bawaan robot, persisten.
-    assert!(server.contains("voice-profile"), "pemilih profil suara HUD");
-    assert!(server.contains("Suara robot"), "label suara robot HUD");
+    // Suara normal dihapus total: tidak ada pemilih profil.
     assert!(
-        server.contains("semar.voice.profile"),
-        "persistensi pilihan suara"
+        !server.contains("voice-profile"),
+        "pemilih profil harus hilang"
+    );
+    assert!(
+        server.contains("robot pria wayang"),
+        "label suara robot HUD"
+    );
+    assert!(
+        !server.contains("semar.voice.profile"),
+        "persistensi pilihan suara harus hilang"
     );
     // Profil robot: pitch rendah + rate robot di speechSynthesis.
-    assert!(server.contains("pitch = 0.3"), "pitch robot HUD");
-    assert!(server.contains("rate = 0.88"), "rate robot HUD");
+    assert!(server.contains("pitch = 0.1"), "pitch robot Semar HUD");
+    assert!(server.contains("rate = 0.72"), "rate robot Semar HUD");
+    // Suara pria wayang: Andika/Ardi diutamakan, Gadis dihindari.
+    assert!(server.contains("SUARA_PRIA"), "pemilih suara pria HUD");
+    assert!(server.contains("'andika'"), "suara pria Andika");
+    assert!(server.contains("'gadis'"), "suara wanita Gadis dihindari");
 }
 
 #[test]

@@ -384,7 +384,7 @@ fn lisan_baris_berisiko_generik_utuh() {
             !spoken.contains(must_not),
             "{message} -> {spoken} masih memuat {must_not}"
         );
-        assert_eq!(spoken, "Rinciannya di layar, Bos.", "{message}");
+        assert!(spoken.contains("disembunyikan"), "{message} -> {spoken}");
     }
 }
 
@@ -407,33 +407,31 @@ fn lisan_pesan_sukses_wajar_tetap_dibacakan() {
 
 #[test]
 fn lisan_generik_dikenal_dan_klasifikasi_asing() {
+    // Rincian dibacakan utuh; nama berkas disembunyikan.
     assert_eq!(
         spoken_summary("SEPELE", "Isi sandbox:\nrahasia.txt"),
-        "Daftar berkas sandbox sudah tampil di layar, Bos."
+        "Isi sandbox:\ndisembunyikan"
     );
     assert_eq!(
         spoken_summary("BERISIKO", "Selesai: file laporan.txt dibuat (10 byte).",),
-        "Berkas sudah dibuat di sandbox, Bos."
+        "Selesai: file disembunyikan dibuat (10 byte)."
     );
     assert_eq!(
         spoken_summary("KLARIFIKASI", "apa pun rahasia"),
-        "Belum jalan, Bos. Perlu disebut lebih persis; rinciannya di layar."
+        "Belum jalan, Bos. apa pun disembunyikan"
     );
     assert_eq!(
         spoken_summary("SEPELE", "Gagal: rahasia backend"),
-        "Gagal, Bos. Rinciannya di layar."
+        "Gagal: disembunyikan"
     );
     assert_eq!(
         spoken_summary("ANEH", "Volume dinaikkan."),
-        "Rinciannya di layar, Bos."
+        "Volume dinaikkan."
     );
-    assert_eq!(spoken_summary("SEPELE", ""), "Rinciannya di layar, Bos.");
-    // Label volume sah bergaris miring tetap memberi tahu hasil.
+    assert_eq!(spoken_summary("SEPELE", ""), "Tidak ada rincian, Bos.");
+    // Rincian multi-baris dibacakan semua, bukan baris pertama saja.
     assert_eq!(
-        spoken_summary(
-            "SEPELE",
-            "Volume bisu/nyala. Terverifikasi: keadaan bisu berubah",
-        ),
-        "Volume bisu atau nyala diubah, Bos."
+        spoken_summary("SEPELE", "Harga emas naik.\nPer gram sembilan ratus ribu."),
+        "Harga emas naik.\nPer gram sembilan ratus ribu."
     );
 }
