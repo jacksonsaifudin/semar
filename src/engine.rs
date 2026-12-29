@@ -1091,6 +1091,47 @@ pub fn skor_kandidat_tidak_ambigu(skor_terbaik: u16, skor_runner_up: u16) -> u16
     }
 }
 
+/// Titik klik/gerak di dalam layar virtual bila metrik OS
+/// terbaca (Windows); di luar itu galat jujur. Metrik tidak
+/// terbaca (platform lain) = tidak divalidasi, backend-nya
+/// yang menilai.
+pub fn validasi_titik_layar(x: i32, y: i32) -> Result<(), String> {
+    if let Some(layar) = crate::visual2::layar_virtual() {
+        if !crate::visual2::titik_dalam_layar_virtual(x, y, layar) {
+            return Err(format!(
+                "titik ({x},{y}) di luar layar virtual (origin {},{} ukuran {}x{}); klik ditolak",
+                layar.0, layar.1, layar.2, layar.3
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Hasil pemulihan satu checkpoint transaksi.
+struct HasilPulihCheckpoint {
+    berhasil: Vec<String>,
+    gagal: Vec<String>,
+    catatan: Vec<String>,
+    terverifikasi: usize,
+    belum: usize,
+}
+
+/// Penjaga klaim capture/Ollama pilot/benchmark.
+struct PenjagaCapture<'a> {
+    engine: &'a Engine,
+}
+
+impl Drop for PenjagaCapture<'_> {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+        self.engine.pilot_berjalan.store(false, Ordering::SeqCst);
+        self.engine
+            .bench_pilot_berjalan
+            .store(false, Ordering::SeqCst);
+        self.engine.capture_sibuk.store(false, Ordering::SeqCst);
+    }
+}
+
 /// Sumber nyata pilot di atas engine: capture DXGI/GDI,
 /// kandidat UIA (pohon elemen desktop) + DOM (sesi CDP bila
 /// tersambung), tanda UIA+OCR/blob, klik ber-checkpoint.
@@ -1100,6 +1141,13 @@ struct SumberPilotEngine<'a> {
     elemen_terakhir: Vec<crate::desktop_state::ElementSnapshot>,
     origin_x: i32,
     origin_y: i32,
+    /// Info grup checkpoint klik langkah berjalan.
+    info_grup: Option<crate::transaksi::InfoGrupCheckpoint>,
+    /// Klik kompensasi undo: tanpa checkpoint baru.
+    tanpa_checkpoint: bool,
+    /// Tick input OS sesudah klik koordinat sintetis sendiri:
+    /// cooldown tidak menunda langkah berikutnya karenanya.
+    tick_klik_sendiri: std::cell::Cell<Option<u32>>,
 }
 
 impl SumberPilotEngine<'_> {
@@ -1109,31 +1157,49 @@ impl SumberPilotEngine<'_> {
     fn klik_bercheckpoint(
         &self,
         label: &str,
+        at: Option<(i32, i32)>,
         exec: impl FnOnce() -> Result<String, String>,
-    ) -> Result<String, String> {
+    ) -> Result<crate::pilot_runtime::HasilKlikPilot, String> {
         if self.engine.is_stopped() {
             return Err("SEMAR sedang berhenti darurat; klik pilot dibatalkan".to_string());
         }
         let aksi = Action::ClickMouse {
             button: crate::desktop::MouseButton::Left,
             count: 1,
-            at: None,
+            at,
         };
-        let sebelum = self.engine.snapshot_ringan(std::slice::from_ref(&aksi));
+        // Snapshot pilot wajib memuat fokus + clipboard awal
+        // langkah, supaya undo tugas minimal memulihkannya.
+        let sebelum = self
+            .engine
+            .snapshot_ringan_pilot(std::slice::from_ref(&aksi));
         let syarat = self
             .engine
             .syarat_rencana(std::slice::from_ref(&aksi), &sebelum);
         let before = self.engine.capture_state(&aksi);
         let hasil = exec()?;
-        let sesudah = self.engine.snapshot_ringan(std::slice::from_ref(&aksi));
+        let sesudah = self
+            .engine
+            .snapshot_ringan_pilot(std::slice::from_ref(&aksi));
         let vonis = crate::transaksi::verifikasi_pasca(&syarat, &sesudah);
         let kebalikan = self
             .engine
             .kebalikan_dari(&aksi, &before)
             .into_iter()
             .collect();
-        self.engine
-            .catat_checkpoint(vec![aksi], sebelum, &sesudah, syarat, &vonis, kebalikan);
+        let checkpoint_id = if self.tanpa_checkpoint {
+            None
+        } else {
+            self.engine.catat_checkpoint_grup(
+                vec![aksi],
+                sebelum,
+                &sesudah,
+                syarat,
+                &vonis,
+                kebalikan,
+                self.info_grup.clone(),
+            )
+        };
         self.engine.audit_best_effort(
             "pilot_klik",
             &format!(
@@ -1141,7 +1207,10 @@ impl SumberPilotEngine<'_> {
                 &crate::sha256::sha256_hex(label.as_bytes())[..12]
             ),
         );
-        Ok(hasil)
+        Ok(crate::pilot_runtime::HasilKlikPilot {
+            ringkasan: hasil,
+            checkpoint_id,
+        })
     }
 }
 
@@ -1196,11 +1265,15 @@ impl crate::pilot_runtime::SumberPilot for SumberPilotEngine<'_> {
                     continue;
                 }
                 let kandidat = KandidatPilot {
+                    pola_tersedia: el
+                        .actions
+                        .iter()
+                        .any(|a| matches!(a.as_str(), "invoke" | "activate" | "toggle")),
                     kandidat: crate::pilot::KandidatUia {
                         label: el.name.clone(),
                         rect: crate::visual2::Rect2 {
-                            x: bounds.x - self.origin_x,
-                            y: bounds.y - self.origin_y,
+                            x: bounds.x.saturating_sub(self.origin_x),
+                            y: bounds.y.saturating_sub(self.origin_y),
                             w: bounds.width,
                             h: bounds.height,
                         },
@@ -1241,6 +1314,7 @@ impl crate::pilot_runtime::SumberPilot for SumberPilotEngine<'_> {
                             continue;
                         }
                         let kandidat = KandidatPilot {
+                            pola_tersedia: true,
                             kandidat: crate::pilot::KandidatUia {
                                 label: label.clone(),
                                 rect: crate::visual2::Rect2 {
@@ -1287,8 +1361,8 @@ impl crate::pilot_runtime::SumberPilot for SumberPilotEngine<'_> {
             }
             let Some(bounds) = el.bounds else { continue };
             let rect = crate::visual2::Rect2 {
-                x: bounds.x - gambar.origin_x,
-                y: bounds.y - gambar.origin_y,
+                x: bounds.x.saturating_sub(gambar.origin_x),
+                y: bounds.y.saturating_sub(gambar.origin_y),
                 w: bounds.width,
                 h: bounds.height,
             };
@@ -1320,29 +1394,74 @@ impl crate::pilot_runtime::SumberPilot for SumberPilotEngine<'_> {
         )
     }
 
-    fn klik_koordinat(&mut self, x: i32, y: i32, _label: &str) -> Result<String, String> {
-        if x < 0 || y < 0 {
-            return Err(format!(
-                "titik klik ({x},{y}) di monitor berorigin negatif belum didukung jalur klik koordinat"
-            ));
-        }
+    fn klik_koordinat(
+        &mut self,
+        x: i32,
+        y: i32,
+        _label: &str,
+    ) -> Result<crate::pilot_runtime::HasilKlikPilot, String> {
+        // Origin negatif sah (monitor kiri/atas); titik di
+        // luar layar virtual ditolak jujur bila metriknya
+        // terbaca, bukan klik terjepit diam-diam.
+        validasi_titik_layar(x, y)?;
+        let checkpoint_sebelum = self.engine.transaksi_ringkasan().last().map(|(id, ..)| *id);
+        // Info grup + penekan checkpoint hanya selama klik
+        // kita sendiri: gerbang serial diambil DULU, baru info
+        // dipasang, jadi perintah Bos yang menyela tidak
+        // pernah ikut bergrup.
+        let gate = self.engine.gate.lock().unwrap_or_else(|e| e.into_inner());
+        *self
+            .engine
+            .pilot_info_klik
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = self.info_grup.clone();
+        self.engine
+            .pilot_tanpa_checkpoint
+            .store(self.tanpa_checkpoint, std::sync::atomic::Ordering::SeqCst);
         // Perintah klik biasa: audit, receipt, checkpoint/undo,
         // dan penjaga jendela di bawah kursor ikut semua.
-        let outcome = self.engine.handle_command(&format!("klik kiri {x} {y}"));
+        let outcome = self.engine.handle_command_mode_gerbang(
+            &format!("klik kiri {x} {y}"),
+            CommandSource::Text,
+            None,
+            None,
+            Some(gate),
+        );
+        *self
+            .engine
+            .pilot_info_klik
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        self.engine
+            .pilot_tanpa_checkpoint
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         if outcome.failed {
             Err(outcome.message)
         } else {
-            Ok(outcome.message)
+            // Klik sintetis memperbarui last-input OS: catat
+            // tick-nya supaya cooldown langkah berikutnya
+            // tidak menunda palsu seolah Bos aktif.
+            self.tick_klik_sendiri.set(crate::daemon::last_input_tick());
+            let checkpoint_id = self
+                .engine
+                .transaksi_ringkasan()
+                .last()
+                .map(|(id, ..)| *id)
+                .filter(|id| Some(*id) != checkpoint_sebelum);
+            Ok(crate::pilot_runtime::HasilKlikPilot {
+                ringkasan: outcome.message,
+                checkpoint_id,
+            })
         }
     }
 
     fn klik_kandidat(
         &mut self,
         kandidat: &crate::pilot_runtime::KandidatPilot,
-    ) -> Result<String, String> {
+    ) -> Result<crate::pilot_runtime::HasilKlikPilot, String> {
         if let Some(index) = kandidat.dom_index {
             let engine = self.engine;
-            return self.klik_bercheckpoint(&kandidat.kandidat.label, || {
+            return self.klik_bercheckpoint(&kandidat.kandidat.label, None, || {
                 let mut browser = engine.browser.lock().unwrap_or_else(|e| e.into_inner());
                 let Some(session) = browser.as_mut() else {
                     return Err("sesi DOM CDP tidak tersambung lagi".to_string());
@@ -1359,8 +1478,8 @@ impl crate::pilot_runtime::SumberPilot for SumberPilotEngine<'_> {
             .find(|el| {
                 el.name == kandidat.kandidat.label
                     && el.bounds.is_some_and(|b| {
-                        b.x - self.origin_x == kandidat.kandidat.rect.x
-                            && b.y - self.origin_y == kandidat.kandidat.rect.y
+                        b.x.saturating_sub(self.origin_x) == kandidat.kandidat.rect.x
+                            && b.y.saturating_sub(self.origin_y) == kandidat.kandidat.rect.y
                     })
             })
             .cloned();
@@ -1368,7 +1487,7 @@ impl crate::pilot_runtime::SumberPilot for SumberPilotEngine<'_> {
             Some(el) => {
                 let identity = el.identity();
                 let desktop = Arc::clone(&self.engine.desktop);
-                self.klik_bercheckpoint(&kandidat.kandidat.label, move || {
+                self.klik_bercheckpoint(&kandidat.kandidat.label, None, move || {
                     // Verifikasi ulang elemen hidup sebelum aksi.
                     let segar = desktop.elements()?;
                     let ditemukan =
@@ -1382,8 +1501,8 @@ impl crate::pilot_runtime::SumberPilot for SumberPilotEngine<'_> {
             None => {
                 let (cx, cy) = kandidat.kandidat.rect.center();
                 self.klik_koordinat(
-                    cx + self.origin_x,
-                    cy + self.origin_y,
+                    cx.saturating_add(self.origin_x),
+                    cy.saturating_add(self.origin_y),
                     &kandidat.kandidat.label,
                 )
             }
@@ -1392,8 +1511,98 @@ impl crate::pilot_runtime::SumberPilot for SumberPilotEngine<'_> {
 
     fn idle_ms(&self) -> Option<u64> {
         // GetLastInputInfo di Windows (daemon), None jujur di
-        // platform lain.
+        // platform lain. Tick yang masih sama dengan klik
+        // sintetis sendiri = bukan aktivitas Bos.
+        if let (Some(sendiri), Some(tick)) = (
+            self.tick_klik_sendiri.get(),
+            crate::daemon::last_input_tick(),
+        ) {
+            if tick == sendiri {
+                return None;
+            }
+        }
         crate::daemon::idle_ms_sekarang()
+    }
+
+    fn ada_label(&mut self, label: &str) -> bool {
+        if self.elemen_terakhir.iter().any(|el| {
+            el.enabled && el.visible && crate::visual2::label_match_milli(label, &el.name) >= 600
+        }) {
+            return true;
+        }
+        let mut browser = self
+            .engine
+            .browser
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(session) = browser.as_mut() {
+            if let Ok(snap) = session.snapshot_dom() {
+                return snap.elements.iter().any(|el| {
+                    let nama = if !el.name.is_empty() {
+                        &el.name
+                    } else if !el.text.is_empty() {
+                        &el.text
+                    } else {
+                        &el.placeholder
+                    };
+                    crate::visual2::label_match_milli(label, nama) >= 600
+                });
+            }
+        }
+        false
+    }
+
+    fn atur_info_klik(
+        &mut self,
+        grup: Option<u64>,
+        kebalikan_label: Option<&str>,
+        label_langkah: Option<&str>,
+    ) {
+        self.info_grup = grup.map(|grup| crate::transaksi::InfoGrupCheckpoint {
+            grup,
+            kebalikan_label: kebalikan_label.map(str::to_string),
+            label_langkah: label_langkah.map(str::to_string),
+        });
+    }
+
+    fn atur_tanpa_checkpoint(&mut self, tanpa: bool) {
+        self.tanpa_checkpoint = tanpa;
+    }
+
+    fn penanda_sela(&self) -> (u64, u64, u64) {
+        (
+            self.engine.stop_epoch(),
+            self.engine
+                .sela_seq
+                .load(std::sync::atomic::Ordering::SeqCst),
+            self.engine
+                .transaksi
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .id_checkpoint_non_grup_terakhir(),
+        )
+    }
+
+    fn boleh_klik_bergrup(&self) -> bool {
+        let transaksi = self
+            .engine
+            .transaksi
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if transaksi.len() < crate::transaksi::MAKS_TUMPUKAN_TRANSAKSI {
+            return true;
+        }
+        // Penuh: hanya boleh bila eviksi membuang entri bukan
+        // grup tugas aktif ini.
+        match (&self.info_grup, transaksi.grup_tertua()) {
+            (Some(info), Some(tertua)) => tertua != info.grup,
+            _ => true,
+        }
+    }
+
+    fn pindah_capture_layar_virtual(&mut self) -> bool {
+        self.sesi.paksa_gdi();
+        true
     }
 }
 
@@ -1438,6 +1647,10 @@ pub struct Engine {
     /// Nomor urut commit konteks: naik tiap aksi pemilik/komit
     /// langkah yang memperbarui rujukan "terakhir".
     commit_seq: Mutex<u64>,
+    /// Urutan commit NON-pilot: hanya naik oleh perintah di
+    /// luar klik pilot sendiri. Penanda sela tugas pilot;
+    /// klik tugas/kompensasi tidak menggesernya.
+    sela_seq: std::sync::atomic::AtomicU64,
     /// Penghitung audit repetitif yang di-coalesce supaya flood
     /// token tidak menggeser bukti kritis keluar dari log.
     audit_coalesce: Mutex<AuditCoalesce>,
@@ -1534,6 +1747,16 @@ pub struct Engine {
     pilot_berjalan: std::sync::atomic::AtomicBool,
     /// Satu benchmark pilot nyata pada satu waktu.
     bench_pilot_berjalan: std::sync::atomic::AtomicBool,
+    /// Klaim bersama capture/Ollama: pilot dan benchmark
+    /// saling eksklusif, tidak berebut.
+    capture_sibuk: std::sync::atomic::AtomicBool,
+    /// Info grup checkpoint klik pilot yang sedang dieksekusi
+    /// lewat perintah klik biasa (hanya selama klik itu).
+    pilot_info_klik: Mutex<Option<crate::transaksi::InfoGrupCheckpoint>>,
+    /// Penekan checkpoint klik kompensasi undo tugas.
+    pilot_tanpa_checkpoint: std::sync::atomic::AtomicBool,
+    /// Id tugas pilot berikutnya (grup checkpoint).
+    tugas_pilot_berikut: std::sync::atomic::AtomicU64,
 }
 
 /// Keadaan konsolidasi memori idle yang hidup selama engine
@@ -2736,6 +2959,7 @@ impl Engine {
             undo_actions: Mutex::new(Vec::new()),
             last_repeat: Mutex::new(None),
             commit_seq: Mutex::new(0),
+            sela_seq: std::sync::atomic::AtomicU64::new(0),
             audit_coalesce: Mutex::new(AuditCoalesce::default()),
             stop_audit_recorded: Mutex::new(false),
             allow_dirs: Mutex::new(BTreeMap::new()),
@@ -2775,6 +2999,10 @@ impl Engine {
             pilot_status: Mutex::new(crate::pilot_runtime::StatusPilot::default()),
             pilot_berjalan: std::sync::atomic::AtomicBool::new(false),
             bench_pilot_berjalan: std::sync::atomic::AtomicBool::new(false),
+            capture_sibuk: std::sync::atomic::AtomicBool::new(false),
+            pilot_info_klik: Mutex::new(None),
+            pilot_tanpa_checkpoint: std::sync::atomic::AtomicBool::new(false),
+            tugas_pilot_berikut: std::sync::atomic::AtomicU64::new(1),
         };
         let scheduled: Vec<ReminderEntry> = engine
             .reminders
@@ -4218,21 +4446,39 @@ impl Engine {
             .store(pilot, std::sync::atomic::Ordering::SeqCst);
         self.bench_pilot_berjalan
             .store(bench, std::sync::atomic::Ordering::SeqCst);
+        self.capture_sibuk
+            .store(pilot || bench, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// Jalankan satu tugas pilot nyata: klik target berlabel
-    /// sekali, terverifikasi perubahan layar. Tujuan bebas
-    /// dipakai sebagai konteks VLM; label target diturunkan
-    /// dari `target_label` eksplisit atau tujuan itu sendiri.
+    /// Klaim capture/Ollama bersama: pilot dan benchmark
+    /// saling eksklusif. Penjaga RAII melepas klaim + flag
+    /// jalannya. None = sedang dipakai yang lain.
+    fn klaim_capture(&self, pilot: bool) -> Option<PenjagaCapture<'_>> {
+        use std::sync::atomic::Ordering;
+        if self
+            .capture_sibuk
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return None;
+        }
+        if pilot {
+            self.pilot_berjalan.store(true, Ordering::SeqCst);
+        } else {
+            self.bench_pilot_berjalan.store(true, Ordering::SeqCst);
+        }
+        Some(PenjagaCapture { engine: self })
+    }
+
+    /// Jalankan satu tugas pilot nyata satu langkah: klik
+    /// target berlabel, terverifikasi perubahan layar.
+    /// Tujuan bebas dipakai sebagai konteks VLM; label target
+    /// diturunkan dari `target_label` eksplisit atau tujuan.
     pub fn jalankan_pilot(
         &self,
         tujuan: &str,
         target_label: &str,
-    ) -> Result<crate::pilot_runtime::LaporanPilotNyata, String> {
-        use std::sync::atomic::Ordering;
-        if self.is_stopped() {
-            return Err("SEMAR sedang berhenti darurat; pilot dibekukan sampai reset.".to_string());
-        }
+    ) -> Result<crate::pilot_runtime::LaporanTugasPilot, String> {
         let tujuan = tujuan.trim();
         let target = if target_label.trim().is_empty() {
             tujuan
@@ -4242,23 +4488,34 @@ impl Engine {
         if tujuan.is_empty() || target.is_empty() {
             return Err("tujuan dan label target pilot wajib diisi".to_string());
         }
-        if self
-            .pilot_berjalan
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
+        let rencana = crate::pilot_runtime::RencanaPilot {
+            langkah: vec![crate::pilot_runtime::LangkahPilot::satu(tujuan, target)],
+        };
+        self.jalankan_rencana_pilot(&rencana)
+    }
+
+    /// Jalankan tugas pilot multi-langkah (1..=8 langkah
+    /// klik, harapan per langkah, replan deterministik maks
+    /// 2 amplop label, maks 12 klik, deadline tugas).
+    /// Kill-switch Esc 2x/mouse fisik selama tugas membatalkan
+    /// tugas saja (undo tugas tetap hidup); Berhenti Darurat
+    /// tetap jalur penuhnya sendiri.
+    pub fn jalankan_rencana_pilot(
+        &self,
+        rencana: &crate::pilot_runtime::RencanaPilot,
+    ) -> Result<crate::pilot_runtime::LaporanTugasPilot, String> {
+        use std::sync::atomic::Ordering;
+        if self.is_stopped() {
+            return Err("SEMAR sedang berhenti darurat; pilot dibekukan sampai reset.".to_string());
+        }
+        rencana.validasi()?;
+        let Some(_penjaga) = self.klaim_capture(true) else {
             return Err(
-                "pilot lain sedang berjalan; tunggu selesai atau Berhenti Darurat".to_string(),
+                "pilot/benchmark lain sedang berjalan; tunggu selesai atau Berhenti Darurat"
+                    .to_string(),
             );
-        }
-        struct PenjagaPilot<'a>(&'a std::sync::atomic::AtomicBool);
-        impl Drop for PenjagaPilot<'_> {
-            fn drop(&mut self) {
-                self.0.store(false, Ordering::SeqCst);
-            }
-        }
-        let _penjaga = PenjagaPilot(&self.pilot_berjalan);
-        let checkpoint_sebelum = self.transaksi_ringkasan().last().map(|(id, ..)| *id);
+        };
+        let tugas_id = self.tugas_pilot_berikut.fetch_add(1, Ordering::SeqCst);
         let klien = crate::pilot::KlienVlm::nyata(crate::pilot::KonfigVlm::dari_env());
         let mut sumber = SumberPilotEngine {
             engine: self,
@@ -4266,40 +4523,64 @@ impl Engine {
             elemen_terakhir: Vec::new(),
             origin_x: 0,
             origin_y: 0,
+            info_grup: None,
+            tanpa_checkpoint: false,
+            tick_klik_sendiri: std::cell::Cell::new(None),
         };
-        let abort = self.bendera_berhenti();
+        let darurat = self.bendera_berhenti();
+        let abort_tugas = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let pengawas = crate::daemon::mulai_pengawas_kill_switch(Arc::clone(&abort_tugas));
+        let kill_switch_tersedia = pengawas.tersedia();
         let privasi = self.privacy_state().on;
-        let mut laporan = crate::pilot_runtime::jalankan_pilot_nyata(
+        let abort = || darurat.load(Ordering::SeqCst) || abort_tugas.load(Ordering::SeqCst);
+        let kode_abort = || {
+            if darurat.load(Ordering::SeqCst) {
+                "berhenti_darurat"
+            } else {
+                "dibatalkan_pengguna"
+            }
+        };
+        let mut laporan = crate::pilot_runtime::jalankan_rencana_pilot(
             &mut sumber,
             &klien,
-            tujuan,
-            target,
+            rencana,
+            tugas_id,
             crate::pilot::KonfigPilot::default(),
             &abort,
+            &kode_abort,
             privasi,
             &mut |status| {
-                *self.pilot_status.lock().unwrap_or_else(|e| e.into_inner()) = status.clone();
+                let mut status = status.clone();
+                status.kill_switch_tersedia = kill_switch_tersedia;
+                *self.pilot_status.lock().unwrap_or_else(|e| e.into_inner()) = status;
             },
         );
-        // Checkpoint klik pilot: entri transaksi terbaru yang
-        // lahir selama loop (klik lewat perintah biasa maupun
-        // aktivasi UIA/DOM sama-sama mencatatnya).
-        laporan.checkpoint_id = self
-            .transaksi_ringkasan()
-            .last()
-            .map(|(id, ..)| *id)
-            .filter(|id| Some(*id) != checkpoint_sebelum);
+        laporan.kill_switch_tersedia = kill_switch_tersedia;
+        if let Some(pemicu) = pengawas.pemicu() {
+            self.audit_best_effort(
+                "pilot_batal_pengguna",
+                &format!(
+                    "pemicu={} tugas={} langkah_selesai={}",
+                    pemicu.label(),
+                    tugas_id,
+                    laporan.langkah.iter().filter(|l| l.selesai).count()
+                ),
+            );
+        }
+        drop(pengawas);
         self.audit_best_effort(
             "pilot_nyata",
             &format!(
-                "selesai={} iterasi={} jalur_cepat={} vlm={} klik={} capture={} checkpoint={:?}",
+                "selesai={} kode={} tugas={} langkah={}/{} klik={} replan={} capture={} kill_switch={}",
                 u8::from(laporan.selesai),
-                laporan.iterasi,
-                laporan.jalur_cepat,
-                laporan.vlm,
+                laporan.kode_alasan,
+                tugas_id,
+                laporan.langkah.iter().filter(|l| l.selesai).count(),
+                laporan.total_langkah,
                 laporan.klik,
+                laporan.replan,
                 laporan.sumber_capture,
-                laporan.checkpoint_id
+                u8::from(kill_switch_tersedia),
             ),
         );
         Ok(laporan)
@@ -4314,33 +4595,15 @@ impl Engine {
         sampel: usize,
         tujuan: &str,
     ) -> crate::pilot_runtime::LaporanBenchPilot {
-        // Single-flight: benchmark kedua ditolak jujur, tidak
-        // antre diam-diam dan tidak berebut capture/Ollama.
-        if self
-            .bench_pilot_berjalan
-            .compare_exchange(
-                false,
-                true,
-                std::sync::atomic::Ordering::SeqCst,
-                std::sync::atomic::Ordering::SeqCst,
-            )
-            .is_err()
-        {
+        // Single-flight bersama pilot: benchmark/pilot lain
+        // ditolak jujur, tidak berebut capture/Ollama.
+        let Some(_penjaga) = self.klaim_capture(false) else {
             return crate::pilot_runtime::LaporanBenchPilot {
                 sumber_capture: "tidak_ada".to_string(),
-                galat: Some(
-                    "benchmark pilot nyata lain sedang berjalan; tunggu selesai".to_string(),
-                ),
+                galat: Some("benchmark/pilot lain sedang berjalan; tunggu selesai".to_string()),
                 model: Vec::new(),
             };
-        }
-        struct PenjagaBench<'a>(&'a std::sync::atomic::AtomicBool);
-        impl Drop for PenjagaBench<'_> {
-            fn drop(&mut self) {
-                self.0.store(false, std::sync::atomic::Ordering::SeqCst);
-            }
-        }
-        let _penjaga = PenjagaBench(&self.bench_pilot_berjalan);
+        };
         let abort = self.bendera_berhenti();
         crate::pilot_runtime::bench_pilot_nyata(
             &crate::pilot::KonfigVlm::dari_env(),
@@ -4487,8 +4750,27 @@ impl Engine {
     /// Snapshot ringan target sekumpulan aksi: berkas target,
     /// clipboard bila disentuh, tab/jendela, volume, pengaturan.
     fn snapshot_ringan(&self, actions: &[Action]) -> crate::transaksi::SnapshotRingan {
+        self.snapshot_ringan_dengan(actions, false)
+    }
+
+    /// Snapshot checkpoint klik pilot: fokus tab/jendela +
+    /// clipboard dipaksa ikut walau aksi ClickMouse tidak
+    /// menandainya, supaya undo tugas memulihkannya.
+    fn snapshot_ringan_pilot(&self, actions: &[Action]) -> crate::transaksi::SnapshotRingan {
+        self.snapshot_ringan_dengan(actions, true)
+    }
+
+    fn snapshot_ringan_dengan(
+        &self,
+        actions: &[Action],
+        paksa_tab_clipboard: bool,
+    ) -> crate::transaksi::SnapshotRingan {
         use crate::transaksi::{ClipboardSnapshot, SnapshotRingan, TabSnapshot};
-        let target = crate::transaksi::target_checkpoint(actions);
+        let mut target = crate::transaksi::target_checkpoint(actions);
+        if paksa_tab_clipboard {
+            target.tab = true;
+            target.clipboard = true;
+        }
         let mut snapshot = SnapshotRingan::default();
         let mut sisa = crate::transaksi::MAKS_TOTAL_ISI_CHECKPOINT;
         let mut path_terlihat: Vec<PathBuf> = Vec::new();
@@ -4623,6 +4905,30 @@ impl Engine {
         vonis: &crate::transaksi::VonisPasca,
         kebalikan: Vec<Action>,
     ) -> Option<u64> {
+        // Klik pilot lewat perintah klik biasa membawa info
+        // grupnya selama klik itu dieksekusi.
+        let info = if aksi.iter().any(|a| matches!(a, Action::ClickMouse { .. })) {
+            self.pilot_info_klik
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        } else {
+            None
+        };
+        self.catat_checkpoint_grup(aksi, sebelum, sesudah, syarat, vonis, kebalikan, info)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn catat_checkpoint_grup(
+        &self,
+        aksi: Vec<Action>,
+        sebelum: crate::transaksi::SnapshotRingan,
+        sesudah: &crate::transaksi::SnapshotRingan,
+        syarat: Vec<crate::transaksi::SyaratPasca>,
+        vonis: &crate::transaksi::VonisPasca,
+        kebalikan: Vec<Action>,
+        info_grup: Option<crate::transaksi::InfoGrupCheckpoint>,
+    ) -> Option<u64> {
         if !aksi.iter().any(crate::transaksi::aksi_mengubah) || self.is_stopped() {
             return None;
         }
@@ -4638,6 +4944,12 @@ impl Engine {
             syarat,
             vonis: vonis.status,
             kebalikan,
+            grup: info_grup.as_ref().map(|info| info.grup),
+            kebalikan_label: info_grup
+                .as_ref()
+                .and_then(|info| info.kebalikan_label.clone()),
+            kompensasi_selesai: false,
+            label_langkah: info_grup.and_then(|info| info.label_langkah),
         };
         let id = self
             .transaksi
@@ -4716,18 +5028,22 @@ impl Engine {
         Ok(())
     }
 
-    /// Batalkan langkah/rencana terakhir dari checkpoint
-    /// transaksi. `None` bila tumpukan kosong/kedaluwarsa:
-    /// pemanggil jatuh ke undo lama.
-    fn batalkan_transaksi_terakhir(&self, transcript: &str) -> Option<Outcome> {
+    /// Eksekusi rencana pulih satu checkpoint (snapshot
+    /// berkas/clipboard/fokus/volume + aksi kebalikan) dan
+    /// verifikasi akhir terhadap keadaan sebelum. Tidak
+    /// menyentuh tumpukan: pemanggil memutuskan dorong
+    /// kembali atau tidak.
+    fn pulihkan_checkpoint(
+        &self,
+        checkpoint: &crate::transaksi::Checkpoint,
+    ) -> HasilPulihCheckpoint {
         use crate::transaksi::LangkahPulih;
-        let checkpoint = self
-            .transaksi
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .ambil_terakhir(now_ms(), self.stop_epoch())?;
-        let sekarang = self.snapshot_ringan(&checkpoint.aksi);
-        let rencana = crate::transaksi::rencana_pulih(&checkpoint, &sekarang);
+        let sekarang = if checkpoint.grup.is_some() {
+            self.snapshot_ringan_pilot(&checkpoint.aksi)
+        } else {
+            self.snapshot_ringan(&checkpoint.aksi)
+        };
+        let rencana = crate::transaksi::rencana_pulih(checkpoint, &sekarang);
         let mut berhasil: Vec<String> = Vec::new();
         let mut gagal: Vec<String> = Vec::new();
         let mut catatan: Vec<String> = Vec::new();
@@ -4805,7 +5121,11 @@ impl Engine {
             }
         }
         // Verifikasi akhir terhadap keadaan sebelum transaksi.
-        let akhir = self.snapshot_ringan(&checkpoint.aksi);
+        let akhir = if checkpoint.grup.is_some() {
+            self.snapshot_ringan_pilot(&checkpoint.aksi)
+        } else {
+            self.snapshot_ringan(&checkpoint.aksi)
+        };
         let mut terverifikasi = 0usize;
         let mut belum = 0usize;
         for awal in &checkpoint.sebelum.berkas {
@@ -4840,6 +5160,31 @@ impl Engine {
                 belum += 1;
             }
         }
+        HasilPulihCheckpoint {
+            berhasil,
+            gagal,
+            catatan,
+            terverifikasi,
+            belum,
+        }
+    }
+
+    /// Batalkan langkah/rencana terakhir dari checkpoint
+    /// transaksi. `None` bila tumpukan kosong/kedaluwarsa:
+    /// pemanggil jatuh ke undo lama.
+    fn batalkan_transaksi_terakhir(&self, transcript: &str) -> Option<Outcome> {
+        let checkpoint = self
+            .transaksi
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .ambil_terakhir(now_ms(), self.stop_epoch())?;
+        let HasilPulihCheckpoint {
+            berhasil,
+            gagal,
+            catatan,
+            terverifikasi,
+            belum,
+        } = self.pulihkan_checkpoint(&checkpoint);
         if gagal.is_empty() && catatan.is_empty() && belum == 0 {
             // Selesai utuh: checkpoint tidak kembali ke tumpukan.
         } else {
@@ -4921,6 +5266,262 @@ impl Engine {
                     "Belum ada langkah terakhir yang bisa dibatalkan, Bos.".to_string(),
                 )
             })
+    }
+
+    /// Perintah Bos membatalkan seluruh tugas pilot terakhir
+    /// (panel/CLI): checkpoint bergrup teratas tanpa selingan.
+    pub fn batalkan_tugas_terakhir(&self) -> Outcome {
+        if self.is_stopped() {
+            return Outcome::new(
+                "batalkan tugas terakhir".to_string(),
+                "GAGAL".to_string(),
+                "Gagal: SEMAR sedang berhenti darurat. Reset dulu untuk mengaktifkan lagi."
+                    .to_string(),
+            );
+        }
+        self.batalkan_tugas_pilot("batalkan tugas terakhir")
+    }
+
+    /// Undo tugas pilot: (1) kebalikan kompensasi terdeklarasi
+    /// diklik urutan terbalik terverifikasi harapan label asal
+    /// muncul lagi, tanpa checkpoint baru; (2) rencana pulih
+    /// snapshot (fokus+clipboard awal) per checkpoint dari
+    /// yang terbaru. Langkah tanpa kebalikan dilaporkan
+    /// tidak terpulihkan — dampak internal aplikasi dari klik
+    /// (kirim/hapus di server) jujur tidak bisa di-undo mesin.
+    /// Gagal eksekusi sebagian: grup didorong kembali (yang
+    /// kompensasinya sudah berhasil ditandai selesai) supaya
+    /// Bos bisa mengulang. Gerbang serial tidak dipegang
+    /// selama kompensasi (kliknya lewat perintah biasa);
+    /// fase snapshot memegangnya.
+    fn batalkan_tugas_pilot(&self, transcript: &str) -> Outcome {
+        use std::sync::atomic::Ordering;
+        let mut grup = match self
+            .transaksi
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .ambil_grup_teratas(now_ms(), self.stop_epoch())
+        {
+            Ok(grup) => grup,
+            Err(alasan) => {
+                return Outcome::new(
+                    transcript.to_string(),
+                    "SEPELE".to_string(),
+                    format!("Tidak bisa membatalkan tugas terakhir, Bos: {alasan}."),
+                );
+            }
+        };
+        let grup_id = grup.first().and_then(|c| c.grup).unwrap_or(0);
+        let mut berhasil: Vec<String> = Vec::new();
+        let mut gagal: Vec<String> = Vec::new();
+        let mut tidak_terpulihkan: Vec<String> = Vec::new();
+
+        // (1) Kompensasi terbalik. Klik ulang langkah yang
+        // sama (replan) bisa meninggalkan kebalikan berurutan
+        // identik: satu klik kompensasi cukup untuk semuanya,
+        // sisanya ditandai selesai bersamanya.
+        let mut kompensasi: Vec<(Vec<usize>, String, Option<String>)> = Vec::new();
+        for (indeks, checkpoint) in grup.iter().enumerate().rev() {
+            let Some(label) = checkpoint.kebalikan_label.clone() else {
+                continue;
+            };
+            let asal = checkpoint.label_langkah.clone();
+            if let Some((indeks_grup, label_sama, asal_sama)) = kompensasi.last_mut() {
+                if *label_sama == label && *asal_sama == asal {
+                    indeks_grup.push(indeks);
+                    continue;
+                }
+            }
+            kompensasi.push((vec![indeks], label, asal));
+        }
+        for checkpoint in &grup {
+            if crate::transaksi::langkah_tanpa_kebalikan(checkpoint) {
+                tidak_terpulihkan.push(format!(
+                    "langkah {:?} tanpa kebalikan terdeklarasi",
+                    checkpoint.label_langkah.as_deref().unwrap_or("klik")
+                ));
+            }
+        }
+        // Pengawas kill-switch + bendera abort hidup sepanjang
+        // undo (kompensasi DAN fase snapshot), bukan hanya di
+        // dalam blok kompensasi: Berhenti Darurat / Esc 2x /
+        // mouse fisik di tengah kompensasi juga wajib
+        // menghentikan pemulihan fokus/clipboard sesudahnya.
+        let darurat = self.bendera_berhenti();
+        let abort_tugas = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let pengawas = crate::daemon::mulai_pengawas_kill_switch(Arc::clone(&abort_tugas));
+        if !kompensasi.is_empty() {
+            if let Some(_penjaga) = self.klaim_capture(true) {
+                let klien = crate::pilot::KlienVlm::nyata(crate::pilot::KonfigVlm::dari_env());
+                let mut sumber = SumberPilotEngine {
+                    engine: self,
+                    sesi: crate::dxgi::SesiCapture::new(),
+                    elemen_terakhir: Vec::new(),
+                    origin_x: 0,
+                    origin_y: 0,
+                    info_grup: None,
+                    tanpa_checkpoint: true,
+                    tick_klik_sendiri: std::cell::Cell::new(None),
+                };
+                let abort = || darurat.load(Ordering::SeqCst) || abort_tugas.load(Ordering::SeqCst);
+                let kode_abort = || {
+                    if darurat.load(Ordering::SeqCst) {
+                        "berhenti_darurat"
+                    } else {
+                        "dibatalkan_pengguna"
+                    }
+                };
+                // Grup bisa berisi sampai 12 klik berkebalikan,
+                // rencana pilot maks 8 langkah: jalankan
+                // kompensasi per potongan <=8 berurutan.
+                for potongan in kompensasi.chunks(crate::pilot_runtime::MAKS_LANGKAH_PILOT) {
+                    let rencana = crate::pilot_runtime::RencanaPilot {
+                        langkah: potongan
+                            .iter()
+                            .map(|(_, label, asal)| crate::pilot_runtime::LangkahPilot {
+                                tujuan: format!("klik {label} untuk membatalkan tugas pilot"),
+                                target_label: label.clone(),
+                                harapan: match asal {
+                                    Some(asal) => {
+                                        crate::pilot_runtime::HarapanLangkah::LabelMuncul(
+                                            asal.clone(),
+                                        )
+                                    }
+                                    None => crate::pilot_runtime::HarapanLangkah::WilayahBerubah,
+                                },
+                                kebalikan_label: None,
+                                alternatif_label: None,
+                            })
+                            .collect(),
+                    };
+                    let tugas_kompensasi = self.tugas_pilot_berikut.fetch_add(1, Ordering::SeqCst);
+                    let laporan = crate::pilot_runtime::jalankan_rencana_pilot(
+                        &mut sumber,
+                        &klien,
+                        &rencana,
+                        tugas_kompensasi,
+                        crate::pilot::KonfigPilot::default(),
+                        &abort,
+                        &kode_abort,
+                        self.privacy_state().on,
+                        &mut |status| {
+                            let mut status = status.clone();
+                            status.kill_switch_tersedia = pengawas.tersedia();
+                            *self.pilot_status.lock().unwrap_or_else(|e| e.into_inner()) = status;
+                        },
+                    );
+                    for hasil in &laporan.langkah {
+                        let (indeks_grup, label, _) = &potongan[hasil.indeks];
+                        if hasil.selesai {
+                            berhasil.push(format!("kompensasi klik {label:?} terverifikasi"));
+                            // Sudah terkompensasi: ulangan undo
+                            // tidak mengkliknya lagi.
+                            for indeks in indeks_grup {
+                                grup[*indeks].kebalikan_label = None;
+                                grup[*indeks].kompensasi_selesai = true;
+                            }
+                        } else {
+                            gagal.push(format!("kompensasi klik {label:?}: {}", hasil.alasan));
+                        }
+                    }
+                    if laporan.langkah.len() < potongan.len() {
+                        gagal.push(format!(
+                            "kompensasi berhenti sebelum semua langkah: {}",
+                            laporan.alasan
+                        ));
+                        break;
+                    }
+                    if !laporan.selesai {
+                        break;
+                    }
+                }
+            } else {
+                gagal.push(
+                    "pilot/benchmark lain sedang berjalan; kompensasi tidak dijalankan".to_string(),
+                );
+            }
+        }
+
+        // (2) Snapshot fokus+clipboard per checkpoint, terbaru
+        // dulu; yang terlama terakhir menentukan keadaan akhir
+        // = awal tugas. Fase ini membajak fokus + clipboard,
+        // jadi abort yang datang di tengah kompensasi (atau di
+        // tengah fase ini) melewatinya sepenuhnya: grup
+        // didorong kembali lewat jalur gagal di bawah, fokus
+        // dan clipboard Bos tidak disentuh sesudah ia
+        // menghentikan aksi.
+        let mut terverifikasi = 0usize;
+        let mut belum = 0usize;
+        let abort_undo = || darurat.load(Ordering::SeqCst) || abort_tugas.load(Ordering::SeqCst);
+        {
+            let _gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+            let (hasil_semua, dihentikan) =
+                crate::transaksi::pulihkan_snapshot_grup(&grup, &abort_undo, |checkpoint| {
+                    self.pulihkan_checkpoint(checkpoint)
+                });
+            if dihentikan {
+                gagal.push(
+                    if hasil_semua.is_empty() {
+                        "pemulihan fokus/clipboard dilewati: undo dihentikan Bos (berhenti darurat/kill-switch)"
+                    } else {
+                        "pemulihan fokus/clipboard berhenti di tengah: undo dihentikan Bos (berhenti darurat/kill-switch)"
+                    }
+                    .to_string(),
+                );
+            }
+            for hasil in hasil_semua {
+                berhasil.extend(hasil.berhasil);
+                gagal.extend(hasil.gagal);
+                tidak_terpulihkan.extend(hasil.catatan);
+                terverifikasi += hasil.terverifikasi;
+                belum += hasil.belum;
+            }
+        }
+        drop(pengawas);
+
+        if !gagal.is_empty() {
+            self.transaksi
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .dorong_kembali_banyak(grup);
+        }
+        *self.last_repeat.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.audit_best_effort(
+            "pilot_undo_tugas",
+            &format!(
+                "grup={grup_id} berhasil={} gagal={} tidak_terpulihkan={} terverifikasi={} belum={}",
+                berhasil.len(),
+                gagal.len(),
+                tidak_terpulihkan.len(),
+                terverifikasi,
+                belum
+            ),
+        );
+        let mut pesan = format!(
+            "Dibatalkan tugas pilot terakhir (grup #{grup_id}): {} pemulihan berhasil, terverifikasi {terverifikasi} target kembali seperti sebelum tugas.",
+            berhasil.len()
+        );
+        if !berhasil.is_empty() {
+            pesan.push_str(&format!(" Dipulihkan: {}.", berhasil.join("; ")));
+        }
+        if !tidak_terpulihkan.is_empty() {
+            pesan.push_str(&format!(
+                " Tidak terpulihkan: {}.",
+                tidak_terpulihkan.join("; ")
+            ));
+        }
+        if !gagal.is_empty() {
+            pesan.push_str(&format!(
+                " Gagal sebagian: {}. Checkpoint grup disimpan lagi; ulangi 'batalkan tugas terakhir' untuk mencoba sisanya.",
+                gagal.join("; ")
+            ));
+        }
+        if belum > 0 && gagal.is_empty() {
+            pesan.push_str(&format!(
+                " {belum} target belum terbukti kembali seperti sebelum tugas."
+            ));
+        }
+        Outcome::new(transcript.to_string(), "SEPELE".to_string(), pesan)
     }
 
     /// Jalankan satu putaran konsolidasi memori sekarang juga:
@@ -5299,8 +5900,24 @@ impl Engine {
         &self,
         input: &str,
         source: CommandSource,
+        features: Option<&[f64]>,
+        pre_resolved: Option<Action>,
+    ) -> Outcome {
+        self.handle_command_mode_gerbang(input, source, features, pre_resolved, None)
+    }
+
+    /// Varian dengan gerbang serial sudah dipegang pemanggil:
+    /// klik koordinat pilot memasang info grup sesudah gerbang
+    /// dipegang, jadi perintah Bos yang menyela tidak pernah
+    /// ikut bergrup. Konsolidasi idle dilewati (jalan pada
+    /// perintah Bos berikutnya).
+    fn handle_command_mode_gerbang(
+        &self,
+        input: &str,
+        source: CommandSource,
         _features: Option<&[f64]>,
         pre_resolved: Option<Action>,
+        gate_sudah: Option<std::sync::MutexGuard<'_, ()>>,
     ) -> Outcome {
         // "berhenti" tidak boleh antre di belakang aksi yang sedang jalan.
         // Rencana AI tidak pernah memicu berhenti darurat: kendali
@@ -5318,14 +5935,17 @@ impl Engine {
         // Konsolidasi memori idle: hanya sesudah Bos idle cukup
         // lama dan ada episode baru; tidak menyela berhenti
         // darurat dan tidak jalan di tengah rencana guru.
-        if source != CommandSource::AiPlan && !is_stop {
+        if source != CommandSource::AiPlan && !is_stop && gate_sudah.is_none() {
             let _ = self.konsolidasi_bila_idle(false);
             *self
                 .aktivitas_terakhir_ms
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = now_ms();
         }
-        let gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        let gate = match gate_sudah {
+            Some(g) => g,
+            None => self.gate.lock().unwrap_or_else(|e| e.into_inner()),
+        };
         // Transaksi satu langkah: perintah tunggal yang mengubah
         // keadaan di-checkpoint sebelum jalan dan syarat pascanya
         // dinilai mesin sesudah jalan, supaya "batalkan langkah
@@ -5346,10 +5966,25 @@ impl Engine {
             None
         };
         let checkpoint_tunggal = aksi_tunggal.as_ref().and_then(|aksi| {
-            if self.is_stopped() {
+            if self.is_stopped()
+                || self
+                    .pilot_tanpa_checkpoint
+                    .load(std::sync::atomic::Ordering::SeqCst)
+            {
                 return None;
             }
-            let sebelum = self.snapshot_ringan(std::slice::from_ref(aksi));
+            // Klik pilot: snapshot fokus+clipboard dipaksa.
+            let sebelum = if matches!(aksi, Action::ClickMouse { .. })
+                && self
+                    .pilot_info_klik
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_some()
+            {
+                self.snapshot_ringan_pilot(std::slice::from_ref(aksi))
+            } else {
+                self.snapshot_ringan(std::slice::from_ref(aksi))
+            };
             let syarat = self.syarat_rencana(std::slice::from_ref(aksi), &sebelum);
             let before = self.capture_state(aksi);
             Some((sebelum, syarat, before))
@@ -5358,7 +5993,17 @@ impl Engine {
             self.handle_command_locked(input, source, pre_resolved, Some(gate), false);
         if let (Some(aksi), Some((sebelum, syarat, before))) = (aksi_tunggal, checkpoint_tunggal) {
             if !outcome.failed {
-                let sesudah = self.snapshot_ringan(std::slice::from_ref(&aksi));
+                let sesudah = if matches!(aksi, Action::ClickMouse { .. })
+                    && self
+                        .pilot_info_klik
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_some()
+                {
+                    self.snapshot_ringan_pilot(std::slice::from_ref(&aksi))
+                } else {
+                    self.snapshot_ringan(std::slice::from_ref(&aksi))
+                };
                 let vonis = crate::transaksi::verifikasi_pasca(&syarat, &sesudah);
                 if vonis.status == crate::transaksi::StatusPasca::Gagal {
                     outcome.message = format!(
@@ -5433,6 +6078,24 @@ impl Engine {
         // transaksi terakhir (berkas/clipboard/tab/volume +
         // kebalikan). Tumpukan kosong/kedaluwarsa jatuh ke undo
         // lama. Rencana AI dan segmen majemuk tidak bisa memicunya.
+        if source != CommandSource::AiPlan
+            && !follow_up_resolved
+            && crate::transaksi::frasa_batalkan_tugas(&effective)
+        {
+            if self.is_stopped() {
+                return Outcome::new(
+                    transcript,
+                    "GAGAL".to_string(),
+                    "Gagal: SEMAR sedang berhenti darurat. Reset dulu untuk mengaktifkan lagi."
+                        .to_string(),
+                );
+            }
+            // Kompensasi undo mengklik lewat perintah biasa
+            // yang mengambil gerbang sendiri: lepas gerbang
+            // perintah ini dulu supaya tidak deadlock.
+            drop(_gate);
+            return self.batalkan_tugas_pilot(&transcript);
+        }
         if source != CommandSource::AiPlan
             && !follow_up_resolved
             && crate::transaksi::frasa_batalkan_langkah(&effective)
@@ -6323,7 +6986,9 @@ impl Engine {
                     "Gagal: aplikasi {name} belum ditemukan terpasang di komputer ini. Pasang dulu aplikasinya, lalu ulangi perintahnya."
                 ),
             },
-            Action::MoveMouse { x, y } => match self.desktop.move_mouse(*x, *y) {
+            Action::MoveMouse { x, y } => match validasi_titik_layar(*x, *y)
+                .and_then(|()| self.desktop.move_mouse(*x, *y))
+            {
                 Ok(()) => {
                     self.audit_best_effort("move_mouse", &format!("x={x} y={y}"));
                     format!("Kursor di ({x}, {y}).")
@@ -7466,7 +8131,9 @@ impl Engine {
                 // di sini akan menilai jendela yang salah; backend
                 // memeriksa sesudah memindah kursor dan memulihkan
                 // posisi lama bila pemeriksaan menolak.
-                if at.is_none() {
+                if let Some((x, y)) = at {
+                    validasi_titik_layar(*x, *y)?;
+                } else {
                     self.desktop.pointer_guard()?;
                 }
                 self.desktop.click_mouse(*button, *count, *at)?;
@@ -14031,6 +14698,21 @@ impl Engine {
     }
 
     fn next_commit_seq(&self) -> u64 {
+        // Commit klik pilot sendiri (info grup terpasang atau
+        // kompensasi tanpa checkpoint) bukan selaan; commit
+        // lain selama tugas berjalan adalah perintah penyela.
+        let klik_pilot_sendiri = self
+            .pilot_info_klik
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+            || self
+                .pilot_tanpa_checkpoint
+                .load(std::sync::atomic::Ordering::SeqCst);
+        if !klik_pilot_sendiri {
+            self.sela_seq
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         let mut seq = self.commit_seq.lock().unwrap_or_else(|e| e.into_inner());
         *seq = seq.saturating_add(1);
         *seq

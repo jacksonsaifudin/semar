@@ -500,15 +500,139 @@ fn celsius_ke_suhu(celsius: f64, satuan: &str) -> f64 {
 /// negatifnya: "minus sepuluh derajat celsius", "-40
 /// celsius". Pencari angka umum tidak membawa tanda, jadi
 /// kata/token tepat sebelum frasa angka diperiksa di sini.
-fn cari_angka_suhu(teks: &str) -> Option<f64> {
-    let tokens = token(teks);
+/// Mengembalikan nilai beserta rentang token angkanya.
+/// Kata "nol"/"0" di dalam frasa "di bawah nol" bukan angka
+/// suhu, jadi dilewati: "suhu di bawah nol berapa fahrenheit"
+/// tidak boleh terbaca 0 derajat.
+fn cari_angka_suhu(tokens: &[String]) -> Option<(f64, usize, usize)> {
     for i in 0..tokens.len() {
-        if let Some((nilai, _)) = urai_angka_kata(&tokens[i..]) {
+        let nol_frasa = matches!(tokens[i].as_str(), "nol" | "0")
+            && ((i >= 2 && tokens[i - 2] == "di" && tokens[i - 1] == "bawah")
+                || (i >= 3
+                    && tokens[i - 3] == "di"
+                    && tokens[i - 2] == "bawah"
+                    && tokens[i - 1] == "titik")
+                || (i >= 1 && tokens[i - 1] == "dibawah"));
+        if nol_frasa {
+            continue;
+        }
+        if let Some((nilai, terpakai)) = urai_angka_kata(&tokens[i..]) {
             let negatif = i > 0 && matches!(tokens[i - 1].as_str(), "minus" | "negatif" | "-");
-            return Some(if negatif { -nilai } else { nilai });
+            let nilai = if negatif { -nilai } else { nilai };
+            return Some((nilai, i, i + terpakai.max(1)));
         }
     }
     None
+}
+
+/// Posisi awal frasa "di bawah nol" (termasuk varian "di
+/// bawah titik nol", "di bawah 0", "dibawah nol"), bila ada.
+fn posisi_di_bawah_nol(tokens: &[String]) -> Option<usize> {
+    let nol = |t: Option<&String>| matches!(t.map(String::as_str), Some("nol") | Some("0"));
+    (0..tokens.len()).find(|&i| {
+        let di_bawah = (tokens[i] == "di"
+            && tokens.get(i + 1).map(String::as_str) == Some("bawah"))
+            || tokens[i] == "dibawah";
+        if !di_bawah {
+            return false;
+        }
+        let sesudah = if tokens[i] == "di" { i + 2 } else { i + 1 };
+        nol(tokens.get(sesudah))
+            || (tokens.get(sesudah).map(String::as_str) == Some("titik")
+                && nol(tokens.get(sesudah + 1)))
+    })
+}
+
+/// Frasa "di bawah nol" mengikat angka suhu bila frasa itu
+/// tepat sesudah angka, hanya diselingi kata derajat/skala:
+/// "5 derajat di bawah nol", "10 derajat celsius di bawah
+/// nol". Frasa yang jauh dari angka tidak mengubah tandanya.
+fn di_bawah_nol_mengikat(tokens: &[String], angka_akhir: usize) -> bool {
+    let Some(posisi) = posisi_di_bawah_nol(tokens) else {
+        return false;
+    };
+    posisi >= angka_akhir
+        && posisi - angka_akhir <= 3
+        && tokens[angka_akhir..posisi].iter().all(|t| {
+            matches!(
+                t.as_str(),
+                "derajat"
+                    | "derajatnya"
+                    | "celsius"
+                    | "celcius"
+                    | "celsiusnya"
+                    | "fahrenheit"
+                    | "fahrenheitnya"
+                    | "kelvin"
+                    | "kelvinnya"
+                    | "suhu"
+                    | "suhunya"
+            )
+        })
+}
+
+/// Arah selisih suhu dari kata perubahan yang mengikat angka.
+#[derive(Clone, Copy, PartialEq)]
+enum ArahSelisih {
+    Naik,
+    Turun,
+    Netral,
+}
+
+/// Penanda selisih/interval yang mengikat angka suhu: kata
+/// perubahan (naik/turun/bertambah/berkurang/meningkat/
+/// menurun/kenaikan/penurunan/perubahan/selisih/perbedaan/
+/// beda) tepat sebelum angka, hanya boleh diselingi kata
+/// suhu/sebesar/tanda. "Sebesar" sendiri bukan penanda:
+/// "suhu sebesar 10 derajat celsius" adalah titik, sedangkan
+/// "naik sebesar 10 derajat celsius" adalah selisih. Kata
+/// titik akhir seperti "sampai" di antara penanda dan angka
+/// memutus ikatan, jadi "turun sampai 5 derajat ..." terbaca
+/// titik akhir, bukan besar penurunan.
+fn penanda_selisih(tokens: &[String], angka_mulai: usize) -> Option<ArahSelisih> {
+    for posisi in (0..angka_mulai).rev() {
+        let arah = match tokens[posisi].as_str() {
+            "naik" | "bertambah" | "meningkat" | "kenaikan" => ArahSelisih::Naik,
+            "turun" | "berkurang" | "menurun" | "penurunan" => ArahSelisih::Turun,
+            "perubahan" | "selisih" | "selisihnya" | "perbedaan" | "beda" => ArahSelisih::Netral,
+            _ => continue,
+        };
+        let selingan = &tokens[posisi + 1..angka_mulai];
+        if selingan.len() <= 3
+            && selingan.iter().all(|t| {
+                matches!(
+                    t.as_str(),
+                    "suhu"
+                        | "suhunya"
+                        | "temperatur"
+                        | "termometer"
+                        | "sebesar"
+                        | "sebanyak"
+                        | "dengan"
+                        | "minus"
+                        | "negatif"
+                        | "-"
+                )
+            })
+        {
+            return Some(arah);
+        }
+    }
+    None
+}
+
+/// Faktor selisih suhu: hanya skala, tanpa geseran titik
+/// nol. Selisih 1 derajat Celsius sama dengan selisih
+/// 1 kelvin dan 9/5 derajat Fahrenheit; selisih Fahrenheit
+/// ke Celsius/Kelvin dikali 5/9. Menambah 32 atau 273,15
+/// pada selisih adalah kesalahan klasik yang dihindari di
+/// sini.
+fn faktor_selisih(dari: &str, ke: &str) -> f64 {
+    match (dari, ke) {
+        ("fahrenheit", "celsius" | "kelvin") => 5.0 / 9.0,
+        ("celsius" | "kelvin", "fahrenheit") => 9.0 / 5.0,
+        _ => 1.0,
+    }
 }
 
 /// Konversi satuan: "2 jam berapa menit", "5 km ke meter",
@@ -533,21 +657,228 @@ pub fn konversi(teks: &str) -> Option<HasilHitung> {
         }
     }
     if !suhu_disebut.is_empty() {
-        if suhu_disebut.len() < 2 {
+        let tokens = token(teks);
+        let (nilai_awal, angka_mulai, angka_akhir) = cari_angka_suhu(&tokens)?;
+        // "selisih suhu dari 10 derajat celsius ke 20 derajat
+        // celsius berapa fahrenheit" menyebut dua titik;
+        // pola itu belum ditangani, jadi jangan dijawab
+        // sebagai konversi titik pertama yang mengabaikan
+        // titik kedua.
+        let dua_titik = tokens[..angka_mulai].iter().any(|t| t == "dari")
+            && (angka_akhir..tokens.len()).any(|i| urai_angka_kata(&tokens[i..]).is_some())
+            && (tokens
+                .iter()
+                .any(|t| matches!(t.as_str(), "selisih" | "selisihnya" | "perbedaan" | "beda"))
+                || tokens[angka_akhir..]
+                    .iter()
+                    .any(|t| matches!(t.as_str(), "ke" | "menjadi" | "sampai" | "hingga")));
+        if dua_titik {
             return None;
         }
-        suhu_disebut.sort_by_key(|(pos, _)| *pos);
-        let dari = suhu_disebut[0].1;
-        let ke = suhu_disebut[1].1;
-        let nilai = cari_angka_suhu(teks)?;
+        // "X derajat [skala] di bawah nol" adalah titik -X.
+        // Penanda ganda ("minus 5 derajat di bawah nol")
+        // runtuh jadi satu minus, bukan dobel negatif.
+        let di_bawah_nol = di_bawah_nol_mengikat(&tokens, angka_akhir);
+        let nilai = if di_bawah_nol {
+            -nilai_awal.abs()
+        } else {
+            nilai_awal
+        };
+        let (dari, ke, dianggap_celsius) = if suhu_disebut.len() >= 2 {
+            suhu_disebut.sort_by_key(|(pos, _)| *pos);
+            // Skala yang mengikat angka (tepat sesudahnya)
+            // adalah sumber, walau tujuan disebut di depan:
+            // "berapa fahrenheit 10 derajat celsius" adalah
+            // 10 Celsius ke Fahrenheit, bukan sebaliknya.
+            // Pola eksplisit "ke <tujuan> dari <sumber>"
+            // sesudah angka ("ubah 10 ke fahrenheit dari
+            // celsius" = 10 Celsius ke Fahrenheit): skala
+            // sesudah "ke" adalah tujuan, bukan sumber.
+            let skala_dari_token = |t: &str| match t {
+                "celsius" | "celcius" | "celsiusnya" => Some("celsius"),
+                "fahrenheit" | "fahrenheitnya" => Some("fahrenheit"),
+                "kelvin" | "kelvinnya" => Some("kelvin"),
+                _ => None,
+            };
+            let pola_ke_dari = (angka_akhir..tokens.len()).find_map(|i| {
+                if !matches!(tokens[i].as_str(), "ke" | "menjadi" | "dalam") {
+                    return None;
+                }
+                // Sisipan "derajat" opsional sebelum skala:
+                // "ke derajat fahrenheit dari derajat celsius".
+                let mut t = i + 1;
+                if tokens.get(t).is_some_and(|x| x == "derajat") {
+                    t += 1;
+                }
+                let tujuan = tokens.get(t).and_then(|x| skala_dari_token(x))?;
+                // "dari <sumber>" boleh berjarak kata pengisi
+                // pendek sesudah tujuan.
+                let sumber = (t + 1..(t + 4).min(tokens.len())).find_map(|j| {
+                    if tokens[j] == "dari" {
+                        let mut s = j + 1;
+                        if tokens.get(s).is_some_and(|x| x == "derajat") {
+                            s += 1;
+                        }
+                        tokens.get(s).and_then(|x| skala_dari_token(x))
+                    } else {
+                        None
+                    }
+                })?;
+                (sumber != tujuan).then_some((sumber, tujuan))
+            });
+            if let Some((sumber, tujuan)) = pola_ke_dari {
+                (sumber, tujuan, false)
+            } else {
+                // Skala pengikat angka hanya dipindai sampai kata
+                // penanda tujuan: "10 derajat ke fahrenheit ..."
+                // skala sesudah "ke" bukan sumber.
+                let skala_sesudah_angka = tokens[angka_akhir..(angka_akhir + 3).min(tokens.len())]
+                    .iter()
+                    .take_while(|t| !matches!(t.as_str(), "ke" | "menjadi" | "dalam" | "berapa"))
+                    .find_map(|t| match t.as_str() {
+                        "celsius" | "celcius" | "celsiusnya" => Some("celsius"),
+                        "fahrenheit" | "fahrenheitnya" => Some("fahrenheit"),
+                        "kelvin" | "kelvinnya" => Some("kelvin"),
+                        _ => None,
+                    });
+                match skala_sesudah_angka {
+                    Some(sumber) => {
+                        let tujuan = suhu_disebut
+                            .iter()
+                            .map(|(_, satuan)| *satuan)
+                            .find(|satuan| *satuan != sumber)
+                            .unwrap_or(suhu_disebut[1].1);
+                        (sumber, tujuan, false)
+                    }
+                    None => (suhu_disebut[0].1, suhu_disebut[1].1, false),
+                }
+            }
+        } else {
+            // Satu skala disebut: biasanya tujuannya bukan
+            // suhu ("300 kelvin berapa meter"), jadi tidak
+            // dijawab. Pengecualian: "5 derajat di bawah nol
+            // berapa fahrenheit" — skala sumber tak disebut
+            // dianggap Celsius dan anggapannya disebutkan di
+            // jawaban. Gerbang konteksnya ketat: frasa "di
+            // bawah nol" harus mengikat angka, ada kata
+            // derajat/suhu, skala yang disebut adalah tujuan
+            // sesudah frasa itu, dan subjeknya bukan benda
+            // bukan-suhu ("saldo 5 di bawah nol berapa
+            // fahrenheit" tetap tidak dijawab).
+            let skala = suhu_disebut[0].1;
+            let posisi_frasa = posisi_di_bawah_nol(&tokens);
+            let skala_tujuan = posisi_frasa.is_some_and(|posisi| {
+                tokens[posisi..]
+                    .iter()
+                    .any(|t| t == skala || (skala == "celsius" && t == "celcius"))
+            });
+            let konteks_suhu = tokens.iter().any(|t| {
+                matches!(
+                    t.as_str(),
+                    "derajat" | "derajatnya" | "suhu" | "suhunya" | "temperatur" | "termometer"
+                )
+            });
+            let bukan_suhu = tokens.iter().any(|t| {
+                matches!(
+                    t.as_str(),
+                    "saldo"
+                        | "tabungan"
+                        | "rekening"
+                        | "utang"
+                        | "hutang"
+                        | "skor"
+                        | "poin"
+                        | "lantai"
+                        | "sudut"
+                        | "kemiringan"
+                        | "lintang"
+                        | "pertumbuhan"
+                        | "persen"
+                        | "%"
+                )
+            });
+            if !(di_bawah_nol && skala_tujuan && konteks_suhu && !bukan_suhu) {
+                return None;
+            }
+            ("celsius", skala, true)
+        };
+        // Kata titik akhir + "di bawah nol" adalah titik,
+        // mengalahkan penanda perubahan di depannya: "turun
+        // sampai 5 derajat di bawah nol" = -5 derajat
+        // Celsius, bukan penurunan sebesar 5.
+        let titik_akhir = di_bawah_nol
+            && tokens[angka_mulai.saturating_sub(6)..angka_mulai]
+                .iter()
+                .any(|t| matches!(t.as_str(), "sampai" | "menjadi" | "mencapai" | "hingga"));
+        let arah = if titik_akhir {
+            None
+        } else {
+            penanda_selisih(&tokens, angka_mulai)
+        };
+        if let Some(arah) = arah {
+            // Selisih: hanya faktor skala, tanpa +32/273,15.
+            // Arah turun/berkurang dinyatakan kata "turun"
+            // dengan besar positif; nilai hasil adalah besar
+            // selisihnya, arahnya terbaca di jawaban.
+            // Tanda konsisten: naik minus = turun, turun
+            // minus = naik. "Di bawah nol" sudah mengikat
+            // besarnya, jadi arah kata yang menentukan.
+            let delta = match arah {
+                ArahSelisih::Naik if di_bawah_nol => nilai.abs(),
+                ArahSelisih::Naik => nilai,
+                ArahSelisih::Turun if di_bawah_nol => -nilai.abs(),
+                ArahSelisih::Turun => -nilai,
+                ArahSelisih::Netral if di_bawah_nol => nilai.abs(),
+                ArahSelisih::Netral => nilai,
+            };
+            let hasil = delta * faktor_selisih(dari, ke);
+            if !hasil.is_finite() {
+                return None;
+            }
+            let kata_sumber = match arah {
+                ArahSelisih::Naik => "naik",
+                ArahSelisih::Turun => "turun",
+                ArahSelisih::Netral => "selisih",
+            };
+            let kata_hasil = if hasil < 0.0 {
+                "turun"
+            } else if hasil > 0.0 && arah == ArahSelisih::Netral {
+                "selisih"
+            } else if hasil > 0.0 {
+                "naik"
+            } else {
+                kata_sumber
+            };
+            let nilai_tampil = if di_bawah_nol { nilai.abs() } else { nilai };
+            let awalan = if dianggap_celsius { "Dianggap " } else { "" };
+            return Some(HasilHitung {
+                nilai: hasil.abs(),
+                jawaban: format!(
+                    "{awalan}{kata_sumber} {} {} = {kata_hasil} {} {}, Bos.",
+                    format_angka(nilai_tampil),
+                    label_suhu(dari),
+                    format_angka(hasil.abs()),
+                    label_suhu(ke)
+                ),
+            });
+        }
+        // Titik di bawah nol mutlak tidak fisik untuk bacaan
+        // suhu biasa (kelvin negatif, Celsius di bawah
+        // -273,15, Fahrenheit di bawah -459,67): tidak
+        // dikonversi seolah bacaan wajar. Selisih negatif
+        // di atas tetap sah, termasuk selisih kelvin.
+        if suhu_ke_celsius(nilai, dari) + 273.15 < -1e-9 {
+            return None;
+        }
         let hasil = celsius_ke_suhu(suhu_ke_celsius(nilai, dari), ke);
         if !hasil.is_finite() {
             return None;
         }
+        let awalan = if dianggap_celsius { "Dianggap " } else { "" };
         return Some(HasilHitung {
             nilai: hasil,
             jawaban: format!(
-                "{} {} = {} {}, Bos.",
+                "{awalan}{} {} = {} {}, Bos.",
                 format_angka(nilai),
                 label_suhu(dari),
                 format_angka(hasil),
