@@ -37,10 +37,10 @@ impl Desktop for StaleField {
     fn press_key(&self, _: &str) -> Result<(), String> {
         Ok(())
     }
-    fn move_mouse(&self, _: u32, _: u32) -> Result<(), String> {
+    fn move_mouse(&self, _: i32, _: i32) -> Result<(), String> {
         Ok(())
     }
-    fn click_mouse(&self, _: MouseButton, _: u32, _: Option<(u32, u32)>) -> Result<(), String> {
+    fn click_mouse(&self, _: MouseButton, _: u32, _: Option<(i32, i32)>) -> Result<(), String> {
         Ok(())
     }
     fn scroll(&self, _: i32) -> Result<(), String> {

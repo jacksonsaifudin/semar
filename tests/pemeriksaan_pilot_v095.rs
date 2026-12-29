@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 use semar::catalog::DailyAction;
 use semar::command::Action;
 use semar::kapabilitas::domain_manifest_sah;
-use semar::otak::{CurlTransport, HttpRequestSpec, Transport};
+#[cfg(unix)]
+use semar::otak::CurlTransport;
+use semar::otak::{HttpRequestSpec, Transport};
 use semar::pilot::{buat_crop, golden_pilot_mock, paket_som_lokal, HasilVlm, KlienVlm, KonfigVlm};
 use semar::transaksi::{
     normalisasi_kebalikan_checkpoint, rencana_pulih, Checkpoint, LangkahPulih, SnapshotRingan,
@@ -45,6 +47,10 @@ fn checkpoint_kebalikan(from: &str, to: &str) -> Checkpoint {
             to: PathBuf::from(to),
             bound: None,
         })],
+        grup: None,
+        kebalikan_label: None,
+        kompensasi_selesai: false,
+        label_langkah: None,
     }
 }
 

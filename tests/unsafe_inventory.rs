@@ -32,7 +32,7 @@ const INVENTORY: &[(&str, &str, usize, usize)] = &[
     ("command.rs", include_str!("../src/command.rs"), 0, 0),
     ("context.rs", include_str!("../src/context.rs"), 0, 0),
     ("cropzoom.rs", include_str!("../src/cropzoom.rs"), 0, 0),
-    ("daemon.rs", include_str!("../src/daemon.rs"), 33, 33),
+    ("daemon.rs", include_str!("../src/daemon.rs"), 46, 46),
     ("dag.rs", include_str!("../src/dag.rs"), 0, 0),
     ("desktop.rs", include_str!("../src/desktop.rs"), 51, 51),
     (
@@ -103,7 +103,7 @@ const INVENTORY: &[(&str, &str, usize, usize)] = &[
     ),
     ("perencana.rs", include_str!("../src/perencana.rs"), 0, 0),
     ("persist.rs", include_str!("../src/persist.rs"), 0, 0),
-    ("dxgi.rs", include_str!("../src/dxgi.rs"), 23, 23),
+    ("dxgi.rs", include_str!("../src/dxgi.rs"), 24, 24),
     ("pilar.rs", include_str!("../src/pilar.rs"), 0, 0),
     ("pilot.rs", include_str!("../src/pilot.rs"), 0, 0),
     (
@@ -174,8 +174,8 @@ fn inventaris_unsafe_per_berkas_tetap() {
         total_blocks += blocks;
         total_allows += allows;
     }
-    assert_eq!(total_blocks, 193);
-    assert_eq!(total_allows, 193);
+    assert_eq!(total_blocks, 207);
+    assert_eq!(total_allows, 207);
 }
 
 #[test]
@@ -220,11 +220,11 @@ fn deny_unsafe_berlaku_di_luar_berkas_ffi() {
         "`src/main.rs` | 11",
         "`src/uia.rs` | 44",
         "`src/sembuh.rs` | 8",
-        "`src/daemon.rs` | 33",
+        "`src/daemon.rs` | 46",
         "`src/mcp_transport.rs` | 1",
         "`src/visual2.rs` | 11",
-        "`src/dxgi.rs` | 23",
-        "193 blok",
+        "`src/dxgi.rs` | 24",
+        "207 blok",
     ] {
         assert!(security.contains(claim), "SECURITY.md menyebut {claim}");
     }

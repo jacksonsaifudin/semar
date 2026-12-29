@@ -94,14 +94,14 @@ impl Desktop for FakeDesktop {
     fn press_key(&self, _combo: &str) -> Result<(), String> {
         Ok(())
     }
-    fn move_mouse(&self, _x: u32, _y: u32) -> Result<(), String> {
+    fn move_mouse(&self, _x: i32, _y: i32) -> Result<(), String> {
         Ok(())
     }
     fn click_mouse(
         &self,
         _button: MouseButton,
         _count: u32,
-        _at: Option<(u32, u32)>,
+        _at: Option<(i32, i32)>,
     ) -> Result<(), String> {
         Ok(())
     }
@@ -370,6 +370,10 @@ fn tumpukan_transaksi_ttl_epoch_dan_batas() {
         syarat: Vec::new(),
         vonis: StatusPasca::Terverifikasi,
         kebalikan: Vec::new(),
+        grup: None,
+        kebalikan_label: None,
+        kompensasi_selesai: false,
+        label_langkah: None,
     };
     let mut tumpukan = TumpukanTransaksi::new();
     tumpukan.dorong(buat(1_000, 0), 1_000);
@@ -445,6 +449,10 @@ fn rencana_pulih_lengkap_dan_berurutan() {
         kebalikan: vec![Action::Volume {
             action: VolumeAction::Up,
         }],
+        grup: None,
+        kebalikan_label: None,
+        kompensasi_selesai: false,
+        label_langkah: None,
     };
     let sekarang = SnapshotRingan {
         berkas: vec![
