@@ -557,7 +557,8 @@ classify_extra_cases! {
     kelas_gulir_nol: "gulir bawah 0" => "KLARIFIKASI";
     kelas_gulir_lewat: "gulir bawah 21" => "KLARIFIKASI";
     kelas_kursor_pojok: "kursor 0 0" => "SEPELE";
-    kelas_kursor_negatif: "kursor -1 5" => "KLARIFIKASI";
+    kelas_kursor_negatif: "kursor -1920 5" => "SEPELE";
+    kelas_kursor_lewat_negatif: "kursor -16385 5" => "KLARIFIKASI";
     kelas_klik_tengah: "klik tengah" => "BERISIKO";
     kelas_tekan_alt_f4: "tekan alt+f4" => "BERISIKO";
     kelas_berhenti_argumen: "berhenti sekarang" => "SEPELE";
