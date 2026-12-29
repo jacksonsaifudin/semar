@@ -1359,6 +1359,29 @@ pub fn bgra_to_rgba(
 /// Ambil screenshot seluruh layar virtual. Windows: BitBlt +
 /// GetDIBits. Platform lain: galat jujur (koordinator memakai
 /// jalur capture platformnya lalu memberi [`RgbaImage`]).
+/// Persegi layar virtual (origin bisa negatif, lebar, tinggi)
+/// dari metrik OS; `None` di luar Windows / metrik tidak sah
+/// (validasi titik lalu dilewati jujur, bukan ditebak).
+#[cfg(windows)]
+pub fn layar_virtual() -> Option<(i32, i32, u32, u32)> {
+    windows_capture::layar_virtual()
+}
+
+#[cfg(not(windows))]
+pub fn layar_virtual() -> Option<(i32, i32, u32, u32)> {
+    None
+}
+
+/// Titik di dalam persegi layar virtual (tepi kanan/bawah
+/// eksklusif, sama seperti piksel layar).
+pub fn titik_dalam_layar_virtual(x: i32, y: i32, layar: (i32, i32, u32, u32)) -> bool {
+    let (origin_x, origin_y, lebar, tinggi) = layar;
+    x >= origin_x
+        && y >= origin_y
+        && i64::from(x) < i64::from(origin_x) + i64::from(lebar)
+        && i64::from(y) < i64::from(origin_y) + i64::from(tinggi)
+}
+
 #[cfg(windows)]
 pub fn capture_screen() -> Result<RgbaImage, Visual2Error> {
     windows_capture::capture_virtual_screen()
@@ -1496,7 +1519,7 @@ mod windows_capture {
         }
     }
 
-    pub fn capture_virtual_screen() -> Result<RgbaImage, Visual2Error> {
+    pub fn layar_virtual() -> Option<(i32, i32, u32, u32)> {
         // SAFETY: GetSystemMetrics hanya membaca metrik sistem
         // untuk indeks konstanta SM_*VIRTUALSCREEN yang sah.
         #[allow(unsafe_code)]
@@ -1507,6 +1530,21 @@ mod windows_capture {
                 GetSystemMetrics(SM_CXVIRTUALSCREEN),
                 GetSystemMetrics(SM_CYVIRTUALSCREEN),
             )
+        };
+        if width_i <= 0 || height_i <= 0 {
+            return None;
+        }
+        Some((origin_x, origin_y, width_i as u32, height_i as u32))
+    }
+
+    pub fn capture_virtual_screen() -> Result<RgbaImage, Visual2Error> {
+        let (origin_x, origin_y, width_i, height_i) = match layar_virtual() {
+            Some((ox, oy, w, h)) => (ox, oy, w as i32, h as i32),
+            None => {
+                return Err(Visual2Error::CaptureUnavailable(
+                    "metrik layar virtual tidak sah".into(),
+                ))
+            }
         };
         if width_i <= 0 || height_i <= 0 {
             return Err(Visual2Error::CaptureUnavailable(

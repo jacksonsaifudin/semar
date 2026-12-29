@@ -44,10 +44,10 @@ impl Desktop for Rec {
     fn press_key(&self, _: &str) -> Result<(), String> {
         self.push("key")
     }
-    fn move_mouse(&self, _: u32, _: u32) -> Result<(), String> {
+    fn move_mouse(&self, _: i32, _: i32) -> Result<(), String> {
         self.push("move")
     }
-    fn click_mouse(&self, _: MouseButton, _: u32, _: Option<(u32, u32)>) -> Result<(), String> {
+    fn click_mouse(&self, _: MouseButton, _: u32, _: Option<(i32, i32)>) -> Result<(), String> {
         self.push("click")
     }
     fn scroll(&self, _: i32) -> Result<(), String> {

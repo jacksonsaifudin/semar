@@ -688,10 +688,10 @@ impl Desktop for DndDesktop {
     fn press_key(&self, _c: &str) -> Result<(), String> {
         Ok(())
     }
-    fn move_mouse(&self, _x: u32, _y: u32) -> Result<(), String> {
+    fn move_mouse(&self, _x: i32, _y: i32) -> Result<(), String> {
         Ok(())
     }
-    fn click_mouse(&self, _b: MouseButton, _c: u32, _a: Option<(u32, u32)>) -> Result<(), String> {
+    fn click_mouse(&self, _b: MouseButton, _c: u32, _a: Option<(i32, i32)>) -> Result<(), String> {
         Ok(())
     }
     fn scroll(&self, _c: i32) -> Result<(), String> {
