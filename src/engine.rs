@@ -7522,66 +7522,65 @@ impl Engine {
         // Pembaca pipa lewat channel: join tanpa batas menggantung
         // selamanya bila proses latar/cucu memegang pipa sesudah
         // shell langsungnya keluar. Pengumpulan dibatasi tenggat.
-        fn spawn_reader(
-            mut pipe: Option<std::process::ChildStdout>,
-            cap: usize,
-        ) -> std::sync::mpsc::Receiver<Vec<u8>> {
+        // Pembaca mengalirkan potongan keluaran begitu tiba,
+        // bukan menunggu EOF: proses latar yang memegang pipa
+        // tidak boleh menahan keluaran yang sudah ada.
+        fn spawn_reader<R>(mut pipe: Option<R>, cap: usize) -> std::sync::mpsc::Receiver<Vec<u8>>
+        where
+            R: std::io::Read + Send + 'static,
+        {
             let (tx, rx) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
-                let mut buf = Vec::new();
                 if let Some(pipe) = pipe.as_mut() {
-                    use std::io::Read;
+                    let mut sent = 0usize;
                     let mut chunk = [0u8; 4096];
                     loop {
                         match pipe.read(&mut chunk) {
                             Ok(0) | Err(_) => break,
                             Ok(n) => {
-                                if buf.len() < cap {
-                                    let take = (cap - buf.len()).min(n);
-                                    buf.extend_from_slice(&chunk[..take]);
+                                if sent < cap {
+                                    let take = (cap - sent).min(n);
+                                    sent += take;
+                                    if tx.send(chunk[..take].to_vec()).is_err() {
+                                        break;
+                                    }
                                 }
                             }
                         }
                     }
                 }
-                let _ = tx.send(buf);
+                // Saluran tertutup = EOF (semua penulis pipa selesai).
             });
             rx
         }
-        fn spawn_reader_err(
-            mut pipe: Option<std::process::ChildStderr>,
-            cap: usize,
-        ) -> std::sync::mpsc::Receiver<Vec<u8>> {
-            let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
-                let mut buf = Vec::new();
-                if let Some(pipe) = pipe.as_mut() {
-                    use std::io::Read;
-                    let mut chunk = [0u8; 4096];
-                    loop {
-                        match pipe.read(&mut chunk) {
-                            Ok(0) | Err(_) => break,
-                            Ok(n) => {
-                                if buf.len() < cap {
-                                    let take = (cap - buf.len()).min(n);
-                                    buf.extend_from_slice(&chunk[..take]);
-                                }
-                            }
-                        }
-                    }
+        // Kumpulkan potongan yang sudah tiba; berhenti sesudah
+        // pipa diam sebentar (proses latar masih memegangnya)
+        // dengan batas total keras, bukan menunggu tenggat tetap
+        // yang panjang. Keluaran parsial tetap dikembalikan.
+        fn collect(rx: std::sync::mpsc::Receiver<Vec<u8>>, cap: usize) -> (Vec<u8>, bool) {
+            use std::sync::mpsc::RecvTimeoutError;
+            let mulai = std::time::Instant::now();
+            let batas_total = mulai + std::time::Duration::from_millis(1200);
+            let mut tenggat = mulai + std::time::Duration::from_millis(400);
+            let mut buf = Vec::new();
+            loop {
+                let sisa = tenggat
+                    .min(batas_total)
+                    .saturating_duration_since(std::time::Instant::now());
+                if sisa.is_zero() {
+                    return (buf, false);
                 }
-                let _ = tx.send(buf);
-            });
-            rx
-        }
-        fn collect(
-            rx: &std::sync::mpsc::Receiver<Vec<u8>>,
-            until: std::time::Instant,
-        ) -> (Vec<u8>, bool) {
-            let remaining = until.saturating_duration_since(std::time::Instant::now());
-            match rx.recv_timeout(remaining) {
-                Ok(buf) => (buf, true),
-                Err(_) => (Vec::new(), false),
+                match rx.recv_timeout(sisa) {
+                    Ok(chunk) => {
+                        if buf.len() < cap {
+                            let take = (cap - buf.len()).min(chunk.len());
+                            buf.extend_from_slice(&chunk[..take]);
+                        }
+                        tenggat = std::time::Instant::now() + std::time::Duration::from_millis(200);
+                    }
+                    Err(RecvTimeoutError::Timeout) => return (buf, false),
+                    Err(RecvTimeoutError::Disconnected) => return (buf, true),
+                }
             }
         }
         fn kill_tree(child: &mut std::process::Child) {
@@ -7604,7 +7603,7 @@ impl Engine {
             let _ = child.kill();
         }
         let out_rx = spawn_reader(child.stdout.take(), cap);
-        let err_rx = spawn_reader_err(child.stderr.take(), cap);
+        let err_rx = spawn_reader(child.stderr.take(), cap);
         let deadline = std::time::Instant::now()
             + std::time::Duration::from_secs(u64::from(timeout_secs.max(1)));
         let status = loop {
@@ -7616,10 +7615,8 @@ impl Engine {
                     if self.is_stopped() {
                         kill_tree(&mut child);
                         let _ = child.wait();
-                        let grace =
-                            std::time::Instant::now() + std::time::Duration::from_millis(500);
-                        let _ = collect(&out_rx, grace);
-                        let _ = collect(&err_rx, grace);
+                        let _ = collect(out_rx, cap);
+                        let _ = collect(err_rx, cap);
                         self.audit_best_effort("executed", "kind=shell hasil=berhenti_darurat");
                         return Err(
                             "perintah shell dihentikan darurat di tengah jalan; pohon proses dibunuh, dampak sebagian tidak diketahui"
@@ -7629,10 +7626,8 @@ impl Engine {
                     if std::time::Instant::now() >= deadline {
                         kill_tree(&mut child);
                         let _ = child.wait();
-                        let grace =
-                            std::time::Instant::now() + std::time::Duration::from_millis(500);
-                        let _ = collect(&out_rx, grace);
-                        let _ = collect(&err_rx, grace);
+                        let _ = collect(out_rx, cap);
+                        let _ = collect(err_rx, cap);
                         self.audit_best_effort("executed", "kind=shell hasil=timeout");
                         return Err(format!(
                             "perintah shell melewati batas waktu {timeout_secs} detik; pohon proses dihentikan, dampak sebagian tidak diketahui"
@@ -7644,13 +7639,16 @@ impl Engine {
             }
         };
         // Shell keluar tetapi proses latar bisa masih memegang
-        // pipa: kumpulkan keluaran hanya sampai tenggat singkat.
-        let collect_until = std::cmp::min(
-            deadline,
-            std::time::Instant::now() + std::time::Duration::from_secs(2),
-        );
-        let (out_buf, out_complete) = collect(&out_rx, collect_until);
-        let (err_buf, err_complete) = collect(&err_rx, collect_until);
+        // pipa: kumpulkan kedua pipa sejajar hanya sampai diam
+        // sebentar, keluaran yang sudah tiba tetap dibawa.
+        let ((out_buf, out_complete), (err_buf, err_complete)) = std::thread::scope(|scope| {
+            let out = scope.spawn(move || collect(out_rx, cap));
+            let err = scope.spawn(move || collect(err_rx, cap));
+            (
+                out.join().unwrap_or((Vec::new(), false)),
+                err.join().unwrap_or((Vec::new(), false)),
+            )
+        });
         let stdout = String::from_utf8_lossy(&out_buf).into_owned();
         let stderr = String::from_utf8_lossy(&err_buf).into_owned();
         let output_incomplete = !out_complete || !err_complete;
