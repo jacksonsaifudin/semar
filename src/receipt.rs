@@ -796,7 +796,8 @@ fn looks_like_token(token: &str, lower: &str) -> bool {
     // Buang tanda baca pembungkus seperti (token) atau token,
     let core = token.trim_matches(|c: char| !c.is_ascii_alphanumeric());
     let core_lower = lower.trim_matches(|c: char| !c.is_ascii_alphanumeric());
-    const PREFIXES: [&str; 11] = [
+    const PREFIXES: [&str; 12] = [
+        "semar_bridge_",
         "semar_muse_",
         "semar_mandor_",
         "sk-",

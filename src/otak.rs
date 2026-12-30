@@ -244,20 +244,14 @@ impl Provider {
                 "nvidia/llama-3.1-nemotron-70b-instruct",
             ],
             Self::Gemini => &["gemini-2.5-flash-lite", "gemini-2.5-flash"],
-            Self::OpenRouter => &[
-                "openrouter/free",
-                "nvidia/nemotron-3-ultra-550b-a55b:free",
-                "google/gemma-4-26b-a4b-it:free",
-                "cohere/north-mini-code:free",
-            ],
-            Self::Groq => &[
-                "openai/gpt-oss-120b",
-                "openai/gpt-oss-20b",
-                "qwen/qwen3.8-27b",
-            ],
+            // Hanya nama yang terbukti ada di katalog penyedia;
+            // nama belum terbukti tidak dimasukkan daftar gratis
+            // (failover ke model fiktif hanya membuang waktu).
+            Self::OpenRouter => &["openrouter/free"],
+            Self::Groq => &["openai/gpt-oss-120b", "openai/gpt-oss-20b"],
             // Cerebras: trial $5 (kartu wajib, 30 hari), bukan
             // gratis permanen; model lama llama-3.3-70b mati.
-            Self::Cerebras => &["gpt-oss-120b", "qwen-3.8-27b"],
+            Self::Cerebras => &["gpt-oss-120b"],
             Self::Mistral => &["mistral-small-latest"],
             Self::Cloudflare => &[
                 "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
@@ -1649,10 +1643,10 @@ pub struct HttpRequestSpec {
 ///   hanya sah saat reasoning mati), batas token bernama
 ///   max_completion_tokens, tanpa stop. Model GPT-6 lain tanpa
 ///   temperature pada effort low. Model lama tetap temperature 0.
-/// - Claude Sonnet 5.6: thinking selalu nyala dan tidak bisa
-///   dimatikan; kendalinya output_config.effort="low", tanpa
-///   temperature/top_p/top_k/thinking-off. Token thinking
-///   memakan max_tokens, jadi batasnya diberi ruang ekstra.
+/// - Claude generasi baru (Sonnet/Opus 4-5): kendali usaha
+///   output_config.effort="low" + ruang token ekstra. Model
+///   bawaan claude-3-5-sonnet-latest tidak mengenal parameter
+///   itu, jadi hanya max_tokens polos yang dikirim ke sana.
 ///
 /// Jalur hybrid mengubah usaha di sini: Cepat memakai
 /// reasoning/effort terendah, Dalam menaikkannya satu tingkat
@@ -1727,12 +1721,23 @@ fn provider_params(config: &OtakConfig, max_tokens: u32) -> (String, u32) {
             (format!(",\"max_tokens\":{max_tokens}"), max_tokens)
         }
         Provider::Claude => {
-            let room = max_tokens.saturating_add(1500);
-            let effort = if dalam { "medium" } else { "low" };
-            (
-                format!(",\"max_tokens\":{room},\"output_config\":{{\"effort\":\"{effort}\"}}"),
-                room,
-            )
+            // output_config.effort hanya dikenal model Claude
+            // generasi baru; model bawaan claude-3-5-sonnet-latest
+            // menolak parameter tak dikenal, jadi untuk model lama
+            // kirim max_tokens polos saja.
+            let model_baru = ["sonnet-4", "opus-4", "sonnet-5", "opus-5", "haiku-4"]
+                .iter()
+                .any(|pola| model.contains(pola));
+            if model_baru {
+                let room = max_tokens.saturating_add(1500);
+                let effort = if dalam { "medium" } else { "low" };
+                (
+                    format!(",\"max_tokens\":{room},\"output_config\":{{\"effort\":\"{effort}\"}}"),
+                    room,
+                )
+            } else {
+                (format!(",\"max_tokens\":{max_tokens}"), max_tokens)
+            }
         }
         // Preset kompatibel OpenAI generik (OpenRouter, Groq,
         // Cerebras, Together, DeepSeek, Mistral, xAI, Lokal,
@@ -4139,7 +4144,7 @@ mod tests {
         }
         assert!(Provider::OpenAi.free_models().is_empty());
         assert!(Provider::Claude.free_models().is_empty());
-        // Transport: model pertama 404, kedua 429, ketiga sukses.
+        // Transport: model pertama 404, kedua sukses.
         struct FailoverTransport {
             calls: std::sync::atomic::AtomicUsize,
             models: std::sync::Mutex<Vec<String>>,
@@ -4150,7 +4155,6 @@ mod tests {
                 self.models.lock().unwrap().push(spec.body.clone());
                 Ok(match n {
                     0 => (404, "{\"error\":{\"message\":\"model not found\"}}".into()),
-                    1 => (429, "{\"error\":{\"message\":\"rate limited\"}}".into()),
                     _ => (
                         200,
                         "{\"choices\":[{\"message\":{\"content\":\"siap\"}}]}".into(),
@@ -4176,7 +4180,21 @@ mod tests {
         let bodies = fake.models.lock().unwrap().join(" ");
         assert!(bodies.contains("openai/gpt-oss-120b"), "{bodies}");
         assert!(bodies.contains("openai/gpt-oss-20b"), "{bodies}");
-        assert!(bodies.contains("qwen/qwen3.8-27b"), "{bodies}");
+        // Nama model belum terbukti tidak boleh ada di daftar
+        // gratis penyedia mana pun.
+        for provider in Provider::all() {
+            for model in provider.free_models() {
+                for fiktif in [
+                    "nemotron-3-ultra",
+                    "gemma-4-26b",
+                    "north-mini-code",
+                    "qwen3.8",
+                    "qwen-3.8",
+                ] {
+                    assert!(!model.contains(fiktif), "{provider:?}: {model}");
+                }
+            }
+        }
         // 401 kunci salah: tidak failover.
         struct TolakTransport(std::sync::atomic::AtomicUsize);
         impl Transport for TolakTransport {
@@ -4226,11 +4244,26 @@ mod tests {
             .any(|(n, v)| n == "anthropic-version" && v == "2023-06-01"));
         assert!(!spec.headers.iter().any(|(n, _)| n == "Authorization"));
         assert!(spec.body.contains("\"system\":\"sistem\""));
-        assert!(spec.body.contains("\"max_tokens\":1600"), "{}", spec.body);
-        assert!(spec.body.contains("\"output_config\":{\"effort\":\"low\"}"));
+        // Bawaan claude-3-5-sonnet-latest: tanpa output_config
+        // (parameter tak dikenal ditolak model lama).
+        assert!(spec.body.contains("\"max_tokens\":100"), "{}", spec.body);
+        assert!(!spec.body.contains("output_config"), "{}", spec.body);
         assert!(!spec.body.contains("temperature"));
         assert!(!spec.body.contains("thinking"));
         assert!(!spec.body.contains("\"role\":\"system\""));
+        // Model Claude generasi baru tetap dapat effort + ruang.
+        let baru = build_request(
+            &OtakConfig::new(Provider::Claude, Some("claude-sonnet-4-5"), "kunci-uji").unwrap(),
+            "sistem",
+            "halo",
+            100,
+        );
+        assert!(baru.body.contains("\"max_tokens\":1600"), "{}", baru.body);
+        assert!(
+            baru.body.contains("\"output_config\":{\"effort\":\"low\"}"),
+            "{}",
+            baru.body
+        );
     }
 
     #[test]

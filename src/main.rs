@@ -104,7 +104,7 @@ fn print_help() {
          Windows langsung jalan. Token HUD adalah kendali penuh;\n\
          jangan bagikan token.\n\
          Kode keluar check: 0 sepele, 2 berisiko, 3 klarifikasi, 1 galat.\n\
-         Otak lokal selalu bekerja tanpa kunci. Upgrade kepintaran opsional: tempel API key sekali di panel (NVIDIA/Gemini/OpenAI/Claude),\n\
+         Otak lokal selalu bekerja tanpa kunci. Upgrade kepintaran opsional: tempel API key sekali di panel (NVIDIA/Gemini/OpenAI/Claude/OpenRouter/Groq/Cerebras/Together/DeepSeek/Mistral/xAI/Cloudflare/Lokal (Ollama)/kustom),\n\
          tes sambungan, simpan; kunci tersimpan lokal dan tidak ditampilkan lagi.\n\
          Kunci penghubung bridge lama hanya bila --bridge-url dipakai: jalur utama\n\
          --bridge-token-file BERKAS (path berkas token pilihan Bos;\n\
@@ -1633,7 +1633,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     match server.mandor_label() {
         Some(label) => println!("Otak: {label}"),
         None if otak_store.config().is_none() => println!(
-            "Upgrade kepintaran (opsional) belum dipasang; otak lokal tetap bekerja. Di panel, pilih penyedia (NVIDIA/Gemini/OpenAI/Claude), tempel API key sekali, tes, simpan."
+            "Upgrade kepintaran (opsional) belum dipasang; otak lokal tetap bekerja. Di panel, pilih penyedia (NVIDIA/Gemini/OpenAI/Claude/OpenRouter/Groq/Cerebras/Together/DeepSeek/Mistral/xAI/Cloudflare/Lokal (Ollama)/kustom), tempel API key sekali, tes, simpan."
         ),
         None => {}
     }

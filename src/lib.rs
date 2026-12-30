@@ -136,3 +136,17 @@ pub mod wake_word;
 pub mod wayang_overlay;
 pub mod whisper_sidecar;
 pub mod workflow_compiler;
+
+// Modul subsistem v0.9.9 (suara, vision, memori, rutinitas; wiring
+// HUD di v099_wiring, tanpa gerbang baru yang menolak pemilik).
+pub mod context_compressor;
+pub mod native_mic_win;
+pub mod pilot_vision_gate;
+pub mod screen_diff;
+pub mod skill_memory_engine;
+pub mod teach_routines;
+pub mod uia_tree_win;
+pub mod v099_wiring;
+pub mod voice_id_local;
+pub mod voice_output_boost;
+pub mod voice_pipeline_v099;

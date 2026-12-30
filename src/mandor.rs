@@ -94,27 +94,27 @@ const KEY_EXAMPLE_MARKERS: &[&str] = &[
 
 /// Periksa kekuatan kunci penghubung tanpa mencetak nilainya.
 ///
-/// Kompatibilitas yang diputuskan: kunci baru berformat
-/// `semar_muse_` + 64 hex diterima (format lama `semar_mandor_`
-/// tetap diterima), dan token lama acak kuat
-/// 32-256 karakter grafis ASCII yang sudah sah sebelumnya tetap
-/// diterima supaya pemilik tidak terkunci. Di kedua bentuk, pola
+/// Kompatibilitas yang diputuskan: kunci berformat
+/// `semar_bridge_` + 64 hex adalah bentuk utama; awalan lama
+/// tetap diterima diam-diam supaya pemilik tidak terkunci,
+/// begitu juga token lama acak kuat 32-256 karakter grafis
+/// ASCII yang sudah sah sebelumnya. Di semua bentuk, pola
 /// berulang/berurutan mudah ditebak dan kunci contoh dokumentasi
-/// ditolak. Kunci berawalan `semar_muse_`/`semar_mandor_` yang
-/// formatnya salah
+/// ditolak. Kunci berawalan dikenal yang formatnya salah
 /// ditolak utuh, tidak diam-diam dinilai sebagai token lama.
 pub fn validate_bridge_key(key: &str) -> Result<(), String> {
     let weak = |alasan: &str| -> String {
         format!(
-            "kunci Otak AI lemah ({alasan}); buat kunci acak baru              (format semar_muse_ + 64 hex) dan samakan di SEMAR dan bridge"
+            "kunci Otak AI lemah ({alasan}); buat kunci acak baru              (format semar_bridge_ + 64 hex) dan samakan di SEMAR dan bridge"
         )
     };
     let prefixed = key
-        .strip_prefix("semar_muse_")
+        .strip_prefix("semar_bridge_")
+        .or_else(|| key.strip_prefix("semar_muse_"))
         .or_else(|| key.strip_prefix("semar_mandor_"));
     let body: &str = if let Some(rest) = prefixed {
         if rest.len() != 64 || !rest.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(weak("format semar_muse_ wajib diikuti 64 karakter hex"));
+            return Err(weak("format semar_bridge_ wajib diikuti 64 karakter hex"));
         }
         rest
     } else {
@@ -804,6 +804,7 @@ impl PlanRequest {
             ("ghp_", 6),
             ("gho_", 6),
             ("github_pat_", 6),
+            ("semar_bridge_", 16),
             ("semar_muse_", 16),
             ("semar_mandor_", 16),
         ];
