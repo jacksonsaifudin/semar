@@ -15,7 +15,7 @@ Yang sudah diketahui dan dinyatakan terbuka di README (bagian
 "Residu dan batas jujur") bukan temuan baru, tetapi laporan yang
 memperluas atau membuktikan dampaknya tetap diterima.
 
-Versi yang didukung: rilis terbaru saja (saat ini 0.9.8).
+Versi yang didukung: rilis terbaru saja (saat ini 0.9.9).
 
 ## Model ancaman singkat
 
@@ -228,7 +228,7 @@ sampai tulisan atau hapus menyeluruh berikutnya. Batas kunci
 
 `deny(unsafe_code)` berlaku untuk seluruh crate (atribut di
 `src/lib.rs` dan lints di `Cargo.toml`). Pengecualiannya hanya
-FFI sistem operasi yang terisolasi di delapan belas berkas, total 318 blok,
+FFI sistem operasi yang terisolasi di dua puluh satu berkas, total 349 blok,
 masing-masing per-statement dan berkomentar SAFETY;
 jumlahnya disematkan tes statis supaya tidak berubah diam-diam.
 
@@ -252,8 +252,11 @@ jumlahnya disematkan tes statis supaya tidak berubah diam-diam.
 | `src/shadow_desktop.rs` | 15 | FFI Windows user32/kernel32: CreateDesktopW/CreateProcessW desktop bayangan, EnumDesktopWindows, handle proses; ter-wiring lewat rute HUD `/shadow/status` + `/shadow/buka` (`v098_wiring.rs`) |
 | `src/tray_hotkey_win.rs` | 7 | FFI Windows shell32/user32: Shell_NotifyIconW + RegisterHotKey tray/hotkey; modul perpustakaan, belum di-wiring |
 | `src/wayang_overlay.rs` | 21 | FFI Windows user32/gdi32: jendela overlay wayang tembus klik, paint, pesan; ter-wiring lewat rute HUD `/overlay/status` + `/overlay/aktifkan` (`v098_wiring.rs`) |
+| `src/native_mic_win.rs` | 12 | FFI Windows WinMM `waveIn*` tangkapan mic blok tunggal (handle disimpan sebagai `usize`, tanpa impl unsafe manual); handle dibuka/ditutup lewat rute `/v099/mic/on` + `/v099/mic/off`, belum thread streaming ke transkrip |
+| `src/uia_tree_win.rs` | 8 | FFI Windows user32 baca pohon jendela aktif (`EnumChildWindows` callback fn aman, `GetWindowTextW`/`GetClassNameW`/`GetWindowRect`); ter-wiring lewat rute `/v099/uia/ringkas` |
+| `src/voice_output_boost.rs` | 11 | FFI Windows WinMM `waveOut*` pemutaran PCM diperkeras; modul perpustakaan, belum terhubung ke jalur TTS utama (rute `/v099/suara/*` hanya konfig/stop/ringkas teks) |
 
-Di luar delapan belas berkas itu tidak ada blok unsafe sama
+Di luar dua puluh satu berkas itu tidak ada blok unsafe sama
 sekali; tes inventaris mendaftarkan semua berkas
 `src/*.rs` termasuk yang nol.
 Pohon elemen semantik fase 4 (`src/fase4.rs`) menyusun elemen

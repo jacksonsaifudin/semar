@@ -1,5 +1,5 @@
 # Hardening biner Windows x86_64: aktifkan Control Flow Guard (GUARD_CF = True)
-# dan optimasi ukuran/kecepatan untuk rilis produksi SEMAR v0.9.8.
+# dan optimasi ukuran/kecepatan untuk rilis produksi SEMAR v0.9.9.
 
 [target.x86_64-pc-windows-msvc]
 rustflags = [

@@ -21,7 +21,7 @@ tujuan multi-langkah, hitungan, tanya-jawab dasar, dan tulisan
 pendek. SEMAR juga bisa diajari: "kalau kubilang X maksudnya Y"
 langsung jadi aturan yang dipakai sesudahnya. Yang belum bisa
 ditafsirkan lokal diteruskan ke **guru kepintaran opsional** —
-penyedia AI pilihan Bos (NVIDIA/Gemini/OpenAI/Claude) yang API
+penyedia AI pilihan Bos (NVIDIA/Gemini/OpenAI/Claude/OpenRouter/Groq/Cerebras/Together/DeepSeek/Mistral/xAI/Cloudflare/Lokal (Ollama)/kustom) yang API
 key-nya ditempel sekali di panel — dan hasil guru yang berhasil
 dipelajari otak lokal, jadi kalimat serupa berikutnya bisa
 dikerjakan sendiri tanpa guru. Tanpa kunci pun SEMAR tetap
@@ -61,7 +61,7 @@ dari jaringan dan tidak butuh berkas pendamping.
 
 ## Unduh
 
-Versi saat ini **0.9.8**, tersedia di
+Versi saat ini **0.9.9**, tersedia di
 [halaman rilis GitHub](https://github.com/jacksonsaifudin/semar/releases):
 binary Linux x86_64 (`.tar.gz`) dan pratinjau Windows x86_64
 (`.zip`, hasil cross-compile; uji terbatas di laptop Windows
@@ -91,7 +91,7 @@ Windows: ekstrak `.zip`, lalu **klik dua kali `semar.exe`** —
 panel terbuka sendiri di browser bawaan. Otak lokal SEMAR
 langsung bekerja tanpa kunci apa pun. Bila mau, di panel
 bagian **Upgrade kepintaran (opsional)**, pilih penyedia
-(NVIDIA/Gemini/OpenAI/Claude), tempel API key sekali, tekan
+(NVIDIA/Gemini/OpenAI/Claude/OpenRouter/Groq/Cerebras/Together/DeepSeek/Mistral/xAI/Cloudflare/Lokal (Ollama)/kustom), tempel API key sekali, tekan
 **Tes sambungan** lalu **Simpan**: guru itu mengajari otak
 lokal hal yang belum bisa, lalu kalimat serupa dikerjakan
 lokal sendiri. Kunci
@@ -181,7 +181,16 @@ plans are distilled back into local knowledge. By the
 owner's decision there are no permission prompts: exact
 commands run immediately, every action is audit-logged,
 and an Emergency Stop blocks new actions until reset.
-Version 0.9.8 (unreleased) adds a Per-Monitor V2 DPI
+Version 0.9.9 adds token-authenticated `/v099/*` session
+routes (status, in-RAM memory/skill/routine storage and
+matching, voice configuration, spoken-text and window-tree
+summaries, microphone handle open/close) with broader secret
+redaction. Honestly: the pilot vision gate, microphone
+streaming to transcript, PCM playback and routine execution
+are not connected to the main loop yet — the status route
+says so (`vision_terhubung`/`playback_terhubung`/
+`rutinitas_dieksekusi` are false), there is no echo
+cancellation, and that session state lives in RAM. Version 0.9.8 adds a Per-Monitor V2 DPI
 manifest plus runtime DPI awareness and Control Flow Guard on
 Windows, DPAPI encryption for the stored API key file
 (plaintext files migrate on load), an owner opt-in voice gate
@@ -249,8 +258,12 @@ keberhasilannya didistilasi jadi pelajaran lokal:
    Panel terbuka sendiri.
 2. Di panel bagian **Upgrade kepintaran (opsional)**, pilih penyedia: **NVIDIA**
    (model bawaan `meta/llama-3.3-70b-instruct`), **Gemini**
-   (`gemini-2.5-flash`), **OpenAI** (`gpt-4o-mini`), atau
-   **Claude** (`claude-3-5-sonnet-latest`), atau **Cloudflare
+   (`gemini-2.5-flash-lite`), **OpenAI** (`gpt-4o-mini`),
+   **Claude** (`claude-3-5-sonnet-latest`), **OpenRouter**,
+   **Groq**, **Cerebras**, **Together**, **DeepSeek**,
+   **Mistral**, **xAI**, **Lokal (Ollama, tanpa kunci)**,
+   **Kustom (OpenAI-compatible)**, **Kustom
+   (Anthropic-compatible)**, atau **Cloudflare
    Workers AI** (`@cf/meta/llama-3.3-70b-instruct-fp8-fast`;
    khusus Cloudflare isi juga kolom **Account ID** dari
    dashboard Cloudflare selain API token). Model bisa diganti di
@@ -291,7 +304,7 @@ Aturan kerasnya, ditegakkan SEMAR bukan prompt AI:
 - Bridge hanya boleh di `127.0.0.1` persis dengan port bebas
   (bukan 0); loopback lain (`::1`, `127.0.0.2`, …), nama host,
   dan alamat luar ditolak. Kunci bersama **wajib**, satu
-  per mesin, bentuknya `semar_muse_` diikuti 64 digit heksadesimal
+  per mesin, bentuknya `semar_bridge_` diikuti 64 digit heksadesimal
   acak (token lama acak kuat 32–256 karakter grafis ASCII masih
   diterima demi kompatibilitas; kunci pola berulang, berurutan,
   kata kamus, atau semua nol ditolak). Berkas kunci
@@ -312,10 +325,12 @@ Aturan kerasnya, ditegakkan SEMAR bukan prompt AI:
   dengan kunci yang benar, perintah lokal tetap jalan. Bridge
   contoh wajib versi yang sama dengan SEMAR.
 
-Nama lama tetap jalan sebagai alias kompatibilitas: subperintah
-`semar mandor`, flag `--mandor-url`/`--mandor-token-file`,
-variabel `SEMAR_MANDOR_TOKEN` dan `MANDOR_*` di bridge, format
-kunci `semar_mandor_` + 64 hex, dan endpoint HUD `/mandor`.
+Nama lama tetap jalan diam-diam sebagai alias kompatibilitas:
+subperintah, flag, variabel lingkungan, awalan kunci, dan
+endpoint HUD bentuk lama semuanya masih diterima; bentuk
+utama yang didokumentasikan adalah `semar otak`,
+`--bridge-url`/`--bridge-token-file`, `SEMAR_BRIDGE_TOKEN`,
+dan kunci `semar_bridge_` + 64 hex.
 Bila nama baru dan lama sama-sama ada, nama baru yang menang
 (flag dobel campuran ditolak).
 - Yang dikirim ke bridge hanya tujuan Bos + nama aplikasi terdaftar +
@@ -407,8 +422,10 @@ Bila nama baru dan lama sama-sama ada, nama baru yang menang
   seperti perintah suara/ketik/CLI. Guard yang tersisa hanya
   validasi bentuk/provenance dan anggaran rencana AI.
 - Audit rencana hanya hitungan langkah, tidak pernah tujuan atau
-  isi langkah. Ringkasan AI ditandai "Usulan guru kepintaran" dan tidak
-  dibacakan keras-keras; yang mengikat adalah langkah persisnya.
+  isi langkah. Rincian jawaban di layar — termasuk hasil
+  rencana guru — dibacakan utuh semua barisnya; kata berbentuk
+  rahasia diganti "disembunyikan". Yang mengikat tetap langkah
+  persisnya, bukan ringkasannya.
 - Hasil langkah baca/daftar tidak dikembalikan ke AI dalam satu
   rencana; rencana yang bergantung pada isi yang belum diketahui
   harus dipecah Bos jadi dua tujuan. Sesudah langkah membaca
@@ -430,9 +447,12 @@ browser yang sama, Bahasa Indonesia, tanpa API key:
    tampil di layar dan masuk parser yang sama persis dengan teks:
    yang persis langsung jalan, sepele maupun berisiko, yang
    belum dikenal diteruskan ke guru kepintaran dan langsung dijalankan.
-3. SEMAR membacakan ringkasan jawabannya (suara `id-ID` browser).
-   Ringkasan lisan tidak pernah membacakan isi berkas, daftar berkas,
-   teks notifikasi, URL, hash, atau token.
+3. SEMAR membacakan rincian jawabannya utuh, semua baris yang
+   tampil di layar (termasuk kegagalan, klarifikasi, daftar,
+   isi yang diminta, hasil rencana guru, dan isi pengingat),
+   bukan cuma bilang rinciannya di layar. Kata berbentuk
+   rahasia (token, kata sandi, OTP, URL, path) diganti
+   "disembunyikan" sebelum dibacakan.
 4. Mikrofon **always-on secara bawaan**: sesudah izin sekali,
    SEMAR mendengarkan terus (indikator **Mikrofon ON**) dan
    memproses ucapan yang diawali panggilan "Semar, …"; mikrofon
@@ -449,10 +469,13 @@ browser yang sama, Bahasa Indonesia, tanpa API key:
 **Suara SEMAR hanya robot pria wayang, bukan perempuan.** SEMAR menjawab dengan nada sangat rendah dan tempo
 lambat berwibawa: di HUD `speechSynthesis` pitch 0,1 dan rate
 0,72 plus bunyi servo WebAudio sangat pendek, dan pemilih suara
-mengutamakan suara pria Indonesia (Andika/Ardi) sambil
-menghindari suara perempuan (Gadis/Google Bahasa Indonesia);
-di TTS sistem espeak-ng varian `id+m1` nada 5 tempo 115
-kata/menit, SAPI Windows memilih suara pria Indonesia bila ada
+menyaring keras suara wanita (Gadis/Google Bahasa Indonesia/
+female/wanita/perempuan) dan hanya memakai suara pria
+(Andika/Ardi atau pria lain); bila tidak ada suara pria, HUD
+menampilkan subtitle + status jujur dan tidak memakai suara
+wanita. Di TTS sistem espeak-ng varian `id+m1` nada 5 tempo
+115 kata/menit, SAPI Windows memilih suara pria (Indonesia
+lebih dulu) dan gagal jujur bila tidak ada suara pria,
 dengan SSML prosody `pitch='x-low' rate='-30%'`, `say` macOS nada dasar
 rendah. Suara normal sudah dihapus total: tidak ada pemilih
 profil suara, SEMAR hanya bersuara robot pria wayang.
@@ -469,8 +492,9 @@ sebutkan perintah persisnya dan ia langsung jalan. Shell,
 hapus, kata sandi/login, uang, dan URL lokal/privat yang
 diucapkan persis langsung jalan. Siapa pun yang terdengar
 mikrofon — orang lain, TV, atau rekaman di ruangan yang sama —
-bisa memerintah apa pun. Mode "Dengar terus" karena itu mati
-secara bawaan; nyalakan hanya bila ruangan terkendali.
+bisa memerintah apa pun. Mikrofon always-on secara bawaan
+sesudah izin sekali (indikator **Mikrofon ON**); matikan lewat
+tombol mikrofon bila ruangan tidak terkendali.
 
 Panggilan dan sidik suara:
 
@@ -564,9 +588,9 @@ Berisiko — label audit, langsung jalan tanpa izin:
   langsung jalan URL persis (ditampilkan penuh, berlabel lokal/privat
   bila begitu), lalu dibuka nyata. Membuka URL berdampak keluar
   (GET bisa memicu aksi di situs yang sudah login), jadi langsung jalan.
-- `reset` / `pulihkan` — berisiko; ketik langsung jalan, suara Bos
-  menyetujui ucapannya. Tombol Reset di HUD (klik fisik pemilik
-  token) tetap langsung.
+- `reset` / `pulihkan` — berisiko; perintah persisnya langsung
+  jalan dari ketikan maupun suara Bos. Tombol Reset di HUD
+  (klik fisik pemilik token) tetap langsung.
 - `ketik <teks>` — mengetik di aplikasi yang sedang fokus.
   `password|otp|sandi <teks persis>` mengetik teks persisnya;
   isinya tidak masuk audit.
@@ -585,8 +609,8 @@ Berisiko — label audit, langsung jalan tanpa izin:
   bentuk berimbuhan, frasa dua kata, dan penyamaran Unicode) dan
   tombol konfirmasi generik tanpa objek (OK/Ya/Lanjut/Setuju/
   Izinkan/Allow/Approve/Authorize/Grant/Yes/Continue) adalah label
-  risiko di audit: elemennya diaktifkan nyata sesudah Bos
-  menyetujui identitas persisnya, termasuk dari suara Bos.
+  risiko di audit: elemennya diaktifkan nyata atas perintah
+  persis Bos yang menyebut identitasnya, termasuk dari suara.
 - `ketik di kolom <nama> <teks...>` / `type in field <name> <text...>`
   (nama ber-spasi ditulis berlapis kutip). Aturan elemen yang sama.
 - Grounding deskriptif: `klik tombol simpan yang
@@ -1032,6 +1056,23 @@ Berkas audit sendiri tidak bisa dibaca/ditulis lewat perintah.
 
 ## Residu dan batas jujur
 
+- **Subsistem v0.9.9 baru rute status + penyimpanan sesi.**
+  Rute `/v099/*` bertoken sesi menyediakan status, simpan/cari
+  memori episodik, daftar/cari skill (pola mirip injeksi
+  disimpan berlabel, tidak menolak pemilik), simpan/cocok
+  rutinitas, konfig suara, ringkasan teks siap baca, ringkasan
+  pohon jendela, dan buka/tutup handle mic — semuanya sesi RAM
+  yang hilang saat restart, tanpa batas laju yang memblokir
+  pemilik, dan rute baca tetap terbuka saat Berhenti Darurat.
+  Yang belum terhubung ke loop utama: gerbang vision pilot
+  (belum diberi frame dari runtime), streaming mic ke pipeline
+  ke transkrip ke mesin perintah (tangkapan masih blok tunggal
+  sinkron), pemutaran PCM hasil TTS, eksekusi rutinitas yang
+  cocok, dan simpan/muat profil label suara lewat rute.
+  Barge-in baru sebatas permintaan di konfig, belum ada
+  pembatal gema (AEC). Status rute menyatakannya apa adanya
+  (`vision_terhubung`/`playback_terhubung`/
+  `rutinitas_dieksekusi` false, `barge_in_diminta`).
 - **Modul v0.9.8 ter-wiring sebagian, sisanya perpustakaan.**
   Enam belas modul baru (pipeline fase 2, wake word, distilasi
   skill, loop debug mandiri, broker SSE, sidecar transkrip,
@@ -1043,12 +1084,14 @@ Berkas audit sendiri tidak bisa dibaca/ditulis lewat perintah.
   `semar cek-update <versi>` (cek saja, tanpa unduhan otomatis),
   dan rute HUD bertoken sesi `/v098/status`, `/workflow/cocok`
   (pencocokan lokal saja, eksekusi DAG belum lewat rute ini),
-  `/autopilot/clipboard`, `/overlay/status`,
+  `/autopilot/clipboard`, `/overlay/status` (baca-saja),
   `/overlay/aktifkan`, `/shadow/status`, `/shadow/buka`,
   `/shadow/jendela`,
-  `/swarm/status`, `/termux/status` (belum terhubung ke HP mana
-  pun), `/perbarui/lepas` (cek kesiapan saja) plus tombol Cek
-  Pembaruan di panel. Overlay/desktop bayangan/ACL native
+  `/swarm/status`, `/termux/status` (belum siap, belum
+  terhubung ke HP mana pun), `/perbarui/lepas` (hanya versi
+  berjalan + saluran turunannya; tidak memeriksa jaringan,
+  tidak memverifikasi SHA-256, tidak mengunduh) plus tombol
+  Cek Pembaruan di panel. Overlay/desktop bayangan/ACL native
   `SetNamedSecurityInfoW` belum teruji fisik di laptop Windows
   pemilik; biner Windows masih subsystem console dan belum
   ditandatangani. Tidak ada satu pun yang menjadi gerbang
@@ -1115,11 +1158,14 @@ Berkas audit sendiri tidak bisa dibaca/ditulis lewat perintah.
   catatan dan rem sesudahnya, bukan gerbang sebelumnya.
   Uang tanpa kanal pembayaran gagal jujur, bukan penolakan
   izin.
-- **guru kepintaran bergantung bridge + penyedia AI.** Tanpa bridge, SEMAR
-  deterministik tetap jalan penuh. Kualitas rencana adalah kualitas
-  model di bridge; SEMAR hanya menjamin bentuk, klasifikasi, dan
-  gerbangnya, bukan kebijaksanaan rencananya. Tujuan Bos meninggalkan
-  mesin ini lewat bridge ke penyedia AI.
+- **guru kepintaran opsional bergantung penyedia pilihan Bos.**
+  Tanpa kunci penyedia di panel dan tanpa bridge lama, otak
+  lokal SEMAR tetap jalan penuh. Kualitas rencana guru adalah
+  kualitas penyedianya; SEMAR hanya menjamin bentuk,
+  klasifikasi, dan label auditnya, bukan kebijaksanaan
+  rencananya. Tujuan yang diteruskan ke guru meninggalkan
+  mesin ini menuju penyedia itu (atau bridge lama bila
+  dipakai); nilai rahasia sungguhan tidak dikirim keluar.
 - Token sesi yang bocor ke proses lokal lain berarti proses itu
   punya kendali penuh lewat API atas apa pun. Perlakukan tautan
   HUD seperti kredensial; jangan bagikan token.
@@ -1208,9 +1254,9 @@ Berkas audit sendiri tidak bisa dibaca/ditulis lewat perintah.
   tangkap layar tidak bisa dibatalkan lewat `batalkan`. Keadaan
   yang berubah sesudah aksi membuat undo langsung jalan
   dengan catatan.
-- **Kunci penghubung.** Token lama acak kuat masih diterima demi
-  kompatibilitas; bentuk baru `semar_muse_` + 64 heksadesimal
-  yang dianjurkan. Sesudah autentikasi bridge ditolak, jalur
+- **Kunci penghubung.** Token lama acak kuat dan awalan kunci
+  lama masih diterima diam-diam demi kompatibilitas; bentuk
+  `semar_bridge_` + 64 heksadesimal yang dianjurkan. Sesudah autentikasi bridge ditolak, jalur
   guru kepintaran gagal tertutup sampai SEMAR dimulai ulang — belum ada
   tombol buka ulang di HUD. Laporan kegagalan ke bridge tersedia
   di protokol tetapi belum dikirim otomatis dari jalur rencana.

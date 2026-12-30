@@ -1437,6 +1437,7 @@ fn shell_risk_reason_inner(command: &str, cwd: Option<&str>) -> Option<String> {
         || padded.contains("/.azure/")
         || padded.contains("/.kube/")
         || padded.contains("private-keys")
+        || padded.contains("semar_bridge_")
         || padded.contains("semar_muse_")
         || padded.contains("semar_mandor_")
         || padded.contains("mandor-token")

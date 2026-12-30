@@ -44,7 +44,7 @@ Opsional:
                      itu; satu kunci per mesin, satu bridge loopback
                      per mesin, mesin lain tidak terganggu.
 
-Kunci baru berformat semar_muse_ + 64 hex (format lama
+Kunci berformat semar_bridge_ + 64 hex (awalan lama
 semar_mandor_ tetap diterima). Token lama acak kuat
 >= 32 karakter yang sudah sah tetap diterima agar pemilik tidak
 terkunci; pola berulang/berurutan dan kunci contoh dokumentasi
@@ -283,28 +283,28 @@ KEY_EXAMPLE_MARKERS = (
 def validate_bridge_key(key):
     """Tolak kunci lemah; pesan hanya menyebut kategori, bukan nilai.
 
-    Kompatibel: semar_muse_/semar_mandor_ + 64 hex, atau token lama acak kuat
+    Kompatibel: semar_bridge_ + 64 hex (awalan lama tetap diterima), atau token lama acak kuat
     32-256 karakter grafis ASCII. Pola berulang/berurutan dan
     kunci contoh ditolak di kedua bentuk.
     """
     weak = "kunci Otak AI lemah ({}); buat kunci acak baru " \
-        "(format semar_muse_ + 64 hex)"
-    if key.lower().startswith(("semar_muse_", "semar_mandor_")) and not (
-        key.startswith(("semar_muse_", "semar_mandor_"))
+        "(format semar_bridge_ + 64 hex)"
+    if key.lower().startswith(("semar_bridge_", "semar_muse_", "semar_mandor_")) and not (
+        key.startswith(("semar_bridge_", "semar_muse_", "semar_mandor_"))
     ):
         # Varian kapital prefiks bukan token lama: formatnya
         # wajib persis huruf kecil + 64 hex, bukan lolos jalur
         # token bebas hanya karena kapitalnya diganti.
         raise ValueError(
-            weak.format("format semar_muse_ wajib diikuti 64 hex")
+            weak.format("format semar_bridge_ wajib diikuti 64 hex")
         )
-    if key.startswith(("semar_muse_", "semar_mandor_")):
+    if key.startswith(("semar_bridge_", "semar_muse_", "semar_mandor_")):
         body = key.split("_", 2)[2]
         if len(body) != 64 or not all(
             c in "0123456789abcdefABCDEF" for c in body
         ):
             raise ValueError(
-                weak.format("format semar_muse_ wajib diikuti 64 hex")
+                weak.format("format semar_bridge_ wajib diikuti 64 hex")
             )
     else:
         body = key

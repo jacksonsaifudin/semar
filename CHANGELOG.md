@@ -1,5 +1,49 @@
 # Catatan perubahan
 
+## 0.9.9 — 30 Desember 2026
+
+- Rute sesi baru bertoken `/v099/*`: status, simpan/cari memori
+  episodik, daftar/cari skill, simpan/cocok rutinitas, konfig
+  suara, ringkasan teks siap dibacakan robot pria wayang,
+  ringkasan pohon jendela, dan buka/tutup handle mic, dengan
+  tombol **Status Subsistem** di panel. Tanpa gerbang
+  konfirmasi baru dan tanpa batas laju yang memblokir pemilik;
+  rute baca dan berhenti tetap terbuka saat Berhenti Darurat.
+  Skill yang isinya mirip pola injeksi disimpan berlabel,
+  bukan ditolak.
+- Redaksi rahasia diperluas: bentuk `OTP:`/`PIN:`, `password =`,
+  `kata sandi`, kunci awan, parameter URL, kredensial di URL,
+  dan nomor kartu berkelompok kini tersensor sebelum disimpan,
+  dikembalikan, atau dibacakan. Langkah rutinitas tersimpan
+  selalu terredaksi, rutinitas tanpa langkah ditolak jujur,
+  negasi kolokial (nggak/ga/jgn) dikenali, kunci JSON duplikat
+  dan field bertipe salah ditolak, dan klaim sumber
+  terverifikasi dari body permintaan tidak dipercaya.
+- Suara wanita disaring keras di HUD dan TTS sistem: SEMAR
+  hanya memakai suara pria; bila tidak ada suara pria, HUD
+  menampilkan subtitle + status jujur dan TTS sistem gagal
+  jujur, tidak memakai suara wanita. Daftar model gratis
+  panel dibersihkan dari nama yang belum terbukti ada di
+  penyedianya, dan parameter usaha khusus model generasi
+  baru tidak lagi dikirim ke model bawaan lama yang tidak
+  mengenalnya.
+- Status dinyatakan apa adanya: `/overlay/status` baca-saja,
+  `/termux/status` belum siap dan belum terhubung,
+  `/perbarui/lepas` hanya melaporkan versi berjalan + saluran
+  turunannya (tidak memeriksa jaringan, tidak memverifikasi
+  SHA-256, tidak mengunduh), dan barge-in dinyatakan sebagai
+  permintaan, bukan sudah diaktifkan.
+- Residu jujur: gerbang vision pilot, streaming mic ke
+  transkrip, pemutaran PCM, dan eksekusi rutinitas belum
+  terhubung ke loop utama — rute di atas baru status +
+  penyimpanan sesi, dan statusnya menyatakan itu
+  (`vision_terhubung`/`playback_terhubung`/
+  `rutinitas_dieksekusi` false). Tangkapan mic masih blok
+  tunggal sinkron, belum ada pembatal gema (AEC), dan
+  memori/rutinitas/skill sesi ini masih di RAM (hilang saat
+  restart). Suara tetap satu-satunya robot pria wayang dari
+  jalur TTS utama.
+
 ## 0.9.8 — 30 Desember 2026
 
 - Koreksi nama model bawaan: nama yang tertulis pada catatan
