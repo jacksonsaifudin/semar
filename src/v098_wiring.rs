@@ -22,8 +22,8 @@
 //!   (pencocokan saja; eksekusi DAG belum lewat rute ini).
 //! - `/autopilot/clipboard` — klasifikasi teks clipboard sadar
 //!   privasi (rahasia disensor dari ringkasan).
-//! - `/overlay/status` — ubah status mesin overlay wayang,
-//!   terapkan ke jendela Win32 bila sudah aktif.
+//! - `/overlay/status` — baca status mesin overlay wayang
+//!   (baca-saja; tidak mengubah status).
 //! - `/overlay/aktifkan` — buat jendela overlay Win32 native
 //!   (di luar Windows gagal jujur).
 //! - `/shadow/status` — kesiapan desktop bayangan.
@@ -31,10 +31,10 @@
 //! - `/swarm/status` — anggaran pekerja paralel adaptif.
 //! - `/termux/status` — kesiapan modul jembatan Termux
 //!   (belum terhubung ke HP mana pun sampai pairing dipasang).
-//! - `/perbarui/lepas` — ringkasan kesiapan pembaruan: versi
-//!   berjalan, saluran, dan verifikasi SHA-256 yang dipakai
-//!   sebelum biner pengganti dipasang. Rute ini tidak mengunduh
-//!   apa pun sendiri.
+//! - `/perbarui/lepas` — versi berjalan + saluran turunan versi
+//!   saja. Rute ini tidak memeriksa jaringan, tidak memverifikasi
+//!   SHA-256, dan tidak mengunduh/memasang apa pun sendiri;
+//!   field-nya menyatakan itu apa adanya.
 
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
@@ -418,19 +418,18 @@ impl JembatanV098 {
                 Some(ResponsHttpV098::ok_json(json))
             }
             "/overlay/status" => {
-                let diminta = teks_masukan(body, &["status"]);
-                let status = match diminta.trim().to_ascii_lowercase().as_str() {
-                    "mendengarkan" => StatusWayang::Mendengarkan,
-                    "berpikir" => StatusWayang::Berpikir,
-                    "shadow" | "bekerja_di_shadow" => StatusWayang::BekerjaDiShadow,
-                    "darurat" | "darurat_berhenti" => StatusWayang::DaruratBerhenti,
-                    _ => StatusWayang::Siaga,
-                };
-                let frame = self.perbarui_status_wayang(status, status.nama_status());
+                // Baca-saja: body apa pun tidak mengubah status
+                // mesin overlay maupun jendelanya.
+                let _ = body;
+                let status = self
+                    .mesin_overlay
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .status_saat_ini();
                 let json = format!(
-                    r#"{{"ok":true,"jendela_aktif":{},"frame":{}}}"#,
+                    r#"{{"ok":true,"jendela_aktif":{},"status":"{}","baca_saja":true}}"#,
                     self.overlay_aktif(),
-                    frame.ke_sse_json()
+                    status.nama_status()
                 );
                 Some(ResponsHttpV098::ok_json(json))
             }
@@ -531,19 +530,26 @@ impl JembatanV098 {
                 // allowlist LAN/Tailscale), tetapi belum ada
                 // pairing HP yang dipasang lewat jalur ini;
                 // jangan mengklaim terhubung.
-                let json = r#"{"ok":true,"modul":"termux_bridge","siap":true,"terhubung":false,"catatan":"jembatan Termux belum dipasangkan ke HP mana pun; pairing token belum dipasang"}"#
+                let json = r#"{"ok":true,"modul":"termux_bridge","siap":false,"terhubung":false,"catatan":"jembatan Termux belum dipasangkan ke HP mana pun; pairing token belum dipasang"}"#
                     .to_string();
                 Some(ResponsHttpV098::ok_json(json))
             }
             "/perbarui/lepas" => {
-                // Ringkasan kesiapan saja: rute ini tidak
-                // mengunduh dan tidak mengganti biner sendiri.
-                // Pemasangan pembaruan tetap lewat berkas rilis
-                // yang hash-nya diverifikasi terhadap SHA256SUMS
-                // (auto_updater) sebelum swap.
+                // Jujur: rute ini hanya melaporkan versi berjalan
+                // dan saluran turunannya. Ia tidak memeriksa
+                // jaringan, tidak memverifikasi SHA-256 berkas
+                // apa pun, dan tidak mengunduh/memasang sendiri;
+                // verifikasi hash rilis tetap langkah manual
+                // pemilik terhadap SHA256SUMS.
+                let versi = env!("CARGO_PKG_VERSION");
+                let saluran = if versi.contains('-') {
+                    "pengembangan"
+                } else {
+                    "stabil"
+                };
                 let json = format!(
-                    r#"{{"ok":true,"versi_saat_ini":"{}","saluran":"stabil","verifikasi_sha256":true,"siap_cek":true,"catatan":"cek kesiapan saja; rute ini tidak mengunduh atau memasang pembaruan sendiri"}}"#,
-                    env!("CARGO_PKG_VERSION")
+                    r#"{{"ok":true,"versi_saat_ini":"{}","saluran":"{}","verifikasi_sha256":false,"siap_cek":false,"catatan":"hanya versi berjalan; rute ini tidak memeriksa jaringan, tidak memverifikasi SHA-256, dan tidak mengunduh atau memasang pembaruan sendiri"}}"#,
+                    versi, saluran
                 );
                 Some(ResponsHttpV098::ok_json(json))
             }
@@ -614,11 +620,15 @@ mod tests {
     #[test]
     fn overlay_shadow_swarm_termux_perbarui_jujur() {
         let j = JembatanV098::baru();
+        // overlay/status baca-saja: meminta "shadow" tidak
+        // mengubah status mesin (tetap siaga bawaan).
         let ov = j
             .tangani_rute_http("/overlay/status", r#"{"status":"shadow"}"#)
             .expect("rute /overlay/status wajib ditangani");
         assert_eq!(ov.status_code, 200);
-        assert!(ov.body.contains("bekerja_di_shadow"), "{}", ov.body);
+        assert!(ov.body.contains(r#""status":"siaga""#), "{}", ov.body);
+        assert!(ov.body.contains(r#""baca_saja":true"#), "{}", ov.body);
+        assert!(!ov.body.contains("bekerja_di_shadow"), "{}", ov.body);
 
         let sh = j
             .tangani_rute_http("/shadow/status", "{}")
@@ -639,6 +649,7 @@ mod tests {
             .tangani_rute_http("/termux/status", "{}")
             .expect("rute /termux/status wajib ditangani");
         assert!(tx.body.contains(r#""terhubung":false"#), "{}", tx.body);
+        assert!(tx.body.contains(r#""siap":false"#), "{}", tx.body);
 
         let up = j
             .tangani_rute_http("/perbarui/lepas", "{}")
@@ -646,6 +657,19 @@ mod tests {
         assert_eq!(up.status_code, 200);
         assert!(up.body.contains("versi_saat_ini"), "{}", up.body);
         assert!(up.body.contains("tidak mengunduh"), "{}", up.body);
+        assert!(
+            up.body.contains(r#""verifikasi_sha256":false"#),
+            "{}",
+            up.body
+        );
+        assert!(up.body.contains(r#""siap_cek":false"#), "{}", up.body);
+        // Saluran diturunkan dari versi: -dev = pengembangan.
+        let saluran_harap = if env!("CARGO_PKG_VERSION").contains('-') {
+            r#""saluran":"pengembangan""#
+        } else {
+            r#""saluran":"stabil""#
+        };
+        assert!(up.body.contains(saluran_harap), "{}", up.body);
 
         assert!(j.tangani_rute_http("/bukan-rute", "{}").is_none());
     }

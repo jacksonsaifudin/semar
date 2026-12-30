@@ -89,7 +89,7 @@ fn rute_wiring_v098_aktif_bertoken_dan_tombol_hud_ada() {
         (
             "/overlay/status",
             "{\"status\":\"berpikir\"}",
-            "\"status\":\"berpikir\"",
+            "\"baca_saja\":true",
         ),
         ("/shadow/status", "{}", "\"shadow_aktif\":false"),
         ("/swarm/status", "{}", "maks_pekerja_paralel"),

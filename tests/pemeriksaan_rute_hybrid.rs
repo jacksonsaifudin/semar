@@ -336,7 +336,7 @@ fn watcher_poll_sinonim_dan_tak_teresolusi_tidak_dieksekusi() {
 
 #[test]
 fn hybrid_env_model_berbeda_dan_tanpa_env_satu_model_jujur() {
-    let dasar = OtakConfig::new(Provider::Claude, Some("model-panel"), "kunci-uji").unwrap();
+    let dasar = OtakConfig::new(Provider::Claude, Some("claude-sonnet-4-5"), "kunci-uji").unwrap();
     let cepat = config_untuk_tier(
         &dasar,
         ModelTier::Kecil,
@@ -358,8 +358,8 @@ fn hybrid_env_model_berbeda_dan_tanpa_env_satu_model_jujur() {
     // panel yang sama, tetapi usaha + batas token berbeda.
     let cepat = config_untuk_tier(&dasar, ModelTier::Kecil, None, None);
     let dalam = config_untuk_tier(&dasar, ModelTier::Kuat, None, None);
-    assert_eq!(cepat.model, "model-panel");
-    assert_eq!(dalam.model, "model-panel");
+    assert_eq!(cepat.model, "claude-sonnet-4-5");
+    assert_eq!(dalam.model, "claude-sonnet-4-5");
     assert_ne!(cepat.usaha, dalam.usaha);
     assert!(max_tokens_rencana(ModelTier::Kecil) < max_tokens_rencana(ModelTier::Kuat));
 
@@ -397,7 +397,7 @@ fn hybrid_env_model_berbeda_dan_tanpa_env_satu_model_jujur() {
     let dalam = config_untuk_tier(&gemini, ModelTier::Kuat, None, Some("models/gemini-dalam"));
     assert_eq!(dalam.model, "gemini-dalam");
     let cepat = config_untuk_tier(&dasar, ModelTier::Kecil, Some("model tidak sah!"), None);
-    assert_eq!(cepat.model, "model-panel");
+    assert_eq!(cepat.model, "claude-sonnet-4-5");
 }
 
 struct TangkapTransport {
@@ -426,7 +426,7 @@ fn hybrid_planner_memilih_konfigurasi_per_tier_dan_patch_dalam() {
     let dir = temp_dir("hybrid-planner");
     let store = Arc::new(OtakStore::new(dir.join("otak.json")));
     store
-        .save(OtakConfig::new(Provider::Claude, Some("model-panel"), "kunci-uji").unwrap())
+        .save(OtakConfig::new(Provider::Claude, Some("claude-sonnet-4-5"), "kunci-uji").unwrap())
         .unwrap();
     let transport = Arc::new(TangkapTransport {
         dilihat: Mutex::new(Vec::new()),

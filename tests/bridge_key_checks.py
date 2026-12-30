@@ -45,11 +45,12 @@ def key_ok(key):
 
 hex64 = "10ed42b70e1e66fc47afd12d924b992be2c29ef79b010df7d40a87f1ad967135"
 # Tepat 64 hex sah di kedua prefiks (huruf besar/kecil).
-check("semar_muse_ + 64 hex sah", key_ok("semar_muse_" + hex64))
+check("semar_bridge_ + 64 hex sah", key_ok("semar_bridge_" + hex64))
+check("semar_muse_ + 64 hex sah (awalan lama)", key_ok("semar_muse_" + hex64))
 check("semar_mandor_ + 64 hex sah", key_ok("semar_mandor_" + hex64))
 check("semar_muse_ + 64 HEX besar sah", key_ok("semar_muse_" + hex64.upper()))
 # Kurang/lebih/non-hex ditolak di KEDUA prefiks (temuan inti).
-for prefix in ("semar_muse_", "semar_mandor_"):
+for prefix in ("semar_bridge_", "semar_muse_", "semar_mandor_"):
     check(f"{prefix} pendek ditolak", not key_ok(prefix + "abc123"))
     check(f"{prefix} 63 hex ditolak", not key_ok(prefix + hex64[:63]))
     check(f"{prefix} 65 hex ditolak", not key_ok(prefix + hex64 + "a"))

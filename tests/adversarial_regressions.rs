@@ -639,9 +639,14 @@ fn shell_latar_belakang_tidak_menggantung_join() {
     let start = std::time::Instant::now();
     let out = engine.handle_command("terminal (sleep 3) & echo hi");
     assert!(
-        start.elapsed() < std::time::Duration::from_millis(2500),
+        start.elapsed() < std::time::Duration::from_millis(1500),
         "join pipe menggantung {:?}: {}",
         start.elapsed(),
+        out.message
+    );
+    assert!(
+        out.message.contains("hi"),
+        "keluaran parsial hilang: {}",
         out.message
     );
 }
@@ -917,4 +922,32 @@ fn patch_tidak_mengulang_langkah_selesai_atau_gagal() {
         &excluded
     )
     .is_ok());
+}
+
+#[cfg(unix)]
+#[test]
+fn shell_latar_keluaran_terus_menerus_tidak_menggantung() {
+    let dir = temp_dir("shell-bg-yes");
+    let engine = engine_in(&dir);
+    let start = std::time::Instant::now();
+    let out = engine.handle_command("terminal (while :; do echo x; sleep 0.05; done) & echo hi");
+    assert!(
+        start.elapsed() < std::time::Duration::from_millis(2000),
+        "{:?} {}",
+        start.elapsed(),
+        out.message.len()
+    );
+    assert!(out.message.contains("hi"));
+    let start = std::time::Instant::now();
+    let out = engine.handle_command("terminal echo normal");
+    assert!(
+        start.elapsed() < std::time::Duration::from_millis(1000),
+        "{:?}",
+        start.elapsed()
+    );
+    assert!(
+        out.message.contains("normal") && !out.message.contains("tidak lengkap"),
+        "{}",
+        out.message
+    );
 }

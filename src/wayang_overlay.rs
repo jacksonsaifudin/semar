@@ -210,6 +210,10 @@ impl MesinOverlayWayang {
         }
     }
 
+    pub fn status_saat_ini(&self) -> StatusWayang {
+        self.status
+    }
+
     pub fn set_status(&mut self, status: StatusWayang, label: impl Into<String>) {
         self.status = status;
         self.label_ringkas = label.into().chars().take(96).collect();

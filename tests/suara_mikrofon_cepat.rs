@@ -66,7 +66,7 @@ fn panel_suara_tidak_pernah_diam() {
     assert!(src.contains("suara tidak bunyi: mode privasi nyala"));
     // Cek privasi sebelum cancel ucapan lama.
     let speak = src.find("function speakAloud").unwrap();
-    let check = src[speak..].find("if (privacyOn && !voice)").unwrap() + speak;
+    let check = src[speak..].find("if (!voice)").unwrap() + speak;
     let cancel = src[speak..]
         .find("window.speechSynthesis.cancel();")
         .unwrap()

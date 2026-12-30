@@ -121,13 +121,9 @@ fn t3_model_bawaan_dan_parameter_per_penyedia() {
         "u",
         500,
     );
-    assert!(
-        claude
-            .body
-            .contains("\"output_config\":{\"effort\":\"low\"}"),
-        "{}",
-        claude.body
-    );
+    // Bawaan claude-3-5-sonnet-latest tidak mengenal
+    // output_config; mengirimnya berisiko ditolak.
+    assert!(!claude.body.contains("output_config"), "{}", claude.body);
     for bad in ["temperature", "top_p", "top_k", "\"thinking\""] {
         assert!(
             !claude.body.contains(bad),
@@ -135,9 +131,8 @@ fn t3_model_bawaan_dan_parameter_per_penyedia() {
             claude.body
         );
     }
-    // Token thinking memakan max_tokens: ruang ekstra wajib ada.
     assert!(
-        claude.body.contains("\"max_tokens\":2000"),
+        claude.body.contains("\"max_tokens\":500"),
         "{}",
         claude.body
     );

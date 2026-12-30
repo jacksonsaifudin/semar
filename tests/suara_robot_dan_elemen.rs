@@ -216,6 +216,37 @@ fn hud_suara_robot_bawaan_dan_bisa_dipilih() {
     assert!(server.contains("SUARA_PRIA"), "pemilih suara pria HUD");
     assert!(server.contains("'andika'"), "suara pria Andika");
     assert!(server.contains("'gadis'"), "suara wanita Gadis dihindari");
+    // Saring keras, bukan sekadar skor minus: suara wanita
+    // dibuang dari daftar calon, dan tanpa suara pria HUD
+    // jatuh ke subtitle/status jujur.
+    assert!(
+        server.contains("return !suaraWanita(v)"),
+        "HUD wajib menyaring keras suara wanita"
+    );
+    assert!(
+        server.contains("'google bahasa indonesia'"),
+        "Google Bahasa Indonesia termasuk saringan wanita"
+    );
+    assert!(
+        server.contains("SEMAR tidak memakai suara wanita"),
+        "tanpa suara pria: subtitle + status jujur"
+    );
+    // SAPI sama kerasnya: Gender Female/nama wanita dilewati,
+    // tanpa suara pria keluar gagal jujur (exit 3), tidak ada
+    // cadangan suara Indonesia pertama (umumnya Gadis).
+    let voice = include_str!("../src/voice.rs");
+    assert!(
+        voice.contains("Gender -eq 'Female'"),
+        "SAPI menyaring Gender Female"
+    );
+    assert!(
+        voice.contains("tidak ada suara pria SAPI"),
+        "SAPI tanpa pria gagal jujur"
+    );
+    assert!(
+        !voice.contains("$cadangan"),
+        "tidak ada cadangan suara wanita SAPI"
+    );
 }
 
 #[test]

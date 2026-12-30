@@ -118,6 +118,9 @@ struct MandorState {
     /// Jembatan subsistem v0.9.8 (workflow/autopilot/overlay/
     /// shadow/swarm/termux/pembaruan) untuk rute wiring HUD.
     jembatan_v098: Arc<crate::v098_wiring::JembatanV098>,
+    /// Jembatan subsistem v0.9.9 (suara/vision/memori/rutinitas)
+    /// untuk rute wiring HUD `/v099/*`.
+    jembatan_v099: Arc<crate::v099_wiring::JembatanV099>,
 }
 
 /// Status loop observasi tertutup yang ditampilkan HUD: langkah ke
@@ -407,7 +410,8 @@ fn safe_bridge_reason(reason: &str) -> String {
                 SEMAR berhenti mencoba ke bridge; perintah lokal tetap jalan."
             .to_string();
     }
-    if reason.to_lowercase().contains("semar_muse_")
+    if reason.to_lowercase().contains("semar_bridge_")
+        || reason.to_lowercase().contains("semar_muse_")
         || reason.to_lowercase().contains("semar_mandor_")
     {
         return "bridge lama tidak menerima permintaan (kunci/format tidak cocok)".to_string();
@@ -3269,6 +3273,24 @@ fn handle_connection(
         );
     }
 
+    // Rute wiring v0.9.9: pola yang sama persis (token sesi + JSON
+    // sudah diverifikasi di atas, batas body yang sama). Keadaan
+    // darurat diambil dari engine, bukan dari body permintaan.
+    let jembatan_v099 = {
+        let state = mandor_state.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(&state.jembatan_v099)
+    };
+    if let Some(resp) = jembatan_v099.tangani_rute_post_json(path_only, &body, engine.is_stopped())
+    {
+        return respond(
+            &mut stream,
+            resp.status,
+            "application/json",
+            &resp.body_json,
+            None,
+        );
+    }
+
     match path_only {
         "/command" => {
             let command = match json_string_field(&body, "command") {
@@ -5291,10 +5313,12 @@ fn hud_page(nonce: &str) -> String {
       <p id="wave-status"></p>
       <p id="wave-suggestion"></p>
       <p id="status-v098"></p>
+      <p id="status-v099"></p>
     </div>
     <div class="row">
       <button id="cek-pembaruan" type="button">Cek Pembaruan</button>
-      <button id="status-v098-tombol" type="button">Status Subsistem v0.9.8</button>
+      <button id="status-v098-tombol" type="button">Status Subsistem</button>
+      <button id="status-v099-tombol" type="button">Status Subsistem</button>
     </div>
   </section>
   <section class="card" id="otak-card">
@@ -5578,7 +5602,7 @@ function post(path, payload) {{
 // Panel upgrade kepintaran: pilih penyedia, tempel kunci sekali, tes, simpan.
 // Kunci tidak pernah diminta balik dari server.
 var otakDefaults = {{ nvidia: 'meta/llama-3.3-70b-instruct', gemini: 'gemini-2.5-flash-lite', openai: 'gpt-4o-mini (berbayar)', claude: 'claude-3-5-sonnet-latest (berbayar)', openrouter: 'openrouter/free', groq: 'openai/gpt-oss-120b', cerebras: 'gpt-oss-120b (trial)', together: 'meta-llama/Llama-3.3-70B-Instruct-Turbo (berbayar)', deepseek: 'deepseek-chat (berbayar)', mistral: 'mistral-small-latest', xai: 'grok-4 (berbayar)', cloudflare: '@cf/meta/llama-3.3-70b-instruct-fp8-fast', lokal: 'llama3.2', 'kustom-openai': 'nama model dari penyedia', 'kustom-anthropic': 'nama model dari penyedia' }};
-var otakFreeModels = {{ nvidia: ['meta/llama-3.3-70b-instruct','meta/llama-3.1-8b-instruct','nvidia/llama-3.1-nemotron-70b-instruct'], gemini: ['gemini-2.5-flash-lite','gemini-2.5-flash'], openai: [], claude: [], openrouter: ['openrouter/free','nvidia/nemotron-3-ultra-550b-a55b:free','google/gemma-4-26b-a4b-it:free','cohere/north-mini-code:free'], groq: ['openai/gpt-oss-120b','openai/gpt-oss-20b','qwen/qwen3.8-27b'], cerebras: ['gpt-oss-120b','qwen-3.8-27b'], together: [], deepseek: [], mistral: ['mistral-small-latest'], xai: [], cloudflare: ['@cf/meta/llama-3.3-70b-instruct-fp8-fast','@cf/meta/llama-3.1-8b-instruct'], lokal: ['llama3.2','qwen2.5:3b','llama3.2:1b'], 'kustom-openai': [], 'kustom-anthropic': [] }};
+var otakFreeModels = {{ nvidia: ['meta/llama-3.3-70b-instruct','meta/llama-3.1-8b-instruct','nvidia/llama-3.1-nemotron-70b-instruct'], gemini: ['gemini-2.5-flash-lite','gemini-2.5-flash'], openai: [], claude: [], openrouter: ['openrouter/free'], groq: ['openai/gpt-oss-120b','openai/gpt-oss-20b'], cerebras: ['gpt-oss-120b'], together: [], deepseek: [], mistral: ['mistral-small-latest'], xai: [], cloudflare: ['@cf/meta/llama-3.3-70b-instruct-fp8-fast','@cf/meta/llama-3.1-8b-instruct'], lokal: ['llama3.2','qwen2.5:3b','llama3.2:1b'], 'kustom-openai': [], 'kustom-anthropic': [] }};
 function otakIsiModelGratis(provider) {{
   var sel = document.getElementById('otak-model-gratis');
   if (!sel) return;
@@ -5717,7 +5741,7 @@ document.getElementById('cek-pembaruan').addEventListener('click', function () {
   }}).catch(function (err) {{ tampilV098('Cek pembaruan gagal: ' + err); }});
 }});
 document.getElementById('status-v098-tombol').addEventListener('click', function () {{
-  tampilV098('Membaca status subsistem v0.9.8…');
+  tampilV098('Membaca status subsistem…');
   post('/v098/status', {{}}).then(function (d) {{
     if (d && d.ok) {{
       tampilV098('Subsistem v' + d.versi + ' · RAM ' + d.ram_mb + ' MB · pekerja swarm ' +
@@ -5727,6 +5751,23 @@ document.getElementById('status-v098-tombol').addEventListener('click', function
       tampilV098('Status subsistem gagal: ' + ((d && d.error) || 'respons tidak dikenal'));
     }}
   }}).catch(function (err) {{ tampilV098('Status subsistem gagal: ' + err); }});
+}});
+function tampilV099(teks) {{
+  var el = document.getElementById('status-v099');
+  if (el) el.textContent = teks;
+}}
+document.getElementById('status-v099-tombol').addEventListener('click', function () {{
+  tampilV099('Membaca status subsistem…');
+  post('/v099/status', {{}}).then(function (d) {{
+    if (d && d.ok) {{
+      tampilV099('Subsistem v' + d.versi + ' · mic ' +
+        (d.mic_handle_terbuka ? 'terbuka' : 'tertutup') +
+        ' · memori ' + d.jumlah_memori + ' · rutinitas ' + d.jumlah_rutinitas +
+        ' · skill ' + d.jumlah_skill + '. ' + (d.catatan_state || ''));
+    }} else {{
+      tampilV099('Status subsistem gagal: ' + ((d && d.error) || 'respons tidak dikenal'));
+    }}
+  }}).catch(function (err) {{ tampilV099('Status subsistem gagal: ' + err); }});
 }});
 function ringkasDaftar(data) {{
   if (!data) return '';
@@ -6578,9 +6619,23 @@ function skorSuaraSemar(v) {{
   }}
   return skor;
 }}
+function suaraWanita(v) {{
+  var nama = String(v.name || '').toLowerCase();
+  for (var i = 0; i < SUARA_WANITA.length; i++) {{
+    if (nama.indexOf(SUARA_WANITA[i]) >= 0) return true;
+  }}
+  return false;
+}}
 function pickIndonesianVoice() {{
   if (!('speechSynthesis' in window)) return null;
   var voices = window.speechSynthesis.getVoices();
+  // Saring keras suara wanita (Gadis/Google Bahasa Indonesia/
+  // female/wanita/perempuan dan sejenisnya): SEMAR robot pria
+  // wayang tidak pernah bersuara wanita, walau itu satu-satunya
+  // suara Indonesia di mesin ini. Bila tidak ada suara lain,
+  // hasilnya null dan speakAloud jatuh ke subtitle + status
+  // jujur, bukan memakai suara wanita.
+  voices = voices.filter(function (v) {{ return !suaraWanita(v); }});
   // Mode privasi nyala: hanya suara lokal; suara jarak jauh
   // browser bisa mengirim teks ke layanan vendor.
   if (privacyOn) voices = voices.filter(function (v) {{ return v.localService; }});
@@ -6638,10 +6693,12 @@ function speakAloud(text) {{
   // saat SEMAR masih bicara, sehingga gemanya bisa terdengar
   // sebagai perintah/persetujuan.
   var voice = pickIndonesianVoice();
-  // Privasi nyala tanpa suara lokal: subtitle+mulut avatar tetap
-  // jalan dan status jujur, bukan diam tanpa jejak. Dicek
-  // sebelum cancel supaya ucapan lama tidak ikut mati sia-sia.
-  if (privacyOn && !voice) {{
+  // Tanpa suara yang boleh dipakai (privasi nyala tanpa suara
+  // lokal, atau hanya ada suara wanita): subtitle+mulut avatar
+  // tetap jalan dan status jujur, bukan diam tanpa jejak dan
+  // bukan suara wanita. Dicek sebelum cancel supaya ucapan lama
+  // tidak ikut mati sia-sia.
+  if (!voice) {{
     avatarFallbackText = text;
     avatarFallbackStart = performance.now();
     avatarFallbackUntil = avatarFallbackStart +
@@ -6649,7 +6706,9 @@ function speakAloud(text) {{
     avatarChunks = allChunks;
     avatarChunkAt = 0;
     avatarChunkStart = performance.now();
-    ackStatus(text + ' (suara tidak bunyi: mode privasi nyala dan tidak ada suara lokal)');
+    ackStatus(text + (privacyOn
+      ? ' (suara tidak bunyi: mode privasi nyala dan tidak ada suara lokal pria)'
+      : ' (suara tidak bunyi: tidak ada suara pria; SEMAR tidak memakai suara wanita)'));
     avatarWake();
     return;
   }}
@@ -8628,6 +8687,11 @@ mod loop_panel_tests {
         assert_eq!(rate_route("/stop", false), None);
         assert_eq!(rate_route("/reset", false), None);
         assert_eq!(rate_route("/pilot/status", false), None);
+        // Rute v099 tidak masuk ember server dan tidak punya
+        // batas laju internal: pemilik bertoken tidak diblokir.
+        assert_eq!(rate_route("/v099/status", false), None);
+        assert_eq!(rate_route("/v099/suara/stop", false), None);
+        assert_eq!(rate_route("/v099/mic/off", false), None);
     }
 
     #[test]

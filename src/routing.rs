@@ -2694,6 +2694,7 @@ pub fn redact_sensitive(text: &str) -> String {
                 "ghp_",
                 "gho_",
                 "github_pat_",
+                "semar_bridge_",
                 "semar_muse_",
                 "semar_mandor_",
                 "akia",

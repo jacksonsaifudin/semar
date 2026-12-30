@@ -463,9 +463,12 @@ fn spoken_line_redacted(line: &str) -> String {
 
 /// Profil suara SEMAR. Bawaan robot pria wayang Semar: nada
 /// sangat rendah dan tempo lambat berwibawa, tetap jelas.
-/// Bukan suara perempuan: pemilih suara HUD/SAPI mengutamakan
-/// suara pria Indonesia (Andika/Ardi) dan menghindari suara
-/// perempuan (Gadis dan sejenisnya). Suara normal dihapus
+/// Bukan suara perempuan: pemilih suara HUD/SAPI menyaring
+/// keras suara wanita (Gadis/Google Bahasa Indonesia/female/
+/// wanita/perempuan dan sejenisnya) dan hanya memakai suara
+/// pria (Andika/Ardi atau pria lain); bila tidak ada suara
+/// pria, HUD jatuh ke subtitle dan SAPI gagal jujur, tidak
+/// pernah memakai suara wanita. Suara normal dihapus
 /// total (perintah Bos): tidak ada pilihan suara lain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum VoiceProfile {
@@ -721,15 +724,16 @@ fn powershell_tts_script_profile(sapi_rate: i32, profile: VoiceProfile) -> Strin
         "[Console]::InputEncoding=[System.Text.Encoding]::UTF8; \
          $t=[Console]::In.ReadToEnd(); Add-Type -AssemblyName System.Speech; \
          $s=New-Object System.Speech.Synthesis.SpeechSynthesizer; $s.Rate={sapi_rate}; \
-         $pilih=$null; $cadangan=$null; \
+         $pilih=$null; $priaLain=$null; \
          foreach($v in $s.GetInstalledVoices()){{ \
            $n=$v.VoiceInfo.Name; \
-           if($v.VoiceInfo.Culture.Name -like 'id*'){{ \
-             if($n -match 'Andika|Ardi'){{ $pilih=$n; break }} \
-             if(-not $cadangan){{ $cadangan=$n }} \
-           }} \
+           if($v.VoiceInfo.Gender -eq 'Female' -or $n -match 'Gadis|Google Bahasa Indonesia|female|wanita|perempuan|Siti|Sari|Damayanti|Kartika|Putri|Dewi|Zira|Aria|Jenny|Michelle'){{ continue }} \
+           $pria = ($v.VoiceInfo.Gender -eq 'Male' -or $n -match 'Andika|Ardi|David|Daniel|James|Ryan|Christopher|Eric|Guy|Brian|Roger|Steffan'); \
+           if(-not $pria){{ continue }} \
+           if($v.VoiceInfo.Culture.Name -like 'id*'){{ $pilih=$n; break }} \
+           if(-not $priaLain){{ $priaLain=$n }} \
          }}; \
-         if($pilih){{ $s.SelectVoice($pilih) }} elseif($cadangan){{ $s.SelectVoice($cadangan) }}; {speak}"
+         if($pilih){{ $s.SelectVoice($pilih) }} elseif($priaLain){{ $s.SelectVoice($priaLain) }} else{{ [Console]::Error.WriteLine('tidak ada suara pria SAPI; SEMAR tidak memakai suara wanita'); exit 3 }}; {speak}"
     )
 }
 

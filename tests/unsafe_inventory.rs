@@ -1,6 +1,6 @@
 //! Inventaris unsafe yang disematkan: jumlah blok dan izin per
 //! berkas tidak boleh berubah diam-diam. Unsafe hanya untuk FFI
-//! sistem operasi di delapan belas berkas, tiap blok langsung jalan
+//! sistem operasi di dua puluh satu berkas, tiap blok langsung jalan
 //! per-statement dan berkomentar SAFETY; di tempat lain
 //! `deny(unsafe_code)` berlaku (lib.rs dan lints Cargo).
 //! Semua berkas `src/*.rs` terdaftar di sini, termasuk yang
@@ -246,6 +246,72 @@ const INVENTORY: &[(&str, &str, usize, usize)] = &[
         0,
         0,
     ),
+    (
+        "context_compressor.rs",
+        include_str!("../src/context_compressor.rs"),
+        0,
+        0,
+    ),
+    (
+        "native_mic_win.rs",
+        include_str!("../src/native_mic_win.rs"),
+        12,
+        12,
+    ),
+    (
+        "pilot_vision_gate.rs",
+        include_str!("../src/pilot_vision_gate.rs"),
+        0,
+        0,
+    ),
+    (
+        "screen_diff.rs",
+        include_str!("../src/screen_diff.rs"),
+        0,
+        0,
+    ),
+    (
+        "skill_memory_engine.rs",
+        include_str!("../src/skill_memory_engine.rs"),
+        0,
+        0,
+    ),
+    (
+        "teach_routines.rs",
+        include_str!("../src/teach_routines.rs"),
+        0,
+        0,
+    ),
+    (
+        "uia_tree_win.rs",
+        include_str!("../src/uia_tree_win.rs"),
+        8,
+        8,
+    ),
+    (
+        "v099_wiring.rs",
+        include_str!("../src/v099_wiring.rs"),
+        0,
+        0,
+    ),
+    (
+        "voice_id_local.rs",
+        include_str!("../src/voice_id_local.rs"),
+        0,
+        0,
+    ),
+    (
+        "voice_output_boost.rs",
+        include_str!("../src/voice_output_boost.rs"),
+        11,
+        11,
+    ),
+    (
+        "voice_pipeline_v099.rs",
+        include_str!("../src/voice_pipeline_v099.rs"),
+        0,
+        0,
+    ),
 ];
 
 #[test]
@@ -277,8 +343,8 @@ fn inventaris_unsafe_per_berkas_tetap() {
         total_blocks += blocks;
         total_allows += allows;
     }
-    assert_eq!(total_blocks, 318);
-    assert_eq!(total_allows, 318);
+    assert_eq!(total_blocks, 349);
+    assert_eq!(total_allows, 349);
 }
 
 #[test]
@@ -335,7 +401,10 @@ fn deny_unsafe_berlaku_di_luar_berkas_ffi() {
         "`src/shadow_desktop.rs` | 15",
         "`src/tray_hotkey_win.rs` | 7",
         "`src/wayang_overlay.rs` | 21",
-        "318 blok",
+        "`src/native_mic_win.rs` | 12",
+        "`src/uia_tree_win.rs` | 8",
+        "`src/voice_output_boost.rs` | 11",
+        "349 blok",
     ] {
         assert!(security.contains(claim), "SECURITY.md menyebut {claim}");
     }
