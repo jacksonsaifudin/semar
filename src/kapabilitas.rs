@@ -10,20 +10,21 @@
 //! izin baru untuk perintah langsung Bos — perintah Bos tidak
 //! melewati modul ini.
 //!
-//! Remote companion: kendali SEMAR dari perangkat lain di
-//! jaringan lokal Bos (LAN/Tailscale). Bind hanya alamat
-//! loopback/LAN/CGNAT Tailscale — alamat publik dan
-//! `0.0.0.0` ditolak. Pairing memakai token sekali pakai
+//! Remote companion: bind HANYA `127.0.0.1` persis. HTTP
+//! teks terang berkendali penuh tidak pernah dibuka ke LAN,
+//! link-local, CGNAT/Tailscale, atau alamat publik; alamat
+//! selain 127.0.0.1 ditolak jujur. Pairing memakai token sekali pakai
 //! berumur pendek yang hanya disimpan sebagai hash SHA-256;
 //! sesudah pairing, sesi berumur terbatas juga hanya hash.
 //! Batas laju per IP, kunci sesudah gagal autentikasi
 //! berulang, dan saklar mati (kill-switch) yang memutus
 //! companion seketika — termasuk dari Berhenti Darurat HUD.
 //!
-//! Companion berbicara HTTP teks terang (tanpa TLS): di LAN
-//! biasa token pairing/sesi dan perintah bisa dibaca
-//! penyadap di jaringan yang sama. Jalur yang aman hanya
-//! loopback, Tailscale, atau terowongan SSH — lihat
+//! Companion berbicara HTTP teks terang (tanpa TLS), karena
+//! itu bind-nya dikunci ke loopback 127.0.0.1 saja. Akses
+//! dari perangkat lain hanya lewat terowongan SSH yang
+//! meneruskan ke loopback itu (mis. lewat Tailscale sebagai
+//! jaringan terowongannya, bukan bind langsung) — lihat
 //! `PERINGATAN_COMPANION_HTTP`, yang wajib ditampilkan
 //! respons `/companion/mulai` ke Bos. Permintaan ber-`Origin`
 //! apa pun atau `Sec-Fetch-Site: cross-site` ditolak
@@ -51,12 +52,15 @@ pub const MAKS_GAGAL_AUTH: usize = 5;
 /// Lama kunci IP sesudah gagal autentikasi berulang.
 pub const KUNCI_AUTH_MS: u64 = 5 * 60 * 1_000;
 /// Peringatan wajib respons `/companion/mulai`: companion
-/// adalah HTTP teks terang tanpa TLS, jadi di LAN biasa
-/// token dan perintah terbaca penyadap se-jaringan. Aman
-/// hanya lewat loopback, Tailscale, atau terowongan SSH.
-pub const PERINGATAN_COMPANION_HTTP: &str = "Companion memakai HTTP teks terang (tanpa TLS): \
-    di LAN biasa token pairing/sesi dan perintah bisa dibaca penyadap di jaringan yang sama. \
-    Pakai hanya lewat loopback, Tailscale, atau terowongan SSH; jangan di Wi-Fi publik/bersama.";
+/// adalah HTTP teks terang tanpa TLS dan kendali penuh,
+/// jadi bind hanya 127.0.0.1 (loopback). Dari perangkat
+/// lain pakai terowongan SSH ke loopback itu (Tailscale
+/// boleh jadi jaringan terowongannya); bind LAN langsung
+/// ditolak.
+pub const PERINGATAN_COMPANION_HTTP: &str =
+    "Companion memakai HTTP teks terang (tanpa TLS) dan hanya bind loopback 127.0.0.1; \
+    bind LAN/link-local/CGNAT ditolak. Dari perangkat lain pakai terowongan SSH ke 127.0.0.1 itu \
+    (Tailscale boleh jadi jaringan terowongannya), jangan membuka companion langsung ke jaringan.";
 const MAKS_HEADER_COMPANION: usize = 16 * 1024;
 const MAKS_BODY_COMPANION: usize = 16 * 1024;
 const MAKS_KONEKSI_COMPANION: usize = 16;
@@ -586,35 +590,19 @@ pub fn cek_url(manifest: &ManifestKapabilitas, url: &str) -> KeputusanKapabilita
 // Remote companion LAN/Tailscale
 // =====================================================================
 
-/// Alamat yang boleh di-bind companion: loopback, LAN privat
-/// (RFC1918 + ULA IPv6), link-local, dan CGNAT 100.64/10
-/// (Tailscale). Alamat publik dan tak tentu (0.0.0.0/::)
-/// ditolak — companion tidak pernah terbuka ke internet.
+/// Alamat yang boleh di-bind companion: HANYA `127.0.0.1`
+/// persis. Companion adalah HTTP teks terang berkendali
+/// penuh; LAN privat, link-local, CGNAT/Tailscale, ULA,
+/// ::1, dan alamat publik semuanya ditolak — akses jauh
+/// hanya lewat terowongan SSH ke loopback ini.
 pub fn alamat_bind_boleh(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || (v4.octets()[0] == 100 && (64..128).contains(&v4.octets()[1]))
-        }
-        IpAddr::V6(v6) => {
-            v6.is_loopback()
-                || (v6.segments()[0] & 0xfe00) == 0xfc00
-                || (v6.segments()[0] & 0xffc0) == 0xfe80
-        }
-    }
+    ip == IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
 }
 
 pub fn validasi_bind(alamat: SocketAddr) -> Result<SocketAddr, String> {
-    if alamat.ip().is_unspecified() {
-        return Err(
-            "bind companion ke 0.0.0.0/:: ditolak; sebut alamat LAN/Tailscale persis".to_string(),
-        );
-    }
     if !alamat_bind_boleh(alamat.ip()) {
         return Err(format!(
-            "bind companion hanya loopback/LAN/Tailscale, bukan {}",
+            "bind companion hanya 127.0.0.1 persis (HTTP teks terang berkendali penuh tidak dibuka ke jaringan), bukan {}; pakai 127.0.0.1:<port> lalu terowongan SSH bila perlu dari perangkat lain",
             alamat.ip()
         ));
     }
@@ -846,7 +834,7 @@ impl Drop for CompanionHandle {
     }
 }
 
-/// Mulai companion di `alamat` (wajib loopback/LAN/Tailscale).
+/// Mulai companion di `alamat` (wajib 127.0.0.1 persis).
 /// `perintah` menjalankan perintah SEMAR yang sudah
 /// terautentikasi sesi dan mengembalikan pesan hasil;
 /// `berhenti_darurat` diperiksa tiap perintah (Berhenti
@@ -854,8 +842,8 @@ impl Drop for CompanionHandle {
 /// pegangan + teks token pairing pertama (tampil sekali).
 /// Transportnya HTTP teks terang tanpa TLS: pemanggil
 /// (respons `/companion/mulai`) wajib menampilkan
-/// `PERINGATAN_COMPANION_HTTP` — aman hanya loopback,
-/// Tailscale, atau terowongan SSH, bukan LAN bersama.
+/// `PERINGATAN_COMPANION_HTTP` — bind hanya loopback
+/// 127.0.0.1, akses jauh lewat terowongan SSH saja.
 pub fn mulai_companion(
     alamat: SocketAddr,
     perintah: Arc<dyn Fn(String) -> String + Send + Sync>,

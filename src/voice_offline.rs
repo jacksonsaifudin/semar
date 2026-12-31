@@ -644,9 +644,16 @@ fn shape_frames(pcm: &[i16], sample_rate: u32) -> Vec<Frame> {
         return Vec::new();
     }
     let bands = [100.0f32, 200.0, 350.0, 550.0, 800.0, 1150.0, 1650.0, 2400.0];
+    // Koefisien Goertzel per pita tetap untuk laju sampel ini:
+    // dihitung sekali, bukan per frame.
+    let coeffs = bands.map(|freq| {
+        let omega = 2.0 * std::f32::consts::PI * freq / sample_rate as f32;
+        2.0 * omega.cos()
+    });
     let hann: Vec<f32> = (0..win)
         .map(|n| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * n as f32 / win as f32).cos())
         .collect();
+    let mut normed = vec![0f32; win];
     // Mentah: [energi dB, zcr, daya pita linear x8].
     let mut raw: Vec<[f32; FEATURE_DIM]> = Vec::new();
     let mut start = 0;
@@ -666,14 +673,10 @@ fn shape_frames(pcm: &[i16], sample_rate: u32) -> Vec<Frame> {
             }
         }
         frame[1] = crossings as f32 / win as f32;
-        let normed: Vec<f32> = chunk
-            .iter()
-            .enumerate()
-            .map(|(n, &s)| s as f32 / 32768.0 * hann[n])
-            .collect();
-        for (bi, &freq) in bands.iter().enumerate() {
-            let omega = 2.0 * std::f32::consts::PI * freq / sample_rate as f32;
-            let coeff = 2.0 * omega.cos();
+        for (n, &s) in chunk.iter().enumerate() {
+            normed[n] = s as f32 / 32768.0 * hann[n];
+        }
+        for (bi, &coeff) in coeffs.iter().enumerate() {
             let (mut s1, mut s2) = (0f32, 0f32);
             for &x in &normed {
                 let s0 = x + coeff * s1 - s2;
@@ -807,16 +810,26 @@ pub fn dtw_distance_bounded(a: &[Frame], b: &[Frame], bound: f32) -> f32 {
     let mut cur = vec![inf; m + 1];
     prev[0] = 0.0;
     for i in 1..=n {
-        cur[0] = inf;
+        // Hanya sel di dalam pita yang dihitung; sisanya tetap
+        // tak hingga (diisi ulang tiap baris supaya tidak ada
+        // sisa baris lama yang terbaca sebagai jalur sah).
+        cur.fill(inf);
         let j_lo = (i * m / n).saturating_sub(band).max(1);
         let j_hi = ((i * m / n) + band).min(m);
         let mut row_min = inf;
-        for j in 1..=m {
-            cur[j] = if j < j_lo || j > j_hi {
-                inf
-            } else {
-                frame_dist(&a[i - 1], &b[j - 1]) + prev[j].min(cur[j - 1]).min(prev[j - 1])
-            };
+        let a_frame = &a[i - 1];
+        for j in j_lo..=j_hi {
+            // Min manual: nilai di sini tidak pernah NaN (fitur
+            // hingga, sel di luar pita tak hingga), jadi tidak
+            // perlu semantik NaN `f32::min` per sel.
+            let mut cheapest = prev[j];
+            if cur[j - 1] < cheapest {
+                cheapest = cur[j - 1];
+            }
+            if prev[j - 1] < cheapest {
+                cheapest = prev[j - 1];
+            }
+            cur[j] = frame_dist(a_frame, &b[j - 1]) + cheapest;
             if cur[j] < row_min {
                 row_min = cur[j];
             }
@@ -867,14 +880,32 @@ impl WakeTemplate {
         self.score_features(&frame_features(pcm, sample_rate))
     }
     pub fn score_features(&self, feats: &[Frame]) -> f32 {
-        let mut best = f32::INFINITY;
-        for e in &self.exemplars {
-            let d = dtw_distance_bounded(feats, e, best);
+        self.score_features_bounded(feats, f32::INFINITY)
+    }
+    /// Skor persis bila mengalahkan `cap`; bila tidak, nilai
+    /// di atas `cap` (jarak persisnya tidak dihitung sampai
+    /// selesai). Pemanggil yang hanya mencari templat terdekat
+    /// tidak butuh jarak persis yang sudah kalah.
+    pub fn score_features_bounded(&self, feats: &[Frame], cap: f32) -> f32 {
+        let mut best = cap;
+        let mut beaten = false;
+        // Exemplar dengan panjang terdekat dinilai dulu: skor
+        // minimumnya sama persis, tetapi batas penghentian dini
+        // cepat ketat sehingga exemplar lain berhenti lebih awal.
+        let mut order: Vec<usize> = (0..self.exemplars.len()).collect();
+        order.sort_by_key(|&i| self.exemplars[i].len().abs_diff(feats.len()));
+        for i in order {
+            let d = dtw_distance_bounded(feats, &self.exemplars[i], best);
             if d < best {
                 best = d;
+                beaten = true;
             }
         }
-        best
+        if beaten {
+            best
+        } else {
+            cap + 1.0
+        }
     }
     pub fn is_wake(&self, pcm: &[i16], sample_rate: u32) -> bool {
         self.score(pcm, sample_rate) <= self.threshold
@@ -972,7 +1003,10 @@ impl FallbackTranscriber {
         let feats = frame_features(pcm, sample_rate);
         let mut best: Option<(&str, f32, f32)> = None;
         for p in &self.phrases {
-            let score = p.score_features(&feats);
+            // Frasa berikutnya hanya perlu mengalahkan skor
+            // terbaik sejauh ini; yang kalah berhenti dini.
+            let cap = best.map(|(_, s, _)| s).unwrap_or(f32::INFINITY);
+            let score = p.score_features_bounded(&feats, cap);
             if best.map(|(_, s, _)| score < s).unwrap_or(true) {
                 best = Some((&p.phrase, score, p.threshold));
             }

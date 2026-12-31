@@ -20,7 +20,34 @@ fn bersih(teks: &str) -> String {
             spasi = false;
         }
     }
-    out.trim().chars().take(160).collect()
+    let ringkas = out.trim();
+    if ringkas.chars().count() > 160 {
+        // Pemotongan tidak pernah diam-diam: penanda eksplisit
+        // supaya Bos tahu teks aslinya lebih panjang.
+        let potong: String = ringkas.chars().take(160).collect();
+        format!("{potong}…[terpotong]")
+    } else {
+        ringkas.to_string()
+    }
+}
+
+/// Titik klik yang boleh ditawarkan: hanya elemen terlihat,
+/// aktif, berbingkai sah (lebar/tinggi > 0), dan titik
+/// tengah saturating-nya benar-benar di dalam bingkai.
+pub fn titik_klik_layar(el: &ElementSnapshot) -> Option<(i32, i32)> {
+    if !el.visible || !el.enabled {
+        return None;
+    }
+    let b = el.bounds?;
+    if b.width == 0 || b.height == 0 {
+        return None;
+    }
+    let (x, y) = b.center();
+    if b.contains(x, y) {
+        Some((x, y))
+    } else {
+        None
+    }
 }
 
 fn peran(role: ElementRole) -> &'static str {
@@ -81,11 +108,17 @@ pub fn rincian_layar(
         if nama.is_empty() {
             continue;
         }
+        let titik = match titik_klik_layar(el) {
+            Some((x, y)) => format!(" [klik {x},{y}]"),
+            None if !el.enabled => " [nonaktif]".to_string(),
+            None => String::new(),
+        };
         let label = format!(
-            "{} \"{}\"{}",
+            "{} \"{}\"{}{}",
             peran(el.role),
             nama,
-            if el.focused { " (berfokus)" } else { "" }
+            if el.focused { " (berfokus)" } else { "" },
+            titik
         );
         if !terlihat.contains(&label) {
             terlihat.push(label);

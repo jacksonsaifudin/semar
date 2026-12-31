@@ -39,6 +39,15 @@ impl Bounds {
         if width == 0 || height == 0 || width > MAX_PNG_DIMENSION || height > MAX_PNG_DIMENSION {
             return None;
         }
+        // Tepi kanan/bawah wajib muat di i32: bounds yang
+        // melampaui i32 membuat center/contains/klik jenuh
+        // diam-diam ke koordinat lain, jadi ditolak di sini
+        // (dihitung i64, tidak overflow).
+        if i64::from(x) + i64::from(width) > i64::from(i32::MAX)
+            || i64::from(y) + i64::from(height) > i64::from(i32::MAX)
+        {
+            return None;
+        }
         Some(Self {
             x,
             y,
@@ -246,10 +255,24 @@ impl ElementIdentity {
         sha256_hex(self.canonical().as_bytes())[..12].to_string()
     }
 
+    /// Identitas cukup stabil untuk diaksi: id elemen backend
+    /// tidak kosong, atau bounds persis ada sebagai pembeda
+    /// fisik. Identitas tanpa keduanya (id kosong + bounds
+    /// kosong) hanya menyisakan app/jendela/peran/nama, yang
+    /// bisa cocok ke elemen pengganti bernama sama sesudah
+    /// elemen asli hilang — aksi atas identitas seperti itu
+    /// wajib batal, bukan mengenai penggantinya.
+    pub fn siap_untuk_aksi(&self) -> bool {
+        !self.element_id.trim().is_empty() || self.bounds.is_some()
+    }
+
     /// Apakah snapshot elemen ini adalah elemen yang sama persis
-    /// dengan identitas yang persis.
+    /// dengan identitas yang persis. Identitas yang tidak siap
+    /// aksi tidak pernah cocok ke elemen mana pun, termasuk
+    /// snapshot yang field kosongnya sama persis.
     pub fn matches(&self, element: &ElementSnapshot) -> bool {
-        self.app == element.app
+        self.siap_untuk_aksi()
+            && self.app == element.app
             && self.window_id == element.window_id
             && self.element_id == element.element_id
             && self.role == element.role
@@ -2161,6 +2184,9 @@ pub enum ResolveError {
     Hidden,
     Disabled,
     UnsupportedAction,
+    /// Identitas tanpa id stabil dan tanpa bounds: tidak
+    /// boleh diaksi karena bisa mengenai elemen pengganti.
+    IdentitasTidakStabil,
 }
 
 impl std::fmt::Display for ResolveError {
@@ -2177,6 +2203,12 @@ impl std::fmt::Display for ResolveError {
             ResolveError::Disabled => write!(f, "elemen nonaktif (disabled), tidak tersedia"),
             ResolveError::UnsupportedAction => {
                 write!(f, "elemen tidak mendukung aksi yang diminta")
+            }
+            ResolveError::IdentitasTidakStabil => {
+                write!(
+                    f,
+                    "identitas elemen tidak stabil (tanpa id elemen dan tanpa bounds); aksi batal agar tidak mengenai elemen pengganti"
+                )
             }
         }
     }
@@ -2229,6 +2261,9 @@ pub fn re_resolve_element(
     identity: &ElementIdentity,
     intent: ElementIntent,
 ) -> Result<ElementSnapshot, ResolveError> {
+    if !identity.siap_untuk_aksi() {
+        return Err(ResolveError::IdentitasTidakStabil);
+    }
     // Nama berbahaya/generik dan aplikasi terminal/IDE adalah
     // label risiko; resolusi persis tetap jalan dan aktivasinya
     // langsung jalan identitas elemen persis.

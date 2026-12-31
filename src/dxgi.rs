@@ -47,18 +47,85 @@ pub struct OutputCapture {
 }
 
 /// Pilih output duplikasi dari calon terpasang
-/// (left, top, right, bottom, rotasi): primer (memuat
-/// (0,0)) berrotasi identitas dulu, lalu output identitas
-/// pertama; rotasi non-identitas tidak pernah dipilih
-/// selama ada calon identitas lain.
+/// (left, top, right, bottom, rotasi): HANYA primer
+/// (memuat (0,0)) berrotasi identitas. Tanpa primer
+/// identitas tidak ada pilihan diam-diam ke monitor lain:
+/// pemanggil jatuh ke fallback GDI yang dilabeli apa
+/// adanya / di-crop ke primer, bukan frame monitor lain
+/// yang mengaku primer.
 pub fn pilih_output(calon: &[(i32, i32, i32, i32, u32)]) -> Option<usize> {
     const ROTASI_IDENTITAS: u32 = 1;
-    let identitas = |c: &(i32, i32, i32, i32, u32)| c.4 == ROTASI_IDENTITAS;
-    let primer = |c: &(i32, i32, i32, i32, u32)| c.0 <= 0 && 0 < c.2 && c.1 <= 0 && 0 < c.3;
-    calon
-        .iter()
-        .position(|c| identitas(c) && primer(c))
-        .or_else(|| calon.iter().position(identitas))
+    calon.iter().position(|c| {
+        c.4 == ROTASI_IDENTITAS && c.0 <= 0 && 0 < c.2 && c.1 <= 0 && 0 < c.3
+    })
+}
+
+/// Sumber + origin + geometri nyata satu tangkapan, untuk
+/// label yang mengikuti sumbernya. `primer` hanya benar
+/// bila gambar persis mulai di origin (0,0) monitor primer
+/// (frame GDI layar virtual ber-origin negatif memuat
+/// monitor lain dan tidak pernah berlabel primer).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InfoTangkapan {
+    pub sumber: String,
+    pub origin_x: i32,
+    pub origin_y: i32,
+    pub lebar: u32,
+    pub tinggi: u32,
+    pub primer: bool,
+}
+
+pub fn info_tangkapan(tangkapan: &TangkapanPilot) -> InfoTangkapan {
+    InfoTangkapan {
+        sumber: tangkapan.sumber.clone(),
+        origin_x: tangkapan.gambar.origin_x,
+        origin_y: tangkapan.gambar.origin_y,
+        lebar: tangkapan.gambar.width,
+        tinggi: tangkapan.gambar.height,
+        primer: tangkapan.gambar.origin_x == 0 && tangkapan.gambar.origin_y == 0,
+    }
+}
+
+/// Crop gambar ke area layar (x, y, lebar, tinggi) dalam
+/// koordinat desktop: origin gambar diperhitungkan, area
+/// wajib muat utuh di dalam gambar. Dipakai memotong
+/// fallback GDI layar virtual menjadi monitor primer saja
+/// (area (0,0,lebar_primer,tinggi_primer)).
+pub fn crop_ke_area(
+    gambar: &crate::visual2::RgbaImage,
+    x: i32,
+    y: i32,
+    lebar: u32,
+    tinggi: u32,
+) -> Result<crate::visual2::RgbaImage, String> {
+    if lebar == 0 || tinggi == 0 {
+        return Err("area crop tangkapan berdimensi nol".to_string());
+    }
+    let dx = i64::from(x) - i64::from(gambar.origin_x);
+    let dy = i64::from(y) - i64::from(gambar.origin_y);
+    if dx < 0
+        || dy < 0
+        || dx + i64::from(lebar) > i64::from(gambar.width)
+        || dy + i64::from(tinggi) > i64::from(gambar.height)
+    {
+        return Err(format!(
+            "area primer ({x},{y} {lebar}x{tinggi}) tidak muat di tangkapan {}x{} origin ({},{}); label primer tidak diklaim",
+            gambar.width, gambar.height, gambar.origin_x, gambar.origin_y
+        ));
+    }
+    let (dx, dy) = (dx as usize, dy as usize);
+    let (lebar_usize, tinggi_usize) = (lebar as usize, tinggi as usize);
+    let stride = gambar.width as usize * 4;
+    let mut pixels = Vec::with_capacity(lebar_usize * tinggi_usize * 4);
+    for baris in 0..tinggi_usize {
+        let mulai = (dy + baris) * stride + dx * 4;
+        pixels.extend_from_slice(&gambar.pixels[mulai..mulai + lebar_usize * 4]);
+    }
+    let mut hasil = crate::visual2::RgbaImage::new(lebar, tinggi, pixels)
+        .map_err(|e| format!("hasil crop tangkapan tidak sah: {e}"))?;
+    hasil.origin_x = x;
+    hasil.origin_y = y;
+    Ok(hasil)
 }
 
 #[derive(Default)]
@@ -215,6 +282,33 @@ impl SesiCapture {
 /// Capture satu kali (benchmark): sesi baru, satu frame.
 pub fn tangkap_layar(timeout_ms: u32) -> Result<TangkapanPilot, String> {
     SesiCapture::new().tangkap(timeout_ms)
+}
+
+/// Capture monitor primer saja berukuran persis
+/// (lebar_primer x tinggi_primer di origin (0,0)): frame
+/// DXGI primer dipakai apa adanya bila geometrinya persis,
+/// fallback GDI layar virtual di-crop ke area primer.
+/// Hasil yang tidak bisa dibuktikan persis primer adalah
+/// galat jujur, bukan gambar monitor lain berlabel primer.
+/// Sumber nyata tetap tercatat di `sumber` hasil.
+pub fn tangkap_layar_primer(
+    timeout_ms: u32,
+    lebar_primer: u32,
+    tinggi_primer: u32,
+) -> Result<TangkapanPilot, String> {
+    let tangkapan = tangkap_layar(timeout_ms)?;
+    let info = info_tangkapan(&tangkapan);
+    if info.primer && info.lebar == lebar_primer && info.tinggi == tinggi_primer {
+        return Ok(tangkapan);
+    }
+    let gambar = crop_ke_area(&tangkapan.gambar, 0, 0, lebar_primer, tinggi_primer)?;
+    Ok(TangkapanPilot {
+        gambar,
+        // Dirty rect frame asal tidak berlaku sesudah crop.
+        dirty_native: None,
+        sumber: tangkapan.sumber,
+        capture_ms: tangkapan.capture_ms,
+    })
 }
 
 /// Dirty native untuk frame BARU: kosong berarti OS tidak
@@ -640,7 +734,7 @@ mod windows_dxgi {
                 })
                 .collect();
             let Some(indeks_terpilih) = pilih_output(&ringkasan) else {
-                return Err("semua output DXGI berrotasi bukan identitas; fallback GDI".to_string());
+                return Err("tidak ada output DXGI primer berrotasi identitas; fallback GDI".to_string());
             };
             let (adapter, output, koordinat, _rotasi) = calon.swap_remove(indeks_terpilih);
             // Calon lain dilepas drop (Release) di sini.

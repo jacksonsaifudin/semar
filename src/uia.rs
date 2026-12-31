@@ -696,7 +696,18 @@ mod windows_impl {
         }
     }
 
-    fn pattern_call(pattern: &ComPtr, what: &str) -> Result<(), ElementBackendError> {
+    fn pattern_call(
+        pattern: &ComPtr,
+        what: &str,
+        token: u64,
+    ) -> Result<(), ElementBackendError> {
+        // Berhenti darurat dicek pekerja tepat sebelum
+        // Invoke/Select/Toggle: token generasi yang berubah
+        // sesudah pekerjaan dimulai membatalkan aksi ini
+        // walau resume() sudah menekan flag abort lagi.
+        crate::desktop::cek_token_berhenti_darurat(token).map_err(|reason| {
+            ElementBackendError::new("dihentikan_darurat", reason)
+        })?;
         // SAFETY: pattern antarmuka Invoke/SelectionItem/
         // Toggle hidup; slot 3 masing-masing Invoke/Select/
         // Toggle tanpa argumen per header SDK.
@@ -734,8 +745,18 @@ mod windows_impl {
         (hr >= 0).then_some(value != 0)
     }
 
-    fn value_set(pattern: &ComPtr, text: &str) -> Result<(), ElementBackendError> {
+    fn value_set(
+        pattern: &ComPtr,
+        text: &str,
+        token: u64,
+    ) -> Result<(), ElementBackendError> {
         let bstr = make_bstr(text)?;
+        // Token darurat dicek tepat sebelum SetValue;
+        // BSTR yang sudah dialokasi dibebaskan pada batal.
+        if let Err(reason) = crate::desktop::cek_token_berhenti_darurat(token) {
+            free_bstr(bstr);
+            return Err(ElementBackendError::new("dihentikan_darurat", reason));
+        }
         // SAFETY: pattern Value hidup; slot 3
         // SetValue(BSTR) per header; bstr milik kita dan
         // hidup selama panggilan (provider menyalinnya).
@@ -1109,6 +1130,11 @@ mod windows_impl {
     }
 
     fn run_job(job: Job) -> Result<JobResult, ElementBackendError> {
+        // Token generasi darurat ditangkap di pemanggil
+        // sebelum pekerja jalan; pekerja mengeceknya tepat
+        // sebelum aksi yang tidak bisa ditarik.
+        let token = crate::desktop::token_berhenti_darurat();
+        let aksi = matches!(job, Job::Activate(_) | Job::TypeIn(_, _));
         // Klaim slot satu operasi atomik: tidak ada jendela
         // cek-lalu-tambah yang bisa dilampaui pemanggil lain.
         let mut slots = WORKER_SLOTS.load(Ordering::SeqCst);
@@ -1139,11 +1165,21 @@ mod windows_impl {
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || {
             let _slot_guard = slot_guard;
-            let result = run_job_in_apartment(job);
+            let result = run_job_in_apartment(job, token);
             let _ = sender.send(result);
         });
         match receiver.recv_timeout(Duration::from_millis(ELEMENT_BACKEND_TIMEOUT_MS)) {
             Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) if aksi => {
+                // Timeout aksi bukan kegagalan bersih:
+                // pekerja mungkin sudah memanggil pattern/
+                // SetValue/SendInput sesudah batas tunggu.
+                // Hasil dinyatakan tidak pasti jujur.
+                Err(ElementBackendError::new(
+                    "timeout_tidak_pasti",
+                    "aksi UI Automation melewati batas tunggu; hasil tidak pasti, aksi mungkin sudah berjalan di provider, periksa keadaan elemen sebelum mengulang",
+                ))
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 Err(ElementBackendError::timeout("UI Automation Windows"))
             }
@@ -1154,7 +1190,7 @@ mod windows_impl {
         }
     }
 
-    fn run_job_in_apartment(job: Job) -> Result<JobResult, ElementBackendError> {
+    fn run_job_in_apartment(job: Job, token: u64) -> Result<JobResult, ElementBackendError> {
         // SAFETY: thread pekerja baru ini belum
         // menginisialisasi COM; reserved null dan model
         // multithreaded adalah pemakaian CoInitializeEx
@@ -1165,12 +1201,12 @@ mod windows_impl {
         if hr == RPC_E_CHANGED_MODE {
             // Thread sudah berapartment lain: pakai apa
             // adanya, jangan CoUninitialize milik orang.
-            return run_job_connected(job);
+            return run_job_connected(job, token);
         }
         if hr != S_OK && hr != S_FALSE {
             return Err(hr_error("CoInitializeEx", hr));
         }
-        let result = run_job_connected(job);
+        let result = run_job_connected(job, token);
         // SAFETY: berpasangan dengan CoInitializeEx sukses
         // di thread ini; semua ComPtr pekerjaan sudah
         // jatuh dari cakupan di dalam run_job_connected.
@@ -1181,7 +1217,7 @@ mod windows_impl {
         result
     }
 
-    fn run_job_connected(job: Job) -> Result<JobResult, ElementBackendError> {
+    fn run_job_connected(job: Job, token: u64) -> Result<JobResult, ElementBackendError> {
         match job {
             Job::Windows => {
                 let automation = Automation::connect()?;
@@ -1209,9 +1245,9 @@ mod windows_impl {
                     .collect();
                 Ok(JobResult::Grounding(grounding, truncated))
             }
-            Job::Activate(identity) => activate_connected(&identity).map(|()| JobResult::Unit),
+            Job::Activate(identity) => activate_connected(&identity, token).map(|()| JobResult::Unit),
             Job::TypeIn(identity, text) => {
-                type_connected(&identity, &text).map(|()| JobResult::Unit)
+                type_connected(&identity, &text, token).map(|()| JobResult::Unit)
             }
         }
     }
@@ -1224,6 +1260,12 @@ mod windows_impl {
         enumerated: &'a Enumerated,
         identity: &ElementIdentity,
     ) -> Result<&'a ComPtr, ElementBackendError> {
+        if !identity.siap_untuk_aksi() {
+            return Err(ElementBackendError::new(
+                "identitas_tidak_stabil",
+                "identitas elemen tidak stabil (tanpa id elemen dan tanpa bounds); aksi batal agar tidak mengenai elemen pengganti",
+            ));
+        }
         let matches: Vec<usize> = enumerated
             .elements
             .iter()
@@ -1286,7 +1328,7 @@ mod windows_impl {
         Ok(())
     }
 
-    fn activate_connected(identity: &ElementIdentity) -> Result<(), ElementBackendError> {
+    fn activate_connected(identity: &ElementIdentity, token: u64) -> Result<(), ElementBackendError> {
         let enumerated = enumerate(Automation::connect()?)?;
         let element = find_live(&enumerated, identity)?;
         ensure_foreground(&enumerated)?;
@@ -1294,13 +1336,13 @@ mod windows_impl {
         // lalu Toggle. Tidak ada klik koordinat pengganti:
         // elemen tanpa pattern aktivasi gagal jujur.
         if let Some(pattern) = get_pattern(element, PATTERN_INVOKE) {
-            return pattern_call(&pattern, "IUIAutomationInvokePattern::Invoke");
+            return pattern_call(&pattern, "IUIAutomationInvokePattern::Invoke", token);
         }
         if let Some(pattern) = get_pattern(element, PATTERN_SELECTION_ITEM) {
-            return pattern_call(&pattern, "IUIAutomationSelectionItemPattern::Select");
+            return pattern_call(&pattern, "IUIAutomationSelectionItemPattern::Select", token);
         }
         if let Some(pattern) = get_pattern(element, PATTERN_TOGGLE) {
-            return pattern_call(&pattern, "IUIAutomationTogglePattern::Toggle");
+            return pattern_call(&pattern, "IUIAutomationTogglePattern::Toggle", token);
         }
         Err(ElementBackendError::new(
             "aksi_tidak_didukung",
@@ -1308,7 +1350,7 @@ mod windows_impl {
         ))
     }
 
-    fn type_connected(identity: &ElementIdentity, text: &str) -> Result<(), ElementBackendError> {
+    fn type_connected(identity: &ElementIdentity, text: &str, token: u64) -> Result<(), ElementBackendError> {
         let enumerated = enumerate(Automation::connect()?)?;
         let element = find_live(&enumerated, identity)?;
         ensure_foreground(&enumerated)?;
@@ -1325,7 +1367,7 @@ mod windows_impl {
             // SetValue atomik, lalu baca ulang verifikasi.
             let _ = set_focus(element);
             ensure_foreground(&enumerated)?;
-            value_set(&pattern, text)?;
+            value_set(&pattern, text, token)?;
             // Kolom sandi (IsPassword slot 35) tidak
             // mengembalikan isi aslinya lewat ValuePattern;
             // verifikasi isi dilewati untuknya, pengakuan
@@ -1345,11 +1387,31 @@ mod windows_impl {
         // perintah ketik biasa (penjaga foregroundnya
         // memeriksa penerima sebelum dan sesudah).
         set_focus(element)?;
+        // Fokus elemen persis wajib terbukti (HasKeyboardFocus
+        // elemen ini sendiri), bukan sekadar SetFocus mengaku
+        // sukses: pindah kolom sekelas terdeteksi di sini dan
+        // antar-batch lewat pemeriksa yang sama.
+        let pemeriksa_fokus = || -> Result<(), String> {
+            if get_bool(element, 26) == Some(true) {
+                Ok(())
+            } else {
+                Err(
+                    "fokus keyboard terbaca bukan di kolom target persis; sisa teks dibatalkan"
+                        .to_string(),
+                )
+            }
+        };
+        pemeriksa_fokus().map_err(|reason| {
+            ElementBackendError::new("fokus_tidak_terverifikasi", reason)
+        })?;
         // Fokus bisa memindahkan foreground; periksa ulang
         // tepat sebelum SendInput supaya teks tidak masuk ke
         // jendela lain.
         ensure_foreground(&enumerated)?;
-        crate::desktop::windows_type_text(text)
+        crate::desktop::cek_token_berhenti_darurat(token).map_err(|reason| {
+            ElementBackendError::new("dihentikan_darurat", reason)
+        })?;
+        crate::desktop::windows_type_text_terikat(text, token, &pemeriksa_fokus)
     }
 
     pub fn elements() -> Result<Vec<ElementSnapshot>, ElementBackendError> {

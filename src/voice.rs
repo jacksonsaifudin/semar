@@ -452,11 +452,38 @@ fn spoken_line_redacted(line: &str) -> String {
         }
         // Kata sesudah label rahasia murni huruf ("pasword
         // kucing", "token abc") adalah nilai rahasianya sendiri:
-        // ikut disembunyikan walau bentuknya kata biasa.
+        // ikut disembunyikan walau bentuknya kata biasa. Kata
+        // pengisi di antara label dan nilai ("kata sandi saya
+        // adalah kucing", "token baru saya yaitu anggrek")
+        // tidak mematikan ikatan itu: pengisi ikut tersembunyi
+        // dan kata polos pertama sesudahnya tetap nilai yang
+        // disembunyikan. Pengisi penutup klausa (berakhir
+        // . ! ? ;) tidak meneruskan ikatan ke klausa berikut.
         let inti =
             word.trim_matches(|c| matches!(c, '.' | ',' | ':' | ';' | '!' | '?' | '(' | ')'));
-        sembunyikan_berikutnya =
-            !polos && !inti.is_empty() && inti.chars().all(|c| c.is_alphabetic());
+        let pengisi = !word
+            .trim_end_matches(['\'', '"', ')'])
+            .ends_with(['.', '!', '?', ';'])
+            && (inti.is_empty()
+                || matches!(inti, "=" | "-")
+                || matches!(
+                    inti.to_lowercase().as_str(),
+                    "saya"
+                        | "aku"
+                        | "kamu"
+                        | "anda"
+                        | "adalah"
+                        | "ialah"
+                        | "yaitu"
+                        | "yakni"
+                        | "ini"
+                        | "itu"
+                        | "yang"
+                        | "baru"
+                        | "lama"
+                ));
+        sembunyikan_berikutnya = (sembunyikan_berikutnya && pengisi)
+            || (!polos && !inti.is_empty() && inti.chars().all(|c| c.is_alphabetic()));
     }
     out.join(" ")
 }
@@ -1013,6 +1040,27 @@ mod tests {
             "Gagal: hash aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa salah",
         );
         assert!(!hash.contains("aaaa"));
+        // Nilai kata polos sesudah label rahasia berjarak kata
+        // pengisi tetap tidak dibacakan; rincian sesudah nilai
+        // itu tetap tampil.
+        for (pesan, terlarang) in [
+            ("Kata sandi saya adalah kucing", "kucing"),
+            ("password saya adalah melati", "melati"),
+            ("token baru saya yaitu anggrek", "anggrek"),
+            ("Kata sandi saya, adalah kucing", "kucing"),
+        ] {
+            let spoken = spoken_summary("SEPELE", pesan);
+            assert!(!spoken.contains(terlarang), "{pesan} bocor jadi {spoken}");
+        }
+        let sesudah = spoken_summary(
+            "SEPELE",
+            "Kata sandi saya adalah kucing dan sudah tersimpan",
+        );
+        assert!(!sesudah.contains("kucing"), "{sesudah}");
+        assert!(sesudah.contains("tersimpan"), "{sesudah}");
+        // Kunci jawaban bukan label rahasia yang menelan klausa.
+        let jawaban = spoken_summary("SEPELE", "kunci jawaban soal ini adalah H2O");
+        assert!(jawaban.contains("soal"), "{jawaban}");
     }
 
     #[test]

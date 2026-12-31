@@ -1029,6 +1029,14 @@ impl LearnStore {
     /// Episode serupa secara leksikal atas ucapan termasker
     /// (tumpang tindih token), untuk usulan alias dan bahan
     /// latih masa depan. Deterministik, tanpa model.
+    ///
+    /// Penjaga jawaban basi: pertanyaan intent jelas
+    /// (pengetahuan/hitung/bahasa, pola ibu kota/mata
+    /// uang/terbesar/berasal daerah) hanya serupa dengan
+    /// episode yang intent+entitasnya persis sama; bingkai
+    /// mirip dengan entitas beda bukan episode serupa.
+    /// Perintah biasa wajib tumpang tindih token >= 0,5
+    /// (Jaccard), bukan satu token bingkai saja.
     pub fn episode_serupa(&self, utterance_masked: &str, batas: usize) -> Vec<&EpisodePerintah> {
         let kueri: std::collections::BTreeSet<String> = normalize_key(utterance_masked)
             .split_whitespace()
@@ -1040,14 +1048,20 @@ impl LearnStore {
         let mut peringkat: Vec<(usize, &EpisodePerintah)> = self
             .episode_perintah
             .iter()
+            .filter(|e| {
+                !crate::semantic::cache_beda_intent_entitas(utterance_masked, &e.utterance_masked)
+            })
             .map(|e| {
                 let token: std::collections::BTreeSet<String> = normalize_key(&e.utterance_masked)
                     .split_whitespace()
                     .map(str::to_string)
                     .collect();
-                (kueri.intersection(&token).count(), e)
+                let tumpang = kueri.intersection(&token).count();
+                let gabung = kueri.union(&token).count();
+                (tumpang, gabung, e)
             })
-            .filter(|(skor, _)| *skor > 0)
+            .filter(|(tumpang, gabung, _)| *gabung > 0 && *tumpang * 2 >= *gabung)
+            .map(|(tumpang, _, e)| (tumpang, e))
             .collect();
         peringkat.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.id.cmp(&a.1.id)));
         peringkat.into_iter().take(batas).map(|(_, e)| e).collect()

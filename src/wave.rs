@@ -523,6 +523,7 @@ impl WaveState {
                 .into_iter()
                 .map(|(kunci, nilai, _)| (kunci, nilai))
                 .collect(),
+            memori: Vec::new(),
         }
     }
 

@@ -78,6 +78,40 @@ pub fn posisi_kursor_diharapkan() -> Option<(i32, i32)> {
 use crate::desktop_state::{ElementIdentity, ElementSnapshot, VolumeStatus, WindowSnapshot};
 use crate::grounding::GroundingElement;
 
+/// Generasi berhenti darurat: naik setiap `abort()`. Pekerja
+/// latar (UIA) menangkap token generasi saat pekerjaan
+/// dimulai dan mengeceknya tepat sebelum aksi yang tidak
+/// bisa ditarik (Invoke/Select/Toggle/SetValue/SendInput):
+/// boolean abort saja tidak cukup karena `resume()` sesudah
+/// abort akan menghidupkan lagi pekerjaan lama yang belum
+/// sempat jalan. Token lama tidak pernah sah lagi.
+static GENERASI_DARURAT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Token generasi darurat sekarang, ditangkap sebelum
+/// pekerjaan yang aksinya wajib gugur bila berhenti darurat
+/// ditekan di tengah jalan.
+pub fn token_berhenti_darurat() -> u64 {
+    GENERASI_DARURAT.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Gagal bila berhenti darurat pernah ditekan sesudah token
+/// ditangkap, atau keadaan darurat masih aktif sekarang.
+pub fn cek_token_berhenti_darurat(token: u64) -> Result<(), String> {
+    if token != token_berhenti_darurat() || ABORT.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(
+            "dihentikan darurat sebelum aksi dijalankan; aksi dibatalkan".to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Catat berhenti darurat: generasi naik (token pekerjaan
+/// lama gugur permanen) dan flag abort menyala.
+fn catat_berhenti_darurat() {
+    GENERASI_DARURAT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    ABORT.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MouseButton {
     Left,
@@ -86,6 +120,16 @@ pub enum MouseButton {
 }
 
 impl MouseButton {
+    /// Kode tombol xdotool/X11: kiri 1, tengah 2, kanan 3.
+    /// Klik tengah didukung backend, bukan ditolak.
+    pub fn kode_x11(&self) -> &'static str {
+        match self {
+            MouseButton::Left => "1",
+            MouseButton::Middle => "2",
+            MouseButton::Right => "3",
+        }
+    }
+
     pub fn label(&self) -> &'static str {
         match self {
             MouseButton::Left => "kiri",
@@ -116,6 +160,225 @@ impl VolumeAction {
     }
 }
 
+/// Keadaan volume dua kanal (0..=65535 per kanal) + bisu
+/// terpisah bila backend bisa membacanya (`None` = backend
+/// tidak punya bisu terpisah yang terbaca, mis. WinMM).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeadaanVolume {
+    pub kiri: u16,
+    pub kanan: u16,
+    pub bisu_terpisah: Option<bool>,
+}
+
+impl KeadaanVolume {
+    /// Persen yang dilaporkan: kanal terkeras, bukan
+    /// rata-rata (rata-rata menyembunyikan kanal yang masih
+    /// keras saat keseimbangan miring).
+    pub fn persen(&self) -> u16 {
+        let maks = u32::from(self.kiri.max(self.kanan));
+        ((maks * 100 + 32767) / 65535) as u16
+    }
+    pub fn bisu(&self) -> bool {
+        self.bisu_terpisah
+            .unwrap_or(self.kiri == 0 && self.kanan == 0)
+    }
+}
+
+/// Skala dua kanal ke persen sasaran sambil mempertahankan
+/// rasio keseimbangan: kanal terkeras mendarat di sasaran,
+/// kanal lain ikut sebanding. Dua kanal nol -> sama rata.
+pub fn skala_kanal_volume(kiri: u16, kanan: u16, persen: u8) -> (u16, u16) {
+    let target = (u32::from(persen.min(100)) * 65535 + 50) / 100;
+    let maks = u32::from(kiri.max(kanan));
+    if maks == 0 {
+        return (target as u16, target as u16);
+    }
+    let skala = |v: u16| ((u32::from(v) * target + maks / 2) / maks).min(65535) as u16;
+    (skala(kiri), skala(kanan))
+}
+
+/// Backend volume yang bisa diuji dengan backend palsu:
+/// baca keadaan, tulis level dua kanal, atur bisu terpisah
+/// (`Ok(false)` = tidak tersedia di backend ini).
+pub trait BackendVolume {
+    fn baca_volume(&mut self) -> Result<KeadaanVolume, String>;
+    fn tulis_volume(&mut self, kiri: u16, kanan: u16) -> Result<(), String>;
+    fn atur_bisu_terpisah(&mut self, _bisu: bool) -> Result<bool, String> {
+        Ok(false)
+    }
+}
+
+/// Toleransi verifikasi volume (persen): pembulatan kanal
+/// dan langkah perangkat keras kecil ditoleransi, selisih
+/// lebih dari ini berarti sasaran tidak tercapai.
+pub const TOLERANSI_VOLUME_PERSEN: u16 = 2;
+
+/// Persen volume sasaran wajib 0..=100. Di atas 100 ditolak
+/// jujur, tidak dijepit diam-diam ke 100 (pactl bisa 150%
+/// dan mengklaim 100% sesudahnya akan bohong).
+pub fn validasi_persen_volume(percent: u8) -> Result<u8, String> {
+    if percent > 100 {
+        return Err(format!(
+            "persen volume {percent} di atas 100; ditolak, tidak dijepit diam-diam"
+        ));
+    }
+    Ok(percent)
+}
+
+/// Sasaran persen naik/turun dari persen terbaca sekarang.
+pub fn sasaran_volume_persen(sekarang: u16, action: VolumeAction) -> u16 {
+    match action {
+        VolumeAction::Up => sekarang.saturating_add(5).min(100),
+        VolumeAction::Down => sekarang.saturating_sub(5),
+        _ => sekarang.min(100),
+    }
+}
+
+/// Apakah persen terbaca sesudah aksi berada di sasaran
+/// ±toleransi. Dipakai semua backend (palsu/WinMM/pactl/
+/// macOS) supaya verifikasinya satu aturan.
+pub fn volume_tercapai(terbaca: u16, sasaran: u16) -> bool {
+    terbaca.abs_diff(sasaran) <= TOLERANSI_VOLUME_PERSEN
+}
+
+/// Jalankan satu aksi volume dengan verifikasi baca-balik
+/// terhadap sasaran persis ±toleransi, bukan sekadar arah
+/// berubah. `simpan` memegang level+keseimbangan sebelum
+/// bisu: bisu menyimpan level lalu menolkan (atau memakai
+/// bisu terpisah tanpa menyentuh level), nyala memulihkan
+/// level tersimpan itu persis (bukan 30% tetap; 30% hanya
+/// jalan terakhir bila dibisukan di luar SEMAR tanpa
+/// simpanan). Turun TIDAK melepas bisu: menurunkan volume
+/// saat bisu tetap bisu. Naik ke level terdengar melepas
+/// bisu terpisah. Keadaan awal yang tidak terbaca adalah
+/// galat sebelum aksi apa pun (tidak terverifikasi), dan
+/// keadaan akhir di luar sasaran adalah galat jujur.
+pub fn jalankan_volume<B: BackendVolume>(
+    backend: &mut B,
+    action: VolumeAction,
+    simpan: &mut Option<(u16, u16)>,
+) -> Result<KeadaanVolume, String> {
+    let awal = backend.baca_volume().map_err(|e| {
+        format!("volume sebelum aksi tidak terbaca, aksi tidak dijalankan agar tidak diklaim terverifikasi: {e}")
+    })?;
+    // Sasaran persen untuk verifikasi akhir; None = sasaran
+    // dinilai dari keadaan bisu/level persis di bawah.
+    let mut sasaran: Option<u16> = None;
+    let mut level_pulih: Option<(u16, u16)> = None;
+    match action {
+        VolumeAction::Up | VolumeAction::Down => {
+            let persen = sasaran_volume_persen(awal.persen(), action);
+            sasaran = Some(persen);
+            // Level nol karena bisu SEMAR: rasio keseimbangan
+            // dari simpanan sebelum bisu, bukan diratakan.
+            let (basis_kiri, basis_kanan) = if awal.kiri == 0 && awal.kanan == 0 {
+                simpan.unwrap_or((0, 0))
+            } else {
+                (awal.kiri, awal.kanan)
+            };
+            let (kiri, kanan) = skala_kanal_volume(basis_kiri, basis_kanan, persen as u8);
+            backend.tulis_volume(kiri, kanan)?;
+            if action == VolumeAction::Up && persen > 0 {
+                // Naik ke level terdengar melepas bisu
+                // terpisah. Turun tidak pernah melepas bisu.
+                let _ = backend.atur_bisu_terpisah(false)?;
+            }
+        }
+        VolumeAction::Mute => {
+            // Simpan level+keseimbangan sebelum apa pun
+            // dinolkan/dibisukan, selama levelnya memang
+            // terdengar; simpanan lama tidak ditimpa nol.
+            if awal.kiri > 0 || awal.kanan > 0 {
+                *simpan = Some((awal.kiri, awal.kanan));
+            }
+            if !backend.atur_bisu_terpisah(true)? {
+                backend.tulis_volume(0, 0)?;
+            }
+        }
+        VolumeAction::Unmute => {
+            let _terpisah = backend.atur_bisu_terpisah(false)?;
+            if awal.kiri == 0 && awal.kanan == 0 {
+                let (kiri, kanan) = simpan
+                    .take()
+                    .unwrap_or_else(|| skala_kanal_volume(0, 0, 30));
+                level_pulih = Some((kiri, kanan));
+                backend.tulis_volume(kiri, kanan)?;
+            }
+        }
+        VolumeAction::MuteToggle => {
+            let kini_bisu = awal.bisu();
+            return jalankan_volume(
+                backend,
+                if kini_bisu {
+                    VolumeAction::Unmute
+                } else {
+                    VolumeAction::Mute
+                },
+                simpan,
+            );
+        }
+    }
+    let akhir = backend.baca_volume()?;
+    let toleransi_kanal = 65535u32 / 50; // ±2 persen per kanal
+    let cocok = match action {
+        VolumeAction::Mute => akhir.bisu(),
+        VolumeAction::Unmute => {
+            !akhir.bisu()
+                && akhir.persen() > 0
+                && level_pulih.is_none_or(|(kiri, kanan)| {
+                    u32::from(akhir.kiri).abs_diff(u32::from(kiri)) <= toleransi_kanal
+                        && u32::from(akhir.kanan).abs_diff(u32::from(kanan)) <= toleransi_kanal
+                })
+        }
+        VolumeAction::Up => {
+            sasaran.is_some_and(|s| volume_tercapai(akhir.persen(), s))
+                && (akhir.persen() == 0 || !akhir.bisu())
+        }
+        VolumeAction::Down => {
+            sasaran.is_some_and(|s| volume_tercapai(akhir.persen(), s))
+                // Bisu terpisah yang tadinya menyala wajib
+                // tetap menyala sesudah turun.
+                && (awal.bisu_terpisah != Some(true) || akhir.bisu_terpisah == Some(true))
+        }
+        VolumeAction::MuteToggle => unreachable!(),
+    };
+    if !cocok {
+        return Err(format!(
+            "volume {} tidak terverifikasi: terbaca {}%{} sesudah aksi{}",
+            action.label(),
+            akhir.persen(),
+            if akhir.bisu() { " (bisu)" } else { "" },
+            sasaran.map_or_else(String::new, |s| format!(" (sasaran {s}%)"))
+        ));
+    }
+    Ok(akhir)
+}
+
+/// Persen tiap kanal dari keluaran `pactl get-sink-volume`
+/// ("front-left: 32768 / 50% / ..., front-right: ... / 25%").
+/// Hanya baris Volume pertama; baris balance tidak ikut.
+pub fn persen_kanal_pactl(raw: &str) -> Vec<u16> {
+    let baris = raw.lines().next().unwrap_or("");
+    let mut out = Vec::new();
+    let mut sisa = baris;
+    while let Some(pos) = sisa.find('%') {
+        let sebelum = &sisa[..pos];
+        let angka: String = sebelum
+            .chars()
+            .rev()
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        if let Ok(n) = angka.parse::<u16>() {
+            out.push(n.min(150));
+        }
+        sisa = &sisa[pos + 1..];
+    }
+    out
+}
+
 /// Aksi media pemutar aktif. Daftar tetap, bukan teks bebas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaAction {
@@ -143,6 +406,44 @@ impl MediaAction {
 pub struct BatteryInfo {
     pub percent: u8,
     pub status: String,
+}
+
+/// Keadaan wifi terbaca dari sistem: SSID terhubung bila ada.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WifiInfo {
+    pub ssid: Option<String>,
+}
+
+/// Urai keluaran `netsh wlan show interfaces`: baris SSID
+/// (bukan BSSID) adalah jaringan terhubung; tanpa baris SSID
+/// berarti tidak terhubung.
+pub fn parse_netsh_wifi_ssid(raw: &str) -> Option<Option<String>> {
+    let mut ada_antarmuka = false;
+    for line in raw.lines() {
+        let Some((kunci, nilai)) = line.split_once(':') else {
+            continue;
+        };
+        let kunci = kunci.trim().to_ascii_lowercase();
+        if kunci == "name" || kunci == "state" || kunci == "ssid" {
+            ada_antarmuka = true;
+        }
+        if kunci == "ssid" {
+            let ssid = nilai.trim();
+            if !ssid.is_empty() {
+                return Some(Some(ssid.to_string()));
+            }
+        }
+    }
+    ada_antarmuka.then_some(None)
+}
+
+/// Urai keluaran `nmcli -t -f active,ssid dev wifi`: baris
+/// `yes:<ssid>` adalah jaringan terhubung.
+pub fn parse_nmcli_wifi_ssid(raw: &str) -> Option<String> {
+    raw.lines().find_map(|line| {
+        let ssid = line.strip_prefix("yes:")?.trim();
+        (!ssid.is_empty()).then(|| ssid.to_string())
+    })
 }
 
 /// Halaman pengaturan yang boleh dibuka. Daftar tetap, bukan teks bebas.
@@ -184,6 +485,201 @@ impl SettingsPage {
     }
 }
 
+/// Ikatan target klik berkoordinat dari resolusi: jendela
+/// yang dimaksud pemanggil, bukan sekadar titik layar.
+/// Semua field opsional; field yang terisi wajib cocok
+/// persis dengan jendela di bawah penunjuk tepat sebelum
+/// klik, field kosong tidak dinilai. Ikatan kosong sama
+/// sekali berarti tanpa ikatan (klik koordinat biasa yang
+/// tetap dijaga identitas jendela bawah penunjuknya stabil
+/// antar-klik oleh backend).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IkatanTargetKlik {
+    /// Id jendela backend: `hwnd:<angka>` Windows, id X11
+    /// desimal/heksa Linux.
+    pub window_id: Option<String>,
+    pub process_id: Option<u32>,
+    /// Citra proses penuh (path), dibandingkan tidak peka
+    /// huruf besar/kecil dan pemisah path.
+    pub process_image: Option<String>,
+    /// Kelas/aplikasi jendela (WM_CLASS / kelas Windows).
+    pub app: Option<String>,
+}
+
+impl IkatanTargetKlik {
+    pub fn kosong(&self) -> bool {
+        self.window_id.is_none()
+            && self.process_id.is_none()
+            && self.process_image.is_none()
+            && self.app.is_none()
+    }
+
+    /// Apakah jendela teramati di bawah penunjuk adalah
+    /// target terikat ini. Field terikat yang tidak terbaca
+    /// di pengamatan berarti tidak cocok (fail-closed),
+    /// bukan dianggap cocok.
+    pub fn cocok(&self, teramati: &IkatanTargetKlik) -> bool {
+        fn normal_id(raw: &str) -> String {
+            let raw = raw.trim().to_ascii_lowercase();
+            let angka = raw
+                .strip_prefix("hwnd:")
+                .or_else(|| raw.strip_prefix("0x"))
+                .unwrap_or(&raw);
+            u64::from_str_radix(angka, if raw.starts_with("0x") { 16 } else { 10 })
+                .map(|n| n.to_string())
+                .unwrap_or(raw)
+        }
+        fn normal_path(raw: &str) -> String {
+            raw.trim().replace('/', "\\").to_ascii_lowercase()
+        }
+        if let Some(id) = &self.window_id {
+            match &teramati.window_id {
+                Some(teramati_id) if normal_id(id) == normal_id(teramati_id) => {}
+                _ => return false,
+            }
+        }
+        if let Some(pid) = self.process_id {
+            if pid == 0 || teramati.process_id != Some(pid) {
+                return false;
+            }
+        }
+        if let Some(image) = &self.process_image {
+            match &teramati.process_image {
+                Some(teramati_image)
+                    if !image.trim().is_empty()
+                        && normal_path(image) == normal_path(teramati_image) => {}
+                _ => return false,
+            }
+        }
+        if let Some(app) = &self.app {
+            match &teramati.app {
+                Some(teramati_app)
+                    if !app.trim().is_empty()
+                        && app.trim().eq_ignore_ascii_case(teramati_app.trim()) => {}
+                _ => return false,
+            }
+        }
+        true
+    }
+}
+
+/// Batas klik beruntun satu perintah. Nol bukan klik
+/// (ditolak, tidak dibulatkan jadi satu) dan jumlah raksasa
+/// ditolak sebelum kursor bergerak.
+pub const MAKS_KLIK_BERUNTUN: u32 = 20;
+/// Batas gulir satu perintah (klik roda).
+pub const MAKS_GULIR_KLIK: i32 = 100;
+
+pub fn validasi_jumlah_klik(count: u32) -> Result<u32, String> {
+    if count == 0 {
+        return Err("jumlah klik nol; tidak ada klik yang dijalankan".to_string());
+    }
+    if count > MAKS_KLIK_BERUNTUN {
+        return Err(format!(
+            "jumlah klik {count} melewati batas {MAKS_KLIK_BERUNTUN}; ditolak sebelum kursor bergerak"
+        ));
+    }
+    Ok(count)
+}
+
+pub fn validasi_gulir(clicks: i32) -> Result<i32, String> {
+    if clicks == 0 {
+        return Err("gulir nol klik; tidak ada gulir yang dijalankan".to_string());
+    }
+    if clicks.unsigned_abs() > MAKS_GULIR_KLIK as u32 {
+        return Err(format!(
+            "gulir {clicks} klik melewati batas {MAKS_GULIR_KLIK}; ditolak"
+        ));
+    }
+    Ok(clicks)
+}
+
+/// Urai keluaran AppleScript `get volume settings` macOS:
+/// "output volume:50, input volume:75, alert volume:100,
+/// output muted:false". `None` = tidak terbaca.
+pub fn parse_volume_macos(raw: &str) -> Option<(u16, bool)> {
+    let mut persen = None;
+    let mut bisu = None;
+    for bagian in raw.split(',') {
+        let (kunci, nilai) = bagian.split_once(':')?;
+        match kunci.trim() {
+            "output volume" => {
+                let n: u16 = nilai.trim().parse().ok()?;
+                if n > 100 {
+                    return None;
+                }
+                persen = Some(n);
+            }
+            "output muted" => {
+                bisu = Some(match nilai.trim() {
+                    "true" => true,
+                    "false" => false,
+                    _ => return None,
+                });
+            }
+            _ => {}
+        }
+    }
+    Some((persen?, bisu?))
+}
+
+/// Geometri monitor primer dari keluaran `xrandr --query`:
+/// baris "HDMI-1 connected primary 1920x1080+0+0 ...".
+/// Mengembalikan (x, y, lebar, tinggi). Tanpa baris primer
+/// yang terbaca: `None`, pemanggil gagal jujur daripada
+/// melabeli tangkapan semua monitor sebagai primer.
+pub fn parse_xrandr_primer(raw: &str) -> Option<(i32, i32, u32, u32)> {
+    for baris in raw.lines() {
+        if !baris.contains(" connected primary ") {
+            continue;
+        }
+        for token in baris.split_whitespace() {
+            // Bentuk: LEBARxTINGGI+X+Y (offset bisa negatif).
+            let Some((ukuran, sisa)) = token.split_once('x') else {
+                continue;
+            };
+            let Ok(lebar) = ukuran.parse::<u32>() else {
+                continue;
+            };
+            // Tinggi diikuti +X+Y; pisahkan di '+'/'-' pertama
+            // sesudah angka tinggi.
+            let mut potong = sisa.splitn(2, ['+', '-']);
+            let Some(tinggi_raw) = potong.next() else {
+                continue;
+            };
+            let Ok(tinggi) = tinggi_raw.parse::<u32>() else {
+                continue;
+            };
+            let Some(offset) = potong.next() else {
+                continue;
+            };
+            let tanda_x = if sisa[tinggi_raw.len()..].starts_with('-') {
+                -1
+            } else {
+                1
+            };
+            let mut offset_bagian = offset.splitn(2, ['+', '-']);
+            let (Some(x_raw), Some(y_raw)) = (offset_bagian.next(), offset_bagian.next())
+            else {
+                continue;
+            };
+            let tanda_y = if offset[x_raw.len()..].starts_with('-') {
+                -1
+            } else {
+                1
+            };
+            let x = tanda_x * x_raw.parse::<i32>().ok()?;
+            let y = tanda_y * y_raw.parse::<i32>().ok()?;
+            if lebar == 0 || tinggi == 0 {
+                return None;
+            }
+            return Some((x, y, lebar, tinggi));
+        }
+        return None;
+    }
+    None
+}
+
 /// Backend kontrol desktop. Pengujian memakai pencatat; produksi
 /// memakai `SystemDesktop`.
 pub trait Desktop: Send + Sync {
@@ -217,6 +713,28 @@ pub trait Desktop: Send + Sync {
         count: u32,
         at: Option<(i32, i32)>,
     ) -> Result<(), String>;
+    /// Klik berkoordinat terikat target hasil resolusi:
+    /// backend wajib membandingkan jendela di bawah penunjuk
+    /// dengan ikatan ini tepat sebelum tiap klik dan
+    /// membatalkan bila bukan target itu. Ikatan kosong =
+    /// klik biasa. Backend yang belum bisa membandingkan
+    /// ikatan gagal jujur, tidak mengabaikannya diam-diam.
+    fn click_mouse_terikat(
+        &self,
+        button: MouseButton,
+        count: u32,
+        at: Option<(i32, i32)>,
+        ikatan: &IkatanTargetKlik,
+    ) -> Result<(), String> {
+        validasi_jumlah_klik(count)?;
+        if ikatan.kosong() {
+            return self.click_mouse(button, count, at);
+        }
+        Err(
+            "backend desktop ini belum bisa membandingkan ikatan target klik; klik terikat dibatalkan"
+                .to_string(),
+        )
+    }
     /// Positif = gulir ke bawah, negatif = ke atas (satuan klik roda).
     fn scroll(&self, clicks: i32) -> Result<(), String>;
     fn focus_app(&self, name: &str) -> Result<(), String>;
@@ -229,6 +747,12 @@ pub trait Desktop: Send + Sync {
     /// Snapshot semua jendela yang terlihat.
     fn windows(&self) -> Result<Vec<WindowSnapshot>, String> {
         Err("daftar jendela belum tersedia di backend desktop ini".to_string())
+    }
+    /// Daftar jendela beserta status terpotong enumerasi:
+    /// daftar parsial tidak boleh mengaku lengkap. Bawaan:
+    /// tidak terpotong yang diketahui backend ini.
+    fn windows_with_truncation(&self) -> Result<(Vec<WindowSnapshot>, bool), String> {
+        Ok((self.windows()?, false))
     }
     /// Jendela yang sedang berfokus, bila ada.
     fn active_window(&self) -> Result<Option<WindowSnapshot>, String> {
@@ -447,6 +971,9 @@ pub trait Desktop: Send + Sync {
     fn battery_status(&self) -> Result<BatteryInfo, String> {
         Err("baterai belum bisa dibaca di platform ini".to_string())
     }
+    fn wifi_status(&self) -> Result<WifiInfo, String> {
+        Err("keadaan wifi belum bisa dibaca di backend desktop ini".to_string())
+    }
     /// Byte PNG jendela `window_id` persis yang terikat
     /// target persis. Backend tidak boleh mengambil ulang jendela
     /// fokus sendiri: fokus bisa pindah sesudah pemeriksaan
@@ -504,6 +1031,10 @@ where
     Guard: FnMut() -> Result<(), String>,
     Click: FnMut() -> Result<(), String>,
 {
+    // Jumlah klik divalidasi sebelum kursor bergerak:
+    // nol tidak dibulatkan jadi satu klik, jumlah raksasa
+    // tidak dijalankan sebagian.
+    validasi_jumlah_klik(count)?;
     let saved = match at {
         Some((x, y)) => {
             let saved = save()?;
@@ -519,7 +1050,7 @@ where
         }
         None => None,
     };
-    for _ in 0..count.max(1) {
+    for _ in 0..count {
         // Penolakan pemeriksa dan kegagalan klik sama-sama keluar
         // lewat pemulihan posisi lama; `click()?` langsung akan
         // meninggalkan kursor di tujuan saat klik gagal di tengah.
@@ -566,10 +1097,14 @@ fn normalize_window_name(raw: &str) -> String {
 }
 
 /// Skor cocok query ke satu jendela; `None` = tidak cocok.
-/// Urutan kekuatan: judul persis > nama proses persis > judul
-/// diawali > proses diawali > judul mengandung > proses
-/// mengandung. Query kosong tidak pernah cocok (tidak boleh
-/// menangkap jendela pertama secara acak).
+/// Tier PROSES selalu di atas tier JUDUL: judul bisa
+/// dipalsukan aplikasi lain (jendela berjudul persis
+/// "chrome" dari proses apa pun), citra proses tidak.
+/// Urutan: proses persis (90) > proses diawali (85) >
+/// proses mengandung (80) > judul persis (70) > judul
+/// diawali (60) > judul mengandung (50). Substring proses
+/// tidak pernah berskor persis. Query kosong tidak pernah
+/// cocok (tidak boleh menangkap jendela pertama acak).
 pub fn window_match_score(query: &str, candidate: &WindowCandidate) -> Option<u8> {
     let query = normalize_window_name(query);
     if query.is_empty() {
@@ -577,21 +1112,34 @@ pub fn window_match_score(query: &str, candidate: &WindowCandidate) -> Option<u8
     }
     let title = candidate.title.trim().to_lowercase();
     let process = normalize_window_name(&candidate.process_image);
-    if title == query {
-        Some(100)
-    } else if !process.is_empty() && process == query {
+    if !process.is_empty() && process == query {
         Some(90)
-    } else if title.starts_with(&query) {
-        Some(70)
     } else if !process.is_empty() && process.starts_with(&query) {
+        Some(85)
+    } else if !process.is_empty() && process.contains(&query) {
+        Some(80)
+    } else if title == query {
+        Some(70)
+    } else if title.starts_with(&query) {
         Some(60)
     } else if title.contains(&query) {
         Some(50)
-    } else if !process.is_empty() && process.contains(&query) {
-        Some(40)
     } else {
         None
     }
+}
+
+/// Apakah query cocok PERSIS ke nama proses kandidat
+/// (bukan judul, bukan substring proses).
+pub fn proses_cocok_persis(query: &str, candidate: &WindowCandidate) -> bool {
+    let query = normalize_window_name(query);
+    !query.is_empty()
+        && !candidate.process_image.trim().is_empty()
+        && normalize_window_name(&candidate.process_image) == query
+}
+
+fn normal_citra_proses(raw: &str) -> String {
+    raw.trim().replace('/', "\\").to_lowercase()
 }
 
 /// Indeks kandidat terbaik untuk difokuskan: skor tertinggi,
@@ -609,35 +1157,35 @@ pub fn pick_window_match(query: &str, candidates: &[WindowCandidate]) -> Option<
     best.map(|(index, _)| index)
 }
 
-/// Indeks jendela yang diminta tutup untuk query ini. Kecocokan
-/// kuat (judul/proses persis, skor >= 90) menutup semua jendela
-/// sekuat itu — "tutup chrome" menutup semua jendela Chrome.
-/// Kecocokan lemah (substring) hanya menutup satu yang terbaik,
-/// agar substring umum tidak menyapu banyak jendela sekaligus.
+/// Indeks jendela yang diminta tutup untuk query ini.
+/// Tutup-SEMUA hanya untuk kecocokan proses persis dengan
+/// citra proses penuh yang sama persis: "tutup chrome"
+/// menutup semua jendela dari citra chrome.exe yang sama,
+/// tetapi jendela aplikasi lain yang berjudul "chrome"
+/// (spoof judul) dan proses bernama mirip (substring,
+/// mis. chrome-helper) tidak ikut tertutup. Bila ada
+/// beberapa citra berbeda yang nama prosesnya sama persis
+/// (chrome.exe dari dua folder), hanya kelompok citra
+/// jendela teratas yang ditutup. Tanpa kecocokan proses
+/// persis, hanya satu jendela terbaik yang ditutup agar
+/// substring umum tidak menyapu banyak jendela.
 pub fn close_window_matches(query: &str, candidates: &[WindowCandidate]) -> Vec<usize> {
-    let scored: Vec<(usize, u8)> = candidates
+    let persis: Vec<usize> = candidates
         .iter()
         .enumerate()
-        .filter_map(|(index, candidate)| {
-            window_match_score(query, candidate).map(|score| (index, score))
-        })
+        .filter(|(_, candidate)| proses_cocok_persis(query, candidate))
+        .map(|(index, _)| index)
         .collect();
-    let Some(best) = scored.iter().map(|(_, score)| *score).max() else {
-        return Vec::new();
-    };
-    if best >= 90 {
-        scored
+    if let Some(&pertama) = persis.first() {
+        let citra = normal_citra_proses(&candidates[pertama].process_image);
+        return persis
             .into_iter()
-            .filter(|(_, score)| *score >= 90)
-            .map(|(index, _)| index)
-            .collect()
-    } else {
-        scored
-            .into_iter()
-            .find(|(_, score)| *score == best)
-            .map(|(index, _)| vec![index])
-            .unwrap_or_default()
+            .filter(|&index| normal_citra_proses(&candidates[index].process_image) == citra)
+            .collect();
     }
+    pick_window_match(query, candidates)
+        .map(|index| vec![index])
+        .unwrap_or_default()
 }
 
 /// Unit UTF-16 maksimum per batch SendInput saat mengetik di
@@ -689,7 +1237,9 @@ pub fn window_snapshot_still_matches(
 pub fn mouse_path(from: (i32, i32), to: (i32, i32)) -> Vec<(i32, i32)> {
     let dx = i64::from(to.0) - i64::from(from.0);
     let dy = i64::from(to.1) - i64::from(from.1);
-    let distance = ((dx * dx + dy * dy) as f64).sqrt();
+    // hypot f64: dx*dx i64 overflow (panic debug / wrap
+    // release) untuk selisih koordinat ekstrem i32.
+    let distance = (dx as f64).hypot(dy as f64);
     if distance < 24.0 {
         return vec![to];
     }
@@ -700,7 +1250,10 @@ pub fn mouse_path(from: (i32, i32), to: (i32, i32)) -> Vec<(i32, i32)> {
         let eased = t * t * (3.0 - 2.0 * t);
         let x = f64::from(from.0) + dx as f64 * eased;
         let y = f64::from(from.1) + dy as f64 * eased;
-        let point = (x.round() as i32, y.round() as i32);
+        let point = (
+            x.round().clamp(i32::MIN as f64, i32::MAX as f64) as i32,
+            y.round().clamp(i32::MIN as f64, i32::MAX as f64) as i32,
+        );
         if path.last() != Some(&point) {
             path.push(point);
         }
@@ -719,6 +1272,32 @@ pub fn mouse_path(from: (i32, i32), to: (i32, i32)) -> Vec<(i32, i32)> {
 pub fn cursor_arrived(actual: (i32, i32), target: (i32, i32)) -> bool {
     (i64::from(actual.0) - i64::from(target.0)).abs() <= 2
         && (i64::from(actual.1) - i64::from(target.1)).abs() <= 2
+}
+
+/// Indeks kejadian "down" yang benar-benar terkirim pada
+/// SendInput parsial dan belum punya pasangan "up" yang
+/// ikut terkirim, urutan terbalik (lepas yang terakhir
+/// ditekan lebih dulu). `down[i]` = kejadian ke-i adalah
+/// penekanan (tombol mouse/keyboard tanpa flag up);
+/// kejadian up yang terkirim memasangkan down terakhir
+/// yang belum berpasangan. Hasilnya daftar down yang
+/// wajib dikompensasi up supaya tombol tidak tertinggal
+/// tertekan. Nilai kejadian: 1 = down, -1 = up, 0 = lain
+/// (roda/gerak, tidak memasangkan apa pun).
+pub fn down_terkirim_tanpa_up(kejadian: &[i8], terkirim: usize) -> Vec<usize> {
+    let terkirim = terkirim.min(kejadian.len());
+    let mut belum: Vec<usize> = Vec::new();
+    for (index, &jenis) in kejadian.iter().enumerate().take(terkirim) {
+        match jenis {
+            1 => belum.push(index),
+            -1 => {
+                belum.pop();
+            }
+            _ => {}
+        }
+    }
+    belum.reverse();
+    belum
 }
 
 /// Batas unit UTF-16 clipboard (2 MiB teks): cukup untuk teks
@@ -1277,6 +1856,47 @@ fn pointer_target_allowed() -> Result<(), String> {
     Err(unknown())
 }
 
+/// Identitas jendela di bawah penunjuk Linux (id + pid +
+/// kelas) untuk dibandingkan dengan ikatan target klik dan
+/// kestabilan antar-klik. Field yang tidak terbaca kosong;
+/// perbandingan ikatan memperlakukannya tidak cocok.
+#[cfg(target_os = "linux")]
+fn pointer_identity() -> Result<IkatanTargetKlik, String> {
+    reject_wayland("klik")?;
+    let unknown = || "jendela di bawah kursor tidak bisa dikenali; klik gagal teknis".to_string();
+    let location = capture("xdotool", &["getmouselocation", "--shell"]).ok_or_else(unknown)?;
+    let id = location
+        .lines()
+        .find_map(|l| l.strip_prefix("WINDOW="))
+        .ok_or_else(unknown)?
+        .trim()
+        .to_string();
+    if !crate::desktop_state::is_valid_x11_window_id(&id) {
+        return Err(unknown());
+    }
+    let app = capture("xprop", &["-id", &id, "WM_CLASS"])
+        .and_then(|raw| crate::desktop_state::parse_wm_class(&raw));
+    let process_id = capture("xprop", &["-id", &id, "_NET_WM_PID"])
+        .and_then(|raw| crate::desktop_state::parse_xprop_pid(&raw))
+        .flatten()
+        .filter(|pid| *pid != 0);
+    Ok(IkatanTargetKlik {
+        window_id: Some(id),
+        process_id,
+        process_image: None,
+        app,
+    })
+}
+
+/// Posisi kursor Linux terbaca sekarang.
+#[cfg(target_os = "linux")]
+fn cursor_pos_linux() -> Result<(i32, i32), String> {
+    let location = capture_result("xdotool", &["getmouselocation", "--shell"])
+        .map_err(|_| "posisi kursor tidak terbaca".to_string())?;
+    crate::desktop_state::parse_mouse_location_shell(&location)
+        .ok_or_else(|| "posisi kursor tidak terbaca".to_string())
+}
+
 /// Pemeriksaan anak jendela di bawah penunjuk: kegagalan alat
 /// membaca properti apa pun membuat klik gagal teknis (hanya
 /// properti WM_CLASS yang memang absen — `not found.` dengan kode
@@ -1372,21 +1992,19 @@ pub fn hidden_pty_fd_suspect(
 #[cfg(target_os = "linux")]
 fn holds_pty(owner: u32) -> bool {
     use std::os::unix::fs::MetadataExt;
-    let parents: Vec<(u32, u32)> = std::fs::read_dir("/proc")
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| {
-            let pid: u32 = e.file_name().to_str()?.parse().ok()?;
-            let stat = std::fs::read_to_string(e.path().join("stat")).ok()?;
-            let ppid = stat.rsplit_once(')')?.1.split_whitespace().nth(1)?;
-            Some((pid, ppid.parse().ok()?))
-        })
-        .collect();
+    // Dulu daftar (pid, ppid) SELURUH /proc dibangun di muka pada
+    // setiap panggilan — dan penjaga klik memanggil ini per anak
+    // jendela, jadi satu klik di mesin ramai memindai /proc
+    // berkali-kali (durasi membengkak di loop terbebani).
+    // Sekarang: periksa pemilik dulu, keturunan ditelusuri lewat
+    // /proc/<pid>/task/*/children; pindai penuh hanya cadangan
+    // bila berkas children tidak terbaca (konfigurasi kernel /
+    // izin), dibangun malas sekali dan dipakai ulang.
     let my_uid = std::fs::metadata("/proc/self").map(|m| m.uid()).ok();
+    let mut parents: Option<Vec<(u32, u32)>> = None;
     let mut queue = vec![owner];
     let mut index = 0;
-    while index < queue.len() {
+    while index < queue.len() && queue.len() <= 4096 {
         let pid = queue[index];
         index += 1;
         match std::fs::read_dir(format!("/proc/{pid}/fd")) {
@@ -1419,9 +2037,42 @@ fn holds_pty(owner: u32) -> bool {
                 }
             }
         }
-        for (child, parent) in &parents {
-            if *parent == pid && !queue.contains(child) {
-                queue.push(*child);
+        // Anak langsung dari berkas children tiap thread pemilik.
+        let mut anak: Vec<u32> = Vec::new();
+        let mut children_terbaca = false;
+        if let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) {
+            for task in tasks.flatten() {
+                if let Ok(isi) = std::fs::read_to_string(task.path().join("children")) {
+                    children_terbaca = true;
+                    anak.extend(isi.split_whitespace().filter_map(|t| t.parse::<u32>().ok()));
+                }
+            }
+        }
+        if !children_terbaca {
+            // Cadangan: pindai ppid seluruh /proc sekali saja.
+            let parents = parents.get_or_insert_with(|| {
+                std::fs::read_dir("/proc")
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .filter_map(|e| {
+                        let pid: u32 = e.file_name().to_str()?.parse().ok()?;
+                        let stat = std::fs::read_to_string(e.path().join("stat")).ok()?;
+                        let ppid = stat.rsplit_once(')')?.1.split_whitespace().nth(1)?;
+                        Some((pid, ppid.parse().ok()?))
+                    })
+                    .collect()
+            });
+            anak.extend(
+                parents
+                    .iter()
+                    .filter(|(_, parent)| *parent == pid)
+                    .map(|(child, _)| *child),
+            );
+        }
+        for child in anak {
+            if !queue.contains(&child) {
+                queue.push(child);
             }
         }
     }
@@ -1431,7 +2082,7 @@ fn holds_pty(owner: u32) -> bool {
 #[cfg(target_os = "linux")]
 impl Desktop for SystemDesktop {
     fn abort(&self) {
-        ABORT.store(true, std::sync::atomic::Ordering::SeqCst);
+        catat_berhenti_darurat();
     }
     fn resume(&self) {
         ABORT.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -1486,7 +2137,18 @@ impl Desktop for SystemDesktop {
             // Tanpa --sync: xdotool menunggu selamanya bila posisi tak berubah.
             // `--`: koordinat negatif bukan flag xdotool.
             &["mousemove", "--", &x.to_string(), &y.to_string()],
-        )
+        )?;
+        // Verifikasi posisi akhir terbaca: kursor yang
+        // terjepit tepi layar/digeser pengguna tidak boleh
+        // dilaporkan tiba di tujuan.
+        let actual = cursor_pos_linux()?;
+        if !cursor_arrived(actual, (x, y)) {
+            return Err(format!(
+                "kursor tidak tiba di ({x}, {y}); terbaca di ({}, {}), gerakan dibatalkan",
+                actual.0, actual.1
+            ));
+        }
+        Ok(())
     }
     fn click_mouse(
         &self,
@@ -1494,28 +2156,34 @@ impl Desktop for SystemDesktop {
         count: u32,
         at: Option<(i32, i32)>,
     ) -> Result<(), String> {
+        self.click_mouse_terikat(button, count, at, &IkatanTargetKlik::default())
+    }
+    fn click_mouse_terikat(
+        &self,
+        button: MouseButton,
+        count: u32,
+        at: Option<(i32, i32)>,
+        ikatan: &IkatanTargetKlik,
+    ) -> Result<(), String> {
+        validasi_jumlah_klik(count)?;
         // Klik tengah (tempel clipboard) BERISIKO (label audit) langsung jalan aksi
         // persis; backend menjalankannya langsung.
-        let code = match button {
-            MouseButton::Left => "1",
-            MouseButton::Middle => "2",
-            MouseButton::Right => "3",
-        };
+        let code = button.kode_x11();
         // Klik mendarat di bawah penunjuk, bukan di jendela berfokus.
         // Berkoordinat: posisi lama disimpan sebelum pindah dan
         // dipulihkan bila pemeriksaan di tujuan menolak.
+        // Guard sebelum tiap klik: posisi akhir wajib target,
+        // jendela bawah penunjuk wajib lolos pemeriksaan,
+        // wajib cocok ikatan resolusi bila ada, dan wajib
+        // jendela yang sama dengan klik pertama urutan ini.
+        let teramati_pertama = std::cell::RefCell::new(None::<IkatanTargetKlik>);
         click_with_cursor_restore(
             at,
             count,
             || {
                 reject_wayland("klik")?;
-                let location = capture_result("xdotool", &["getmouselocation", "--shell"])
-                    .map_err(|_| {
-                        "posisi kursor tidak terbaca; klik berkoordinat ditolak".to_string()
-                    })?;
-                crate::desktop_state::parse_mouse_location_shell(&location).ok_or_else(|| {
-                    "posisi kursor tidak terbaca; klik berkoordinat ditolak".to_string()
-                })
+                cursor_pos_linux()
+                    .map_err(|_| "posisi kursor tidak terbaca; klik berkoordinat ditolak".to_string())
             },
             |x, y| self.move_mouse(x, y),
             |x, y| {
@@ -1526,11 +2194,42 @@ impl Desktop for SystemDesktop {
                     &["mousemove", "--", &x.to_string(), &y.to_string()],
                 )
             },
-            pointer_target_allowed,
+            || {
+                if let Some(target) = at {
+                    let actual = cursor_pos_linux()?;
+                    if !cursor_arrived(actual, target) {
+                        return Err(format!(
+                            "kursor tidak tiba di koordinat klik ({}, {}); terbaca di ({}, {}), klik dibatalkan",
+                            target.0, target.1, actual.0, actual.1
+                        ));
+                    }
+                }
+                pointer_target_allowed()?;
+                let teramati = pointer_identity()?;
+                if !ikatan.kosong() && !ikatan.cocok(&teramati) {
+                    return Err(
+                        "jendela di bawah kursor bukan target terikat hasil resolusi; klik dibatalkan"
+                            .to_string(),
+                    );
+                }
+                let mut pertama = teramati_pertama.borrow_mut();
+                match &*pertama {
+                    None => *pertama = Some(teramati),
+                    Some(sebelumnya) if sebelumnya.window_id != teramati.window_id => {
+                        return Err(
+                            "jendela di bawah kursor berganti di tengah urutan klik; sisa klik dibatalkan"
+                                .to_string(),
+                        );
+                    }
+                    _ => {}
+                }
+                Ok(())
+            },
             || run_fixed("xdotool", &["click", code]),
         )
     }
     fn scroll(&self, clicks: i32) -> Result<(), String> {
+        validasi_gulir(clicks)?;
         // Roda mendarat di jendela bawah kursor: terminal/HUD ditolak.
         pointer_target_allowed()?;
         let code = if clicks >= 0 { "5" } else { "4" };
@@ -1549,17 +2248,30 @@ impl Desktop for SystemDesktop {
         // Nama dicocokkan harfiah: metakarakter regex di-escape agar
         // tidak menangkap jendela lain (defense-in-depth).
         let pattern = format!("^{}$", crate::desktop_state::escape_regex_literal(name));
-        run_fixed(
+        let ids = capture(
             "xdotool",
-            &[
-                "search",
-                "--class",
-                "--classname",
-                &pattern,
-                "windowactivate",
-                "--sync",
-            ],
+            &["search", "--onlyvisible", "--class", "--classname", &pattern],
         )
+        .ok_or_else(|| format!("jendela {name} tidak ditemukan"))?;
+        let ids: Vec<&str> = ids
+            .split_whitespace()
+            .filter(|id| crate::desktop_state::is_valid_x11_window_id(id))
+            .collect();
+        let Some(&target) = ids.first() else {
+            return Err(format!("jendela {name} tidak ditemukan"));
+        };
+        run_fixed("xdotool", &["windowactivate", "--sync", target])?;
+        // Baca balik: fokus terbaca wajib jendela target itu,
+        // bukan sekadar perintah terkirim.
+        for _ in 0..10 {
+            if capture("xdotool", &["getwindowfocus"]).as_deref() == Some(target) {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        Err(format!(
+            "permintaan fokus {name} terkirim tetapi jendela berfokus terbaca bukan targetnya; tidak terverifikasi"
+        ))
     }
     fn close_app(&self, name: &str) -> Result<(), String> {
         reject_wayland("tutup aplikasi")?;
@@ -1581,35 +2293,115 @@ impl Desktop for SystemDesktop {
             ],
         )
         .ok_or_else(|| format!("jendela {name} tidak ditemukan"))?;
+        let semua: Vec<&str> = ids
+            .split_whitespace()
+            .filter(|id| crate::desktop_state::is_valid_x11_window_id(id))
+            .collect();
+        let terpotong = semua.len() > 100;
         let mut closed = 0usize;
         let mut last_err = None;
-        for raw in ids.split_whitespace().take(100) {
-            if crate::desktop_state::is_valid_x11_window_id(raw) {
-                if let Some(id) = crate::desktop_state::parse_x11_window_id(raw) {
-                    match run_fixed("wmctrl", &["-i", "-c", &format!("0x{id:08x}")]) {
-                        Ok(()) => closed += 1,
-                        Err(e) => last_err = Some(e),
-                    }
+        for raw in semua.iter().take(100) {
+            if let Some(id) = crate::desktop_state::parse_x11_window_id(raw) {
+                match run_fixed("wmctrl", &["-i", "-c", &format!("0x{id:08x}")]) {
+                    Ok(()) => closed += 1,
+                    Err(e) => last_err = Some(e),
                 }
             }
         }
         if closed == 0 {
             return Err(last_err.unwrap_or_else(|| format!("jendela {name} tidak ditemukan")));
         }
+        if terpotong {
+            return Err(format!(
+                "permintaan tutup terkirim ke {closed} jendela {name}, tetapi enumerasi terpotong di 100 dari {} jendela; sisanya belum diminta tutup",
+                semua.len()
+            ));
+        }
+        // Ok di sini berarti permintaan tutup terkirim;
+        // jendela bisa masih ada (dialog simpan) dan
+        // pemanggil memverifikasi hilangnya dari snapshot.
         Ok(())
     }
     fn volume(&self, action: VolumeAction) -> Result<(), String> {
+        // Bisu terpisah pactl (level tidak disentuh), lalu
+        // verifikasi baca-balik terhadap sasaran persis
+        // ±toleransi. Keadaan sebelum yang tidak terbaca
+        // membatalkan sebelum aksi: hasilnya tidak akan
+        // pernah diklaim terverifikasi.
+        let sebelum = self.volume_status().map_err(|e| {
+            format!("volume sebelum aksi tidak terbaca, aksi tidak dijalankan agar tidak diklaim terverifikasi: {e}")
+        })?;
+        let sasaran = sasaran_volume_persen(sebelum.percent, action);
         match action {
-            VolumeAction::Up => run_fixed("pactl", &["set-sink-volume", "@DEFAULT_SINK@", "+5%"]),
-            VolumeAction::Down => run_fixed("pactl", &["set-sink-volume", "@DEFAULT_SINK@", "-5%"]),
-            VolumeAction::Mute => run_fixed("pactl", &["set-sink-mute", "@DEFAULT_SINK@", "1"]),
-            VolumeAction::Unmute => run_fixed("pactl", &["set-sink-mute", "@DEFAULT_SINK@", "0"]),
+            VolumeAction::Up | VolumeAction::Down => {
+                // Per kanal sebanding dari persen kanal
+                // terbaca, supaya keseimbangan tidak diratakan.
+                let raw = capture("pactl", &["get-sink-volume", "@DEFAULT_SINK@"])
+                    .ok_or("pactl tidak bisa membaca volume per kanal")?;
+                let kanal = persen_kanal_pactl(&raw);
+                let maks = kanal.iter().copied().max().unwrap_or(0);
+                let tujuan: Vec<String> = if kanal.is_empty() || maks == 0 {
+                    vec![format!("{sasaran}%")]
+                } else {
+                    kanal
+                        .iter()
+                        .map(|c| {
+                            let v = (u32::from(*c) * u32::from(sasaran)
+                                + u32::from(maks) / 2)
+                                / u32::from(maks);
+                            format!("{v}%")
+                        })
+                        .collect()
+                };
+                let mut args: Vec<&str> = vec!["set-sink-volume", "@DEFAULT_SINK@"];
+                args.extend(tujuan.iter().map(String::as_str));
+                run_fixed("pactl", &args)?;
+                if action == VolumeAction::Up && sasaran > 0 {
+                    // Naik melepas bisu; turun tidak pernah.
+                    run_fixed("pactl", &["set-sink-mute", "@DEFAULT_SINK@", "0"])?;
+                }
+            }
+            VolumeAction::Mute => run_fixed("pactl", &["set-sink-mute", "@DEFAULT_SINK@", "1"])?,
+            VolumeAction::Unmute => {
+                run_fixed("pactl", &["set-sink-mute", "@DEFAULT_SINK@", "0"])?;
+                if sebelum.percent == 0 {
+                    // Bisu dilepas tetapi level nol tetap
+                    // senyap: naikkan ke 30% supaya ada suara.
+                    run_fixed("pactl", &["set-sink-volume", "@DEFAULT_SINK@", "30%"])?;
+                }
+            }
             VolumeAction::MuteToggle => {
-                run_fixed("pactl", &["set-sink-mute", "@DEFAULT_SINK@", "toggle"])
+                run_fixed("pactl", &["set-sink-mute", "@DEFAULT_SINK@", "toggle"])?
             }
         }
+        let sesudah = self.volume_status()?;
+        let cocok = match action {
+            VolumeAction::Mute => sesudah.muted,
+            VolumeAction::Unmute => !sesudah.muted && sesudah.percent > 0,
+            VolumeAction::MuteToggle => sesudah.muted != sebelum.muted,
+            VolumeAction::Up => {
+                volume_tercapai(sesudah.percent, sasaran) && !sesudah.muted
+            }
+            VolumeAction::Down => {
+                volume_tercapai(sesudah.percent, sasaran)
+                    && (!sebelum.muted || sesudah.muted)
+            }
+        };
+        if !cocok {
+            return Err(format!(
+                "volume {} tidak terverifikasi: terbaca {}%{} sesudah aksi (sasaran {}%)",
+                action.label(),
+                sesudah.percent,
+                if sesudah.muted { " (bisu)" } else { "" },
+                sasaran
+            ));
+        }
+        Ok(())
     }
     fn windows(&self) -> Result<Vec<WindowSnapshot>, String> {
+        Ok(self.windows_with_truncation()?.0)
+    }
+    fn windows_with_truncation(&self) -> Result<(Vec<WindowSnapshot>, bool), String> {
         reject_wayland("daftar jendela")?;
         use crate::desktop_state::{parse_geometry_shell, parse_wm_class, MAX_WINDOW_TITLE_BYTES};
         // xdotool wajib ada; tanpa itu gagal jelas, bukan daftar kosong.
@@ -1617,8 +2409,10 @@ impl Desktop for SystemDesktop {
         let ids = capture("xdotool", &["search", "--onlyvisible", "--name", ".*"])
             .ok_or("xdotool tidak bisa membaca jendela (layar X11 mungkin tidak tersedia)")?;
         let focused_id = capture("xdotool", &["getwindowfocus"]).unwrap_or_default();
+        let semua_id: Vec<&str> = ids.split_whitespace().collect();
+        let terpotong = semua_id.len() > 200;
         let mut windows = Vec::new();
-        for id in ids.split_whitespace().take(200) {
+        for id in semua_id.into_iter().take(200) {
             // Id bukan numerik tidak pernah diteruskan sebagai argumen.
             if !crate::desktop_state::is_valid_x11_window_id(id) {
                 continue;
@@ -1638,7 +2432,7 @@ impl Desktop for SystemDesktop {
                 bounds,
             });
         }
-        Ok(windows)
+        Ok((windows, terpotong))
     }
     fn elements(&self) -> Result<Vec<ElementSnapshot>, String> {
         crate::atspi::elements().map_err(|e| e.to_string())
@@ -1662,28 +2456,58 @@ impl Desktop for SystemDesktop {
         Ok((grounding, truncated))
     }
     fn activate_element(&self, identity: &ElementIdentity) -> Result<(), String> {
+        if !identity.siap_untuk_aksi() {
+            return Err(
+                "identitas elemen tidak stabil (tanpa id elemen dan tanpa bounds); aktivasi batal agar tidak mengenai elemen pengganti"
+                    .to_string(),
+            );
+        }
         crate::atspi::activate(identity).map_err(|e| e.to_string())
     }
     fn type_in_element(&self, identity: &ElementIdentity, text: &str) -> Result<(), String> {
+        if !identity.siap_untuk_aksi() {
+            return Err(
+                "identitas elemen tidak stabil (tanpa id elemen dan tanpa bounds); ketik batal agar tidak mengenai kolom pengganti"
+                    .to_string(),
+            );
+        }
         crate::atspi::type_in(identity, text).map_err(|e| e.to_string())
     }
     fn screenshot_png(&self) -> Result<Vec<u8>, String> {
         reject_wayland("tangkap layar")?;
-        // ImageMagick `import` menulis PNG ke stdout; tanpa shell dan
-        // tanpa berkas sementara. Wayland tidak didukung jalur ini.
+        // Monitor primer saja: geometri primer dari xrandr,
+        // lalu crop persis area itu. Tanpa geometri primer
+        // terbaca, tangkapan semua monitor tidak dilabeli
+        // primer — gagal jujur.
+        let raw = capture_result("xrandr", &["--query"]).map_err(|e| {
+            format!("geometri monitor primer tidak terbaca (butuh xrandr): {e}")
+        })?;
+        let (x, y, w, h) = parse_xrandr_primer(&raw).ok_or(
+            "monitor primer tidak terbaca dari xrandr; tangkapan tidak dilabeli primer",
+        )?;
+        let crop = format!("{w}x{h}{x:+}{y:+}");
         capture_bytes(
             "import",
-            &["-window", "root", "png:-"],
+            &["-window", "root", "-crop", &crop, "+repage", "png:-"],
             crate::desktop_state::MAX_SCREENSHOT_BYTES,
         )
     }
     fn screenshot_gray(&self) -> Result<Option<crate::visual::GrayImage>, String> {
         reject_wayland("tangkap layar")?;
+        // Area monitor primer saja (sama seperti screenshot_png)
+        // supaya koordinat grounding tidak bergeser monitor lain.
+        let raw = capture_result("xrandr", &["--query"]).map_err(|e| {
+            format!("geometri monitor primer tidak terbaca (butuh xrandr): {e}")
+        })?;
+        let (x, y, w, h) = parse_xrandr_primer(&raw).ok_or(
+            "monitor primer tidak terbaca dari xrandr; tangkapan grayscale dibatalkan",
+        )?;
+        let crop = format!("{w}x{h}{x:+}{y:+}");
         // ImageMagick `import` menulis PGM ke stdout: format yang
         // dibaca decoder visual murni Rust tanpa dependensi PNG.
         let bytes = capture_bytes(
             "import",
-            &["-window", "root", "pgm:-"],
+            &["-window", "root", "-crop", &crop, "+repage", "pgm:-"],
             crate::desktop_state::MAX_SCREENSHOT_BYTES,
         )?;
         crate::visual::decode_pgm(&bytes)
@@ -1746,7 +2570,17 @@ impl Desktop for SystemDesktop {
         if !crate::desktop_state::is_valid_x11_window_id(id) {
             return Err("id jendela tidak sah; aktivasi ditolak".to_string());
         }
-        run_fixed("xdotool", &["windowactivate", "--sync", id])
+        run_fixed("xdotool", &["windowactivate", "--sync", id])?;
+        for _ in 0..10 {
+            if capture("xdotool", &["getwindowfocus"]).as_deref() == Some(id) {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        Err(
+            "permintaan aktivasi jendela terkirim tetapi fokus terbaca bukan jendela itu; tidak terverifikasi"
+                .to_string(),
+        )
     }
     fn close_window(&self, id: &str) -> Result<(), String> {
         reject_wayland("tutup jendela")?;
@@ -1758,16 +2592,53 @@ impl Desktop for SystemDesktop {
         })?;
         let numeric: u64 = crate::desktop_state::parse_x11_window_id(id)
             .ok_or_else(|| "id jendela tidak sah; tutup ditolak".to_string())?;
+        // Jendela wajib masih ada sebelum diminta tutup.
+        if capture_result("xdotool", &["getwindowname", id]).is_err() {
+            return Err("jendela yang diminta tutup sudah tidak ada".to_string());
+        }
         // wmctrl -c hanya MEMINTA tutup: aplikasi bisa menampilkan
-        // dialog simpan, data tidak dihancurkan diam-diam.
+        // dialog simpan, data tidak dihancurkan diam-diam. Ok =
+        // permintaan terkirim; pemanggil memverifikasi hilangnya.
         run_fixed("wmctrl", &["-i", "-c", &format!("0x{numeric:08x}")])
     }
     fn set_volume_percent(&self, percent: u8) -> Result<(), String> {
-        run_fixed(
-            "pactl",
-            &["set-sink-volume", "@DEFAULT_SINK@", &format!("{percent}%")],
-        )
-        .map_err(|e| format!("volume {percent} persen tidak tercapai: {e}"))
+        let percent = validasi_persen_volume(percent)?;
+        // Per kanal sebanding supaya keseimbangan tidak
+        // diratakan: kanal terkeras ke sasaran, lain ikut.
+        let raw = capture("pactl", &["get-sink-volume", "@DEFAULT_SINK@"])
+            .ok_or("pactl tidak bisa membaca volume untuk atur persen")?;
+        let kanal = persen_kanal_pactl(&raw);
+        let maks = kanal.iter().copied().max().unwrap_or(0);
+        let sasaran: Vec<String> = if kanal.is_empty() || maks == 0 {
+            vec![format!("{percent}%")]
+        } else {
+            kanal
+                .iter()
+                .map(|c| {
+                    let v = (u32::from(*c) * u32::from(percent) + u32::from(maks) / 2)
+                        / u32::from(maks);
+                    format!("{v}%")
+                })
+                .collect()
+        };
+        let mut args: Vec<&str> = vec!["set-sink-volume", "@DEFAULT_SINK@"];
+        args.extend(sasaran.iter().map(String::as_str));
+        run_fixed("pactl", &args)
+            .map_err(|e| format!("volume {percent} persen tidak tercapai: {e}"))?;
+        if percent > 0 {
+            run_fixed("pactl", &["set-sink-mute", "@DEFAULT_SINK@", "0"])
+                .map_err(|e| format!("volume {percent} persen tidak tercapai: {e}"))?;
+        }
+        let terbaca = self.volume_status()?;
+        if !volume_tercapai(terbaca.percent, u16::from(percent))
+            || (percent > 0 && terbaca.muted)
+        {
+            return Err(format!(
+                "volume diatur ke {percent}% tetapi terbaca {}%",
+                terbaca.percent
+            ));
+        }
+        Ok(())
     }
     fn brightness_percent(&self) -> Result<u8, String> {
         let raw = capture_result("brightnessctl", &["-m"])
@@ -1980,6 +2851,13 @@ impl Desktop for SystemDesktop {
                 .to_string(),
         )
     }
+    fn wifi_status(&self) -> Result<WifiInfo, String> {
+        let raw = capture_result("nmcli", &["-t", "-f", "active,ssid", "dev", "wifi"])
+            .map_err(|e| format!("keadaan wifi tidak bisa dibaca: {e}"))?;
+        Ok(WifiInfo {
+            ssid: parse_nmcli_wifi_ssid(&raw),
+        })
+    }
     fn screenshot_window_png(&self, window_id: &str) -> Result<Vec<u8>, String> {
         // Id terikat target divalidasi sebelum proses apa pun
         // dijalankan, lalu dipakai apa adanya sebagai argumen
@@ -2076,38 +2954,109 @@ fn xdotool_key(combo: &str) -> String {
 }
 
 #[cfg(target_os = "macos")]
+/// Identitas aplikasi aktif macOS (nama + unix id proses)
+/// dari System Events. `None` field = tidak terbaca.
+fn identitas_aplikasi_aktif_macos() -> Result<(String, String), String> {
+    let raw = capture_result(
+        "osascript",
+        &[
+            "-e",
+            "tell application \"System Events\" to set p to first application process whose frontmost is true",
+            "-e",
+            "return (name of p) & \"|\" & (unix id of p)",
+        ],
+    )
+    .map_err(|e| format!("identitas aplikasi aktif macOS tidak terbaca: {e}"))?;
+    let (nama, pid) = raw
+        .rsplit_once('|')
+        .ok_or_else(|| "identitas aplikasi aktif macOS tidak bisa diurai".to_string())?;
+    if nama.trim().is_empty() || pid.trim().parse::<u32>().is_err() {
+        return Err("identitas aplikasi aktif macOS tidak bisa diurai".to_string());
+    }
+    Ok((nama.trim().to_string(), pid.trim().to_string()))
+}
+
+#[cfg(target_os = "macos")]
+fn volume_macos() -> Result<(u16, bool), String> {
+    let raw = capture_result("osascript", &["-e", "get volume settings"])
+        .map_err(|e| format!("volume macOS tidak terbaca: {e}"))?;
+    parse_volume_macos(&raw)
+        .ok_or_else(|| "keluaran volume macOS tidak bisa diurai".to_string())
+}
+
+#[cfg(target_os = "macos")]
 impl Desktop for SystemDesktop {
     fn abort(&self) {
-        ABORT.store(true, std::sync::atomic::Ordering::SeqCst);
+        catat_berhenti_darurat();
     }
     fn resume(&self) {
         ABORT.store(false, std::sync::atomic::Ordering::SeqCst);
     }
     fn keyboard_guard(&self) -> Result<(), String> {
-        // Identitas jendela fokus belum terbaca di platform ini
-        // (residu jujur); aksi yang sudah langsung jalan persis tetap
-        // dijalankan lewat osascript, bukan ditolak policy.
-        Ok(())
+        // Identitas aplikasi aktif wajib terbaca; tanpa itu
+        // penerima ketikan tidak dikenal.
+        identitas_aplikasi_aktif_macos().map(|_| ())
     }
     fn type_text(&self, text: &str) -> Result<(), String> {
-        // Teks lewat argv, bukan disisipkan ke skrip.
-        run_fixed(
-            "osascript",
-            &[
-                "-e",
-                "on run argv",
-                "-e",
-                "tell application \"System Events\" to keystroke (item 1 of argv)",
-                "-e",
-                "end run",
-                "--",
-                text,
-            ],
-        )
+        // Identitas aplikasi aktif diikat sebelum ketik dan
+        // dicek ulang antar-potongan kecil: aplikasi yang
+        // berganti di tengah ketikan membatalkan sisanya.
+        // Residu jujur: potongan teks masih lewat argv
+        // osascript (terlihat daftar proses pengguna yang
+        // sama). Jalur tanpa argv yang setara tidak ada di
+        // AppleScript keystroke: stdin osascript adalah
+        // skripnya, clipboard mengubah clipboard pemilik,
+        // berkas sementara menulis teks ke disk. Teks tidak
+        // pernah disisipkan ke skrip.
+        let diharapkan = identitas_aplikasi_aktif_macos()?;
+        let mut potongan = String::new();
+        let mut jumlah = 0usize;
+        let mut kirim = |potongan: &str| -> Result<(), String> {
+            if identitas_aplikasi_aktif_macos()? != diharapkan {
+                return Err(
+                    "aplikasi aktif berganti saat mengetik; sisa teks dibatalkan".to_string(),
+                );
+            }
+            run_fixed(
+                "osascript",
+                &[
+                    "-e",
+                    "on run argv",
+                    "-e",
+                    "tell application \"System Events\" to keystroke (item 1 of argv)",
+                    "-e",
+                    "end run",
+                    "--",
+                    potongan,
+                ],
+            )
+        };
+        for ch in text.chars() {
+            potongan.push(ch);
+            jumlah += 1;
+            if jumlah >= 16 {
+                kirim(&potongan)?;
+                potongan.clear();
+                jumlah = 0;
+            }
+        }
+        if !potongan.is_empty() {
+            kirim(&potongan)?;
+        }
+        if identitas_aplikasi_aktif_macos()? != diharapkan {
+            return Err(
+                "aplikasi aktif berganti saat mengetik; hasil ketikan tidak pasti".to_string(),
+            );
+        }
+        Ok(())
     }
     fn press_key(&self, combo: &str) -> Result<(), String> {
         let code = mac_key_code(combo)
             .ok_or_else(|| format!("tombol '{combo}' belum didukung di macOS"))?;
+        let diharapkan = identitas_aplikasi_aktif_macos()?;
+        if identitas_aplikasi_aktif_macos()? != diharapkan {
+            return Err("aplikasi aktif berganti sebelum tombol ditekan; dibatalkan".to_string());
+        }
         run_fixed(
             "osascript",
             &[
@@ -2122,12 +3071,14 @@ impl Desktop for SystemDesktop {
     fn click_mouse(
         &self,
         _button: MouseButton,
-        _count: u32,
+        count: u32,
         _at: Option<(i32, i32)>,
     ) -> Result<(), String> {
+        validasi_jumlah_klik(count)?;
         Err("kontrol mouse macOS belum tersedia di SEMAR".to_string())
     }
-    fn scroll(&self, _clicks: i32) -> Result<(), String> {
+    fn scroll(&self, clicks: i32) -> Result<(), String> {
+        validasi_gulir(clicks)?;
         Err("gulir macOS belum tersedia di SEMAR".to_string())
     }
     fn focus_app(&self, name: &str) -> Result<(), String> {
@@ -2156,7 +3107,19 @@ impl Desktop for SystemDesktop {
                 "--",
                 name,
             ],
-        )
+        )?;
+        // Baca balik aplikasi aktif wajib bernama target.
+        for _ in 0..10 {
+            if let Ok((aktif, _)) = identitas_aplikasi_aktif_macos() {
+                if aktif.eq_ignore_ascii_case(name.trim()) {
+                    return Ok(());
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        Err(format!(
+            "permintaan fokus {name} terkirim tetapi aplikasi aktif terbaca bukan itu; tidak terverifikasi"
+        ))
     }
     fn close_app(&self, name: &str) -> Result<(), String> {
         // Sama: `quit` hanya untuk aplikasi yang sudah berjalan,
@@ -2183,34 +3146,105 @@ impl Desktop for SystemDesktop {
                 "--",
                 name,
             ],
-        )
+        )?;
+        // Baca balik: aplikasi wajib tidak berjalan lagi.
+        // Masih berjalan (dialog simpan) = permintaan
+        // terkirim belum terverifikasi, dinyatakan jujur.
+        for _ in 0..10 {
+            let berjalan = capture_result(
+                "osascript",
+                &[
+                    "-e",
+                    "on run argv",
+                    "-e",
+                    "return application (item 1 of argv) is running",
+                    "-e",
+                    "end run",
+                    "--",
+                    name,
+                ],
+            );
+            if berjalan.as_deref() == Ok("false") {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        Err(format!(
+            "permintaan tutup {name} terkirim tetapi aplikasi masih berjalan terbaca; belum terverifikasi tertutup"
+        ))
     }
     fn volume(&self, action: VolumeAction) -> Result<(), String> {
+        // Baca sebelum wajib: tanpa itu hasil tidak diklaim
+        // terverifikasi dan aksi tidak dijalankan.
+        let (sebelum, bisu_sebelum) = volume_macos().map_err(|e| {
+            format!("volume sebelum aksi tidak terbaca, aksi tidak dijalankan agar tidak diklaim terverifikasi: {e}")
+        })?;
+        let sasaran = sasaran_volume_persen(sebelum, action);
         let script = match action {
-            VolumeAction::Up => {
-                "set volume output volume (output volume of (get volume settings) + 6)"
-            }
-            VolumeAction::Down => {
-                "set volume output volume (output volume of (get volume settings) - 6)"
-            }
-            VolumeAction::Mute => "set volume output muted true",
-            VolumeAction::Unmute => "set volume output muted false",
+            VolumeAction::Up => format!("set volume output volume {sasaran}"),
+            VolumeAction::Down => format!("set volume output volume {sasaran}"),
+            VolumeAction::Mute => "set volume output muted true".to_string(),
+            VolumeAction::Unmute => "set volume output muted false".to_string(),
             VolumeAction::MuteToggle => {
                 "set volume output muted (not (output muted of (get volume settings)))"
+                    .to_string()
             }
         };
-        run_fixed("osascript", &["-e", script])
+        run_fixed("osascript", &["-e", &script])?;
+        if action == VolumeAction::Up && sasaran > 0 {
+            // Naik melepas bisu; turun tidak pernah.
+            run_fixed("osascript", &["-e", "set volume output muted false"])?;
+        }
+        if action == VolumeAction::Unmute && sebelum == 0 {
+            run_fixed("osascript", &["-e", "set volume output volume 30"])?;
+        }
+        let (sesudah, bisu_sesudah) = volume_macos()?;
+        let cocok = match action {
+            VolumeAction::Mute => bisu_sesudah,
+            VolumeAction::Unmute => !bisu_sesudah && sesudah > 0,
+            VolumeAction::MuteToggle => bisu_sesudah != bisu_sebelum,
+            VolumeAction::Up => volume_tercapai(sesudah, sasaran) && !bisu_sesudah,
+            VolumeAction::Down => {
+                volume_tercapai(sesudah, sasaran) && (!bisu_sebelum || bisu_sesudah)
+            }
+        };
+        if !cocok {
+            return Err(format!(
+                "volume {} tidak terverifikasi: terbaca {}%{} sesudah aksi (sasaran {}%)",
+                action.label(),
+                sesudah,
+                if bisu_sesudah { " (bisu)" } else { "" },
+                sasaran
+            ));
+        }
+        Ok(())
+    }
+    fn volume_status(&self) -> Result<VolumeStatus, String> {
+        let (percent, muted) = volume_macos()?;
+        Ok(VolumeStatus { percent, muted })
     }
     fn copy_to_clipboard(&self, text: &str) -> Result<(), String> {
         run_with_stdin("pbcopy", &[], text).map_err(|e| format!("salin ke clipboard gagal: {e}"))
     }
     fn set_volume_percent(&self, percent: u8) -> Result<(), String> {
-        // Persen bilangan bulat tervalidasi parser; skrip tetap.
+        let percent = validasi_persen_volume(percent)?;
         run_fixed(
             "osascript",
             &["-e", &format!("set volume output volume {percent}")],
         )
-        .map_err(|e| format!("volume {percent} persen tidak tercapai: {e}"))
+        .map_err(|e| format!("volume {percent} persen tidak tercapai: {e}"))?;
+        if percent > 0 {
+            run_fixed("osascript", &["-e", "set volume output muted false"])
+                .map_err(|e| format!("volume {percent} persen tidak tercapai: {e}"))?;
+        }
+        let (terbaca, bisu) = volume_macos()?;
+        if !volume_tercapai(terbaca, u16::from(percent)) || (percent > 0 && bisu) {
+            return Err(format!(
+                "volume diatur ke {percent}% tetapi terbaca {terbaca}%{}",
+                if bisu { " (bisu)" } else { "" }
+            ));
+        }
+        Ok(())
     }
     fn set_dark_mode(&self, on: bool) -> Result<(), String> {
         run_fixed(
@@ -2310,12 +3344,14 @@ impl Desktop for SystemDesktop {
     fn click_mouse(
         &self,
         _button: MouseButton,
-        _count: u32,
+        count: u32,
         _at: Option<(i32, i32)>,
     ) -> Result<(), String> {
+        validasi_jumlah_klik(count)?;
         Err("kontrol desktop belum tersedia di platform ini".to_string())
     }
-    fn scroll(&self, _clicks: i32) -> Result<(), String> {
+    fn scroll(&self, clicks: i32) -> Result<(), String> {
+        validasi_gulir(clicks)?;
         Err("kontrol desktop belum tersedia di platform ini".to_string())
     }
     fn focus_app(&self, _name: &str) -> Result<(), String> {
@@ -2334,18 +3370,28 @@ impl Desktop for SystemDesktop {
 
 /// Ketik SendInput Windows untuk fallback kolom tanpa
 /// ValuePattern (dipakai backend UIA sesudah SetFocus).
+/// Ketik fallback UIA terikat token darurat + pemeriksa
+/// fokus elemen persis yang dipanggil antar-batch: berhenti
+/// darurat atau fokus elemen yang berganti membatalkan
+/// sisa teks sebelum batch berikutnya terkirim.
 #[cfg(windows)]
-pub(crate) fn windows_type_text(text: &str) -> Result<(), crate::elements::ElementBackendError> {
-    windows_impl::type_text(text)
+pub(crate) fn windows_type_text_terikat(
+    text: &str,
+    token: u64,
+    pemeriksa_fokus: &dyn Fn() -> Result<(), String>,
+) -> Result<(), crate::elements::ElementBackendError> {
+    windows_impl::type_text_terikat(text, token, pemeriksa_fokus)
         .map_err(|reason| crate::elements::ElementBackendError::new("ketik_gagal", reason))
 }
 
 #[cfg(windows)]
 mod windows_impl {
     use super::{
-        BatteryInfo, MediaAction, MouseButton, RadioTarget, SettingsPage, VolumeAction,
+        jalankan_volume, skala_kanal_volume, BackendVolume, BatteryInfo, KeadaanVolume,
+        MediaAction, MouseButton, RadioTarget, SettingsPage, VolumeAction, WifiInfo,
         WindowCandidate,
     };
+    use crate::desktop_state::VolumeStatus;
     use std::ffi::c_void;
 
     const INPUT_MOUSE: u32 = 0;
@@ -2398,6 +3444,29 @@ mod windows_impl {
         caret: *mut c_void,
         caret_rect: Rect,
     }
+
+    /// WNDCLASSEXW persis tata letak Win32 untuk jendela
+    /// message-only pemilik clipboard.
+    #[repr(C)]
+    struct WndClassExW {
+        size: u32,
+        style: u32,
+        wnd_proc: Option<unsafe extern "system" fn(*mut c_void, u32, usize, isize) -> isize>,
+        cls_extra: i32,
+        wnd_extra: i32,
+        instance: *mut c_void,
+        icon: *mut c_void,
+        cursor: *mut c_void,
+        background: *mut c_void,
+        menu_name: *const u16,
+        class_name: *const u16,
+        icon_small: *mut c_void,
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    const _: () = assert!(std::mem::size_of::<WndClassExW>() == 80);
+    #[cfg(target_pointer_width = "32")]
+    const _: () = assert!(std::mem::size_of::<WndClassExW>() == 48);
 
     /// Handle Windows yang ditutup saat jatuh dari cakupan.
     struct OwnedHandle(*mut c_void);
@@ -2510,6 +3579,35 @@ mod windows_impl {
         fn GetClassNameW(window: *mut c_void, class_name: *mut u16, max_count: i32) -> i32;
         fn GetWindowTextW(window: *mut c_void, text: *mut u16, max_count: i32) -> i32;
         fn GetGUIThreadInfo(thread_id: u32, info: *mut GuiThreadInfo) -> i32;
+        fn GetSystemMetrics(index: i32) -> i32;
+        fn RegisterClassExW(class: *const WndClassExW) -> u16;
+        fn CreateWindowExW(
+            ex_style: u32,
+            class_name: *const u16,
+            window_name: *const u16,
+            style: u32,
+            x: i32,
+            y: i32,
+            width: i32,
+            height: i32,
+            parent: *mut c_void,
+            menu: *mut c_void,
+            instance: *mut c_void,
+            param: *mut c_void,
+        ) -> *mut c_void;
+        fn DestroyWindow(window: *mut c_void) -> i32;
+        fn DefWindowProcW(
+            window: *mut c_void,
+            msg: u32,
+            w: usize,
+            l: isize,
+        ) -> isize;
+    }
+
+    #[link(name = "winmm")]
+    extern "system" {
+        fn waveOutGetVolume(device: *mut c_void, volume: *mut u32) -> u32;
+        fn waveOutSetVolume(device: *mut c_void, volume: u32) -> u32;
     }
 
     #[link(name = "kernel32")]
@@ -2532,6 +3630,7 @@ mod windows_impl {
         fn GlobalFree(memory: *mut c_void) -> *mut c_void;
         fn GlobalSize(memory: *mut c_void) -> usize;
         fn GetSystemPowerStatus(status: *mut SystemPowerStatus) -> i32;
+        fn GetModuleHandleW(name: *const u16) -> *mut c_void;
     }
 
     #[link(name = "advapi32")]
@@ -2739,6 +3838,11 @@ mod windows_impl {
         class: String,
         title: String,
         focused_child_class: Option<String>,
+        /// HWND kontrol anak yang berfokus persis. Pindah
+        /// kolom ke kontrol sekelas di jendela yang sama
+        /// mengubah HWND ini walau kelas/judul/proses sama,
+        /// jadi ketikan antar-batch mendeteksinya.
+        focused_child: Option<usize>,
     }
 
     pub fn keyboard_guard() -> Result<(), String> {
@@ -2795,6 +3899,40 @@ mod windows_impl {
         Ok(())
     }
 
+    /// Identitas jendela akar di bawah penunjuk untuk
+    /// dibandingkan dengan ikatan target klik dan
+    /// kestabilan antar-klik.
+    pub fn pointer_identity() -> Result<super::IkatanTargetKlik, String> {
+        const GA_ROOT: u32 = 2;
+        let (x, y) = cursor_pos()?;
+        // SAFETY: WindowFromPoint hanya menerima POINT
+        // by-value; hasilnya handle atau null.
+        #[allow(unsafe_code)]
+        let under = unsafe { WindowFromPoint(Point { x, y }) };
+        if under.is_null() {
+            return Err("jendela di bawah kursor tidak dikenal; klik ditolak".to_string());
+        }
+        // SAFETY: under handle bukan null; GA_ROOT konstanta
+        // leluhur akar yang sah.
+        #[allow(unsafe_code)]
+        let root = unsafe { GetAncestor(under, GA_ROOT) };
+        let root = if root.is_null() { under } else { root };
+        let mut process_id = 0u32;
+        // SAFETY: root handle jendela dan process_id tempat
+        // tulis yang hidup selama panggilan.
+        #[allow(unsafe_code)]
+        let thread_id = unsafe { GetWindowThreadProcessId(root, &mut process_id) };
+        if thread_id == 0 || process_id == 0 {
+            return Err("jendela di bawah kursor tidak dikenal; klik ditolak".to_string());
+        }
+        Ok(super::IkatanTargetKlik {
+            window_id: Some(format!("hwnd:{}", root as usize)),
+            process_id: Some(process_id),
+            process_image: identify_process(process_id).map(|identity| identity.image),
+            app: window_class(root),
+        })
+    }
+
     fn window_identity(foreground: *mut c_void) -> Result<ForegroundIdentity, String> {
         let unknown =
             || "jendela fokus tidak bisa dikenali di Windows; keyboard ditolak".to_string();
@@ -2839,6 +3977,7 @@ mod windows_impl {
             return Err(unknown());
         }
         let mut focused_child_class = None;
+        let mut focused_child = None;
         let mut effective_process_id = process_id;
         let mut effective_class = window_class(foreground).ok_or_else(unknown)?;
         if !info.focus.is_null() && info.focus != foreground {
@@ -2853,6 +3992,7 @@ mod windows_impl {
             if child_thread == 0 || child_process_id == 0 {
                 return Err(unknown());
             }
+            focused_child = Some(info.focus as usize);
             if child_process_id != process_id {
                 // Jendela anak milik proses lain (mis. aplikasi UWP di
                 // dalam ApplicationFrameHost): identitas proses anak
@@ -2891,6 +4031,7 @@ mod windows_impl {
             class: effective_class,
             title: title.unwrap_or_default(),
             focused_child_class,
+            focused_child,
         })
     }
 
@@ -2900,6 +4041,76 @@ mod windows_impl {
             return Err("dihentikan darurat".to_string());
         }
         Ok(())
+    }
+
+    /// Jenis kejadian untuk kompensasi parsial: 1 down,
+    /// -1 up, 0 lain (roda). Dibaca dari varian union yang
+    /// aktif menurut field kind.
+    fn jenis_kejadian(input: &Input) -> i8 {
+        if input.kind == INPUT_KEYBOARD {
+            // SAFETY: kind INPUT_KEYBOARD berarti varian key
+            // union yang aktif; hanya flags-nya dibaca.
+            #[allow(unsafe_code)]
+            let flags = unsafe { input.union.key.flags };
+            if flags & KEYEVENTF_KEYUP != 0 {
+                -1
+            } else {
+                1
+            }
+        } else if input.kind == INPUT_MOUSE {
+            // SAFETY: kind INPUT_MOUSE berarti varian mouse
+            // union yang aktif; hanya flags-nya dibaca.
+            #[allow(unsafe_code)]
+            let flags = unsafe { input.union.mouse.flags };
+            if flags & (MOUSEEVENTF_LEFTDOWN | MOUSEEVENTF_RIGHTDOWN | MOUSEEVENTF_MIDDLEDOWN)
+                != 0
+            {
+                1
+            } else if flags
+                & (MOUSEEVENTF_LEFTUP | MOUSEEVENTF_RIGHTUP | MOUSEEVENTF_MIDDLEUP)
+                != 0
+            {
+                -1
+            } else {
+                0
+            }
+        } else {
+            0
+        }
+    }
+
+    /// Kejadian up pasangan satu kejadian down.
+    fn kejadian_up(input: &Input) -> Option<Input> {
+        if input.kind == INPUT_KEYBOARD {
+            // SAFETY: varian key aktif menurut kind; vk/scan/
+            // flags dibaca untuk membuat pasangan up-nya.
+            #[allow(unsafe_code)]
+            let (vk, scan, flags) = unsafe {
+                (
+                    input.union.key.vk,
+                    input.union.key.scan,
+                    input.union.key.flags,
+                )
+            };
+            Some(key_event(vk, scan, flags | KEYEVENTF_KEYUP))
+        } else if input.kind == INPUT_MOUSE {
+            // SAFETY: varian mouse aktif menurut kind; hanya
+            // flags dibaca untuk memetakan down ke up.
+            #[allow(unsafe_code)]
+            let flags = unsafe { input.union.mouse.flags };
+            let up = if flags & MOUSEEVENTF_LEFTDOWN != 0 {
+                MOUSEEVENTF_LEFTUP
+            } else if flags & MOUSEEVENTF_RIGHTDOWN != 0 {
+                MOUSEEVENTF_RIGHTUP
+            } else if flags & MOUSEEVENTF_MIDDLEDOWN != 0 {
+                MOUSEEVENTF_MIDDLEUP
+            } else {
+                return None;
+            };
+            Some(mouse_event(up, 0))
+        } else {
+            None
+        }
     }
 
     fn send(inputs: &[Input]) -> Result<(), String> {
@@ -2913,12 +4124,39 @@ mod windows_impl {
                 inputs.as_ptr(),
                 std::mem::size_of::<Input>() as i32,
             )
-        };
-        if sent as usize == inputs.len() {
-            Ok(())
-        } else {
-            Err("SendInput gagal mengirim semua kejadian".to_string())
+        } as usize;
+        if sent == inputs.len() {
+            return Ok(());
         }
+        // Parsial: down yang sudah terkirim tanpa pasangan
+        // up dikompensasi up sekarang juga supaya tombol/
+        // modifier tidak tertinggal tertekan, lalu hasilnya
+        // dilaporkan tidak pasti dengan angkanya.
+        let jenis: Vec<i8> = inputs.iter().map(jenis_kejadian).collect();
+        let kompensasi: Vec<Input> = super::down_terkirim_tanpa_up(&jenis, sent)
+            .into_iter()
+            .filter_map(|index| kejadian_up(&inputs[index]))
+            .collect();
+        let mut kompensasi_terkirim = 0usize;
+        if !kompensasi.is_empty() {
+            // SAFETY: sama seperti SendInput di atas untuk
+            // irisan kompensasi yang hidup selama panggilan.
+            #[allow(unsafe_code)]
+            {
+                kompensasi_terkirim = unsafe {
+                    SendInput(
+                        kompensasi.len() as u32,
+                        kompensasi.as_ptr(),
+                        std::mem::size_of::<Input>() as i32,
+                    )
+                } as usize;
+            }
+        }
+        Err(format!(
+            "SendInput hanya mengirim {sent} dari {} kejadian; kompensasi up terkirim {kompensasi_terkirim} dari {}, hasil aksi tidak pasti",
+            inputs.len(),
+            kompensasi.len()
+        ))
     }
 
     fn key_event(vk: u16, scan: u16, flags: u32) -> Input {
@@ -2953,12 +4191,20 @@ mod windows_impl {
     }
 
     pub fn type_text(text: &str) -> Result<(), String> {
+        type_text_terikat(text, super::token_berhenti_darurat(), &|| Ok(()))
+    }
+
+    pub fn type_text_terikat(
+        text: &str,
+        token: u64,
+        pemeriksa_fokus: &dyn Fn() -> Result<(), String>,
+    ) -> Result<(), String> {
         // Cek ulang tepat sebelum SendInput dan antar-batch kecil:
         // fokus bisa berpindah antara resolusi dan eksekusi, dan
         // satu antrean besar bisa terbelah ke dua jendela. Penerima
         // wajib identitas yang sama persis, bukan sekadar "aman".
         let expected = keyboard_guard_identity()?;
-        aborted()?;
+        super::cek_token_berhenti_darurat(token)?;
         let mut batch: Vec<Input> = Vec::new();
         let mut batch_units = 0usize;
         for ch in text.chars() {
@@ -2972,7 +4218,8 @@ mod windows_impl {
                 if keyboard_guard_identity()? != expected {
                     return Err("fokus berpindah saat mengetik; sisa teks dibatalkan".to_string());
                 }
-                aborted()?;
+                pemeriksa_fokus()?;
+                super::cek_token_berhenti_darurat(token)?;
                 send(&batch)?;
                 batch.clear();
                 batch_units = 0;
@@ -2982,7 +4229,8 @@ mod windows_impl {
             if keyboard_guard_identity()? != expected {
                 return Err("fokus berpindah saat mengetik; sisa teks dibatalkan".to_string());
             }
-            aborted()?;
+            pemeriksa_fokus()?;
+            super::cek_token_berhenti_darurat(token)?;
             send(&batch)?;
         }
         if keyboard_guard_identity()? != expected {
@@ -3065,7 +4313,15 @@ mod windows_impl {
         // `mouse_path`; berhenti darurat dicek tiap langkah.
         // Posisi awal tak terbaca: lompat langsung, jangan gagal.
         let Ok(from) = cursor_pos() else {
-            return set_cursor_pos(x, y);
+            set_cursor_pos(x, y)?;
+            let actual = cursor_pos()?;
+            if !super::cursor_arrived(actual, (x, y)) {
+                return Err(format!(
+                    "kursor tidak tiba di ({x}, {y}); terbaca di ({}, {}), gerakan dibatalkan",
+                    actual.0, actual.1
+                ));
+            }
+            return Ok(());
         };
         let path = super::mouse_path(from, (x, y));
         let last = path.len().saturating_sub(1);
@@ -3075,6 +4331,15 @@ mod windows_impl {
             if index < last {
                 std::thread::sleep(MOUSE_STEP_DELAY);
             }
+        }
+        // Verifikasi posisi akhir terbaca, bukan sekadar
+        // SetCursorPos mengaku sukses.
+        let actual = cursor_pos()?;
+        if !super::cursor_arrived(actual, (x, y)) {
+            return Err(format!(
+                "kursor tidak tiba di ({x}, {y}); terbaca di ({}, {}), gerakan dibatalkan",
+                actual.0, actual.1
+            ));
         }
         Ok(())
     }
@@ -3096,6 +4361,16 @@ mod windows_impl {
         count: u32,
         at: Option<(i32, i32)>,
     ) -> Result<(), String> {
+        click_mouse_terikat(button, count, at, &super::IkatanTargetKlik::default())
+    }
+
+    pub fn click_mouse_terikat(
+        button: MouseButton,
+        count: u32,
+        at: Option<(i32, i32)>,
+        ikatan: &super::IkatanTargetKlik,
+    ) -> Result<(), String> {
+        super::validasi_jumlah_klik(count)?;
         // Klik tengah BERISIKO (label audit) langsung jalan aksi persis.
         let (down, up) = match button {
             MouseButton::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
@@ -3104,9 +4379,11 @@ mod windows_impl {
         };
         // Berkoordinat: posisi lama disimpan sebelum pindah dan
         // dipulihkan bila pemeriksaan di tujuan menolak. Sebelum
-        // tiap klik kursor wajib terbukti tiba di koordinat tujuan
-        // (terjepit tepi layar / digeser pengguna = klik batal,
-        // posisi lama dipulihkan oleh urutan bersama).
+        // tiap klik kursor wajib terbukti tiba di koordinat
+        // tujuan, jendela bawah penunjuk wajib lolos guard,
+        // cocok ikatan resolusi bila ada, dan sama dengan
+        // jendela klik pertama urutan ini.
+        let teramati_pertama = std::cell::RefCell::new(None::<super::IkatanTargetKlik>);
         super::click_with_cursor_restore(
             at,
             count,
@@ -3123,7 +4400,26 @@ mod windows_impl {
                         ));
                     }
                 }
-                pointer_guard()
+                pointer_guard()?;
+                let teramati = pointer_identity()?;
+                if !ikatan.kosong() && !ikatan.cocok(&teramati) {
+                    return Err(
+                        "jendela di bawah kursor bukan target terikat hasil resolusi; klik dibatalkan"
+                            .to_string(),
+                    );
+                }
+                let mut pertama = teramati_pertama.borrow_mut();
+                match &*pertama {
+                    None => *pertama = Some(teramati),
+                    Some(sebelumnya) if sebelumnya.window_id != teramati.window_id => {
+                        return Err(
+                            "jendela di bawah kursor berganti di tengah urutan klik; sisa klik dibatalkan"
+                                .to_string(),
+                        );
+                    }
+                    _ => {}
+                }
+                Ok(())
             },
             || {
                 aborted()?;
@@ -3133,6 +4429,7 @@ mod windows_impl {
     }
 
     pub fn scroll(clicks: i32) -> Result<(), String> {
+        super::validasi_gulir(clicks)?;
         pointer_guard()?;
         aborted()?;
         // Roda Windows: positif ke atas, 120 per klik.
@@ -3154,6 +4451,9 @@ mod windows_impl {
     struct EnumContext {
         own_process_id: u32,
         found: Vec<FoundWindow>,
+        /// Enumerasi berhenti di batas 512: daftar parsial
+        /// tidak boleh mengaku lengkap.
+        truncated: bool,
     }
 
     extern "system" fn enum_windows_callback(window: *mut c_void, param: isize) -> i32 {
@@ -3163,6 +4463,7 @@ mod windows_impl {
         #[allow(unsafe_code)]
         let context = unsafe { &mut *(param as *mut EnumContext) };
         if context.found.len() >= 512 {
+            context.truncated = true;
             return 0;
         }
         // SAFETY: `window` handle dari EnumWindows; API penilaian
@@ -3206,7 +4507,7 @@ mod windows_impl {
     /// teratas, dengan judul dan citra proses untuk pencocokan
     /// murni `window_match_score` (nama proses / substring judul,
     /// bukan lagi judul persis FindWindowW).
-    fn enumerate_windows() -> Result<Vec<FoundWindow>, String> {
+    fn enumerate_windows() -> Result<(Vec<FoundWindow>, bool), String> {
         aborted()?;
         // SAFETY: GetCurrentProcessId tanpa argumen.
         #[allow(unsafe_code)]
@@ -3214,6 +4515,7 @@ mod windows_impl {
         let mut context = EnumContext {
             own_process_id,
             found: Vec::new(),
+            truncated: false,
         };
         // SAFETY: callback ber-ABI system yang cocok dan `context`
         // hidup di stack sampai EnumWindows kembali; penunjuknya
@@ -3225,10 +4527,99 @@ mod windows_impl {
                 &mut context as *mut EnumContext as isize,
             )
         };
-        if ok == 0 && context.found.is_empty() {
+        if ok == 0 && context.found.is_empty() && !context.truncated {
             return Err("daftar jendela Windows tidak bisa dibaca".to_string());
         }
-        Ok(context.found)
+        Ok((context.found, context.truncated))
+    }
+
+    /// Ukuran monitor primer Windows (SM_CXSCREEN/
+    /// SM_CYSCREEN): geometri persis area primer di origin
+    /// (0,0) untuk crop fallback GDI.
+    pub fn ukuran_monitor_primer() -> Result<(u32, u32), String> {
+        // SAFETY: GetSystemMetrics hanya menerima indeks
+        // metrik; 0/1 adalah lebar/tinggi layar primer.
+        #[allow(unsafe_code)]
+        let (lebar, tinggi) = unsafe { (GetSystemMetrics(0), GetSystemMetrics(1)) };
+        if lebar <= 0 || tinggi <= 0 {
+            return Err("ukuran monitor primer Windows tidak terbaca".to_string());
+        }
+        Ok((lebar as u32, tinggi as u32))
+    }
+
+    /// Aktifkan jendela ber-id `hwnd:<angka>` persis dan
+    /// verifikasi foreground terbaca jendela itu.
+    pub fn activate_window(id: &str) -> Result<(), String> {
+        let window = hwnd_dari_id(id)?;
+        aborted()?;
+        // SAFETY: window handle dari id terikat; IsWindow
+        // menilai handle basi dengan aman.
+        #[allow(unsafe_code)]
+        let is_window = unsafe { IsWindow(window) };
+        if is_window == 0 {
+            return Err("jendela yang diminta aktif sudah tidak ada".to_string());
+        }
+        // SAFETY: window jendela sah menurut IsWindow;
+        // IsIconic/ShowWindow/SetForegroundWindow hanya
+        // mengatur keadaan jendela itu.
+        #[allow(unsafe_code)]
+        unsafe {
+            if IsIconic(window) != 0 {
+                ShowWindow(window, SW_RESTORE);
+            }
+            SetForegroundWindow(window);
+        }
+        for _ in 0..10 {
+            // SAFETY: GetForegroundWindow tanpa argumen.
+            #[allow(unsafe_code)]
+            let foreground = unsafe { GetForegroundWindow() };
+            if foreground == window {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        Err(
+            "permintaan aktivasi jendela terkirim tetapi foreground terbaca bukan jendela itu; tidak terverifikasi"
+                .to_string(),
+        )
+    }
+
+    /// Minta tutup jendela ber-id `hwnd:<angka>` persis.
+    /// Ok = permintaan WM_CLOSE terkirim (jendela bisa
+    /// masih ada untuk dialog simpan; pemanggil
+    /// memverifikasi hilangnya dari snapshot).
+    pub fn close_window(id: &str) -> Result<(), String> {
+        let window = hwnd_dari_id(id)?;
+        aborted()?;
+        // SAFETY: window handle dari id terikat; IsWindow
+        // menilai handle basi dengan aman.
+        #[allow(unsafe_code)]
+        let is_window = unsafe { IsWindow(window) };
+        if is_window == 0 {
+            return Err("jendela yang diminta tutup sudah tidak ada".to_string());
+        }
+        // SAFETY: window jendela sah; WM_CLOSE tanpa
+        // parameter adalah permintaan tutup biasa.
+        #[allow(unsafe_code)]
+        let ok = unsafe { PostMessageW(window, WM_CLOSE, 0, 0) };
+        if ok == 0 {
+            return Err("PostMessage WM_CLOSE gagal; permintaan tutup tidak terkirim".to_string());
+        }
+        Ok(())
+    }
+
+    fn hwnd_dari_id(id: &str) -> Result<*mut c_void, String> {
+        let angka = id
+            .trim()
+            .strip_prefix("hwnd:")
+            .ok_or_else(|| "id jendela Windows tidak sah; wajib hwnd:<angka>".to_string())?;
+        let nilai: usize = angka
+            .parse()
+            .map_err(|_| "id jendela Windows tidak sah; wajib hwnd:<angka>".to_string())?;
+        if nilai == 0 {
+            return Err("id jendela Windows tidak sah; wajib hwnd:<angka>".to_string());
+        }
+        Ok(nilai as *mut c_void)
     }
 
     /// Pastikan handle hasil enumerasi masih jendela yang sama:
@@ -3279,13 +4670,19 @@ mod windows_impl {
     }
 
     pub fn focus_app(name: &str) -> Result<(), String> {
-        let found = enumerate_windows()?;
+        let (found, truncated) = enumerate_windows()?;
         let candidates: Vec<WindowCandidate> = found
             .iter()
             .map(|window| window.candidate.clone())
             .collect();
         let index = super::pick_window_match(name, &candidates).ok_or_else(|| {
-            format!("aplikasi/jendela '{name}' tidak ditemukan (nama proses/judul)")
+            if truncated {
+                format!(
+                    "aplikasi/jendela '{name}' tidak ditemukan di 512 jendela pertama (enumerasi terpotong; mungkin ada di sisanya)"
+                )
+            } else {
+                format!("aplikasi/jendela '{name}' tidak ditemukan (nama proses/judul)")
+            }
         })?;
         let window = revalidate_window(name, &found[index])?;
         aborted()?;
@@ -3293,34 +4690,49 @@ mod windows_impl {
         // sah; IsIconic/ShowWindow/SetForegroundWindow hanya
         // menilai/mengatur keadaan jendela itu.
         #[allow(unsafe_code)]
-        let ok = unsafe {
+        unsafe {
             if IsIconic(window) != 0 {
                 ShowWindow(window, SW_RESTORE);
             }
-            SetForegroundWindow(window)
-        };
-        if ok != 0 {
-            Ok(())
-        } else {
-            Err("SetForegroundWindow gagal (Windows menolak memindah fokus)".to_string())
+            SetForegroundWindow(window);
         }
+        // Baca balik foreground: permintaan terkirim saja
+        // tidak cukup, fokus terbaca wajib jendela target.
+        for _ in 0..10 {
+            // SAFETY: GetForegroundWindow tanpa argumen.
+            #[allow(unsafe_code)]
+            let foreground = unsafe { GetForegroundWindow() };
+            if foreground == window {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        Err(format!(
+            "permintaan fokus '{name}' terkirim tetapi foreground terbaca bukan jendela target; tidak terverifikasi"
+        ))
     }
 
     pub fn close_app(name: &str) -> Result<(), String> {
-        let found = enumerate_windows()?;
+        let (found, truncated) = enumerate_windows()?;
         let candidates: Vec<WindowCandidate> = found
             .iter()
             .map(|window| window.candidate.clone())
             .collect();
         let indexes = super::close_window_matches(name, &candidates);
         if indexes.is_empty() {
-            return Err(format!(
-                "aplikasi/jendela '{name}' tidak ditemukan (nama proses/judul)"
-            ));
+            return Err(if truncated {
+                format!(
+                    "aplikasi/jendela '{name}' tidak ditemukan di 512 jendela pertama (enumerasi terpotong; mungkin ada di sisanya)"
+                )
+            } else {
+                format!("aplikasi/jendela '{name}' tidak ditemukan (nama proses/judul)")
+            });
         }
         // WM_CLOSE adalah permintaan tutup biasa: aplikasi masih
         // bisa menampilkan dialog simpan, proses tidak dibunuh.
-        let mut closed = 0usize;
+        // Ok = permintaan terkirim ke semua target terenumerasi;
+        // pemanggil memverifikasi hilangnya dari snapshot.
+        let mut terkirim = 0usize;
         let mut last_err = None;
         for index in indexes {
             aborted()?;
@@ -3332,7 +4744,7 @@ mod windows_impl {
                     #[allow(unsafe_code)]
                     let ok = unsafe { PostMessageW(window, WM_CLOSE, 0, 0) };
                     if ok != 0 {
-                        closed += 1;
+                        terkirim += 1;
                     } else {
                         last_err = Some("PostMessage WM_CLOSE gagal".to_string());
                     }
@@ -3340,22 +4752,44 @@ mod windows_impl {
                 Err(reason) => last_err = Some(reason),
             }
         }
-        if closed == 0 {
+        if terkirim == 0 {
             return Err(last_err.unwrap_or_else(|| format!("jendela '{name}' tidak ditemukan")));
+        }
+        if truncated {
+            return Err(format!(
+                "permintaan tutup terkirim ke {terkirim} jendela '{name}', tetapi enumerasi terpotong di 512 jendela; mungkin ada jendela lain yang belum diminta tutup"
+            ));
+        }
+        if let Some(reason) = last_err {
+            return Err(format!(
+                "permintaan tutup terkirim ke {terkirim} jendela '{name}', tetapi sebagian gagal: {reason}"
+            ));
         }
         Ok(())
     }
 
+    /// Level sebelum bisu untuk jalur WinMM (tidak ada bisu
+    /// terpisah yang terbaca di FFI ini): bisu menyimpan
+    /// level dua kanal, nyala memulihkannya persis.
+    static LEVEL_SEBELUM_BISU: std::sync::Mutex<Option<(u16, u16)>> = std::sync::Mutex::new(None);
+
+    struct BackendWinmm;
+    impl BackendVolume for BackendWinmm {
+        fn baca_volume(&mut self) -> Result<KeadaanVolume, String> {
+            baca_volume_mentah()
+        }
+        fn tulis_volume(&mut self, kiri: u16, kanan: u16) -> Result<(), String> {
+            tulis_volume_mentah(kiri, kanan)
+        }
+        // atur_bisu_terpisah bawaan Ok(false): WinMM tidak
+        // mengekspos bisu endpoint terpisah; residu fisik
+        // dinyatakan di volume_status.
+    }
+
     pub fn volume(action: VolumeAction) -> Result<(), String> {
-        // Tombol media Windows hanya bisa membalik keadaan bisu dan
-        // keadaan sekarang tidak bisa dibaca di sini, jadi perintah
-        // bisu/nyala yang pasti arahnya ditolak daripada menebak.
-        let vk = super::volume_vk(action).ok_or_else(|| {
-            "volume bisu/nyala pasti belum didukung di Windows; pakai bisu/nyala (toggle)"
-                .to_string()
-        })?;
         aborted()?;
-        send(&[key_event(vk, 0, 0), key_event(vk, 0, KEYEVENTF_KEYUP)])
+        let mut simpan = LEVEL_SEBELUM_BISU.lock().unwrap_or_else(|e| e.into_inner());
+        jalankan_volume(&mut BackendWinmm, action, &mut simpan).map(|_| ())
     }
 
     pub fn media_control(action: MediaAction) -> Result<(), String> {
@@ -3435,16 +4869,17 @@ mod windows_impl {
         }
     }
 
-    fn open_clipboard() -> Result<ClipboardGuard, String> {
+    fn open_clipboard(owner: *mut c_void) -> Result<ClipboardGuard, String> {
         // Clipboard bisa sedang dipegang aplikasi lain sesaat:
         // coba beberapa kali berjeda kecil, berhenti darurat
         // tetap dihormati.
         for attempt in 0..5 {
             aborted()?;
-            // SAFETY: pemilik null berarti clipboard dikaitkan ke
-            // tugas ini; hasilnya dinilai sebelum penjaga dibuat.
+            // SAFETY: owner jendela message-only milik thread
+            // ini (atau null untuk baca); hasilnya dinilai
+            // sebelum penjaga dibuat.
             #[allow(unsafe_code)]
-            let ok = unsafe { OpenClipboard(std::ptr::null_mut()) };
+            let ok = unsafe { OpenClipboard(owner) };
             if ok != 0 {
                 return Ok(ClipboardGuard);
             }
@@ -3455,25 +4890,106 @@ mod windows_impl {
         Err("clipboard sedang dipakai aplikasi lain; coba lagi".to_string())
     }
 
+    /// Jendela message-only (HWND_MESSAGE) sebagai pemilik
+    /// clipboard yang nyata: EmptyClipboard/SetClipboardData
+    /// mengaitkan kepemilikan ke jendela ini, bukan tugas
+    /// tanpa jendela. Dihancurkan saat jatuh dari cakupan,
+    /// sesudah clipboard ditutup penjaganya.
+    struct MessageOnlyWindow(*mut c_void);
+
+    impl Drop for MessageOnlyWindow {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: jendela dibuat CreateWindowExW di
+                // thread ini dan belum dihancurkan.
+                #[allow(unsafe_code)]
+                unsafe {
+                    DestroyWindow(self.0);
+                }
+            }
+        }
+    }
+
+    fn message_only_window() -> Result<MessageOnlyWindow, String> {
+        const ERROR_CLASS_ALREADY_EXISTS: u32 = 1410;
+        let class_name: Vec<u16> = "SEMARClipboardOwner\0".encode_utf16().collect();
+        // SAFETY: GetModuleHandleW dengan nama null
+        // mengembalikan modul proses ini.
+        #[allow(unsafe_code)]
+        let instance = unsafe { GetModuleHandleW(std::ptr::null()) };
+        let class = WndClassExW {
+            size: std::mem::size_of::<WndClassExW>() as u32,
+            style: 0,
+            wnd_proc: Some(DefWindowProcW),
+            cls_extra: 0,
+            wnd_extra: 0,
+            instance,
+            icon: std::ptr::null_mut(),
+            cursor: std::ptr::null_mut(),
+            background: std::ptr::null_mut(),
+            menu_name: std::ptr::null(),
+            class_name: class_name.as_ptr(),
+            icon_small: std::ptr::null_mut(),
+        };
+        // SAFETY: class repr(C) seukuran WNDCLASSEXW dengan
+        // size terisi, class_name UTF-16 berterminator NUL
+        // yang hidup selama panggilan, wnd_proc
+        // DefWindowProcW sistem.
+        #[allow(unsafe_code)]
+        let atom = unsafe { RegisterClassExW(&class) };
+        if atom == 0 {
+            // SAFETY: GetLastError membaca kode galat thread
+            // ini langsung sesudah RegisterClassExW.
+            #[allow(unsafe_code)]
+            let last_error = unsafe { GetLastError() };
+            if last_error != ERROR_CLASS_ALREADY_EXISTS {
+                return Err(format!(
+                    "kelas jendela pemilik clipboard gagal didaftarkan (galat {last_error})"
+                ));
+            }
+        }
+        // SAFETY: kelas terdaftar di atas, parent
+        // HWND_MESSAGE (-3) membuat jendela message-only,
+        // nama kelas UTF-16 hidup selama panggilan.
+        #[allow(unsafe_code)]
+        let window = unsafe {
+            CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                std::ptr::null(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                (-3isize) as *mut c_void,
+                std::ptr::null_mut(),
+                instance,
+                std::ptr::null_mut(),
+            )
+        };
+        if window.is_null() {
+            return Err("jendela message-only pemilik clipboard gagal dibuat".to_string());
+        }
+        Ok(MessageOnlyWindow(window))
+    }
+
     pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
         let units = super::clipboard_utf16_units(text)?;
         let bytes = units.len() * std::mem::size_of::<u16>();
-        let _clipboard = open_clipboard()?;
-        // SAFETY: clipboard terbuka milik thread ini lewat
-        // penjaga di atas; GlobalAlloc hanya menerima flag dan
-        // ukuran byte yang sudah dibatasi logika murni.
+        // Urutan wajib: alokasi + isi memori dulu, buktikan
+        // siap diserahkan, baru buka clipboard dan
+        // EmptyClipboard TERAKHIR tepat sebelum
+        // SetClipboardData. Kegagalan alokasi/kunci/jendela
+        // pemilik tidak mengosongkan clipboard lama pemilik.
+        // SAFETY: GlobalAlloc hanya menerima flag dan ukuran
+        // byte yang sudah dibatasi logika murni.
         #[allow(unsafe_code)]
-        let (emptied, raw) = unsafe { (EmptyClipboard(), GlobalAlloc(GMEM_MOVEABLE, bytes)) };
-        // RAII dipasang sebelum pemeriksaan apa pun: bila
-        // EmptyClipboard gagal, handle alokasi dibebaskan drop
-        // GlobalMemory, tidak bocor; handle null juga aman.
+        let raw = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes) };
         let mut memory = GlobalMemory(raw);
-        if emptied == 0 {
-            return Err("clipboard tidak bisa dikosongkan".to_string());
-        }
         if memory.0.is_null() {
             return Err(
-                "memori clipboard tidak bisa dialokasikan (clipboard lama sudah dikosongkan)"
+                "memori clipboard tidak bisa dialokasikan; clipboard lama tidak disentuh"
                     .to_string(),
             );
         }
@@ -3484,8 +5000,7 @@ mod windows_impl {
         let locked = unsafe { GlobalLock(memory.0) };
         if locked.is_null() {
             return Err(
-                "memori clipboard tidak bisa dikunci (clipboard lama sudah dikosongkan)"
-                    .to_string(),
+                "memori clipboard tidak bisa dikunci; clipboard lama tidak disentuh".to_string(),
             );
         }
         // SAFETY: `locked` menunjuk alokasi `bytes` byte yang
@@ -3500,6 +5015,21 @@ mod windows_impl {
         #[allow(unsafe_code)]
         unsafe {
             GlobalUnlock(memory.0);
+        }
+        // Memori terbukti siap: sekarang pemilik nyata,
+        // buka, kosongkan terakhir, serahkan.
+        let owner = message_only_window()?;
+        let _clipboard = open_clipboard(owner.0)?;
+        // SAFETY: clipboard terbuka milik thread ini lewat
+        // penjaga di atas dan memori pengganti sudah siap
+        // diserahkan; EmptyClipboard tepat sebelum
+        // SetClipboardData di bawah.
+        #[allow(unsafe_code)]
+        let emptied = unsafe { EmptyClipboard() };
+        if emptied == 0 {
+            return Err(
+                "clipboard tidak bisa dikosongkan; clipboard lama tidak disentuh".to_string(),
+            );
         }
         // SAFETY: clipboard masih terbuka milik thread ini dan
         // `memory` berisi CF_UNICODETEXT berterminator NUL;
@@ -3516,7 +5046,7 @@ mod windows_impl {
     }
 
     pub fn read_clipboard() -> Result<String, String> {
-        let _clipboard = open_clipboard()?;
+        let _clipboard = open_clipboard(std::ptr::null_mut())?;
         // SAFETY: clipboard terbuka milik thread ini lewat
         // penjaga di atas; hasil null berarti tidak ada teks.
         #[allow(unsafe_code)]
@@ -3667,6 +5197,85 @@ mod windows_impl {
         })
     }
 
+    /// Volume keluaran Windows lewat WinMM waveOut
+    /// (perangkat bawaan): kata rendah/tinggi = kanal
+    /// kiri/kanan 0..=65535. Persen yang dilaporkan kanal
+    /// terkeras, bukan rata-rata. Bisu terpisah endpoint
+    /// Windows TIDAK terbaca jalur WinMM ini (residu fisik:
+    /// bisu dari tombol/sistem bisa tetap menyala walau
+    /// level > 0); bisu di sini level nol dengan level
+    /// sebelum bisu tersimpan untuk dipulihkan.
+    fn baca_volume_mentah() -> Result<KeadaanVolume, String> {
+        aborted()?;
+        let mut volume: u32 = 0;
+        // SAFETY: penunjuk volume sah selama panggilan;
+        // device WAVE_MAPPER (-1) perangkat keluaran bawaan.
+        #[allow(unsafe_code)]
+        let hasil = unsafe { waveOutGetVolume(usize::MAX as *mut c_void, &mut volume) };
+        if hasil != 0 {
+            return Err(format!(
+                "volume Windows tidak bisa dibaca (waveOutGetVolume kode {hasil})"
+            ));
+        }
+        Ok(KeadaanVolume {
+            kiri: (volume & 0xffff) as u16,
+            kanan: (volume >> 16) as u16,
+            bisu_terpisah: None,
+        })
+    }
+
+    fn tulis_volume_mentah(kiri: u16, kanan: u16) -> Result<(), String> {
+        aborted()?;
+        let volume = u32::from(kiri) | (u32::from(kanan) << 16);
+        // SAFETY: nilai volume terkemas dua kanal; device
+        // WAVE_MAPPER.
+        #[allow(unsafe_code)]
+        let hasil = unsafe { waveOutSetVolume(usize::MAX as *mut c_void, volume) };
+        if hasil != 0 {
+            return Err(format!(
+                "volume Windows tidak bisa diatur (waveOutSetVolume kode {hasil})"
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn volume_status() -> Result<VolumeStatus, String> {
+        let keadaan = baca_volume_mentah()?;
+        Ok(VolumeStatus {
+            percent: keadaan.persen(),
+            muted: keadaan.bisu(),
+        })
+    }
+
+    pub fn set_volume_percent(percent: u8) -> Result<(), String> {
+        let percent = super::validasi_persen_volume(percent)?;
+        // Pertahankan rasio keseimbangan kanal: kanal
+        // terkeras ke sasaran, kanal lain sebanding.
+        let awal = baca_volume_mentah()?;
+        let (kiri, kanan) = skala_kanal_volume(awal.kiri, awal.kanan, percent);
+        tulis_volume_mentah(kiri, kanan)?;
+        let terbaca = baca_volume_mentah()?;
+        let toleransi = 65535u32 / 50; // ±2 persen per kanal
+        if u32::from(terbaca.kiri).abs_diff(u32::from(kiri)) > toleransi
+            || u32::from(terbaca.kanan).abs_diff(u32::from(kanan)) > toleransi
+        {
+            return Err(format!(
+                "volume diatur ke {percent}% (kiri {kiri}, kanan {kanan}) tetapi terbaca kiri {}, kanan {}",
+                terbaca.kiri, terbaca.kanan
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn wifi_status() -> Result<WifiInfo, String> {
+        let netsh = system_program("netsh.exe")?;
+        let raw = super::capture_result(&netsh, &["wlan", "show", "interfaces"])
+            .map_err(|e| format!("keadaan wifi tidak bisa dibaca: {e}"))?;
+        super::parse_netsh_wifi_ssid(&raw)
+            .map(|ssid| WifiInfo { ssid })
+            .ok_or_else(|| "keluaran netsh wlan show interfaces tidak bisa diurai".to_string())
+    }
+
     pub fn radio_status(target: RadioTarget) -> Result<bool, String> {
         let tidak_terbaca = |e: String| format!("status {} tidak bisa dibaca: {e}", target.label());
         match target {
@@ -3721,7 +5330,7 @@ mod windows_impl {
 #[cfg(windows)]
 impl Desktop for SystemDesktop {
     fn abort(&self) {
-        ABORT.store(true, std::sync::atomic::Ordering::SeqCst);
+        catat_berhenti_darurat();
     }
     fn resume(&self) {
         ABORT.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -3748,6 +5357,21 @@ impl Desktop for SystemDesktop {
         at: Option<(i32, i32)>,
     ) -> Result<(), String> {
         windows_impl::click_mouse(button, count, at)
+    }
+    fn click_mouse_terikat(
+        &self,
+        button: MouseButton,
+        count: u32,
+        at: Option<(i32, i32)>,
+        ikatan: &IkatanTargetKlik,
+    ) -> Result<(), String> {
+        windows_impl::click_mouse_terikat(button, count, at, ikatan)
+    }
+    fn activate_window(&self, id: &str) -> Result<(), String> {
+        windows_impl::activate_window(id)
+    }
+    fn close_window(&self, id: &str) -> Result<(), String> {
+        windows_impl::close_window(id)
     }
     fn scroll(&self, clicks: i32) -> Result<(), String> {
         windows_impl::scroll(clicks)
@@ -3777,15 +5401,33 @@ impl Desktop for SystemDesktop {
         crate::uia::grounding_with_truncation().map_err(|e| e.to_string())
     }
     fn activate_element(&self, identity: &ElementIdentity) -> Result<(), String> {
+        if !identity.siap_untuk_aksi() {
+            return Err(
+                "identitas elemen tidak stabil (tanpa id elemen dan tanpa bounds); aktivasi batal agar tidak mengenai elemen pengganti"
+                    .to_string(),
+            );
+        }
         crate::uia::activate(identity).map_err(|e| e.to_string())
     }
     fn type_in_element(&self, identity: &ElementIdentity, text: &str) -> Result<(), String> {
+        if !identity.siap_untuk_aksi() {
+            return Err(
+                "identitas elemen tidak stabil (tanpa id elemen dan tanpa bounds); ketik batal agar tidak mengenai kolom pengganti"
+                    .to_string(),
+            );
+        }
         crate::uia::type_in(identity, text).map_err(|e| e.to_string())
     }
     fn activate_element_tanpa_fokus(
         &self,
         identity: &ElementIdentity,
     ) -> Result<crate::sembuh::JalurAksi, String> {
+        if !identity.siap_untuk_aksi() {
+            return Err(
+                "identitas elemen tidak stabil (tanpa id elemen dan tanpa bounds); aktivasi tanpa fokus batal"
+                    .to_string(),
+            );
+        }
         // Pattern-first tanpa cadangan: pola dibaca dari
         // snapshot segar elemen beridentitas persis ini,
         // rencana tanpa SendInput, lalu aktivasi UIA yang
@@ -3835,6 +5477,12 @@ impl Desktop for SystemDesktop {
         identity: &ElementIdentity,
         text: &str,
     ) -> Result<crate::sembuh::JalurAksi, String> {
+        if !identity.siap_untuk_aksi() {
+            return Err(
+                "identitas elemen tidak stabil (tanpa id elemen dan tanpa bounds); ketik tanpa fokus batal"
+                    .to_string(),
+            );
+        }
         // Hanya ValuePattern: kolom yang di snapshot segar
         // tidak menawarkan set_text tidak diketik lewat
         // jalur ini, karena cadangan UIA-nya adalah
@@ -3903,6 +5551,27 @@ impl Desktop for SystemDesktop {
     }
     fn battery_status(&self) -> Result<BatteryInfo, String> {
         windows_impl::battery_status()
+    }
+    fn wifi_status(&self) -> Result<WifiInfo, String> {
+        windows_impl::wifi_status()
+    }
+    fn volume_status(&self) -> Result<VolumeStatus, String> {
+        windows_impl::volume_status()
+    }
+    fn set_volume_percent(&self, percent: u8) -> Result<(), String> {
+        windows_impl::set_volume_percent(percent)
+    }
+    fn screenshot_png(&self) -> Result<Vec<u8>, String> {
+        // Monitor PRIMER saja persis: DXGI hanya memilih
+        // output primer, fallback GDI layar virtual di-crop
+        // ke geometri primer terbaca (SM_CXSCREEN/
+        // SM_CYSCREEN di origin (0,0)). Gambar yang tidak
+        // terbukti persis primer adalah galat, bukan label
+        // primer atas monitor lain.
+        let (lebar, tinggi) = windows_impl::ukuran_monitor_primer()?;
+        let tangkapan = crate::dxgi::tangkap_layar_primer(500, lebar, tinggi)?;
+        crate::visual2::encode_png_terkompresi(&tangkapan.gambar)
+            .map_err(|e| format!("tangkapan layar tidak bisa dienkode PNG: {e}"))
     }
     fn shutdown(&self) -> Result<(), String> {
         windows_impl::shutdown(false)
