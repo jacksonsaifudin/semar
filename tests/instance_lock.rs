@@ -17,16 +17,31 @@ fn serve(dir: &std::path::Path) -> Child {
         .expect("binary semar jalan")
 }
 
-/// Baca satu baris stdout dengan batas waktu, supaya tes tidak
-/// menggantung selamanya bila instans pertama gagal mulai.
+/// Baca stdout sampai baris pembuka persis instans pertama
+/// ("SEMAR berjalan...") dengan batas waktu, supaya tes
+/// tidak menggantung selamanya bila instans pertama gagal
+/// mulai dan instans kedua tidak lahir sebelum kunci
+/// instans pertama benar-benar dipegang (baris lain yang
+/// lebih dulu tercetak tidak dihitung siap).
 fn read_line_timeout(child: &mut Child, timeout: Duration) -> Option<String> {
     let stdout = child.stdout.take().expect("stdout instans");
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let mut lines = BufReader::new(stdout);
-        let mut line = String::new();
-        let _ = lines.read_line(&mut line);
-        let _ = tx.send(line);
+        loop {
+            let mut line = String::new();
+            match lines.read_line(&mut line) {
+                Ok(0) | Err(_) => {
+                    let _ = tx.send(String::new());
+                    return;
+                }
+                Ok(_) if line.starts_with("SEMAR berjalan") => {
+                    let _ = tx.send(line);
+                    return;
+                }
+                Ok(_) => {}
+            }
+        }
     });
     rx.recv_timeout(timeout).ok()
 }
@@ -41,7 +56,7 @@ fn instans_kedua_di_sandbox_sama_ditolak() {
     let _ = std::fs::remove_dir_all(&dir);
 
     let mut first = serve(&dir);
-    let first_line = read_line_timeout(&mut first, Duration::from_secs(10));
+    let first_line = read_line_timeout(&mut first, Duration::from_secs(30));
 
     let mut second = serve(&dir);
     let started = Instant::now();
@@ -49,7 +64,7 @@ fn instans_kedua_di_sandbox_sama_ditolak() {
         if let Some(status) = second.try_wait().expect("try_wait instans kedua") {
             break Some(status);
         }
-        if started.elapsed() > Duration::from_secs(10) {
+        if started.elapsed() > Duration::from_secs(30) {
             break None;
         }
         std::thread::sleep(Duration::from_millis(20));

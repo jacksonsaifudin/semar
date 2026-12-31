@@ -4,10 +4,10 @@
 //! berangkat--tiba, konversi durasi majemuk, konversi antar
 //! zona WIB/WITA/WIT/UTC, dan penolakan jujur atas jam
 //! mustahil (25.70, 24.30, menit 60 ke atas; 24.00 dibaca
-//! 00.00 hari berikutnya). Kalimat yang bukan pola waktu
-//! tidak boleh ditelan: "jam berapa sekarang" tetap milik
-//! rute jam sistem, perintah yang memuat jam tetap perintah,
-//! dan hitung biasa tidak berubah.
+//! 00.00 hari berikutnya). "Jam berapa sekarang" dijawab
+//! lokal dari jam sistem. Kalimat yang bukan pola waktu
+//! tidak boleh ditelan: perintah yang memuat jam tetap
+//! perintah, dan hitung biasa tidak berubah.
 
 use semar::hitung::{jawab_hitung, tampak_hitung};
 
@@ -191,9 +191,15 @@ fn jam_mustahil_dinyatakan_tidak_ada() {
 
 #[test]
 fn bukan_pola_waktu_tidak_ditelan() {
-    // Milik rute jam sistem, bukan penafsir waktu eksplisit.
-    assert!(jawab_hitung("jam berapa sekarang").is_none());
-    assert!(!tampak_hitung("jam berapa sekarang"));
+    // Jam sekarang dijawab lokal dari jam sistem. Jam
+    // persisnya tidak diasersikan; bentuk jawabannya dan
+    // rentang nilainya (menit sejak tengah malam) yang
+    // dikunci.
+    let (nilai_jam, j) = jawab("jam berapa sekarang");
+    assert!(j.starts_with("Sekarang pukul "), "{j}");
+    assert!(j.ends_with(", Bos."), "{j}");
+    assert!((0.0..1440.0).contains(&nilai_jam), "{nilai_jam}");
+    assert!(tampak_hitung("jam berapa sekarang"));
 
     // Perintah dan pertanyaan lain yang memuat jam.
     assert!(jawab_hitung("jadwalkan rapat pukul 09.00").is_none());

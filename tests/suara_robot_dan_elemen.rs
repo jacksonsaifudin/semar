@@ -257,7 +257,12 @@ fn teks_pengguna_otak_ai_bukan_mandor() {
         server.contains("Upgrade kepintaran (opsional)"),
         "label HUD upgrade kepintaran"
     );
-    assert!(!server.contains("Otak AI"), "label HUD lama Otak AI");
+    // Istilah "Otak AI" resmi untuk guru opsional; yang
+    // dilarang label panel lama sebagai judul pengaturan.
+    assert!(
+        !server.contains("Otak AI (opsional)"),
+        "label HUD lama Otak AI"
+    );
     let label_lama = format!("Tujuan untuk Man{}dor", "");
     assert!(!server.contains(&label_lama), "label HUD lama masih ada");
     let main = include_str!("../src/main.rs");

@@ -46,12 +46,15 @@ fn osascript_dan_notify_send_memakai_pemisah_dashdash() {
             );
             let var = lines.get(index + 2).map(|l| l.trim()).unwrap_or("");
             assert!(
-                matches!(var, "text," | "name," | "title,"),
+                matches!(var, "text," | "potongan," | "name," | "title,"),
                 "variabel dinamis tak terduga sesudah --: {var}"
             );
         }
     }
-    assert_eq!(end_run, 4, "type_text/focus_app/close_app/notify_local");
+    assert_eq!(
+        end_run, 5,
+        "type_text potongan/focus_app/close_app/cek-berjalan/notify_local"
+    );
     assert!(
         desktop.contains("&[\"--\", title,"),
         "notify-send wajib -- sebelum title dinamis"

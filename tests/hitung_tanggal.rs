@@ -3,11 +3,11 @@
 //! mundur), tanggal digeser sekian hari, hari apa suatu
 //! tanggal, umur dari tanggal lahir ke tanggal acuan, dan
 //! penolakan jujur atas tanggal mustahil (29 Februari tahun
-//! bukan kabisat, 31 April, 32 Januari). Kalimat yang bukan
-//! pola tanggal tidak boleh ditelan: "hari ini tanggal
-//! berapa" dan "hari apa ini" tetap milik rute lama, perintah
-//! yang kebetulan memuat tanggal tetap perintah, dan hitung
-//! biasa tidak berubah.
+//! bukan kabisat, 31 April, 32 Januari). "Hari ini tanggal
+//! berapa" dijawab lokal dari jam sistem. Kalimat yang bukan
+//! pola tanggal tidak boleh ditelan: perintah yang kebetulan
+//! memuat tanggal tetap perintah, dan hitung biasa tidak
+//! berubah.
 
 use semar::hitung::{jawab_hitung, tampak_hitung};
 
@@ -187,9 +187,39 @@ fn tanggal_mustahil_dinyatakan_tidak_ada() {
 
 #[test]
 fn bukan_pola_tanggal_tidak_ditelan() {
-    // Milik rute lama (jam/tanggal sistem), bukan penafsir
-    // tanggal eksplisit.
-    assert!(jawab_hitung("hari ini tanggal berapa").is_none());
+    // Hari ini dijawab lokal dari jam sistem: label "Hari
+    // ini" terang, ada nama hari dan nama bulan. Tanggal
+    // persisnya tidak diasersikan supaya tes tidak balapan
+    // dengan pergantian tengah malam.
+    let j = jawab("hari ini tanggal berapa").1;
+    assert!(j.starts_with("Hari ini "), "{j}");
+    assert!(
+        ["Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu", "Minggu"]
+            .iter()
+            .any(|h| j.contains(h)),
+        "{j}"
+    );
+    assert!(
+        [
+            "Januari",
+            "Februari",
+            "Maret",
+            "April",
+            "Mei",
+            "Juni",
+            "Juli",
+            "Agustus",
+            "September",
+            "Oktober",
+            "November",
+            "Desember"
+        ]
+        .iter()
+        .any(|b| j.contains(b)),
+        "{j}"
+    );
+    assert!(tampak_hitung("hari ini tanggal berapa"));
+    // Tanpa penanda hari ini/sekarang tidak ditebak.
     assert!(jawab_hitung("hari apa ini").is_none());
     assert!(!tampak_hitung("hari apa ini"));
 

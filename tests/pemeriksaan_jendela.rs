@@ -156,7 +156,11 @@ fn sumber_batch_ketik_memakai_konstanta_dan_guard_antar_batch() {
         "send(&batch)?;",
     );
     assert!(body.contains("keyboard_guard_identity()? != expected"));
-    assert!(body.contains("aborted()?;"));
+    // Antar-batch juga: pemeriksa fokus elemen persis dan
+    // token Berhenti Darurat generasi yang ditangkap sebelum
+    // ketik (pengganti aborted() global).
+    assert!(body.contains("pemeriksa_fokus()?;"));
+    assert!(body.contains("cek_token_berhenti_darurat(token)?;"));
 }
 
 #[test]

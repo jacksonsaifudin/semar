@@ -38,7 +38,7 @@ fn fokus_cocok_nama_proses_tanpa_exe_dan_huruf_besar() {
 }
 
 #[test]
-fn fokus_cocok_substring_judul_dan_judul_persis_menang() {
+fn fokus_proses_persis_mengalahkan_judul_persis_spoof() {
     let windows = vec![
         candidate(
             "Catatan rapat - Notepad",
@@ -46,9 +46,11 @@ fn fokus_cocok_substring_judul_dan_judul_persis_menang() {
         ),
         candidate("notepad", r"C:\Windows\System32\cmd.exe"),
     ];
-    // Substring judul cocok; judul persis mengalahkan proses persis.
+    // Substring judul cocok. Proses persis (notepad.exe asli)
+    // mengalahkan judul persis "notepad" milik cmd.exe: judul
+    // bisa dipalsukan aplikasi lain, citra proses tidak.
     assert_eq!(pick_window_match("rapat", &windows), Some(0));
-    assert_eq!(pick_window_match("notepad", &windows), Some(1));
+    assert_eq!(pick_window_match("notepad", &windows), Some(0));
     assert_eq!(pick_window_match("tidak-ada", &windows), None);
     assert_eq!(pick_window_match("", &windows), None);
     assert_eq!(pick_window_match("   ", &windows), None);

@@ -487,6 +487,7 @@ fn patch_json_tanpa_goal_commands_rules_apps() {
         hash_konteks: "c".repeat(32),
         ack_sesi: "d".repeat(32),
         konteks: Default::default(),
+        prompt_mandiri: String::new(),
     };
     let json = patch.to_json();
     for field in ["\"goal\"", "\"commands\"", "\"rules\"", "\"apps\""] {
@@ -836,6 +837,8 @@ fn patch_sesudah_privasi_nyala_berhenti() {
         sisa_waktu_ms: 30_000,
         plan_hash: "b".repeat(64),
         replans_done: 0,
+        langkah_selesai: Vec::new(),
+        observasi_ringkas: String::new(),
     };
     use semar::engine::ReplanHook;
     let err = hook.request_patch(&request).unwrap_err();
@@ -1284,6 +1287,8 @@ fn replan_request(task: &str) -> semar::engine::ReplanRequest {
         sisa_waktu_ms: 30_000,
         plan_hash: "b".repeat(64),
         replans_done: 0,
+        langkah_selesai: Vec::new(),
+        observasi_ringkas: String::new(),
     }
 }
 

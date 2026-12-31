@@ -193,7 +193,11 @@ fn rencana_berisiko_semua_langkah_langsung_jalan() {
 fn pratinjau_tidak_menjalankan_apa_pun() {
     let (engine, dir, _launcher) = engine();
     let planner = FixedPlanner(plan(&["buat file pratinjau.txt isi"]));
-    let (_plan, validated) = fetch_plan(&engine, &planner, "buatkan berkas").unwrap();
+    // Tujuan eksplisit kata kerja + objek persis langkahnya
+    // (whitelist niat rencana); pratinjau tetap tidak
+    // menjalankan apa pun.
+    let (_plan, validated) =
+        fetch_plan(&engine, &planner, "buatkan file pratinjau.txt isi").unwrap();
     assert_eq!(validated[0].classification, "BERISIKO");
     assert!(!dir.join("pratinjau.txt").exists());
 }
@@ -213,17 +217,24 @@ fn anggaran_rencana_keras() {
     let apps = engine.app_names();
     assert!(validate_plan(&plan(&[]), &apps).is_err());
     assert!(validate_plan(&plan(&["status"; 9]), &apps).is_err());
-    // Empat langkah berisiko melebihi anggaran tiga.
-    assert!(validate_plan(
-        &plan(&[
-            "buat file a.txt 1",
-            "buat file b.txt 2",
-            "buat file c.txt 3",
-            "buat file d.txt 4",
-        ]),
-        &apps
-    )
-    .is_err());
+    // Batas perintah Bos 31 Des: maks 8 langkah berisiko.
+    // Delapan langkah berisiko sah; sembilan melebihi batas
+    // keras (sekaligus batas total 8 langkah).
+    let delapan_berisiko: Vec<String> = (0..8)
+        .map(|i| format!("buat file berkas{i}.txt isi{i}"))
+        .collect();
+    let rencana_delapan = Plan {
+        summary: "uji".into(),
+        steps: delapan_berisiko.clone(),
+    };
+    assert!(validate_plan(&rencana_delapan, &apps).is_ok());
+    let mut sembilan_berisiko = delapan_berisiko;
+    sembilan_berisiko.push("buat file berkas8.txt isi8".into());
+    let rencana_sembilan = Plan {
+        summary: "uji".into(),
+        steps: sembilan_berisiko,
+    };
+    assert!(validate_plan(&rencana_sembilan, &apps).is_err());
     // Notifikasi dari AI BERISIKO menunggu langsung jalan.
     assert!(validate_plan(&plan(&["notifikasi halo"]), &apps).is_ok());
     // Langkah berulang persis dan berkas skrip ditolak.

@@ -108,7 +108,7 @@ fn partikel_sih_nih_sekarang_pada_perintah_lokal() {
 #[test]
 fn t3_model_bawaan_dan_parameter_per_penyedia() {
     assert_eq!(Provider::Claude.default_model(), "claude-3-5-sonnet-latest");
-    assert_eq!(Provider::Gemini.default_model(), "gemini-2.5-flash-lite");
+    assert_eq!(Provider::Gemini.default_model(), "gemini-3.5-flash-lite");
     assert_eq!(Provider::OpenAi.default_model(), "gpt-4o-mini");
     assert_eq!(
         Provider::Nvidia.default_model(),

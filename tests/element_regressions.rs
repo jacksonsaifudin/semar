@@ -291,17 +291,19 @@ fn jalur_platform_tertutup_rapat_secara_statis() {
         !uia.contains("value_matches(&pattern, text) == Some(false)"),
         "value_matches None tidak boleh dianggap sukses"
     );
-    // Fallback SendInput memeriksa foreground tepat sebelumnya.
+    // Fallback SendInput terikat token berhenti + pemeriksa
+    // fokus elemen persis, dan memeriksa foreground tepat
+    // sebelumnya.
     let fallback = uia
-        .rfind("windows_type_text(text)")
-        .expect("fallback SendInput ada");
+        .rfind("windows_type_text_terikat(text, token, &pemeriksa_fokus)")
+        .expect("fallback SendInput terikat ada");
     let before = &uia[..fallback];
     let last_check = before
         .rfind("ensure_foreground(&enumerated)?")
         .expect("ensure_foreground ada");
     assert!(
         fallback - last_check < 400,
-        "ensure_foreground wajib tepat sebelum windows_type_text"
+        "ensure_foreground wajib tepat sebelum windows_type_text_terikat"
     );
     // Siklus RuntimeId TreeWalker terdeteksi.
     assert!(uia.contains("seen_runtime_ids"), "deteksi siklus RuntimeId");

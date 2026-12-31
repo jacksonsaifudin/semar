@@ -461,6 +461,7 @@ fn hybrid_planner_memilih_konfigurasi_per_tier_dan_patch_dalam() {
         hash_konteks: "hash-uji".to_string(),
         ack_sesi: "ack-uji".to_string(),
         konteks: KonteksPilar::default(),
+        prompt_mandiri: String::new(),
     };
     planner.patch(&patch).unwrap();
 

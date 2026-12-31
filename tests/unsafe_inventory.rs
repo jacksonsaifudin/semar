@@ -34,7 +34,7 @@ const INVENTORY: &[(&str, &str, usize, usize)] = &[
     ("cropzoom.rs", include_str!("../src/cropzoom.rs"), 0, 0),
     ("daemon.rs", include_str!("../src/daemon.rs"), 46, 46),
     ("dag.rs", include_str!("../src/dag.rs"), 0, 0),
-    ("desktop.rs", include_str!("../src/desktop.rs"), 51, 51),
+    ("desktop.rs", include_str!("../src/desktop.rs"), 74, 74),
     (
         "desktop_state.rs",
         include_str!("../src/desktop_state.rs"),
@@ -123,7 +123,7 @@ const INVENTORY: &[(&str, &str, usize, usize)] = &[
     ("receipt.rs", include_str!("../src/receipt.rs"), 0, 0),
     ("router_pro.rs", include_str!("../src/router_pro.rs"), 0, 0),
     ("routing.rs", include_str!("../src/routing.rs"), 0, 0),
-    ("sandbox.rs", include_str!("../src/sandbox.rs"), 10, 10),
+    ("sandbox.rs", include_str!("../src/sandbox.rs"), 11, 11),
     ("semantic.rs", include_str!("../src/semantic.rs"), 0, 0),
     ("sembuh.rs", include_str!("../src/sembuh.rs"), 8, 8),
     ("server.rs", include_str!("../src/server.rs"), 0, 0),
@@ -343,8 +343,8 @@ fn inventaris_unsafe_per_berkas_tetap() {
         total_blocks += blocks;
         total_allows += allows;
     }
-    assert_eq!(total_blocks, 349);
-    assert_eq!(total_allows, 349);
+    assert_eq!(total_blocks, 373);
+    assert_eq!(total_allows, 373);
 }
 
 #[test]
@@ -383,8 +383,8 @@ fn deny_unsafe_berlaku_di_luar_berkas_ffi() {
     // SECURITY.md menyatakan inventaris yang sama secara terbuka.
     let security = include_str!("../SECURITY.md");
     for claim in [
-        "`src/desktop.rs` | 51",
-        "`src/sandbox.rs` | 10",
+        "`src/desktop.rs` | 74",
+        "`src/sandbox.rs` | 11",
         "`src/sha256.rs` | 1",
         "`src/main.rs` | 14",
         "`src/uia.rs` | 44",
@@ -404,7 +404,7 @@ fn deny_unsafe_berlaku_di_luar_berkas_ffi() {
         "`src/native_mic_win.rs` | 12",
         "`src/uia_tree_win.rs` | 8",
         "`src/voice_output_boost.rs` | 11",
-        "349 blok",
+        "373 blok",
     ] {
         assert!(security.contains(claim), "SECURITY.md menyebut {claim}");
     }

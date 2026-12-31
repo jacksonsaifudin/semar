@@ -82,7 +82,7 @@ fn panel_mikrofon_always_on_restart_sendiri() {
     for needle in [
         "var micAlways = true;",
         "semar.mic.always",
-        "semar.voice.cloud",
+        "semar.voice.cloud.v2",
         "function maybeAutoMic()",
         "function scheduleMicRestart(delay)",
         "window.addEventListener('focus'",
@@ -90,7 +90,6 @@ fn panel_mikrofon_always_on_restart_sendiri() {
         "Berhenti Dengar",
         "Mulai Dengar",
         "Izinkan mikrofon sekali",
-        "navigator.permissions.query",
         "scheduleMicRestart(SPEAK_GUARD_MS)", // sesudah jeda pengaman gema
         "micBackoff = Math.min(5000",         // sesudah galat, backoff
     ] {
@@ -98,6 +97,12 @@ fn panel_mikrofon_always_on_restart_sendiri() {
     }
     // Tombol bukan lagi gerbang tiap kali bicara.
     assert!(src.contains(">Mulai Dengar<"));
+    // Izin mikrofon granted bukan konfirmasi cloud: tidak ada
+    // auto-konfirmasi lewat permissions.query; hanya klik Bos.
+    assert!(
+        !src.contains("navigator.permissions.query"),
+        "permissions.query tidak boleh mengonfirmasi cloud diam-diam"
+    );
 }
 
 #[test]
@@ -557,7 +562,10 @@ fn balasan_kosong_sungguhan_diulang_sekali_penanda_tidak_bocor() {
     assert_eq!(plan.steps, vec!["status".to_string()]);
     assert_eq!(transport.calls.load(Ordering::SeqCst), 2);
     let _ = std::fs::remove_dir_all(&dir);
-    // Kosong terus: berhenti sesudah ulangan, pesan bersih.
+    // Kosong terus: balasan kosong adalah kegagalan
+    // kandidat, failover mencoba tiap kandidat model
+    // gratis tepat sekali (bukan mengulang model sama),
+    // lalu berhenti dengan pesan bersih.
     let transport = Arc::new(EmptyThenPlanTransport {
         calls: AtomicUsize::new(0),
         always_empty: true,
@@ -566,7 +574,9 @@ fn balasan_kosong_sungguhan_diulang_sekali_penanda_tidak_bocor() {
     let err = planner.plan(&request).unwrap_err();
     assert!(err.contains("kosong"), "{err}");
     assert!(!err.contains("BALASAN_KOSONG"), "penanda bocor: {err}");
-    assert_eq!(transport.calls.load(Ordering::SeqCst), 2);
+    let kandidat = Provider::Nvidia.kandidat_model(Provider::Nvidia.default_model());
+    assert!(kandidat.len() >= 2, "{kandidat:?}");
+    assert_eq!(transport.calls.load(Ordering::SeqCst), kandidat.len());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

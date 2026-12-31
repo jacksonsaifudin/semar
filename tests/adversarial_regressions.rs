@@ -361,6 +361,7 @@ fn alias_dipanggil_dengan_teks_panggilan_dan_majemuk_tidak_parsial() {
     // majemuk: tidak ada langkah pertama yang jalan parsial.
     std::fs::write(&alias_file, "gabung\tstatus lalu volume naik\n").unwrap();
     let engine2 = engine_in(&dir.join("kedua"));
+    engine2.set_privacy(false).unwrap();
     engine2.set_alias_file(&alias_file).unwrap();
     let out = engine2.handle_command("daftar file lalu gabung");
     assert_eq!(out.classification, "DITERUSKAN", "{}", out.message);
@@ -950,4 +951,24 @@ fn shell_latar_keluaran_terus_menerus_tidak_menggantung() {
         "{}",
         out.message
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn shell_latar_setsid_memegang_pipa_tidak_menggantung() {
+    // Proses latar yang melepaskan diri ke sesi baru tidak
+    // terlihat pemeriksaan grup proses, tetapi tetap memegang
+    // pipa keluaran: jawaban wajib kembali dengan keluaran
+    // parsial + tanda tidak lengkap, bukan menunggu sleep-nya.
+    let dir = temp_dir("shell-bg-setsid");
+    let engine = engine_in(&dir);
+    let start = std::time::Instant::now();
+    let out = engine.handle_command("terminal (setsid sleep 3) & echo hi");
+    assert!(
+        start.elapsed() < std::time::Duration::from_millis(1400),
+        "setsid menggantung {:?}: {}",
+        start.elapsed(),
+        out.message
+    );
+    assert!(out.message.contains("hi"), "{}", out.message);
 }

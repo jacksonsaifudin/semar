@@ -321,8 +321,13 @@ fn argumen_mcp_dan_langkah_skill_dinilai_manifest() {
 
 #[test]
 fn bind_companion_hanya_loopback_lan_tailscale() {
-    for boleh in [
-        "127.0.0.1",
+    // Companion HTTP teks terang berkendali penuh: hanya
+    // 127.0.0.1 persis yang boleh; LAN privat, Tailscale/
+    // CGNAT, link-local, ULA, dan ::1 semuanya ditolak
+    // (akses jauh hanya lewat terowongan SSH ke loopback).
+    assert!(alamat_bind_boleh("127.0.0.1".parse().unwrap()));
+    assert!(validasi_bind("127.0.0.1:8765".parse().unwrap()).is_ok());
+    for tolak in [
         "192.168.1.5",
         "10.0.0.7",
         "172.16.3.4",
@@ -331,10 +336,6 @@ fn bind_companion_hanya_loopback_lan_tailscale() {
         "::1",
         "fd7a:115c:a1e0::1",
         "fe80::1",
-    ] {
-        assert!(alamat_bind_boleh(boleh.parse().unwrap()), "{boleh}");
-    }
-    for tolak in [
         "8.8.8.8",
         "1.1.1.1",
         "100.128.0.1",

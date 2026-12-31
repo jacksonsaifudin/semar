@@ -278,7 +278,8 @@ fn regresi_tanggal_saja_dan_jam_saja() {
     assert!(j.contains("Sabtu, 13 Februari 2027"), "{j}");
     let j = jawab("17 Agustus 2027 hari apa").1;
     assert!(j.contains("hari Selasa"), "{j}");
-    assert!(jawab_hitung("hari ini tanggal berapa").is_none());
+    // Hari ini dijawab lokal dari jam sistem.
+    assert!(jawab("hari ini tanggal berapa").1.starts_with("Hari ini "));
     assert!(jawab_hitung("jadwalkan rapat 17 Agustus 2027").is_none());
 
     // Jam saja tetap penalaran waktu.
@@ -286,7 +287,10 @@ fn regresi_tanggal_saja_dan_jam_saja() {
     assert!(j.contains("1 jam 45 menit"), "{j}");
     let j = jawab("pukul 14.20 ditambah 95 menit").1;
     assert!(j.contains("pukul 15.55"), "{j}");
-    assert!(jawab_hitung("jam berapa sekarang").is_none());
+    // Jam sekarang dijawab lokal dari jam sistem.
+    assert!(jawab("jam berapa sekarang")
+        .1
+        .starts_with("Sekarang pukul "));
     assert!(jawab_hitung("jadwalkan rapat pukul 09.00").is_none());
 
     // Hitung biasa tidak berubah, dan rute hitung

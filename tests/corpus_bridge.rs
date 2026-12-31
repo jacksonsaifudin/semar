@@ -541,11 +541,18 @@ fn subset_ditawarkan_0() {
             .all(|c| !c.contains("ingat") && !c.contains("memori")),
         "{offered:?}"
     );
+    // Whitelist niat: bentuk hapus tidak ditawarkan untuk
+    // tujuan tanpa niat hapus eksplisit; ditawarkan lagi
+    // begitu Bos menyebut hapus + objeknya.
     assert!(
-        offered
+        offered.iter().all(|c| !c.starts_with("hapus")),
+        "{offered:?}"
+    );
+    assert!(
+        offered_commands_for("hapus berkas catatan.txt")
             .iter()
             .any(|c| c.starts_with("hapus") && c.contains("langsung jalan")),
-        "{offered:?}"
+        "hapus eksplisit harus ditawarkan"
     );
 }
 
@@ -559,11 +566,18 @@ fn subset_ditawarkan_1() {
             .all(|c| !c.contains("ingat") && !c.contains("memori")),
         "{offered:?}"
     );
+    // Whitelist niat: bentuk hapus tidak ditawarkan untuk
+    // tujuan tanpa niat hapus eksplisit; ditawarkan lagi
+    // begitu Bos menyebut hapus + objeknya.
     assert!(
-        offered
+        offered.iter().all(|c| !c.starts_with("hapus")),
+        "{offered:?}"
+    );
+    assert!(
+        offered_commands_for("hapus berkas catatan.txt")
             .iter()
             .any(|c| c.starts_with("hapus") && c.contains("langsung jalan")),
-        "{offered:?}"
+        "hapus eksplisit harus ditawarkan"
     );
 }
 
@@ -577,11 +591,18 @@ fn subset_ditawarkan_2() {
             .all(|c| !c.contains("ingat") && !c.contains("memori")),
         "{offered:?}"
     );
+    // Whitelist niat: bentuk hapus tidak ditawarkan untuk
+    // tujuan tanpa niat hapus eksplisit; ditawarkan lagi
+    // begitu Bos menyebut hapus + objeknya.
     assert!(
-        offered
+        offered.iter().all(|c| !c.starts_with("hapus")),
+        "{offered:?}"
+    );
+    assert!(
+        offered_commands_for("hapus berkas catatan.txt")
             .iter()
             .any(|c| c.starts_with("hapus") && c.contains("langsung jalan")),
-        "{offered:?}"
+        "hapus eksplisit harus ditawarkan"
     );
 }
 
@@ -595,11 +616,18 @@ fn subset_ditawarkan_3() {
             .all(|c| !c.contains("ingat") && !c.contains("memori")),
         "{offered:?}"
     );
+    // Whitelist niat: bentuk hapus tidak ditawarkan untuk
+    // tujuan tanpa niat hapus eksplisit; ditawarkan lagi
+    // begitu Bos menyebut hapus + objeknya.
     assert!(
-        offered
+        offered.iter().all(|c| !c.starts_with("hapus")),
+        "{offered:?}"
+    );
+    assert!(
+        offered_commands_for("hapus berkas catatan.txt")
             .iter()
             .any(|c| c.starts_with("hapus") && c.contains("langsung jalan")),
-        "{offered:?}"
+        "hapus eksplisit harus ditawarkan"
     );
 }
 

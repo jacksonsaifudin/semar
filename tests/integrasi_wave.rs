@@ -280,10 +280,11 @@ fn hud_anti_gema_dan_ringkasan_wave_tampil() {
     // Ringkasan wave tampil di HUD.
     assert!(server.contains("wave_summary"));
     assert!(server.contains("wave_summary"));
-    // Suara robot bawaan + label upgrade kepintaran selaras
-    // (istilah "Otak AI" sudah tidak dipakai di panel).
+    // Suara robot bawaan + label upgrade kepintaran selaras.
+    // Istilah "Otak AI" adalah istilah resmi untuk guru
+    // opsional (meter/pesan galat), bukan label panel lama.
     assert!(server.contains("Mikrofon: AKTIF"));
     assert!(server.contains("Mikrofon: OFF"));
     assert!(server.contains("Upgrade kepintaran"));
-    assert!(!server.contains("Otak AI"));
+    assert!(!server.contains("Otak AI (opsional)"));
 }

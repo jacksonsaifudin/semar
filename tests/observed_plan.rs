@@ -450,8 +450,10 @@ fn anggaran_dan_ringkasan_literal_tidak_bisa_menaikkan_batas() {
             diff: vec!["judul jendela jahat".into(), "dialog_terbuka".into()],
         });
     let json = request.to_json();
+    // Literal 100/100/999 dijepit ke batas keras perintah Bos
+    // 31 Des: 8 langkah, 8 berisiko, 60 detik.
     assert!(json.contains("\"sisa_langkah\":8"), "{json}");
-    assert!(json.contains("\"sisa_berisiko\":2"), "{json}");
+    assert!(json.contains("\"sisa_berisiko\":8"), "{json}");
     assert!(json.contains("\"sisa_waktu_detik\":60"), "{json}");
     assert!(!json.contains("CONTOHSINTETIS88"), "{json}");
     assert!(!json.contains("judul jendela jahat"), "{json}");

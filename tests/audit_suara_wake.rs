@@ -443,6 +443,9 @@ fn konfirmasi_kosong_batas_dan_jalankan() {
     let dir = temp_dir("jalankan");
     let rec = Rec::default();
     let engine = engine_in(&dir, &rec);
+    // Default privasi lokal ON (Fase 3): guru hanya sesudah Bos
+    // mematikannya eksplisit.
+    engine.handle_command("mode privasi mati");
     let out = engine.handle_command_source("Semar jalankan", CommandSource::Voice);
     assert_eq!(out.classification, "DITERUSKAN", "{}", out.message);
     std::fs::remove_dir_all(&dir).ok();
@@ -749,13 +752,20 @@ fn replan_hook_mandor_nyata_patch_tereksekusi() {
     let dir = temp_dir("replan-nyata");
     let rec = Rec::default();
     let engine = engine_in(&dir, &rec);
+    engine.handle_command("mode privasi mati");
     let planner = PatchPlanner {
         requests: Mutex::new(Vec::new()),
     };
     let apps: BTreeSet<String> = ["editor".to_string(), "browser".to_string()]
         .into_iter()
         .collect();
-    let hook = MandorReplanHook::new(&planner, apps.clone(), &engine, ModelTier::Kecil, 0);
+    let hook = MandorReplanHook::new(
+        &planner,
+        apps.clone(),
+        &engine,
+        ModelTier::Kecil,
+        engine.privacy_state().epoch,
+    );
     let obs = || Observation::new(Origin::Desktop, 1_000, vec![]);
     let fail = || {
         StepOutcome::executed(

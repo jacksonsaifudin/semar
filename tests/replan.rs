@@ -133,6 +133,8 @@ impl FakeHook {
                         p.map(|steps| ReplanPatch {
                             steps: steps.into_iter().map(|s| s.to_string()).collect(),
                             elapsed_ms: 10,
+                            provider: String::new(),
+                            model_dipakai: String::new(),
                         })
                     })
                     .collect(),
@@ -440,6 +442,8 @@ fn patch_melewati_deadline_dibuang() {
             Ok(ReplanPatch {
                 steps: vec!["fokus editor".into()],
                 elapsed_ms: 20_000,
+                provider: String::new(),
+                model_dipakai: String::new(),
             })
         }
     }
@@ -841,6 +845,7 @@ fn permintaan_patch_json_kosakata_tertutup() {
         hash_konteks: "abc123".into(),
         ack_sesi: "def456".into(),
         konteks: Default::default(),
+        prompt_mandiri: String::new(),
     };
     let json = request.to_json();
     assert!(json.contains("\"jenis\":\"permintaan_patch\""), "{json}");
@@ -885,6 +890,8 @@ fn replan_request() -> ReplanRequest {
         sisa_waktu_ms: 30_000,
         plan_hash: "h1".into(),
         replans_done: 0,
+        langkah_selesai: Vec::new(),
+        observasi_ringkas: String::new(),
     }
 }
 

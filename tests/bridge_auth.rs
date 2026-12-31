@@ -256,12 +256,17 @@ fn permintaan_memuat_versi_id_dan_anggaran_tanpa_kunci() {
 
 #[test]
 fn anggaran_dan_id_tugas_di_luar_batas_ditolak() {
+    // Batas perintah Bos 31 Des: maks 8 langkah dan maks 8
+    // langkah berisiko (sebelumnya berisiko maks 2, jadi
+    // baru(8, 3, 60) dulu ditolak; sekarang sah). Di atas 8
+    // tetap ditolak untuk keduanya.
     assert!(AnggaranTugas::baru(0, 0, 60).is_err());
     assert!(AnggaranTugas::baru(9, 0, 60).is_err());
-    assert!(AnggaranTugas::baru(8, 3, 60).is_err());
-    assert!(AnggaranTugas::baru(8, 2, 0).is_err());
-    assert!(AnggaranTugas::baru(8, 2, 61).is_err());
-    assert!(AnggaranTugas::baru(8, 2, 60).is_ok());
+    assert!(AnggaranTugas::baru(8, 9, 60).is_err());
+    assert!(AnggaranTugas::baru(8, 8, 0).is_err());
+    assert!(AnggaranTugas::baru(8, 8, 61).is_err());
+    assert!(AnggaranTugas::baru(8, 8, 60).is_ok());
+    assert!(AnggaranTugas::baru(8, 3, 60).is_ok());
     assert!(request().with_id_tugas("id dengan spasi").is_err());
     assert!(request().with_id_tugas("").is_err());
 }

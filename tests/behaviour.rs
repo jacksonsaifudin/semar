@@ -57,6 +57,9 @@ fn engine_in(dir: &Path) -> (Engine, RecordingLauncher) {
         Box::new(launcher.clone()),
     )
     .unwrap();
+    // Default privasi lokal ON: tes jalur guru mematikan
+    // eksplisit seperti Bos di panel.
+    engine.handle_command("mode privasi mati");
     (engine, launcher)
 }
 

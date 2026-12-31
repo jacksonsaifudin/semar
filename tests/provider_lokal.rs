@@ -382,7 +382,7 @@ fn mock_tiap_preset_endpoint_format_auth() {
         (
             Provider::Gemini,
             "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
-            "gemini-2.5-flash-lite",
+            "gemini-3.5-flash-lite",
         ),
         (
             Provider::OpenAi,

@@ -354,6 +354,8 @@ impl ReplanHook for FakeHook {
         Ok(ReplanPatch {
             steps: vec!["fokus editor".to_string()],
             elapsed_ms: 10,
+            provider: String::new(),
+            model_dipakai: String::new(),
         })
     }
 }

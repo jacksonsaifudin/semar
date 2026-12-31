@@ -58,10 +58,11 @@ fn output_primer_identitas_dipilih_bukan_yang_pertama() {
     // primer (memuat 0,0) kedua: primer menang.
     let calon = [(-1920, 0, 0, 1080, 1), (0, 0, 1920, 1080, 1)];
     assert_eq!(pilih_output(&calon), Some(1));
-    // Primer rotasi non-identitas: output identitas lain
-    // dipakai sebelum menyerah ke GDI.
+    // Primer rotasi non-identitas: monitor lain beridentitas
+    // TIDAK dipilih diam-diam (frame-nya bukan primer);
+    // pemanggil jatuh ke fallback GDI berlabel apa adanya.
     let calon = [(0, 0, 1920, 1080, 2), (-1920, 0, 0, 1080, 1)];
-    assert_eq!(pilih_output(&calon), Some(1));
+    assert_eq!(pilih_output(&calon), None);
     // Semua non-identitas: tidak ada pilihan (fallback GDI).
     let calon = [(0, 0, 1920, 1080, 3)];
     assert_eq!(pilih_output(&calon), None);

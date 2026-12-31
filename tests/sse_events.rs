@@ -189,3 +189,110 @@ fn hud_memakai_eventsource_dan_waveform_raf() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Regresi loop putaran 38-40: tanpa watcher, payload panel
+/// SSE/poll tidak boleh menyentuh enumerasi jendela desktop.
+/// Di Linux windows() menelurkan xdotool+xprop per jendela,
+/// sehingga event panel pertama bisa melewati timeout klien
+/// di mesin ber-X11 terbebani.
+#[test]
+fn sse_tanpa_watcher_tidak_menyentuh_jendela_desktop() {
+    use semar::desktop::{Desktop, MouseButton, SettingsPage, VolumeAction};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct DesktopLambat(Arc<AtomicUsize>);
+    impl Desktop for DesktopLambat {
+        fn type_text(&self, _t: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn press_key(&self, _c: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn move_mouse(&self, _x: i32, _y: i32) -> Result<(), String> {
+            Ok(())
+        }
+        fn click_mouse(
+            &self,
+            _b: MouseButton,
+            _c: u32,
+            _a: Option<(i32, i32)>,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn scroll(&self, _c: i32) -> Result<(), String> {
+            Ok(())
+        }
+        fn focus_app(&self, _n: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn close_app(&self, _n: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn volume(&self, _a: VolumeAction) -> Result<(), String> {
+            Ok(())
+        }
+        fn open_settings(&self, _p: SettingsPage) -> Result<(), String> {
+            Ok(())
+        }
+        fn windows(&self) -> Result<Vec<semar::desktop_state::WindowSnapshot>, String> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_secs(3));
+            Ok(Vec::new())
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "semar-sse-lambat-{}-{}",
+        std::process::id(),
+        semar::sha256::random_hex(4)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let panggilan = Arc::new(AtomicUsize::new(0));
+    let engine = Engine::with_desktop_discover(
+        Sandbox::open(&dir).unwrap(),
+        BTreeMap::new(),
+        Box::new(LauncherDiam),
+        Box::new(DesktopLambat(Arc::clone(&panggilan))),
+        false,
+    )
+    .unwrap();
+    let server = Server::bind(Arc::new(engine)).unwrap();
+    let port = server.port();
+    let token = server.token().to_string();
+    std::thread::spawn(move || server.serve_forever());
+
+    let mulai = std::time::Instant::now();
+    let tiket = post_tiket(port, &token);
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream
+        .write_all(
+            format!(
+                "GET /events?ticket={tiket} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+                 Connection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    let mut diterima = String::new();
+    let mut buf = [0u8; 4096];
+    while !diterima.contains("event: panel") {
+        let n = stream.read(&mut buf).unwrap();
+        assert!(n > 0, "aliran SSE tertutup dini: {diterima:.300}");
+        diterima.push_str(&String::from_utf8_lossy(&buf[..n]));
+    }
+    assert!(
+        mulai.elapsed() < Duration::from_secs(2),
+        "event panel pertama lambat: {:?}",
+        mulai.elapsed()
+    );
+    assert_eq!(
+        panggilan.load(Ordering::SeqCst),
+        0,
+        "windows() dipanggil tanpa watcher"
+    );
+    drop(stream);
+    let _ = std::fs::remove_dir_all(&dir);
+}

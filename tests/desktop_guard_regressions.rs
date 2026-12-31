@@ -366,10 +366,22 @@ fn g406_program_sistem_dari_systemroot_tervalidasi() {
 
 #[cfg(any(target_os = "linux", windows))]
 #[test]
-fn g406_klik_tengah_ditolak_di_backend() {
-    assert!(SystemDesktop
-        .click_mouse(MouseButton::Middle, 1, None)
-        .is_err());
+fn g406_klik_tengah_didukung_backend() {
+    // Klik tengah perintah persis Bos langsung jalan; backend
+    // tidak boleh menolaknya sebagai tombol terlarang. Di mesin
+    // tanpa desktop/X11 hasilnya boleh gagal teknis, tetapi
+    // bukan penolakan klik tengah. Di VPS ber-X11 klik ini
+    // berhasil, dan itu memang perilaku yang benar.
+    assert_eq!(MouseButton::Middle.kode_x11(), "2");
+    assert_eq!(MouseButton::Left.kode_x11(), "1");
+    assert_eq!(MouseButton::Right.kode_x11(), "3");
+    if let Err(alasan) = SystemDesktop.click_mouse(MouseButton::Middle, 1, None) {
+        let alasan = alasan.to_ascii_lowercase();
+        assert!(
+            !alasan.contains("tengah") || alasan.contains("tidak terbaca"),
+            "klik tengah ditolak backend: {alasan}"
+        );
+    }
 }
 
 fn chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {

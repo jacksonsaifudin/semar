@@ -385,11 +385,15 @@ fn rencana_melebihi_delapan_langkah_ditolak() {
     let mut h = Harness::new();
     let mut driver = FakeDriver::new(vec![]);
     let commands: Vec<String> = (0..9).map(|_| "status".to_string()).collect();
+    // Batas risiko planner kini 8; guard loop tetap diuji
+    // dengan anggaran risiko 2 eksplisit.
+    let mut budget = LoopBudget::hard();
+    budget.max_risky = 2;
     let result = run_observed_loop(
         "t",
         &commands,
         &apps(),
-        LoopBudget::hard(),
+        budget,
         0,
         &mut driver,
         &mut h.receipts,
@@ -425,11 +429,15 @@ fn rencana_tiga_berisiko_ditolak() {
         "buat file b.txt 2".to_string(),
         "buat file c.txt 3".to_string(),
     ];
+    // Batas risiko planner kini 8; guard loop diuji dengan
+    // anggaran risiko 2 eksplisit.
+    let mut budget = LoopBudget::hard();
+    budget.max_risky = 2;
     let result = run_observed_loop(
         "t",
         &commands,
         &apps(),
-        LoopBudget::hard(),
+        budget,
         0,
         &mut driver,
         &mut h.receipts,
