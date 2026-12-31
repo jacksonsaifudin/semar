@@ -228,14 +228,14 @@ sampai tulisan atau hapus menyeluruh berikutnya. Batas kunci
 
 `deny(unsafe_code)` berlaku untuk seluruh crate (atribut di
 `src/lib.rs` dan lints di `Cargo.toml`). Pengecualiannya hanya
-FFI sistem operasi yang terisolasi di dua puluh satu berkas, total 349 blok,
+FFI sistem operasi yang terisolasi di dua puluh satu berkas, total 373 blok,
 masing-masing per-statement dan berkomentar SAFETY;
 jumlahnya disematkan tes statis supaya tidak berubah diam-diam.
 
 | Berkas | Blok | Isi |
 | --- | ---: | --- |
-| `src/desktop.rs` | 51 | FFI Windows user32/kernel32/advapi32: SendInput, jendela foreground/di bawah kursor, proses dan integritasnya, clipboard CF_UNICODETEXT (salin/baca aktif) |
-| `src/sandbox.rs` | 10 | FFI Unix `open`/`openat`/`close` per komponen path sandbox, `kill` grup proses shell, dan FFI Windows informasi berkas/path akhir dari handle |
+| `src/desktop.rs` | 74 | FFI Windows user32/kernel32/advapi32: SendInput, jendela foreground/di bawah kursor, proses dan integritasnya, clipboard CF_UNICODETEXT (salin/baca aktif) |
+| `src/sandbox.rs` | 11 | FFI Unix `open`/`openat`/`close` per komponen path sandbox, `kill` grup proses shell (hentikan + cek hidup sinyal 0), dan FFI Windows informasi berkas/path akhir dari handle |
 | `src/sha256.rs` | 1 | FFI Windows `BCryptGenRandom` untuk byte acak sistem |
 | `src/main.rs` | 14 | FFI keadaan proses Windows/Unix untuk kunci instans (termasuk WaitForSingleObject anti kode-keluar-259) dan penangan Ctrl+C/SIGTERM |
 | `src/uia.rs` | 44 | FFI COM UI Automation Windows (ole32/oleaut32/user32): CoInitializeEx/CoCreateInstance, vtable IUIAutomation/Element/TreeWalker/pattern, BSTR/SAFEARRAY, jendela foreground |

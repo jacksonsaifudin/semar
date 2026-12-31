@@ -21,7 +21,7 @@ tujuan multi-langkah, hitungan, tanya-jawab dasar, dan tulisan
 pendek. SEMAR juga bisa diajari: "kalau kubilang X maksudnya Y"
 langsung jadi aturan yang dipakai sesudahnya. Yang belum bisa
 ditafsirkan lokal diteruskan ke **guru kepintaran opsional** —
-penyedia AI pilihan Bos (NVIDIA/Gemini/OpenAI/Claude/OpenRouter/Groq/Cerebras/Together/DeepSeek/Mistral/xAI/Cloudflare/Lokal (Ollama)/kustom) yang API
+penyedia AI pilihan pengguna (NVIDIA/Gemini/OpenAI/Claude/OpenRouter/Groq/Cerebras/Together/DeepSeek/Mistral/xAI/Cloudflare/Lokal (Ollama)/kustom) yang API
 key-nya ditempel sekali di panel — dan hasil guru yang berhasil
 dipelajari otak lokal, jadi kalimat serupa berikutnya bisa
 dikerjakan sendiri tanpa guru. Tanpa kunci pun SEMAR tetap
@@ -61,13 +61,15 @@ dari jaringan dan tidak butuh berkas pendamping.
 
 ## Unduh
 
-Versi saat ini **0.9.9**, tersedia di
+Rilis stabil saat ini **0.9.9**, tersedia di
 [halaman rilis GitHub](https://github.com/jacksonsaifudin/semar/releases):
 binary Linux x86_64 (`.tar.gz`) dan pratinjau Windows x86_64
 (`.zip`, hasil cross-compile; uji terbatas di laptop Windows
 pemilik menunjukkan elemen jendela terbaca, tetapi pengenalan
 suara di sana belum konsisten dan belum teruji menyeluruh),
-beserta `SHA256SUMS` untuk memeriksa unduhan tidak berubah:
+beserta `SHA256SUMS` untuk memeriksa unduhan tidak berubah.
+Kode di branch `main` saat ini adalah versi pengembangan
+**0.9.10-dev** dan belum diterbitkan sebagai rilis:
 
 Linux (butuh glibc 2.39 atau lebih baru, mis. Ubuntu 24.04+;
 distro lebih lama bangun dari sumber):

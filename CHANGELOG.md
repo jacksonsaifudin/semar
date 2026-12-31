@@ -1,5 +1,61 @@
 # Catatan perubahan
 
+## 0.9.10-dev — belum rilis
+
+Versi pengembangan. Belum diterbitkan sebagai rilis dan belum
+teruji menyeluruh di perangkat pengguna.
+
+- Perencana tugas ditulis ulang lebih ringkas: perintah yang
+  jelas tetap dikerjakan lokal, perintah yang ambigu atau
+  bertahap disusun menjadi rencana maksimal delapan langkah
+  dengan observasi dan verifikasi hasil di tiap langkah, serta
+  penyusunan ulang terbatas bila langkah gagal. Langkah
+  berisiko yang tidak diminta pengguna tidak dijalankan.
+- Jembatan Chrome baru lewat DevTools Protocol di
+  `127.0.0.1`: daftar, buka, pindah, dan tutup tab; putar,
+  jeda, dan layar penuh YouTube; baca dan kirim Gmail dengan
+  verifikasi penerima dan keadaan akhir; serta ekstensi
+  pendamping Manifest V3 untuk melihat dan mengaktifkan atau
+  menonaktifkan ekstensi lain. Token ekstensi terpisah dan
+  terbatas pada rutenya sendiri.
+- Panel menampilkan meter tugas yang jujur: jalur pengerjaan,
+  penyedia dan model yang benar-benar menjawab, jumlah
+  langkah, verifikasi, dan penyusunan ulang, tanpa menampilkan
+  kunci API atau isi email dan layar mentah.
+- Memori larangan kini benar-benar dipakai perencana, termasuk
+  varian "jangan pernah", dan koreksi yang memuat rahasia
+  tersimpan dalam keadaan teredaksi.
+- Keamanan: redaksi rahasia pada alasan dan ucapan diperkuat
+  untuk kemunculan berulang, audio cloud hanya aktif sesudah
+  pengguna menekan tombol konfirmasi, Berhenti Darurat dan
+  Mode Privasi berlaku juga untuk jembatan Chrome dan
+  ekstensi, dan token SEMAR tidak lagi diwariskan ke proses
+  anak.
+- Failover Otak AI diperbaiki: penolakan bentuk terstruktur
+  dan jawaban rusak berpindah kandidat dengan benar, dan
+  model yang dilaporkan panel adalah model yang menjawab.
+
+- Buka Chrome tidak lagi berhenti di layar pemilih profil:
+  Chrome diluncurkan langsung ke profil lama terakhir yang
+  tercatat di Local State, dan bila layar pemilih profil
+  terlanjur muncul, profil lama itu diklik lalu jendela Chrome
+  diverifikasi benar-benar terbuka. Profil baru tidak dibuat
+  dan data profil tidak diubah.
+- Hitungan sederhana seperti rata-rata daftar angka dan
+  penjumlahan kini selalu dijawab lokal, tidak lari ke guru
+  atau membuka kalkulator.
+- Perintah shell yang meninggalkan proses latar tidak lagi
+  menggantung menunggu pipa keluaran, klik tengah didukung
+  backend desktop, dan demo berjalan cepat di mesin terbebani
+  (aplikasi contoh demo tidak lagi meng-hash seluruh biner
+  SEMAR, dan buka aplikasi tidak hash ulang biner besar bila
+  metadata berkasnya persis sama dengan saat ter-pin).
+- Panel/SSE tidak lagi mengenumerasi jendela desktop tiap detik
+  bila tidak ada watcher judul jendela aktif, klien SSE yang
+  putus membebaskan slotnya seketika, dan Ctrl+C yang tiba
+  selama penyiapan awal tetap berhenti bersih (kunci instans
+  dan token sesi terhapus) alih-alih membunuh proses.
+
 ## 0.9.9 — 30 Desember 2026
 
 - Rute sesi baru bertoken `/v099/*`: status, simpan/cari memori
