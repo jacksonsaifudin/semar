@@ -174,6 +174,8 @@ pub enum DailyAction {
     Briefing,
     ClockDate,
     Battery,
+    /// Keadaan wifi nyata (SSID terhubung) dari backend.
+    WifiStatus,
     LockScreen,
     /// Matikan laptop/komputer sekarang (perintah lokal Bos).
     Shutdown,
@@ -273,6 +275,7 @@ impl DailyAction {
             DailyAction::Briefing => "briefing",
             DailyAction::ClockDate => "clock_date",
             DailyAction::Battery => "battery",
+            DailyAction::WifiStatus => "wifi_status",
             DailyAction::LockScreen => "lock_screen",
             DailyAction::Shutdown => "shutdown",
             DailyAction::Restart => "restart",
@@ -418,6 +421,7 @@ impl DailyAction {
                 | DailyAction::Briefing
                 | DailyAction::ClockDate
                 | DailyAction::Battery
+                | DailyAction::WifiStatus
                 | DailyAction::NoteReadLast
                 | DailyAction::StateDiff
                 | DailyAction::CatalogList
@@ -539,6 +543,7 @@ impl DailyAction {
             DailyAction::Briefing => "briefing pagi dari sumber nyata lokal".to_string(),
             DailyAction::ClockDate => "jam dan tanggal sekarang".to_string(),
             DailyAction::Battery => "keadaan baterai".to_string(),
+            DailyAction::WifiStatus => "keadaan wifi".to_string(),
             DailyAction::LockScreen => "kunci layar sekarang".to_string(),
             DailyAction::Shutdown => "matikan laptop sekarang".to_string(),
             DailyAction::Restart => "nyalakan ulang laptop sekarang".to_string(),
@@ -699,6 +704,7 @@ impl DailyAction {
             | DailyAction::Briefing
             | DailyAction::ClockDate
             | DailyAction::Battery
+            | DailyAction::WifiStatus
             | DailyAction::LockScreen
             | DailyAction::Shutdown
             | DailyAction::Restart

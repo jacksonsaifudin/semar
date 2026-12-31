@@ -1,0 +1,10 @@
+{
+  "manifest_version": 3,
+  "name": "SEMAR Jembatan Chrome",
+  "version": "1.1.0",
+  "description": "Pendamping lokal SEMAR: daftar tab dan ekstensi lewat server lokal SEMAR (token ekstensi terpisah).",
+  "permissions": ["tabs", "management", "storage", "alarms"],
+  "host_permissions": ["http://127.0.0.1/*"],
+  "background": { "service_worker": "background.js" },
+  "options_page": "options.html"
+}

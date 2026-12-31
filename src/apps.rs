@@ -142,7 +142,14 @@ pub const COMMON_APPS: &[CommonApp] = &[
     ),
     app(
         "settings",
-        &["settings", "pengaturan", "setting"],
+        &[
+            "settings",
+            "pengaturan",
+            "setting",
+            "pengaturan windows",
+            "windows settings",
+            "pengaturan laptop",
+        ],
         &["{WIN}\\explorer.exe"],
         &["ms-settings:"],
         &[
@@ -379,6 +386,65 @@ pub fn windows_candidates(
 /// Temukan berkas program aplikasi umum di mesin ini, bila
 /// terpasang. Mengembalikan (path, argumen tetap).
 pub fn discover_common_app(common: &CommonApp) -> Option<(PathBuf, Vec<String>)> {
+    let (path, mut args) = discover_common_app_dalam(common)?;
+    // Chrome dibuka langsung ke profil lama terakhir supaya
+    // tidak berhenti di layar "Who's using Chrome?". Shortcut
+    // .lnk lewat explorer tidak menerima argumen profil, jadi
+    // jalur itu dibiarkan dan ditangani deteksi jendela picker
+    // di mesin. Profil baru tidak pernah dibuat di sini.
+    if common.canonical == "chrome"
+        && !path
+            .file_name()
+            .is_some_and(|f| f.to_string_lossy().eq_ignore_ascii_case("explorer.exe"))
+        && !args.iter().any(|a| a.starts_with("--profile-directory"))
+    {
+        let nama_biner = path
+            .file_name()
+            .map(|f| f.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        args.extend(argumen_profil_chrome(&nama_biner));
+    }
+    Some((path, args))
+}
+
+/// Temukan browser umum ("chrome"/"edge") beserta argumen
+/// tetapnya. Untuk Chrome argumen itu sudah memuat
+/// `--profile-directory=<profil terakhir>` bila profil lama
+/// terdeteksi (lihat `discover_common_app`), jadi membuka URL
+/// lewat hasil fungsi ini tidak berhenti di pemilih profil dan
+/// tidak jatuh ke browser bawaan sistem (mis. Edge).
+pub fn temukan_browser(canonical: &str) -> Option<(PathBuf, Vec<String>)> {
+    let common = COMMON_APPS
+        .iter()
+        .find(|candidate| candidate.canonical == canonical)?;
+    discover_common_app(common)
+}
+
+/// Apakah path hasil penemuan adalah biner browser sungguhan
+/// yang menerima argumen (profil + URL). Jalur shortcut Start
+/// Menu dibuka lewat `explorer.exe` dan tidak menerima argumen
+/// apa pun: URL yang diteruskan ke sana hilang, jadi jalur itu
+/// tidak boleh dipakai membuka URL atas nama Chrome/Edge.
+pub fn jalur_browser_nyata(path: &std::path::Path) -> bool {
+    // Pisah kedua pemisah: path Windows dinilai juga saat
+    // fungsi ini diuji di Linux.
+    let teks = path.to_string_lossy();
+    let nama = teks.rsplit(['\\', '/']).next().unwrap_or(&teks);
+    !nama.eq_ignore_ascii_case("explorer.exe")
+}
+
+/// Susun argumen peluncuran browser untuk membuka satu URL:
+/// argumen tetap (termasuk argumen profil Chrome yang sudah
+/// ada) dipertahankan apa adanya, URL ditambahkan sebagai satu
+/// argumen utuh terakhir — tidak pernah dipecah, tidak pernah
+/// lewat shell, dan tidak menggantikan argumen profil.
+pub fn argumen_url_browser(args_tetap: &[String], url: &str) -> Vec<String> {
+    let mut args = args_tetap.to_vec();
+    args.push(url.to_string());
+    args
+}
+
+fn discover_common_app_dalam(common: &CommonApp) -> Option<(PathBuf, Vec<String>)> {
     #[cfg(windows)]
     {
         let args: Vec<String> = common.windows_args.iter().map(|a| a.to_string()).collect();
@@ -671,6 +737,154 @@ pub fn search_path_in(path_var: &std::ffi::OsStr, file_name: &str) -> Option<Pat
     None
 }
 
+/// Profil Chrome yang sudah ada di folder User Data: nama
+/// direktori profil (mis. "Default", "Profile 1") dan nama
+/// tampilnya di layar pemilih profil, bila tercatat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfilChrome {
+    pub direktori: String,
+    pub nama_tampil: Option<String>,
+}
+
+/// Nama direktori profil yang aman diteruskan sebagai
+/// `--profile-directory=...`: satu komponen path biasa tanpa
+/// pemisah, tanpa `..`, tanpa karakter kontrol/kutip. Profil
+/// karangan dari berkas yang dimanipulasi tidak boleh
+/// mengarahkan Chrome ke folder sembarangan.
+fn direktori_profil_aman(nama: &str) -> bool {
+    !nama.is_empty()
+        && nama.len() <= 128
+        && nama != "."
+        && nama != ".."
+        && !nama.contains(['/', '\\', '"', '\''])
+        && !nama.chars().any(|c| c.is_control())
+        && !nama.starts_with('-')
+}
+
+/// Pilih profil Chrome yang sudah ada dari isi `Local State`:
+/// profil terakhir dipakai (`profile.last_used`) menang, lalu
+/// profil aktif terakhir, lalu urutan profil tercatat, lalu
+/// "Default", lalu profil tercatat pertama yang foldernya ada.
+/// `ada` memeriksa folder profil benar-benar ada di User Data,
+/// jadi profil yang sudah dihapus tidak dipilih dan profil
+/// baru tidak pernah dibuat. None bila tidak ada profil lama
+/// yang bisa dipastikan (Chrome dibiarkan berperilaku biasa).
+pub fn pilih_profil_chrome(local_state: &str, ada: &dyn Fn(&str) -> bool) -> Option<ProfilChrome> {
+    let akar = crate::mcp::Json::parse(local_state).ok()?;
+    let profil = akar.get("profile")?;
+    let cache = profil.get("info_cache")?;
+    let crate::mcp::Json::Obj(entri) = cache else {
+        return None;
+    };
+    let tercatat: Vec<&str> = entri
+        .iter()
+        .map(|(nama, _)| nama.as_str())
+        .filter(|nama| direktori_profil_aman(nama) && ada(nama))
+        .collect();
+    if tercatat.is_empty() {
+        return None;
+    }
+    let mut urutan: Vec<String> = Vec::new();
+    let mut dorong = |calon: Option<&str>| {
+        if let Some(calon) = calon {
+            if tercatat.contains(&calon) && !urutan.iter().any(|u| u == calon) {
+                urutan.push(calon.to_string());
+            }
+        }
+    };
+    dorong(profil.get("last_used").and_then(|v| v.as_str()));
+    if let Some(aktif) = profil.get("last_active_profiles").and_then(|v| v.as_arr()) {
+        for calon in aktif {
+            dorong(calon.as_str());
+        }
+    }
+    if let Some(urutan_profil) = profil.get("profiles_order").and_then(|v| v.as_arr()) {
+        for calon in urutan_profil {
+            dorong(calon.as_str());
+        }
+    }
+    dorong(Some("Default"));
+    for calon in &tercatat {
+        dorong(Some(calon));
+    }
+    let direktori = urutan.into_iter().next()?;
+    let nama_tampil = entri
+        .iter()
+        .find(|(nama, _)| *nama == direktori)
+        .and_then(|(_, isi)| {
+            isi.get("name")
+                .and_then(|v| v.as_str())
+                .or_else(|| isi.get("user_name").and_then(|v| v.as_str()))
+        })
+        .map(str::trim)
+        .filter(|nama| !nama.is_empty() && nama.len() <= 128)
+        .map(str::to_string);
+    Some(ProfilChrome {
+        direktori,
+        nama_tampil,
+    })
+}
+
+/// Folder User Data Chrome/Chromium baku per sistem operasi.
+/// Windows: `%LOCALAPPDATA%\Google\Chrome\User Data` (akar env
+/// divalidasi seperti kandidat aplikasi). Linux:
+/// `~/.config/google-chrome` atau `~/.config/chromium`
+/// mengikuti nama biner yang ditemukan.
+fn folder_user_data_chrome(nama_biner: &str) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let _ = nama_biner;
+        let local = std::env::var("LOCALAPPDATA").ok()?;
+        if !valid_windows_root(&local) {
+            return None;
+        }
+        Some(
+            PathBuf::from(local.trim().trim_end_matches('\\'))
+                .join("Google")
+                .join("Chrome")
+                .join("User Data"),
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let home = std::env::var_os("HOME")?;
+        let home = PathBuf::from(home);
+        if !home.is_absolute() {
+            return None;
+        }
+        let daun = if nama_biner.contains("chromium") {
+            "chromium"
+        } else {
+            "google-chrome"
+        };
+        Some(home.join(".config").join(daun))
+    }
+}
+
+/// Profil Chrome lama yang dipilih untuk peluncuran berikutnya,
+/// dibaca dari `Local State` di User Data baku. Hanya membaca;
+/// tidak membuat profil dan tidak mengubah data apa pun.
+pub fn profil_chrome_terdeteksi(nama_biner: &str) -> Option<ProfilChrome> {
+    let user_data = folder_user_data_chrome(nama_biner)?;
+    // Local State biasanya jauh di bawah 1 MB; berkas raksasa
+    // bukan Local State wajar dan tidak dibaca utuh.
+    let isi = std::fs::read_to_string(user_data.join("Local State")).ok()?;
+    if isi.len() > 4 * 1024 * 1024 {
+        return None;
+    }
+    pilih_profil_chrome(&isi, &|direktori| user_data.join(direktori).is_dir())
+}
+
+/// Argumen peluncuran Chrome yang melewati layar pemilih profil
+/// ("Who's using Chrome?") dengan memilih profil lama yang
+/// terdeteksi. Kosong bila tidak ada profil lama yang pasti.
+pub fn argumen_profil_chrome(nama_biner: &str) -> Vec<String> {
+    match profil_chrome_terdeteksi(nama_biner) {
+        Some(profil) => vec![format!("--profile-directory={}", profil.direktori)],
+        None => Vec::new(),
+    }
+}
+
 /// Semua aplikasi umum yang terpasang di mesin ini, siap
 /// didaftarkan ke mesin tanpa campur tangan Bos.
 pub fn discover_common_apps() -> BTreeMap<String, (PathBuf, Vec<String>)> {
@@ -762,5 +976,45 @@ mod tests {
             .find(|a| a.canonical == "settings")
             .unwrap();
         assert_eq!(settings.windows_args, &["ms-settings:"]);
+    }
+
+    #[test]
+    fn profil_chrome_terakhir_dipilih_tanpa_membuat_baru() {
+        // Keadaan laptop Bos: dua profil lama, yang terakhir
+        // dipakai bukan Default.
+        let local_state = r#"{"profile":{"info_cache":{
+            "Default":{"name":"black","user_name":"black gok"},
+            "Profile 1":{"name":"Your Chrome","user_name":"Jackson saifudin"}
+        },"last_used":"Profile 1","last_active_profiles":["Profile 1"],
+        "profiles_order":["Default","Profile 1"]}}"#;
+        let semua_ada = |_: &str| true;
+        let dipilih = pilih_profil_chrome(local_state, &semua_ada).unwrap();
+        assert_eq!(dipilih.direktori, "Profile 1");
+        assert_eq!(dipilih.nama_tampil.as_deref(), Some("Your Chrome"));
+
+        // Folder profil terakhir sudah hilang: jatuh ke profil
+        // lama lain yang foldernya masih ada, bukan membuat baru.
+        let hanya_default = |d: &str| d == "Default";
+        let dipilih = pilih_profil_chrome(local_state, &hanya_default).unwrap();
+        assert_eq!(dipilih.direktori, "Default");
+
+        // Tidak ada folder profil sama sekali: tidak dipilih.
+        assert_eq!(pilih_profil_chrome(local_state, &|_| false), None);
+        // Local State rusak/kosong: tidak ditebak.
+        assert_eq!(pilih_profil_chrome("bukan json", &semua_ada), None);
+        assert_eq!(pilih_profil_chrome("{}", &semua_ada), None);
+    }
+
+    #[test]
+    fn profil_chrome_beracun_ditolak() {
+        let local_state = r#"{"profile":{"info_cache":{
+            "../jahat":{"name":"jahat"},
+            "Default":{"name":"black"}
+        },"last_used":"../jahat"}}"#;
+        let dipilih = pilih_profil_chrome(local_state, &|_| true).unwrap();
+        assert_eq!(dipilih.direktori, "Default");
+        assert!(!direktori_profil_aman("..\\jahat"));
+        assert!(!direktori_profil_aman("--user-data-dir=x"));
+        assert!(direktori_profil_aman("Profile 12"));
     }
 }

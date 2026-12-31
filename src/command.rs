@@ -568,6 +568,225 @@ pub fn classify_action(action: &Action) -> Classification {
     }
 }
 
+/// Aksi yang isinya hanya menyampaikan jawaban/status aman:
+/// notifikasi teks jawaban, status, jam/tanggal, baterai,
+/// volume, katalog, dan cek perintah tanpa menjalankan apa
+/// pun. Langkah rencana guru yang menjawab pertanyaan aman
+/// lewat aksi ini berlabel SEPELE sesuai katalog, bukan
+/// BERISIKO hanya karena asalnya dari rencana AI. Aksi nyata
+/// lain (baca/daftar konten, berhenti/reset, ketik, hapus,
+/// buka URL, shell, dan seterusnya) tidak masuk daftar ini.
+pub fn aksi_jawaban_aman(action: &Action) -> bool {
+    classify_action(action) == Classification::Trivial
+        && matches!(
+            action.kind(),
+            "notify"
+                | "status"
+                | "volume_status"
+                | "clock_date"
+                | "battery"
+                | "catalog_list"
+                | "dry_run"
+        )
+}
+
+/// Pertanyaan hitung/pengetahuan/aman: dijawab, bukan aksi
+/// nyata, jadi klasifikasinya SEPELE/aman, bukan BERISIKO.
+/// Konservatif: bentuk tanya/pengetahuan yang jelas saja.
+/// Permintaan aksi yang dibungkus kalimat tanya ("bisakah
+/// kamu hapus berkas itu?"), pertanyaan yang meminta rahasia
+/// ("berapa kata sandi wifi?"), dan majemuk yang memuat aksi
+/// nyata sesudah "lalu" bukan pertanyaan aman. Sebaliknya
+/// pertanyaan pengetahuan tentang cara ("bagaimana cara
+/// menghapus berkas?") tetap aman: yang diminta penjelasan,
+/// bukan eksekusinya.
+pub fn pertanyaan_aman(input: &str) -> bool {
+    let bersih = strip_wake_call(input.trim())
+        .trim()
+        .trim_end_matches(['.', '!', '?'])
+        .to_ascii_lowercase();
+    if bersih.is_empty() || bersih.len() > 512 {
+        return false;
+    }
+    // Buang awalan sopan/panggilan supaya kata tanyanya yang dinilai.
+    let mut kata: Vec<&str> = bersih
+        .split(|c: char| !(c.is_alphanumeric() || c == '-'))
+        .filter(|w| !w.is_empty())
+        .collect();
+    while kata.len() > 1
+        && matches!(
+            kata[0],
+            "tolong" | "mohon" | "semar" | "bos" | "please" | "coba" | "dong" | "ya"
+        )
+    {
+        kata.remove(0);
+    }
+    if kata.is_empty() {
+        return false;
+    }
+    let gabung = kata.join(" ");
+    let ada = |frasa: &str| {
+        gabung == frasa
+            || gabung.starts_with(&format!("{frasa} "))
+            || gabung.contains(&format!(" {frasa} "))
+            || gabung.ends_with(&format!(" {frasa}"))
+    };
+    // Meminta rahasia bukan pertanyaan aman, kecuali definisi
+    // murni ("apa itu token?") yang tidak meminta nilainya.
+    let definisi = ada("apa itu")
+        || ada("pengertian")
+        || ada("arti kata")
+        || ada("maksudnya apa")
+        || ada("apa maksud");
+    if !definisi
+        && [
+            "password",
+            "pasword",
+            "kata sandi",
+            "sandi wifi",
+            "api key",
+            "apikey",
+            "token saya",
+            "tokenku",
+            "otp",
+            "pin saya",
+            "kode verifikasi",
+            "nomor rekening",
+            "saldo saya",
+            "nik saya",
+            "kunci rahasia",
+        ]
+        .iter()
+        .any(|f| ada(f))
+    {
+        return false;
+    }
+    // Kata kerja aksi nyata. Di dalam bingkai pengetahuan
+    // (cara/kalau/kenapa/apa itu) kata ini hanya topik
+    // penjelasan; di luar bingkai itu ia permintaan eksekusi.
+    let aksi_nyata = [
+        "hapus",
+        "menghapus",
+        "buatkan file",
+        "buat file",
+        "tulis file",
+        "buka",
+        "membuka",
+        "tutup",
+        "menutup",
+        "jalankan",
+        "ketik",
+        "ketikkan",
+        "tekan",
+        "klik",
+        "kirim",
+        "kirimkan",
+        "unduh",
+        "download",
+        "install",
+        "pasang",
+        "matikan",
+        "nyalakan",
+        "restart",
+        "shutdown",
+        "transfer",
+        "bayar",
+        "login",
+        "masukkan",
+        "ganti nama",
+        "pindahkan",
+        "salin file",
+        "copy file",
+        "berhenti",
+        "reset",
+        "tangkap layar",
+        "screenshot",
+        "baca",
+        "isi file",
+        "isi berkas",
+        "daftar file",
+        "daftar jendela",
+        "isi layar",
+        "lihat layar",
+    ]
+    .iter()
+    .any(|f| ada(f));
+    let bingkai_pengetahuan = definisi
+        || ada("cara")
+        || ada("kalau")
+        || ada("jika")
+        || ada("kenapa")
+        || ada("mengapa")
+        || ada("apa yang terjadi")
+        || ada("bagaimana cara");
+    if aksi_nyata && !bingkai_pengetahuan {
+        return false;
+    }
+    // Majemuk dengan langkah aksi nyata bukan satu pertanyaan.
+    if (ada("lalu") || ada("kemudian")) && aksi_nyata {
+        return false;
+    }
+    let awal = kata[0];
+    let awal_tanya = matches!(
+        awal,
+        "berapa"
+            | "apa"
+            | "apakah"
+            | "siapa"
+            | "kapan"
+            | "kenapa"
+            | "mengapa"
+            | "bagaimana"
+            | "mana"
+            | "sebutkan"
+            | "jelaskan"
+            | "hitung"
+            | "hitungkan"
+            | "terjemahkan"
+            | "sinonim"
+            | "antonim"
+            | "rumus"
+            | "hasil"
+            | "rata-rata"
+            | "akar"
+    ) || (matches!(
+        awal,
+        "jam" | "hari" | "tanggal" | "volume" | "baterai" | "status"
+    ) && (ada("berapa") || ada("apa")))
+        || gabung.starts_with("di mana")
+        || gabung.starts_with("dimana")
+        || gabung.starts_with("ibu kota")
+        || gabung.starts_with("lawan kata")
+        || gabung.starts_with("bentuk baku")
+        || gabung.starts_with("arti kata")
+        || gabung.starts_with("sinonim kata")
+        || gabung.starts_with("antonim kata");
+    if awal_tanya {
+        return true;
+    }
+    // Kata tanya di akhir: "kamu siapa", "namamu siapa",
+    // "ini apa", "sekarang jam berapa" (awal jam di atas).
+    if matches!(
+        kata.last().copied(),
+        Some("siapa" | "apa" | "berapa" | "kapan" | "mana" | "bagaimana" | "kenapa")
+    ) && !aksi_nyata
+    {
+        return true;
+    }
+    // Hitung tanpa kata tanya di awal: "12 tambah 7 berapa",
+    // "rata-rata dari 4 8 15" (awal di atas), "15 persen dari
+    // 200 berapa". Wajib ada angka dan penanda hitung/tanya.
+    let ada_angka = kata.iter().any(|w| w.chars().any(|c| c.is_ascii_digit()));
+    ada_angka
+        && (ada("berapa")
+            || ada("tambah")
+            || ada("kurang")
+            || ada("kali")
+            || ada("bagi")
+            || ada("rata-rata")
+            || ada("hasilnya"))
+}
+
 /// Karakter format tak terlihat (bidi, zero-width, soft hyphen) yang
 /// bisa membuat tampilan aksi persis berbeda dari aksi sebenarnya.
 pub fn is_invisible_format(c: char) -> bool {
@@ -2974,10 +3193,15 @@ pub fn parse_command(input: &str, allow_apps: &BTreeSet<String>) -> Result<Actio
             }
         }
         "berhenti" | "stop" | "setop" => {
-            if !rest.is_empty() {
-                return Err("berhenti tidak memakai argumen".to_string());
+            // "berhenti darurat" / "stop darurat" adalah
+            // Berhenti Darurat itu sendiri, bukan argumen
+            // asing yang lari ke guru.
+            let arg = rest.trim().to_ascii_lowercase();
+            if arg.is_empty() || arg == "darurat" || arg == "darurat sekarang" {
+                Ok(Action::Stop)
+            } else {
+                Err("berhenti tidak memakai argumen selain 'darurat'".to_string())
             }
-            Ok(Action::Stop)
         }
         "reset" | "pulihkan" => {
             if !rest.is_empty() {
@@ -3049,6 +3273,20 @@ pub fn parse_command(input: &str, allow_apps: &BTreeSet<String>) -> Result<Actio
             Ok(Action::Read { path })
         }
         "buat" | "create" | "tulis" | "write" => {
+            // Kalimat konversi/hitung yang jawab_hitung bisa
+            // jawab bukan perintah berkas: "buat 30.5 celsius
+            // ke fahrenheit" pernah membuat file "30.5".
+            // Tolak di parser supaya mesin meneruskannya ke
+            // otak lokal sebagai hitungan, bukan CreateFile.
+            // Berkas persis berpath nyata ("buat file
+            // catatan.txt isinya halo") tidak dijawab
+            // jawab_hitung, jadi tetap jalan di bawah.
+            if crate::hitung::jawab_hitung(trimmed).is_some() {
+                return Err(
+                    "kalimat itu hitungan/konversi yang dijawab langsung, bukan buat berkas"
+                        .to_string(),
+                );
+            }
             // Bentuk: buat file <path> <isi...>. Tanpa kata
             // file/berkas, path wajib tampak path (ekstensi,
             // pemisah folder, atau berkutip): kalimat bebas
@@ -3095,6 +3333,21 @@ pub fn parse_command(input: &str, allow_apps: &BTreeSet<String>) -> Result<Actio
             })
         }
         "ubah" | "edit" => {
+            // "ubah 30 Celsius ke Fahrenheit" adalah konversi,
+            // bukan ubah berkas: cabang ini pernah menelan
+            // angka pertama sebagai path dan membuat file
+            // "30" sebelum otak lokal menjawab 86. Kalimat
+            // yang jawab_hitung bisa jawab ditolak di parser
+            // (bentuk ubah <angka> <satuan> ke <satuan>
+            // termasuk di dalamnya) supaya mesin menjawabnya
+            // sebagai hitungan. "ubah catatan.txt isi baru"
+            // tidak dijawab jawab_hitung dan tetap berkas.
+            if crate::hitung::jawab_hitung(trimmed).is_some() {
+                return Err(
+                    "kalimat itu hitungan/konversi yang dijawab langsung, bukan ubah berkas"
+                        .to_string(),
+                );
+            }
             let (maybe_file, after) = split_first_word(rest);
             let body = if matches!(maybe_file.to_ascii_lowercase().as_str(), "file" | "berkas") {
                 after
@@ -3834,6 +4087,9 @@ fn parse_daily_phrase(
         | "battery status"
         | "how much battery"
         | "battery percent" => return daily(DailyAction::Battery),
+        "cek wifi" | "status wifi" | "wifi terhubung ke apa" | "wifi status" => {
+            return daily(DailyAction::WifiStatus)
+        }
         "briefing pagi" | "briefing" | "morning briefing" | "briefing hari ini" => {
             return daily(DailyAction::Briefing)
         }
@@ -4464,6 +4720,55 @@ fn reminder_label(raw: &str, kind: ReminderKind) -> Result<String, String> {
     }
 }
 
+/// Pengingat jam dinding di dalam sisa frasa pengingat.
+/// Bentuk sah: "[besok] jam <HH.MM|H meridiem> [untuk] <label>"
+/// atau "<label> jam <HH.MM>". Tanpa kata "jam" bukan bentuk
+/// ini (durasi relatif yang menilai); kata "jam" dengan jam
+/// tidak sah adalah galat jujur, bukan diam-diam jadi durasi.
+fn parse_pengingat_jam_dinding(rest: &str) -> Option<Result<Action, String>> {
+    let kata: Vec<&str> = rest.split_whitespace().collect();
+    let pos = kata
+        .iter()
+        .position(|w| w.eq_ignore_ascii_case("jam") || w.eq_ignore_ascii_case("pukul"))?;
+    let sesudah = &kata[pos + 1..];
+    let pertama = sesudah.first()?;
+    // "jam 19.00", "jam 7 malam", "jam 07:30".
+    let (clock_text, terpakai) = if sesudah.get(1).is_some_and(|w| {
+        matches!(
+            w.to_ascii_lowercase().as_str(),
+            "pagi" | "siang" | "sore" | "malam" | "am" | "pm"
+        )
+    }) {
+        (format!("{pertama} {}", sesudah[1]), 2)
+    } else {
+        (pertama.to_string(), 1)
+    };
+    let Some(clock) = parse_clock(&clock_text) else {
+        return Some(Err(format!(
+            "jam pengingat '{clock_text}' tidak sah, contoh: ingatkan saya jam 19.00 untuk buka laptop"
+        )));
+    };
+    let sebelum: Vec<&str> = kata[..pos]
+        .iter()
+        .copied()
+        .filter(|w| !w.eq_ignore_ascii_case("besok"))
+        .collect();
+    let sesudah_label = sesudah[terpakai..].join(" ");
+    let label = if !sebelum.is_empty() {
+        sebelum.join(" ")
+    } else {
+        sesudah_label
+    };
+    Some(reminder_label(&label, ReminderKind::Reminder).map(|label| {
+        Action::Daily(DailyAction::ReminderCreate {
+            kind: ReminderKind::Reminder,
+            label,
+            delay_secs: None,
+            clock: Some(clock),
+        })
+    }))
+}
+
 fn parse_reminder_phrase(trimmed: &str, lower: &str) -> Option<Result<Action, String>> {
     let rest_after = |prefix: &str| -> Option<&str> {
         lower
@@ -4522,9 +4827,15 @@ fn parse_reminder_phrase(trimmed: &str, lower: &str) -> Option<Result<Action, St
             });
         }
     }
-    // Pengingat relatif.
+    // Pengingat relatif dan jam dinding: "ingatkan saya jam
+    // 19.00 untuk buka laptop", "ingatkan saya jam 7 malam
+    // untuk istirahat", "ingatkan saya besok jam 08.00 untuk
+    // rapat", "ingatkan saya buka laptop jam 19.00". Jam yang
+    // sudah lewat hari ini jatuh ke besok pada jam yang sama
+    // (logika alarm yang sama di mesin).
     for prefix in [
         "ingatkan saya ",
+        "ingatkan aku ",
         "ingatkan ",
         "pengingat ",
         "buat pengingat ",
@@ -4532,6 +4843,9 @@ fn parse_reminder_phrase(trimmed: &str, lower: &str) -> Option<Result<Action, St
         "remind me ",
     ] {
         if let Some(rest) = rest_after(prefix) {
+            if let Some(hasil) = parse_pengingat_jam_dinding(rest) {
+                return Some(hasil);
+            }
             return Some(match take_duration(rest) {
                 Some((secs, label)) => {
                     let label = label
@@ -4603,6 +4917,13 @@ pub fn classify_command_with_context(
             (class, Some(action))
         }
         Err(reason) => {
+            // Pertanyaan hitung/pengetahuan/aman bukan perintah
+            // katalog dan bukan aksi nyata: labelnya SEPELE,
+            // bukan KLARIFIKASI apalagi BERISIKO. Tanpa aksi,
+            // jadi tidak ada yang dijalankan dari label ini.
+            if pertanyaan_aman(trimmed) {
+                return (Classification::Trivial, None);
+            }
             if let Some(segments) = split_compound(trimmed) {
                 if segments.len() > 4 {
                     return (
@@ -4645,7 +4966,15 @@ pub fn classify_command(
             let class = classify_action(&action);
             (class, Some(action))
         }
-        Err(reason) => (Classification::Clarify(reason), None),
+        // Sama seperti classify_command_with_context:
+        // pertanyaan aman berlabel SEPELE tanpa aksi.
+        Err(reason) => {
+            if pertanyaan_aman(input) {
+                (Classification::Trivial, None)
+            } else {
+                (Classification::Clarify(reason), None)
+            }
+        }
     }
 }
 

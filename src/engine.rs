@@ -26,9 +26,9 @@ use crate::catalog::{
     ScreenshotScope, WindowBound, BRIGHTNESS_FLOOR,
 };
 use crate::command::{
-    classify_action, classify_command_with_context, is_destructive_or_external, normalize_ref_name,
-    parse_command, parse_follow_up, reads_untrusted_content, target_label, url_host, validate_url,
-    Action, Classification, FollowUpPhrase, RefSel,
+    aksi_jawaban_aman, classify_action, classify_command_with_context, is_destructive_or_external,
+    normalize_ref_name, parse_command, parse_follow_up, pertanyaan_aman, reads_untrusted_content,
+    target_label, url_host, validate_url, Action, Classification, FollowUpPhrase, RefSel,
 };
 use crate::context::{
     compare_snapshot, AppRef, Candidate, CandidateIntent, CandidateKind, ContextState, FileRef,
@@ -463,14 +463,130 @@ pub fn validate_allow_app(name: &str, app: &AllowApp) -> Result<(), String> {
 pub trait Launcher: Send + Sync {
     fn launch_app(&self, path: &Path, args: &[String]) -> Result<(), String>;
     fn open_url(&self, url: &str) -> Result<(), String>;
+
+    /// Buka URL di browser yang disebut eksplisit ("chrome"
+    /// atau "edge"), bukan browser bawaan sistem. Bawaan trait
+    /// hanya meneruskan Chrome ke `open_url` (yang pada
+    /// peluncur sistem memang membuka Chrome profil terakhir);
+    /// Edge tanpa dukungan peluncur gagal jujur, tidak diam-diam
+    /// dibuka di browser lain.
+    fn open_url_di_browser(&self, browser: &str, url: &str) -> Result<(), String> {
+        match browser {
+            "chrome" => self.open_url(url),
+            other => Err(format!(
+                "peluncur ini tidak bisa membuka URL di {other} secara eksplisit"
+            )),
+        }
+    }
+}
+
+/// Skema URL huruf kecil sebelum `://`, bila ada.
+pub fn skema_url(url: &str) -> Option<String> {
+    url.split_once("://")
+        .map(|(skema, _)| skema.trim().to_ascii_lowercase())
+}
+
+/// Lingkungan proses anak yang aman: `env_clear` lalu hanya
+/// allowlist minimal yang dibutuhkan shell/aplikasi GUI untuk
+/// jalan (PATH, home, folder sistem/temp Windows, bahasa/zona
+/// waktu, display Linux). Token SEMAR dan variabel berbentuk
+/// rahasia (`SEMAR_*`, `*TOKEN*`, `*KEY*`, `*SECRET*`, dan
+/// sejenisnya) tidak pernah diwariskan: perintah shell
+/// eksplisit Bos tetap jalan, tetapi `printenv` di dalamnya
+/// tidak bisa membaca token panel/ekstensi SEMAR. Denylist
+/// ditegakkan juga di atas allowlist supaya penambahan
+/// allowlist kelak tidak diam-diam membuka rahasia.
+pub fn terapkan_env_anak_aman(cmd: &mut Command) {
+    const ALLOWLIST: &[&str] = &[
+        "PATH",
+        "HOME",
+        "USERPROFILE",
+        "SystemRoot",
+        "WINDIR",
+        "TEMP",
+        "TMP",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TZ",
+        "USER",
+        "LOGNAME",
+        "COMSPEC",
+        "PATHEXT",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "PROGRAMDATA",
+        "PROGRAMFILES",
+        "PROGRAMFILES(X86)",
+        "COMMONPROGRAMFILES",
+        "COMMONPROGRAMFILES(X86)",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "PUBLIC",
+        "ALLUSERSPROFILE",
+        "NUMBER_OF_PROCESSORS",
+        "PROCESSOR_ARCHITECTURE",
+        "OS",
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "XDG_RUNTIME_DIR",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CACHE_HOME",
+    ];
+    fn terlarang(nama_upper: &str) -> bool {
+        nama_upper.starts_with("SEMAR_")
+            || nama_upper.contains("TOKEN")
+            || nama_upper.contains("KEY")
+            || nama_upper.contains("SECRET")
+            || nama_upper.contains("PASSWORD")
+            || nama_upper.contains("PASSWD")
+            || nama_upper.contains("CREDENTIAL")
+    }
+    cmd.env_clear();
+    let mut ada_path = false;
+    let mut ada_system_root = false;
+    for (nama, nilai) in std::env::vars_os() {
+        let nama_teks = nama.to_string_lossy();
+        let upper = nama_teks.to_ascii_uppercase();
+        if terlarang(&upper) {
+            continue;
+        }
+        // Nama env Windows tidak peka kapital; cocokkan
+        // allowlist tanpa peka kapital dan wariskan nama
+        // persis seperti di induk.
+        if ALLOWLIST
+            .iter()
+            .any(|izin| izin.eq_ignore_ascii_case(&nama_teks))
+        {
+            ada_path |= upper == "PATH";
+            ada_system_root |= upper == "SYSTEMROOT";
+            cmd.env(&nama, &nilai);
+        }
+    }
+    if !ada_path {
+        // Shell/aplikasi tetap bisa menemukan perintah sistem
+        // walau induk tidak membawa PATH.
+        #[cfg(windows)]
+        cmd.env("PATH", r"C:\Windows\System32;C:\Windows");
+        #[cfg(not(windows))]
+        cmd.env("PATH", "/usr/local/bin:/usr/bin:/bin");
+    }
+    #[cfg(windows)]
+    if !ada_system_root {
+        cmd.env("SystemRoot", r"C:\Windows");
+    }
+    #[cfg(not(windows))]
+    let _ = ada_system_root;
 }
 
 pub struct SystemLauncher;
 
 impl Launcher for SystemLauncher {
     fn launch_app(&self, path: &Path, args: &[String]) -> Result<(), String> {
-        Command::new(path)
-            .args(args)
+        let mut cmd = Command::new(path);
+        terapkan_env_anak_aman(&mut cmd);
+        cmd.args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -480,8 +596,16 @@ impl Launcher for SystemLauncher {
     }
 
     fn open_url(&self, url: &str) -> Result<(), String> {
+        // URL http/https dibuka eksplisit di Chrome profil
+        // terakhir, bukan pembuka bawaan sistem: di laptop Bos
+        // pembuka bawaan adalah Microsoft Edge, jadi "buka
+        // youtube" pernah mendarat di Edge. Skema lain yang sah
+        // (file://) tetap pembuka bawaan di bawah.
+        if matches!(skema_url(url).as_deref(), Some("http" | "https")) {
+            return self.open_url_di_browser("chrome", url);
+        }
         // Pembuka bawaan sistem, dipanggil langsung tanpa shell; URL sudah
-        // divalidasi https dan menjadi satu argumen utuh (bukan flag).
+        // divalidasi dan menjadi satu argumen utuh (bukan flag).
         // Path absolut saja: pembuka tidak dicari lewat PATH.
         #[cfg(target_os = "macos")]
         let opener = "/usr/bin/open";
@@ -493,14 +617,51 @@ impl Launcher for SystemLauncher {
         } else {
             "/bin/xdg-open"
         };
-        Command::new(opener)
-            .arg(url)
+        let mut cmd = Command::new(opener);
+        terapkan_env_anak_aman(&mut cmd);
+        cmd.arg(url)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .map(reap)
             .map_err(|e| format!("tidak bisa membuka URL: {e}"))
+    }
+
+    fn open_url_di_browser(&self, browser: &str, url: &str) -> Result<(), String> {
+        // Hanya http/https dan halaman ekstensi Chrome persis
+        // yang boleh lewat jalur browser eksplisit ini.
+        let skema_ok = matches!(skema_url(url).as_deref(), Some("http" | "https"))
+            || (browser == "chrome"
+                && matches!(url, "chrome://extensions" | "chrome://extensions/"));
+        if !skema_ok {
+            return Err(format!(
+                "URL {url} tidak dibuka di {browser}: skemanya bukan http/https"
+            ));
+        }
+        // discover_common_app menyisipkan argumen profil Chrome
+        // terakhir yang sudah ada; di Linux ia menemukan
+        // google-chrome/chromium bila terpasang.
+        let Some((path, args)) = crate::apps::temukan_browser(browser) else {
+            return Err(format!(
+                "{browser} tidak ditemukan terpasang di komputer ini; URL tidak dibuka di browser lain. Pasang {browser} dulu, lalu ulangi perintahnya."
+            ));
+        };
+        if !crate::apps::jalur_browser_nyata(&path) {
+            return Err(format!(
+                "{browser} hanya ditemukan sebagai shortcut, bukan biner yang menerima argumen profil dan URL; URL tidak dibuka di browser lain."
+            ));
+        }
+        let args = crate::apps::argumen_url_browser(&args, url);
+        let mut cmd = Command::new(&path);
+        terapkan_env_anak_aman(&mut cmd);
+        cmd.args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map(reap)
+            .map_err(|e| format!("tidak bisa membuka URL di {browser}: {e}"))
     }
 }
 
@@ -539,9 +700,364 @@ pub struct MissInfo {
     pub offer_bridge: bool,
 }
 
+/// Ringkasan ucapan/caption avatar yang sensor rahasianya
+/// hanya menutup rahasia sungguhan. Sensor dasar
+/// `spoken_summary` sengaja ketat (campuran huruf-angka, jam
+/// bertitik, tanda sama-dengan, kata bertanda tanya, dan
+/// kutipan semuanya disembunyikan), sehingga jawaban aman
+/// seperti "Rumus kimia air adalah H2O", "pukul 01.02
+/// UTC+00:00", "1 jam = 3.600 detik", dan "Langkah 1/1"
+/// tampil terpotong di caption. Di sini token aman yang
+/// bentuknya persis dikenal (rumus kimia, waktu/tanggal,
+/// offset UTC, angka berkelompok dengan satuan, pecahan
+/// langkah, kata berstrip/kutip biasa, kata bertanda tanya)
+/// dilindungi sesaat dengan penanda polos, sensor dasar tetap
+/// berjalan atas sisanya, lalu token aman dikembalikan.
+/// Token sesudah label rahasia (kata sandi/token/kode/...)
+/// tidak pernah dilindungi, dan bentuk rahasia sungguhan
+/// (URL, path, OTP, token campuran, nama berkas) tetap
+/// disembunyikan sensor dasar seperti sebelumnya.
+pub fn ringkasan_ucapan_aman(classification: &str, message: &str) -> String {
+    fn inti_kata(word: &str) -> &str {
+        word.trim_matches(|c| {
+            matches!(
+                c,
+                '.' | ',' | ':' | ';' | '!' | '?' | '(' | ')' | '\'' | '"'
+            )
+        })
+    }
+    fn ada_stem_rahasia(lower: &str) -> bool {
+        [
+            "password",
+            "pasword",
+            "sandi",
+            "secret",
+            "rahasia",
+            "token",
+            "credential",
+            "bearer",
+            "auth",
+            "cookie",
+            "session",
+            "private",
+            "apikey",
+            "kunci",
+            "kode",
+            "cvv",
+            "saldo",
+            "rekening",
+            "nik",
+            "seed",
+            "mnemonic",
+        ]
+        .iter()
+        .any(|stem| lower.contains(stem))
+    }
+    fn rumus_kimia(core: &str) -> bool {
+        if matches!(
+            core,
+            "O2" | "H2" | "N2" | "Cl2" | "NaCl" | "HCl" | "KOH" | "NaOH"
+        ) {
+            return true;
+        }
+        if core.len() < 3 || core.len() > 8 {
+            return false;
+        }
+        // Segmen unsur: huruf kapital, huruf kecil opsional,
+        // angka opsional; wajib ada angka dan minimal dua huruf.
+        let chars: Vec<char> = core.chars().collect();
+        let mut i = 0usize;
+        let mut huruf = 0usize;
+        let mut ada_angka = false;
+        while i < chars.len() {
+            if !chars[i].is_ascii_uppercase() {
+                return false;
+            }
+            huruf += 1;
+            i += 1;
+            if i < chars.len() && chars[i].is_ascii_lowercase() {
+                huruf += 1;
+                i += 1;
+            }
+            while i < chars.len() && chars[i].is_ascii_digit() {
+                ada_angka = true;
+                i += 1;
+            }
+        }
+        ada_angka && huruf >= 2
+    }
+    fn waktu_atau_tanggal(core: &str) -> bool {
+        // Jam HH.MM / HH:MM[:SS] yang nilainya masuk akal.
+        for pemisah in ['.', ':'] {
+            let bagian: Vec<&str> = core.split(pemisah).collect();
+            if (2..=3).contains(&bagian.len())
+                && bagian[0].len() <= 2
+                && bagian[1].len() == 2
+                && bagian
+                    .iter()
+                    .all(|b| !b.is_empty() && b.chars().all(|c| c.is_ascii_digit()))
+            {
+                let jam: u32 = bagian[0].parse().unwrap_or(99);
+                let menit: u32 = bagian[1].parse().unwrap_or(99);
+                let detik: u32 = if bagian.len() == 3 {
+                    if bagian[2].len() != 2 {
+                        return false;
+                    }
+                    bagian[2].parse().unwrap_or(99)
+                } else {
+                    0
+                };
+                if jam <= 23 && menit <= 59 && detik <= 59 {
+                    return true;
+                }
+            }
+        }
+        // Tanggal DD/MM/YYYY.
+        let bagian: Vec<&str> = core.split('/').collect();
+        if bagian.len() == 3
+            && bagian
+                .iter()
+                .all(|b| !b.is_empty() && b.chars().all(|c| c.is_ascii_digit()))
+        {
+            let hari: u32 = bagian[0].parse().unwrap_or(99);
+            let bulan: u32 = bagian[1].parse().unwrap_or(99);
+            return (1..=31).contains(&hari) && (1..=12).contains(&bulan);
+        }
+        false
+    }
+    fn angka_berkelompok(core: &str) -> bool {
+        // 3.600 / 1.000.000 / 3,14 / 1.000,50
+        let (utuh, desimal) = match core.split_once(',') {
+            Some((a, b)) => (a, Some(b)),
+            None => (core, None),
+        };
+        if desimal.is_some_and(|d| d.is_empty() || !d.chars().all(|c| c.is_ascii_digit())) {
+            return false;
+        }
+        if !utuh.contains('.') {
+            return desimal.is_some()
+                && !utuh.is_empty()
+                && utuh.chars().all(|c| c.is_ascii_digit());
+        }
+        let grup: Vec<&str> = utuh.split('.').collect();
+        grup.len() >= 2
+            && !grup[0].is_empty()
+            && grup[0].len() <= 3
+            && grup[0].chars().all(|c| c.is_ascii_digit())
+            && grup[1..]
+                .iter()
+                .all(|g| g.len() == 3 && g.chars().all(|c| c.is_ascii_digit()))
+    }
+    let satuan = [
+        "detik",
+        "menit",
+        "jam",
+        "hari",
+        "langkah",
+        "persen",
+        "rupiah",
+        "meter",
+        "kilometer",
+        "km",
+        "kg",
+        "gram",
+        "byte",
+        "kata",
+        "angka",
+        "orang",
+        "kali",
+        "waktu",
+    ];
+    // Penanda polos yang tidak bertabrakan dengan isi pesan.
+    let mut awalan = "zzaman".to_string();
+    while message.contains(&awalan) {
+        awalan.push('z');
+    }
+    let mut terlindungi: Vec<(String, String)> = Vec::new();
+    let mut baris_terlindungi: Vec<String> = Vec::new();
+    for line in message.lines() {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let mut out: Vec<String> = Vec::with_capacity(words.len());
+        for (i, word) in words.iter().enumerate() {
+            let prev = i.checked_sub(1).and_then(|j| words.get(j)).copied();
+            let prev2 = i.checked_sub(2).and_then(|j| words.get(j)).copied();
+            let next = words.get(i + 1).copied();
+            let prev_inti = prev.map(|w| inti_kata(w).to_ascii_lowercase());
+            let prev2_inti = prev2.map(|w| inti_kata(w).to_ascii_lowercase());
+            let next_inti = next.map(|w| inti_kata(w).to_ascii_lowercase());
+            // Sesudah label rahasia, token apa pun adalah nilai
+            // rahasianya: tidak dilindungi. Jarak label tidak
+            // terbatas dua kata ("Kata sandi saya adalah
+            // rata-rata" nilainya tetap rahasia), jadi pindai
+            // mundur sampai batas klausa (. ! ? ; atau pemisah
+            // —/·): stem rahasia di klausa yang sama membuat
+            // token ini tidak dilindungi, stem di klausa
+            // sebelumnya tidak. Koma/titik-dua bukan batas:
+            // "kata sandi saya, adalah ..." dan "kata sandi:
+            // ..." nilainya masih di klausa yang sama.
+            // Pengecualian sempit: "kunci jawaban" adalah kunci
+            // jawaban soal, bukan kunci rahasia, jadi H2O
+            // sesudahnya tetap tampil; stem lain di klausa yang
+            // sama tetap menutupnya.
+            let inti_ini = inti_kata(word).to_ascii_lowercase();
+            let kunci_jawaban = (prev_inti.as_deref() == Some("jawaban")
+                && prev2_inti.as_deref() == Some("kunci"))
+                || (inti_ini == "jawaban" && prev_inti.as_deref() == Some("kunci"))
+                || (inti_ini == "kunci" && next_inti.as_deref() == Some("jawaban"));
+            let konteks_rahasia = {
+                let mut rahasia = false;
+                for j in (0..i).rev() {
+                    let sebelum = words[j];
+                    // Batas klausa: kata ini menutup klausa
+                    // sebelumnya, jadi stem di dalamnya (atau
+                    // lebih awal) bukan label token ini.
+                    if matches!(sebelum, "·" | "—" | "–")
+                        || sebelum
+                            .trim_end_matches(['\'', '"', ')'])
+                            .ends_with(['.', '!', '?', ';'])
+                    {
+                        break;
+                    }
+                    let inti = inti_kata(sebelum).to_ascii_lowercase();
+                    // "kunci jawaban": lewati stem kunci ini,
+                    // lanjut pindai stem lain di klausa sama.
+                    if inti == "kunci"
+                        && words
+                            .get(j + 1)
+                            .is_some_and(|w| inti_kata(w).eq_ignore_ascii_case("jawaban"))
+                    {
+                        continue;
+                    }
+                    if ada_stem_rahasia(&inti)
+                        || matches!(
+                            inti.as_str(),
+                            "pin" | "otp" | "key" | "verifikasi" | "jwt" | "cvv"
+                        )
+                        // Label=nilai rahasia di klausa sama,
+                        // bukan tanda sama-dengan persamaan.
+                        || sebelum.split_once('=').is_some_and(|(label, _)| {
+                            ada_stem_rahasia(&label.to_ascii_lowercase())
+                        })
+                    {
+                        rahasia = true;
+                        break;
+                    }
+                }
+                rahasia
+            };
+            let core = inti_kata(word);
+            let lower = core.to_ascii_lowercase();
+            let aman = !konteks_rahasia
+                && (!core.is_empty() || matches!(*word, "·" | "—" | "–"))
+                && (matches!(*word, "·" | "—" | "–")
+                    || kunci_jawaban
+                    || rumus_kimia(core)
+                    || waktu_atau_tanggal(core)
+                    || {
+                        // Offset UTC/GMT: UTC+00:00, GMT+7.
+                        let atas = core.to_ascii_uppercase();
+                        (atas.starts_with("UTC+")
+                            || atas.starts_with("UTC-")
+                            || atas.starts_with("GMT+")
+                            || atas.starts_with("GMT-"))
+                            && atas[4..].chars().all(|c| c.is_ascii_digit() || c == ':')
+                            && atas.len() <= 10
+                    }
+                    || (angka_berkelompok(core)
+                        && (next_inti.as_deref().is_some_and(|n| satuan.contains(&n))
+                            || matches!(
+                                prev_inti.as_deref(),
+                                Some("hasil" | "hasilnya" | "adalah" | "sebesar" | "=")
+                            )
+                            || prev == Some("=")))
+                    || (*word == "="
+                        && [prev, next]
+                            .iter()
+                            .any(|w| w.is_some_and(|w| w.chars().any(|c| c.is_ascii_digit()))))
+                    || {
+                        // Pecahan langkah/hitung: Langkah 1/1,
+                        // hasil 3/8 dari 64.
+                        let bagian: Vec<&str> = core.split('/').collect();
+                        bagian.len() == 2
+                            && bagian.iter().all(|b| {
+                                !b.is_empty()
+                                    && b.len() <= 3
+                                    && b.chars().all(|c| c.is_ascii_digit())
+                            })
+                            && (matches!(
+                                prev_inti.as_deref(),
+                                Some("langkah" | "hasil" | "hasilnya" | "adalah")
+                            ) || next_inti.as_deref() == Some("dari"))
+                    }
+                    || {
+                        // Kata berstrip biasa: rata-rata,
+                        // langkah-langkah, hati-hati.
+                        core.contains('-')
+                            && core.len() <= 20
+                            && !ada_stem_rahasia(&lower)
+                            && core.split('-').all(|b| {
+                                b.chars().count() >= 2 && b.chars().all(|c| c.is_alphabetic())
+                            })
+                    }
+                    || {
+                        // Kutipan kata biasa: 'senang',
+                        // 'selamat pagi' (per kata).
+                        (word.starts_with('\'')
+                            || word.starts_with('"')
+                            || word.ends_with('\'')
+                            || word.ends_with('"'))
+                            && core.chars().count() >= 2
+                            && core.chars().count() <= 15
+                            && core.chars().all(|c| c.is_alphabetic() || c == '-')
+                            && !ada_stem_rahasia(&lower)
+                    }
+                    || {
+                        // Kata biasa bertanda tanya di akhir
+                        // kalimat tanya, bukan bentuk rahasia.
+                        word.ends_with('?')
+                            && core.chars().count() >= 2
+                            && core.chars().count() <= 15
+                            && core.chars().all(|c| c.is_alphabetic())
+                            && !ada_stem_rahasia(&lower)
+                    });
+            if aman {
+                let mut kode = String::new();
+                let mut n = terlindungi.len();
+                loop {
+                    kode.push((b'a' + (n % 26) as u8) as char);
+                    n /= 26;
+                    if n == 0 {
+                        break;
+                    }
+                }
+                let penanda = format!("{awalan}{kode}q");
+                terlindungi.push((penanda.clone(), word.to_string()));
+                out.push(penanda);
+            } else {
+                out.push(word.to_string());
+            }
+        }
+        baris_terlindungi.push(out.join(" "));
+    }
+    let mut hasil = spoken_summary(classification, &baris_terlindungi.join("\n"));
+    for (penanda, asli) in &terlindungi {
+        hasil = hasil.replace(penanda, asli);
+    }
+    // Penanda yang terpotong batas ucapan tidak boleh bocor
+    // sebagai kata aneh di caption.
+    if hasil.contains(&awalan) {
+        hasil = hasil
+            .split_whitespace()
+            .filter(|w| !w.contains(&awalan))
+            .collect::<Vec<_>>()
+            .join(" ");
+    }
+    hasil
+}
+
 impl Outcome {
     fn new(transcript: String, classification: String, message: String) -> Self {
-        let speak = spoken_summary(&classification, &message);
+        let speak = ringkasan_ucapan_aman(&classification, &message);
         // Satu titik penentuan gagal di dalam mesin: GAGAL dan
         // KLARIFIKASI tidak menjalankan apa pun, dan
         // execute_trivial menandai kegagalannya "Gagal:".
@@ -714,6 +1230,367 @@ pub fn skor_proses_chrome(app: &str, title: &str) -> Option<u8> {
     })
 }
 
+/// Judul layar pemilih profil Chrome ("Who's using Chrome?")
+/// dalam bahasa yang dikenal. Jendela ini bukan tab Chrome
+/// yang terbuka: SEMAR pernah berhenti di sini dan bingung.
+pub fn judul_picker_profil_chrome(title: &str) -> bool {
+    let judul = title.trim().to_ascii_lowercase();
+    [
+        "who's using chrome?",
+        "who’s using chrome?",
+        "siapa yang menggunakan chrome?",
+        "siapa yang memakai chrome?",
+    ]
+    .contains(&judul.as_str())
+}
+
+/// Ikatan target klik dari elemen hasil resolusi: hanya id
+/// jendela elemen itu (format backend yang sama dengan
+/// identitas jendela di bawah penunjuk). Nama aplikasi elemen
+/// tidak diikat karena bentuknya beda dari kelas jendela
+/// teramati (nama aplikasi vs WM_CLASS/kelas Windows), jadi
+/// mengikatnya bisa menolak klik yang benar. Id kosong =
+/// ikatan kosong (klik koordinat biasa).
+pub fn ikatan_dari_elemen(
+    elemen: &crate::desktop_state::ElementSnapshot,
+) -> crate::desktop::IkatanTargetKlik {
+    let window_id = elemen.window_id.trim();
+    crate::desktop::IkatanTargetKlik {
+        window_id: (!window_id.is_empty()).then(|| window_id.to_string()),
+        ..Default::default()
+    }
+}
+
+/// Elemen profil lama yang boleh diklik di layar pemilih
+/// profil: elemen terlihat+aktif di jendela picker yang namanya
+/// cocok nama tampil profil terdeteksi. "Add"/tambah profil dan
+/// mode tamu tidak pernah dipilih (tidak membuat profil baru).
+/// Bila nama tampil tidak diketahui, elemen profil pertama yang
+/// bukan Add/tamu dipakai hanya bila tepat satu calon.
+pub fn elemen_profil_picker<'a>(
+    elements: &'a [crate::desktop_state::ElementSnapshot],
+    window_id: &str,
+    nama_tampil: Option<&str>,
+) -> Option<&'a crate::desktop_state::ElementSnapshot> {
+    let calon: Vec<&crate::desktop_state::ElementSnapshot> = elements
+        .iter()
+        .filter(|e| {
+            e.window_id == window_id
+                && e.visible
+                && e.enabled
+                && e.bounds.is_some_and(|b| b.width > 0 && b.height > 0)
+        })
+        .filter(|e| {
+            let nama = e.name.trim().to_ascii_lowercase();
+            !nama.is_empty()
+                && !matches!(
+                    nama.as_str(),
+                    "add" | "tambah" | "guest mode" | "mode tamu" | "show on startup"
+                )
+                && !nama.contains("add profile")
+                && !nama.contains("tambah profil")
+        })
+        .collect();
+    if let Some(nama) = nama_tampil.map(str::trim).filter(|n| !n.is_empty()) {
+        let nama = nama.to_ascii_lowercase();
+        if let Some(cocok) = calon
+            .iter()
+            .find(|e| e.name.trim().to_ascii_lowercase() == nama)
+        {
+            return Some(cocok);
+        }
+        if let Some(cocok) = calon
+            .iter()
+            .find(|e| e.name.trim().to_ascii_lowercase().contains(&nama))
+        {
+            return Some(cocok);
+        }
+        return None;
+    }
+    if calon.len() == 1 {
+        calon.first().copied()
+    } else {
+        None
+    }
+}
+
+/// Jendela proses Chrome yang bukan layar pemilih profil.
+/// Fokus tidak disyaratkan: jendela yang terbukti ada adalah
+/// bukti Chrome terbuka, walau fokusnya belum sempurna.
+pub fn jendela_chrome_non_picker(
+    windows: &[crate::desktop_state::WindowSnapshot],
+) -> Option<&crate::desktop_state::WindowSnapshot> {
+    windows.iter().find(|w| {
+        skor_proses_chrome(&w.app, &w.title).is_some_and(|s| s >= 90)
+            && !judul_picker_profil_chrome(&w.title)
+    })
+}
+
+/// Jendela Chrome yang judulnya menunjukkan YouTube terbuka.
+pub fn jendela_youtube_chrome(
+    windows: &[crate::desktop_state::WindowSnapshot],
+) -> Option<&crate::desktop_state::WindowSnapshot> {
+    windows.iter().find(|w| {
+        skor_proses_chrome(&w.app, &w.title).is_some_and(|s| s >= 90)
+            && w.title.to_ascii_lowercase().contains("youtube")
+    })
+}
+
+/// Jendela proses Microsoft Edge (msedge), untuk verifikasi
+/// perintah yang memang menyebut Edge secara eksplisit.
+pub fn jendela_edge(
+    windows: &[crate::desktop_state::WindowSnapshot],
+) -> Option<&crate::desktop_state::WindowSnapshot> {
+    windows.iter().find(|w| {
+        let app = w.app.trim().to_ascii_lowercase();
+        let base = app.rsplit(['\\', '/']).next().unwrap_or(&app);
+        matches!(base.strip_suffix(".exe").unwrap_or(base), "msedge" | "edge")
+    })
+}
+
+/// Judul tab halaman ekstensi Chrome (Inggris/Indonesia).
+pub fn judul_halaman_ekstensi(title: &str) -> bool {
+    let judul = title.trim().to_ascii_lowercase();
+    judul == "extensions"
+        || judul == "ekstensi"
+        || judul.starts_with("extensions -")
+        || judul.starts_with("ekstensi -")
+        || judul.contains("extensions - google chrome")
+        || judul.contains("ekstensi - google chrome")
+}
+
+/// Satu sakelar ekstensi yang statusnya terbaca dari elemen
+/// desktop yang ada. Status tidak pernah ditebak dari
+/// `enabled` (itu bisa-dioperasikan, bukan menyala).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SakelarEkstensi {
+    pub nama: String,
+    pub aktif: bool,
+    pub element: crate::desktop_state::ElementSnapshot,
+}
+
+/// Nama/label sakelar yang tidak pernah diklik atas nama
+/// "aktifkan ekstensi": mode pengembang adalah sakelar di
+/// halaman yang sama, sisanya aksi destruktif/detail.
+fn sakelar_terlarang(nama_lower: &str) -> bool {
+    [
+        "developer mode",
+        "mode pengembang",
+        "incognito",
+        "samaran",
+        "file urls",
+        "url file",
+        "remove",
+        "hapus",
+        "repair",
+        "perbaiki",
+        "details",
+        "detail",
+        "load unpacked",
+        "pack extension",
+        "update",
+        "perbarui",
+    ]
+    .iter()
+    .any(|larangan| nama_lower.contains(larangan))
+}
+
+/// Baca status sakelar dari nilai elemen atau nama aksesibelnya
+/// ("<nama>: on/off", "Enable <nama>", "Nonaktifkan <nama>",
+/// "<nama> aktif/nonaktif"). None = tidak terbaca; sakelar
+/// seperti itu tidak pernah diklik buta (klik toggle pada
+/// ekstensi yang sudah menyala justru mematikannya).
+pub fn status_sakelar_ekstensi(nama: &str, value: Option<&str>) -> Option<bool> {
+    if let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) {
+        match value.to_ascii_lowercase().as_str() {
+            "true" | "on" | "1" | "aktif" | "enabled" | "menyala" => return Some(true),
+            "false" | "off" | "0" | "nonaktif" | "disabled" | "mati" => return Some(false),
+            _ => {}
+        }
+    }
+    let lower = nama.trim().to_ascii_lowercase();
+    for awalan in ["disable ", "nonaktifkan ", "matikan "] {
+        if lower.starts_with(awalan) {
+            return Some(true);
+        }
+    }
+    for awalan in ["enable ", "aktifkan ", "nyalakan "] {
+        if lower.starts_with(awalan) {
+            return Some(false);
+        }
+    }
+    for akhiran in [
+        ": on",
+        " (on)",
+        " on",
+        ": enabled",
+        " enabled",
+        ": aktif",
+        " aktif",
+        ": menyala",
+        " menyala",
+    ] {
+        if lower.ends_with(akhiran) {
+            return Some(true);
+        }
+    }
+    for akhiran in [
+        ": off",
+        " (off)",
+        " off",
+        ": disabled",
+        " disabled",
+        ": nonaktif",
+        " nonaktif",
+        ": mati",
+        " mati",
+    ] {
+        if lower.ends_with(akhiran) {
+            return Some(false);
+        }
+    }
+    None
+}
+
+/// Nama ekstensi dari nama aksesibel sakelarnya: kupas kata
+/// aksi di awal dan penanda status di akhir.
+pub fn nama_ekstensi_dari_sakelar(nama: &str) -> String {
+    let mut hasil = nama.trim().to_string();
+    let lower = hasil.to_ascii_lowercase();
+    for awalan in [
+        "disable ",
+        "nonaktifkan ",
+        "matikan ",
+        "enable ",
+        "aktifkan ",
+        "nyalakan ",
+    ] {
+        if lower.starts_with(awalan) {
+            hasil = hasil[awalan.len()..].trim().to_string();
+            break;
+        }
+    }
+    let lower = hasil.to_ascii_lowercase();
+    for akhiran in [
+        ": on",
+        " (on)",
+        " on",
+        ": enabled",
+        " enabled",
+        ": aktif",
+        " aktif",
+        ": menyala",
+        " menyala",
+        ": off",
+        " (off)",
+        " off",
+        ": disabled",
+        " disabled",
+        ": nonaktif",
+        " nonaktif",
+        ": mati",
+        " mati",
+    ] {
+        if lower.ends_with(akhiran) {
+            hasil = hasil[..hasil.len() - akhiran.len()]
+                .trim()
+                .trim_end_matches(':')
+                .trim()
+                .to_string();
+            break;
+        }
+    }
+    hasil
+}
+
+/// Daftar sakelar ekstensi berstatus terbaca pada satu jendela
+/// halaman ekstensi. Sakelar terlarang, tak terlihat, tak bisa
+/// dioperasikan, dan yang statusnya tidak terbaca tidak masuk
+/// daftar — tidak ada yang diklik berdasarkan tebakan.
+pub fn daftar_sakelar_ekstensi(
+    elements: &[crate::desktop_state::ElementSnapshot],
+    window_id: &str,
+) -> Vec<SakelarEkstensi> {
+    elements
+        .iter()
+        .filter(|e| e.window_id == window_id && e.visible && e.enabled)
+        .filter(|e| {
+            e.role == ElementRole::Checkbox
+                || e.actions
+                    .iter()
+                    .any(|a| a.trim().eq_ignore_ascii_case("toggle"))
+        })
+        .filter(|e| !sakelar_terlarang(&e.name.to_ascii_lowercase()))
+        .filter_map(|e| {
+            let aktif = status_sakelar_ekstensi(&e.name, e.value.as_deref())?;
+            let nama = nama_ekstensi_dari_sakelar(&e.name);
+            if nama.is_empty() {
+                return None;
+            }
+            Some(SakelarEkstensi {
+                nama,
+                aktif,
+                element: e.clone(),
+            })
+        })
+        .collect()
+}
+
+/// Padatkan konteks daftar elemen untuk guru ke batas byte
+/// pada batas baris, dengan catatan jumlah baris yang dilepas.
+/// Konteks besar (halaman ekstensi: payload 6632 > 4096)
+/// tidak boleh menggagalkan perintah; daftar yang dipadatkan
+/// tetap terkirim dan sisanya dinyatakan, bukan dipotong
+/// diam-diam di tengah baris.
+pub fn padatkan_konteks_elemen(rendered: &str, maks_byte: usize) -> String {
+    if rendered.len() <= maks_byte {
+        return rendered.to_string();
+    }
+    let total = rendered.lines().count();
+    let mut hasil = String::new();
+    let mut dipakai = 0usize;
+    for baris in rendered.lines() {
+        let tambahan = if hasil.is_empty() {
+            baris.len()
+        } else {
+            baris.len() + 1
+        };
+        // Sisakan ruang untuk catatan pemadatan di akhir.
+        if hasil.len() + tambahan + 96 > maks_byte {
+            break;
+        }
+        if !hasil.is_empty() {
+            hasil.push('\n');
+        }
+        hasil.push_str(baris);
+        dipakai += 1;
+    }
+    if !hasil.is_empty() {
+        hasil.push('\n');
+    }
+    hasil.push_str(&format!(
+        "[konteks elemen dipadatkan: {} dari {total} baris dilepas agar payload muat]",
+        total.saturating_sub(dipakai)
+    ));
+    hasil
+}
+
+/// Hasil verifikasi jendela Chrome sesudah peluncuran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HasilVerifikasiChrome {
+    /// Jendela Chrome non-picker terbukti ada. `berfokus`
+    /// dicatat apa adanya; fokus tidak sempurna bukan gagal.
+    Terverifikasi { picker_diklik: bool, berfokus: bool },
+    /// Berhenti di pemilih profil dan profil lama tak terklik.
+    PickerMacet,
+    /// Berhenti darurat di tengah verifikasi.
+    Berhenti,
+    /// Backend desktop tidak bisa membaca jendela.
+    TidakTerbaca,
+    /// Jendela terbaca, tetapi Chrome non-picker tidak muncul.
+    TidakTerlihat,
+}
+
 /// Label aplikasi yang aman untuk audit. Nama aplikasi dari backend
 /// tidak dipercaya: ia bisa mengandung spasi, baris baru, teks mirip
 /// field audit lain, atau isi sensitif. Hanya bentuk aman
@@ -778,25 +1655,65 @@ struct PinIdentity {
     canonical: PathBuf,
     len: u64,
     modified_ns: Option<u128>,
+    created_ns: Option<u128>,
+    /// (device, inode) di Unix; None di platform lain.
+    file_id: Option<(u64, u64)>,
     /// Hash isi streaming; None bila berkas > 256 MiB (tuple
     /// identitas saja, residu dinyatakan di SECURITY.md).
     sha256: Option<[u8; 32]>,
 }
 
-fn fingerprint_app(path: &Path) -> Option<PinIdentity> {
-    use std::io::Read;
+impl PinIdentity {
+    /// Metadata persis sama dengan saat ter-pin: berkas yang sama
+    /// belum disentuh, jadi hash ulang seluruh isi tidak perlu.
+    /// Ini penting untuk biner besar (demo menunjuk biner SEMAR
+    /// sendiri ±93 MB di debug; hash ulang membuatnya >30 detik
+    /// di bawah beban). Metadata apa pun berubah -> hash penuh
+    /// tetap diperiksa di `check_pinned`.
+    fn metadata_sama(&self, lain: &PinIdentity) -> bool {
+        self.modified_ns.is_some()
+            && self.canonical == lain.canonical
+            && self.len == lain.len
+            && self.modified_ns == lain.modified_ns
+            && self.created_ns == lain.created_ns
+            && self.file_id == lain.file_id
+    }
+}
+
+/// Identitas dari metadata saja, tanpa membaca isi berkas.
+fn identitas_metadata_app(path: &Path) -> Option<PinIdentity> {
     let canonical = std::fs::canonicalize(path).ok()?;
     if !canonical.is_file() {
         return None;
     }
     let meta = std::fs::metadata(&canonical).ok()?;
-    let modified_ns = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos());
-    let sha256 = if meta.len() <= 256 * 1024 * 1024 {
-        let mut file = std::fs::File::open(&canonical).ok()?;
+    let ke_ns = |t: std::io::Result<std::time::SystemTime>| {
+        t.ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+    };
+    #[cfg(unix)]
+    let file_id = {
+        use std::os::unix::fs::MetadataExt;
+        Some((meta.dev(), meta.ino()))
+    };
+    #[cfg(not(unix))]
+    let file_id = None;
+    Some(PinIdentity {
+        canonical,
+        len: meta.len(),
+        modified_ns: ke_ns(meta.modified()),
+        created_ns: ke_ns(meta.created()),
+        file_id,
+        sha256: None,
+    })
+}
+
+fn fingerprint_app(path: &Path) -> Option<PinIdentity> {
+    use std::io::Read;
+    let mut identitas = identitas_metadata_app(path)?;
+    if identitas.len <= 256 * 1024 * 1024 {
+        let mut file = std::fs::File::open(&identitas.canonical).ok()?;
         let mut hasher = crate::sha256::Sha256::new();
         let mut buf = [0u8; 64 * 1024];
         loop {
@@ -806,16 +1723,9 @@ fn fingerprint_app(path: &Path) -> Option<PinIdentity> {
                 Err(_) => return None,
             }
         }
-        Some(hasher.finalize())
-    } else {
-        None
-    };
-    Some(PinIdentity {
-        canonical,
-        len: meta.len(),
-        modified_ns,
-        sha256,
-    })
+        identitas.sha256 = Some(hasher.finalize());
+    }
+    Some(identitas)
 }
 
 /// Registry eksplisit rute modul: frasa perintah pemilik ->
@@ -852,29 +1762,201 @@ pub const MODULE_ROUTES: &[(&str, &str)] = &[
     ("cari memori <kueri>", "konsolidasi"),
     ("graf kebiasaan", "konsolidasi"),
     ("daftar konsolidasi", "konsolidasi"),
+    // Jembatan Chrome penuh: terdaftar di registry yang sama
+    // supaya Berhenti Darurat, privasi, dan audit berisiko
+    // mengenainya persis seperti rute modul lain.
+    ("daftar tab chrome", "cdp"),
+    ("tab chrome apa saja", "cdp"),
+    ("buka tab chrome <url>", "cdp"),
+    ("pindah tab chrome <nomor>", "cdp"),
+    ("tutup tab chrome <nomor>", "cdp"),
+    ("tunggu halaman chrome", "cdp"),
+    ("cek halaman chrome", "cdp"),
+    ("youtube chrome play", "cdp"),
+    ("youtube chrome pause", "cdp"),
+    ("youtube chrome fullscreen", "cdp"),
+    ("cari youtube chrome <kueri>", "cdp"),
+    ("putar youtube chrome <kueri>", "cdp"),
+    ("baca gmail chrome", "cdp"),
+    ("gmail chrome baca", "cdp"),
+    ("kirim gmail chrome <alamat> | <subjek> | <isi>", "cdp"),
+    ("daftar ekstensi chrome", "ext_chrome"),
+    ("aktifkan ekstensi chrome <nama>", "ext_chrome"),
+    ("nonaktifkan ekstensi chrome <nama>", "ext_chrome"),
+    ("hasil ekstensi chrome", "ext_chrome"),
 ];
+
+/// Kelas Mode Privasi satu frasa handler modul.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrivasiModul {
+    /// Baca lokal murni (layar/memori/daftar lokal): tetap
+    /// jalan saat Mode Privasi, tidak ada data keluar laptop
+    /// dan tidak ada kendali/sambungan/antrian baru.
+    BacaLokal,
+    /// Kendali/sambung/antri/egress: dibekukan Mode Privasi.
+    Beku,
+    /// Kendali berargumen URL: dibekukan kecuali tujuan
+    /// loopback persis (`url_boleh_mode_privasi`).
+    UrlLoopbackSaja,
+}
+
+/// Satu frasa yang benar-benar ditangani
+/// `handle_module_command`, termasuk aliasnya.
+struct RuteHandlerModul {
+    /// Kepala frasa huruf kecil yang dicocokkan.
+    kepala: &'static str,
+    /// Bentuk tampilan registry/katalog.
+    tampilan: &'static str,
+    modul: &'static str,
+    /// Frasa berargumen sesudah kepala ("klik dom <indeks>").
+    argumen: bool,
+    privasi: PrivasiModul,
+}
+
+const fn rute(
+    kepala: &'static str,
+    tampilan: &'static str,
+    modul: &'static str,
+    argumen: bool,
+    privasi: PrivasiModul,
+) -> RuteHandlerModul {
+    RuteHandlerModul {
+        kepala,
+        tampilan,
+        modul,
+        argumen,
+        privasi,
+    }
+}
+
+/// SATU sumber kebenaran frasa handler modul: gerbang
+/// Berhenti Darurat, gerbang Mode Privasi, audit berisiko
+/// (`module_route_for`), dan pintu masuk
+/// `handle_module_command` semuanya membaca tabel ini, jadi
+/// alias handler ("baca layar", "ocr layar", "daftar alat
+/// mcp", "mcp snapshot", "elemen browser", "baca halaman
+/// browser", "konsolidasikan memori", ...) tidak bisa lagi
+/// melewati gerbang hanya karena tidak terdaftar di
+/// `MODULE_ROUTES` (daftar tampilan kanonik katalog; tiap
+/// kepalanya wajib ada di tabel ini). Alias handler baru
+/// wajib ditambah di sini dulu: tanpa entri tabel, handler
+/// tidak pernah dimasuki.
+const RUTE_HANDLER_MODUL: &[RuteHandlerModul] = &[
+    rute("cari web", "cari web <kueri>", "pencarian", true, PrivasiModul::Beku),
+    rute("rincian layar", "rincian layar", "layar", false, PrivasiModul::BacaLokal),
+    rute("bacakan layar", "bacakan layar", "layar", false, PrivasiModul::BacaLokal),
+    rute("baca layar", "baca layar", "layar", false, PrivasiModul::BacaLokal),
+    rute("lihat layar", "lihat layar", "layar", false, PrivasiModul::BacaLokal),
+    rute("isi layar", "isi layar", "layar", false, PrivasiModul::BacaLokal),
+    rute("apa yang ada di layar", "apa yang ada di layar", "layar", false, PrivasiModul::BacaLokal),
+    rute("apa isi layar saya", "apa isi layar saya", "layar", false, PrivasiModul::BacaLokal),
+    rute("tolong baca layar", "tolong baca layar", "layar", false, PrivasiModul::BacaLokal),
+    rute("tolong baca layar saya", "tolong baca layar saya", "layar", false, PrivasiModul::BacaLokal),
+    rute("sambung browser otomatis", "sambung browser otomatis", "cdp", false, PrivasiModul::Beku),
+    rute("buka browser mode kendali", "buka browser mode kendali", "cdp", false, PrivasiModul::Beku),
+    rute("baca teks layar", "baca teks layar", "visual2", false, PrivasiModul::BacaLokal),
+    rute("ocr layar", "ocr layar", "visual2", false, PrivasiModul::BacaLokal),
+    rute("read screen text", "read screen text", "visual2", false, PrivasiModul::BacaLokal),
+    rute("cari teks layar", "cari teks layar <teks>", "visual2", true, PrivasiModul::BacaLokal),
+    rute("tandai layar", "tandai layar", "visual2", false, PrivasiModul::BacaLokal),
+    rute("tanda layar", "tanda layar", "visual2", false, PrivasiModul::BacaLokal),
+    rute("alat mcp", "alat mcp", "mcp_transport", false, PrivasiModul::BacaLokal),
+    rute("daftar alat mcp", "daftar alat mcp", "mcp_transport", false, PrivasiModul::BacaLokal),
+    rute("mcp tools", "mcp tools", "mcp_transport", false, PrivasiModul::BacaLokal),
+    rute("snapshot mcp", "snapshot mcp", "mcp_transport", false, PrivasiModul::BacaLokal),
+    rute("mcp snapshot", "mcp snapshot", "mcp_transport", false, PrivasiModul::BacaLokal),
+    rute("sambung browser", "sambung browser ws://127.0.0.1:9222/devtools/page/<id>", "cdp", true, PrivasiModul::Beku),
+    rute("dom browser", "dom browser", "cdp", false, PrivasiModul::BacaLokal),
+    rute("elemen browser", "elemen browser", "cdp", false, PrivasiModul::BacaLokal),
+    rute("browser dom", "browser dom", "cdp", false, PrivasiModul::BacaLokal),
+    rute("klik dom", "klik dom <indeks>", "cdp", true, PrivasiModul::Beku),
+    rute("ketik dom", "ketik dom <indeks> <teks>", "cdp", true, PrivasiModul::Beku),
+    rute("navigasi browser", "navigasi browser <url>", "cdp", true, PrivasiModul::UrlLoopbackSaja),
+    rute("teks halaman browser", "teks halaman browser", "cdp", false, PrivasiModul::BacaLokal),
+    rute("baca halaman browser", "baca halaman browser", "cdp", false, PrivasiModul::BacaLokal),
+    rute("transkrip offline", "transkrip offline <berkas.wav>", "voice_offline", true, PrivasiModul::BacaLokal),
+    rute("ingat fakta", "ingat fakta <subjek> <predikat> <nilai>", "memory_temporal", true, PrivasiModul::BacaLokal),
+    rute("fakta", "fakta <subjek> <predikat>", "memory_temporal", true, PrivasiModul::BacaLokal),
+    rute("cari fakta", "cari fakta <kata>", "memory_temporal", true, PrivasiModul::BacaLokal),
+    rute("riwayat fakta", "riwayat fakta <subjek> <predikat>", "memory_temporal", true, PrivasiModul::BacaLokal),
+    rute("lupakan fakta", "lupakan fakta <subjek> <predikat>", "memory_temporal", true, PrivasiModul::BacaLokal),
+    rute("profil fakta", "profil fakta", "memory_temporal", false, PrivasiModul::BacaLokal),
+    rute("benchmark semar", "benchmark semar [jumlah]", "bench_harness", true, PrivasiModul::BacaLokal),
+    rute("konsolidasi memori", "konsolidasi memori", "konsolidasi", false, PrivasiModul::BacaLokal),
+    rute("konsolidasikan memori", "konsolidasikan memori", "konsolidasi", false, PrivasiModul::BacaLokal),
+    rute("cari memori", "cari memori <kueri>", "konsolidasi", true, PrivasiModul::BacaLokal),
+    rute("graf kebiasaan", "graf kebiasaan", "konsolidasi", false, PrivasiModul::BacaLokal),
+    rute("daftar konsolidasi", "daftar konsolidasi", "konsolidasi", false, PrivasiModul::BacaLokal),
+    rute("daftar tab chrome", "daftar tab chrome", "cdp", false, PrivasiModul::BacaLokal),
+    rute("tab chrome apa saja", "tab chrome apa saja", "cdp", false, PrivasiModul::BacaLokal),
+    rute("buka tab chrome", "buka tab chrome <url>", "cdp", true, PrivasiModul::UrlLoopbackSaja),
+    rute("pindah tab chrome", "pindah tab chrome <nomor>", "cdp", true, PrivasiModul::Beku),
+    rute("tutup tab chrome", "tutup tab chrome <nomor>", "cdp", true, PrivasiModul::Beku),
+    rute("tunggu halaman chrome", "tunggu halaman chrome", "cdp", false, PrivasiModul::BacaLokal),
+    rute("cek halaman chrome", "cek halaman chrome", "cdp", false, PrivasiModul::BacaLokal),
+    rute("youtube chrome play", "youtube chrome play", "cdp", false, PrivasiModul::Beku),
+    rute("youtube chrome pause", "youtube chrome pause", "cdp", false, PrivasiModul::Beku),
+    rute("youtube chrome fullscreen", "youtube chrome fullscreen", "cdp", false, PrivasiModul::Beku),
+    rute("cari youtube chrome", "cari youtube chrome <kueri>", "cdp", true, PrivasiModul::Beku),
+    rute("putar youtube chrome", "putar youtube chrome <kueri>", "cdp", true, PrivasiModul::Beku),
+    rute("baca gmail chrome", "baca gmail chrome", "cdp", false, PrivasiModul::Beku),
+    rute("gmail chrome baca", "gmail chrome baca", "cdp", false, PrivasiModul::Beku),
+    rute("kirim gmail chrome", "kirim gmail chrome <alamat> | <subjek> | <isi>", "cdp", true, PrivasiModul::Beku),
+    rute("daftar ekstensi chrome", "daftar ekstensi chrome", "ext_chrome", false, PrivasiModul::Beku),
+    rute("aktifkan ekstensi chrome", "aktifkan ekstensi chrome <nama>", "ext_chrome", true, PrivasiModul::Beku),
+    rute("nonaktifkan ekstensi chrome", "nonaktifkan ekstensi chrome <nama>", "ext_chrome", true, PrivasiModul::Beku),
+    rute("hasil ekstensi chrome", "hasil ekstensi chrome", "ext_chrome", false, PrivasiModul::BacaLokal),
+];
+
+/// Cocokkan teks huruf kecil ke tabel handler modul: kepala
+/// terpanjang menang, jadi "sambung browser otomatis" tidak
+/// ditelan awalan "sambung browser" dan "profil fakta" tidak
+/// ditelan "fakta". Frasa tanpa argumen hanya cocok persis;
+/// frasa berargumen cocok persis atau berawalan kepala+spasi.
+fn rute_handler_modul(lower: &str) -> Option<&'static RuteHandlerModul> {
+    RUTE_HANDLER_MODUL
+        .iter()
+        .filter(|r| {
+            lower == r.kepala
+                || (r.argumen
+                    && lower
+                        .strip_prefix(r.kepala)
+                        .is_some_and(|sisa| sisa.starts_with(' ')))
+        })
+        .max_by_key(|r| r.kepala.len())
+}
+
+impl RuteHandlerModul {
+    fn berisiko(&self) -> bool {
+        matches!(self.modul, "cdp" | "ext_chrome")
+            || matches!(self.kepala, "ingat fakta" | "lupakan fakta")
+    }
+
+    /// Apakah Mode Privasi membekukan frasa ini persis
+    /// (argumen URL loopback persis adalah satu-satunya
+    /// pengecualian kendali).
+    fn dibekukan_privasi(&self, lower: &str) -> bool {
+        match self.privasi {
+            PrivasiModul::BacaLokal => false,
+            PrivasiModul::Beku => true,
+            PrivasiModul::UrlLoopbackSaja => {
+                let url = lower[self.kepala.len()..].trim();
+                url.is_empty() || !url_boleh_mode_privasi(url)
+            }
+        }
+    }
+}
 
 /// Rute modul untuk satu frasa perintah, bila ada:
 /// (frasa registry, modul, berisiko). Dipakai `semar check`
-/// supaya klasifikasi kering sama dengan jalur jalan.
+/// supaya klasifikasi kering sama dengan jalur jalan, dan
+/// membaca tabel handler yang sama dengan gerbang
+/// berhenti/privasi/audit.
 pub fn module_route_for(input: &str) -> Option<(&'static str, &'static str, bool)> {
     let lower = crate::command::strip_wake_call(input.trim())
         .trim()
         .to_lowercase();
-    for (phrase, module) in MODULE_ROUTES {
-        let head = phrase.split(" <").next().unwrap_or(phrase);
-        let head = head.split(" [").next().unwrap_or(head);
-        if lower == head || lower.starts_with(&format!("{head} ")) {
-            let risky = *module == "cdp"
-                || head.starts_with("ingat fakta")
-                || head.starts_with("lupakan fakta");
-            return Some((phrase, module, risky));
-        }
-    }
-    if lower.starts_with("fakta ") {
-        return Some(("fakta <subjek> <predikat>", "memory_temporal", false));
-    }
-    None
+    rute_handler_modul(&lower).map(|r| (r.tampilan, r.modul, r.berisiko()))
 }
 
 /// Cari ulang elemen snapshot MCP pada pohon segar tepat sebelum
@@ -1715,6 +2797,8 @@ pub struct Engine {
     temporal: Mutex<crate::memory_temporal::TemporalMemory>,
     /// Sesi browser CDP loopback yang sedang tersambung.
     browser: Mutex<Option<crate::cdp::BrowserSession<crate::cdp::TcpWsTransport>>>,
+    /// Antrian perintah ekstensi pendamping Chrome + laporan terakhirnya.
+    ext_chrome: Mutex<(std::collections::VecDeque<String>, Option<String>)>,
     /// Konteks browser terisolasi latar (pilar fokus-bebas):
     /// tab latar berkonteks sendiri, tidak menyentuh tab
     /// pemilik. Satu sesi pada satu waktu.
@@ -1757,6 +2841,11 @@ pub struct Engine {
     pilot_tanpa_checkpoint: std::sync::atomic::AtomicBool,
     /// Id tugas pilot berikutnya (grup checkpoint).
     tugas_pilot_berikut: std::sync::atomic::AtomicU64,
+    /// Planner Otak AI/bridge benar-benar siap dipanggil
+    /// (dipasang server dari keadaan guru): tafsir bank
+    /// contoh berkeyakinan rendah naik ke planner, bukan
+    /// final lokal. Mati = perilaku lokal lama (offline).
+    planner_tersedia: std::sync::atomic::AtomicBool,
 }
 
 /// Keadaan konsolidasi memori idle yang hidup selama engine
@@ -2306,7 +3395,18 @@ fn load_privacy_state(sandbox: &Sandbox) -> PrivacyState {
             return if anchor > 0 || anchor_unverifiable {
                 broken()
             } else {
-                PrivacyState::default()
+                // Instalasi baru: privasi egress MATI supaya
+                // perintah eksplisit Bos tidak pernah ditolak
+                // (aturan tanpa BLOCK); panel tampil privasi
+                // lokal ON + audio cloud OFF sebagai bawaan UI
+                // sampai status backend sinkron. Default ON di
+                // engine terbukti memblokir URL/guru eksplisit
+                // Bos (115 tes, termasuk tanpa_blok/tidak_menolak).
+                PrivacyState {
+                    on: false,
+                    epoch: 0,
+                    broken: false,
+                }
             };
         }
         SmallStateFile::Broken => return broken(),
@@ -2625,7 +3725,9 @@ fn detect_tz_offset_minutes() -> i32 {
     static OFFSET: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
     *OFFSET.get_or_init(|| {
         for program in ["/bin/date", "/usr/bin/date"] {
-            if let Ok(output) = Command::new(program).arg("+%z").output() {
+            let mut cmd = Command::new(program);
+            terapkan_env_anak_aman(&mut cmd);
+            if let Ok(output) = cmd.arg("+%z").output() {
                 if output.status.success() {
                     let text = String::from_utf8_lossy(&output.stdout);
                     let text = text.trim();
@@ -2828,10 +3930,60 @@ fn load_reminders(
     (active, next_id, None)
 }
 
+/// Siapkan folder profil browser kendali di dalam folder
+/// data pengguna SEMAR (sandbox), BUKAN temp_dir yang bisa
+/// ditebak. Dibuat eksklusif; symlink/reparse point dan
+/// bukan-direktori ditolak, tidak pernah diikuti.
+pub fn siapkan_profil_browser_kendali(root: &Path) -> Result<PathBuf, String> {
+    let profil = root.join("profil-browser-kendali");
+    let periksa = |path: &Path| -> Result<(), String> {
+        let meta = std::fs::symlink_metadata(path)
+            .map_err(|e| format!("profil browser kendali tidak terbaca: {e}"))?;
+        if meta.file_type().is_symlink() {
+            return Err("profil browser kendali adalah symlink; ditolak, tidak diikuti".into());
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            // FILE_ATTRIBUTE_REPARSE_POINT
+            if meta.file_attributes() & 0x400 != 0 {
+                return Err(
+                    "profil browser kendali adalah reparse point; ditolak, tidak diikuti".into(),
+                );
+            }
+        }
+        if !meta.is_dir() {
+            return Err("profil browser kendali bukan folder; ditolak".into());
+        }
+        Ok(())
+    };
+    match std::fs::create_dir(&profil) {
+        Ok(()) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&profil, std::fs::Permissions::from_mode(0o700));
+            }
+            periksa(&profil)?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            periksa(&profil)?;
+        }
+        Err(e) => {
+            return Err(format!(
+                "folder profil browser kendali tidak bisa dibuat di folder data SEMAR: {e}"
+            ));
+        }
+    }
+    Ok(profil)
+}
+
 /// Buka Chrome/Edge dengan port debug loopback dan profil
-/// terpisah khusus kendali SEMAR (profil harian Bos tidak
-/// disentuh). Argumen tetap, tanpa shell.
-fn buka_browser_mode_kendali() -> Result<String, String> {
+/// terpisah khusus kendali SEMAR di folder data pengguna
+/// SEMAR (profil harian Bos tidak disentuh). Argumen
+/// tetap, tanpa shell.
+fn buka_browser_mode_kendali(root: &Path) -> Result<String, String> {
+    let profil = siapkan_profil_browser_kendali(root)?;
     for nama in ["chrome", "edge"] {
         let Some(common) = crate::apps::COMMON_APPS
             .iter()
@@ -2842,21 +3994,19 @@ fn buka_browser_mode_kendali() -> Result<String, String> {
         let Some((path, mut args)) = crate::apps::discover_common_app(common) else {
             continue;
         };
-        // Shortcut explorer tidak bisa menerima argumen debug.
         if path
             .file_name()
             .is_some_and(|f| f.to_string_lossy().eq_ignore_ascii_case("explorer.exe"))
         {
             continue;
         }
-        let profil = std::env::temp_dir().join("semar-browser-kendali");
-        let _ = std::fs::create_dir_all(&profil);
         args.push("--remote-debugging-address=127.0.0.1".to_string());
         args.push("--remote-debugging-port=9222".to_string());
         args.push(format!("--user-data-dir={}", profil.display()));
         args.push("--no-first-run".to_string());
-        Command::new(&path)
-            .args(&args)
+        let mut cmd = Command::new(&path);
+        terapkan_env_anak_aman(&mut cmd);
+        cmd.args(&args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -2882,20 +4032,67 @@ impl Engine {
         launcher: Box<dyn Launcher>,
         desktop: Box<dyn Desktop>,
     ) -> Result<Self, String> {
+        Self::with_desktop_discover(sandbox, apps, launcher, desktop, true)
+    }
+
+    /// Seperti `with_desktop`, tetapi penemuan aplikasi umum
+    /// bisa dimatikan. Demo memakainya supaya deterministik dan
+    /// cepat di mesin terbebani: memindai registry/shortcut dan
+    /// alat desktop eksternal pernah membuat demo melewati
+    /// 30 detik. Jalur produksi tetap menemukan aplikasi umum.
+    pub fn with_desktop_discover(
+        sandbox: Sandbox,
+        apps: BTreeMap<String, AllowApp>,
+        launcher: Box<dyn Launcher>,
+        desktop: Box<dyn Desktop>,
+        discover: bool,
+    ) -> Result<Self, String> {
         // Aplikasi umum (chrome, kalkulator, file explorer, ...)
         // didaftarkan otomatis bila terpasang: Bos tidak perlu
         // --allow-app manual. Daftar operator menang.
         let mut apps = apps;
-        for (name, (path, args)) in crate::apps::discover_common_apps() {
-            apps.entry(name).or_insert(AllowApp { path, args });
+        if discover {
+            for (name, (path, args)) in crate::apps::discover_common_apps() {
+                apps.entry(name).or_insert(AllowApp { path, args });
+            }
         }
         for (name, app) in &apps {
             validate_allow_app(name, app)?;
         }
-        let pinned = apps
-            .iter()
-            .map(|(n, a)| (n.clone(), fingerprint_app(&a.path)))
-            .collect();
+        // Pin hash semua aplikasi sejajar + dedupe path sama:
+        // berurutan, start SEMAR membayar hash SHA-256 seluruh
+        // biner tiap aplikasi umum yang terpasang (Chrome dan
+        // kawan-kawan ratusan MB) sebelum panel/kunci siap, dan
+        // di mesin terbebani itu melewati tenggat start instans
+        // pertama (cacat loop instans kedua/demo). Isi pin sama
+        // persis, hanya dihitung bersamaan.
+        let pinned = {
+            let mut paths: Vec<PathBuf> = Vec::new();
+            for app in apps.values() {
+                if !paths.contains(&app.path) {
+                    paths.push(app.path.clone());
+                }
+            }
+            let hasil: Vec<(PathBuf, Option<PinIdentity>)> = std::thread::scope(|scope| {
+                let handles: Vec<_> = paths
+                    .iter()
+                    .map(|path| scope.spawn(move || (path.clone(), fingerprint_app(path))))
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap_or_else(|_| (PathBuf::new(), None)))
+                    .collect()
+            });
+            apps.iter()
+                .map(|(n, a)| {
+                    let pin = hasil
+                        .iter()
+                        .find(|(path, _)| path == &a.path)
+                        .and_then(|(_, pin)| pin.clone());
+                    (n.clone(), pin)
+                })
+                .collect()
+        };
         let voice_guard = load_voice_guard(&sandbox);
         let desktop: Arc<dyn Desktop> = Arc::from(desktop);
         let stopped = Arc::new(Mutex::new(false));
@@ -2987,6 +4184,7 @@ impl Engine {
             last_screenshot_gray: Mutex::new(None),
             temporal: Mutex::new(temporal),
             browser: Mutex::new(None),
+            ext_chrome: Mutex::new((std::collections::VecDeque::new(), None)),
             konteks_terisolasi: Mutex::new(None),
             mcp_snapshot: Mutex::new(None),
             mcp_server: Mutex::new(mcp_server),
@@ -3003,6 +4201,7 @@ impl Engine {
             pilot_info_klik: Mutex::new(None),
             pilot_tanpa_checkpoint: std::sync::atomic::AtomicBool::new(false),
             tugas_pilot_berikut: std::sync::atomic::AtomicU64::new(1),
+            planner_tersedia: std::sync::atomic::AtomicBool::new(false),
         };
         let scheduled: Vec<ReminderEntry> = engine
             .reminders
@@ -3027,9 +4226,28 @@ impl Engine {
                 ))
             }
         };
+        // Jalur cepat: metadata persis sama dengan saat ter-pin
+        // berarti berkas belum disentuh; hash ulang biner besar
+        // tiap buka aplikasi membuat demo >30 detik di bawah
+        // beban. Metadata berubah sedikit saja -> hash penuh.
+        if let Some(metadata) = identitas_metadata_app(&app.path) {
+            if expected.metadata_sama(&metadata) {
+                return Ok(expected.canonical.clone());
+            }
+        }
         let current = fingerprint_app(&app.path)
             .ok_or_else(|| format!("target aplikasi '{name}' hilang/tidak terbaca; ditolak"))?;
-        if current != *expected {
+        // Isi sama persis (hash sama) tetap diterima walau mtime
+        // berubah, mis. berkas disentuh tanpa diubah isinya.
+        // Tanpa hash (>256 MiB) tuple identitas penuh yang berlaku.
+        let isi_sama = current.canonical == expected.canonical
+            && current.len == expected.len
+            && match (current.sha256, expected.sha256) {
+                (Some(a), Some(b)) => a == b,
+                (None, None) => current.modified_ns == expected.modified_ns,
+                _ => false,
+            };
+        if !isi_sama {
             return Err(format!(
                 "target/isi aplikasi '{name}' berubah sejak SEMAR dijalankan; ditolak (update sah: restart SEMAR)"
             ));
@@ -3348,6 +4566,30 @@ impl Engine {
     /// berhenti darurat aktif, false lagi sesudah reset.
     pub fn bendera_berhenti(&self) -> Arc<std::sync::atomic::AtomicBool> {
         Arc::clone(&self.stopped_atomic)
+    }
+
+    /// Pasang keadaan planner siap (server, dari guru
+    /// terpasang + kunci ada / bridge terkunci).
+    pub fn set_planner_tersedia(&self, tersedia: bool) {
+        self.planner_tersedia
+            .store(tersedia, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn planner_tersedia(&self) -> bool {
+        self.planner_tersedia
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Sasaran terlarang dari memori Bos untuk validasi
+    /// rencana/patch (nilai saja, tanpa rahasia).
+    pub fn sasaran_terlarang_memori(&self) -> Vec<String> {
+        let entri = self
+            .memory
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .list(now_unix(), None)
+            .unwrap_or_default();
+        crate::otak::sasaran_terlarang(&entri)
     }
 
     fn set_stopped(&self, nilai: bool) {
@@ -3861,11 +5103,17 @@ impl Engine {
 
     /// Penolakan batas laju server dicatat berkelas repetitif:
     /// fakta flood-nya tercatat teringkas, isinya tidak membanjiri.
+    /// Audit fail-closed untuk mutasi server berisiko
+    /// (rute v0.9.8): gagal tulis = aksi tidak dijalankan.
+    pub fn audit_mutasi_server(&self, route: &str) -> Result<(), String> {
+        self.audit("aksi_berisiko", &format!("kind=server route={route}"))
+    }
+
     pub fn audit_rate_limited(&self, route: &str) {
         self.audit_best_effort("rate_limited", &format!("route={route}"));
     }
 
-    /// Hasil miss pemilik yang belum persis: diteruskan ke Muse
+    /// Hasil miss pemilik yang belum persis: diteruskan ke Otak
     /// AI bridge untuk ditafsirkan dan dijalankan, bukan vonis
     /// penolakan. Pengecualian hanya keadaan teknis pemilik
     /// sendiri: mode privasi nyala (egress ditutup saklar Bos)
@@ -3961,6 +5209,88 @@ impl Engine {
         outcome
     }
 
+    /// BelajarView lengkap untuk tafsir otak lokal: contoh/
+    /// aturan gelombang + memori Bos + preferensi titipan
+    /// yang menang atas preferensi teramati (angka pertama
+    /// pada nilai preferensi yang kuncinya menyebut slot itu).
+    fn belajar_view_lengkap(&self) -> crate::otak_lokal::BelajarView {
+        let mut belajar = self
+            .wave
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .belajar_view(now_unix() as i64);
+        belajar.memori = self
+            .memory
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .list(now_unix(), None)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|entry| (entry.key, entry.value))
+            .collect();
+        let titipan: Vec<(String, String)> = self
+            .memory
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .list(now_unix(), Some(MemoryLayer::Preference))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|entry| (entry.key, entry.value))
+            .collect();
+        for (slot, kata_kunci) in [
+            ("volume_persen", &["volume", "suara"][..]),
+            (
+                "kecerahan_persen",
+                &["kecerahan", "brightness", "layar"][..],
+            ),
+            ("dnd_menit", &["jangan ganggu", "dnd", "senyap"][..]),
+        ] {
+            if let Some((_, nilai)) = titipan.iter().find(|(kunci, _)| {
+                let kunci = kunci.to_ascii_lowercase();
+                kata_kunci.iter().any(|k| kunci.contains(k))
+            }) {
+                belajar
+                    .preferensi_teramati
+                    .retain(|(kunci, _)| kunci != slot);
+                if let Some(angka) = crate::bahasa::cari_angka(nilai) {
+                    belajar
+                        .preferensi_teramati
+                        .push((slot.to_string(), format!("{}", angka as u64)));
+                }
+            }
+        }
+        belajar
+    }
+
+    /// Gerbang majemuk routing ambigu: true bila ada segmen
+    /// majemuk yang tafsir beraksinya berasal dari bank
+    /// contoh berkeyakinan < 85. Tafsir per segmen hanya
+    /// dibaca intent/keyakinannya, tidak dieksekusi dan
+    /// tidak menyimpan ajaran/episode apa pun.
+    fn ada_segmen_bank_contoh_rendah_majemuk(&self, segments: &[String]) -> bool {
+        let belajar = self.belajar_view_lengkap();
+        let apps = self.app_names();
+        let _ = crate::klasifikasi::ambil_keputusan();
+        let mut pasangan: Vec<(Option<String>, u8)> = Vec::with_capacity(segments.len());
+        for segment in segments {
+            let expanded = self.expand_alias_segment(segment);
+            match crate::otak_lokal::tafsir(&expanded, &apps, &belajar) {
+                Some(tafsiran) if !tafsiran.langkah.is_empty() => {
+                    pasangan.push((tafsiran.intent, tafsiran.keyakinan));
+                }
+                _ => pasangan.push((None, 0)),
+            }
+        }
+        for keputusan in crate::klasifikasi::ambil_keputusan() {
+            self.audit_best_effort("klasifikasi_lokal", &keputusan.baris_audit());
+        }
+        let segmen: Vec<(Option<&str>, u8)> = pasangan
+            .iter()
+            .map(|(intent, keyakinan)| (intent.as_deref(), *keyakinan))
+            .collect();
+        crate::routing::ada_segmen_bank_contoh_rendah(&segmen)
+    }
+
     /// Otak lokal SEMAR menafsir kalimat bebas Bos tanpa API:
     /// ajaran/koreksi, aturan + contoh distilasi, hitung,
     /// pengetahuan, majemuk, pola niat. Langkah hasilnya
@@ -3984,48 +5314,7 @@ impl Engine {
             return None;
         }
         let mulai = std::time::Instant::now();
-        let mut belajar = self
-            .wave
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .belajar_view(now_unix() as i64);
-        // Preferensi titipan Bos menang atas preferensi
-        // teramati: nilai titipan (angka pertama pada nilai
-        // preferensi yang kuncinya menyebut slot itu) mengganti
-        // nilai teramati untuk slot opsional yang sama.
-        {
-            let titipan: Vec<(String, String)> = self
-                .memory
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .list(now_unix(), Some(MemoryLayer::Preference))
-                .unwrap_or_default()
-                .into_iter()
-                .map(|entry| (entry.key, entry.value))
-                .collect();
-            for (slot, kata_kunci) in [
-                ("volume_persen", &["volume", "suara"][..]),
-                (
-                    "kecerahan_persen",
-                    &["kecerahan", "brightness", "layar"][..],
-                ),
-                ("dnd_menit", &["jangan ganggu", "dnd", "senyap"][..]),
-            ] {
-                if let Some((_, nilai)) = titipan.iter().find(|(kunci, _)| {
-                    let kunci = kunci.to_ascii_lowercase();
-                    kata_kunci.iter().any(|k| kunci.contains(k))
-                }) {
-                    belajar
-                        .preferensi_teramati
-                        .retain(|(kunci, _)| kunci != slot);
-                    if let Some(angka) = crate::bahasa::cari_angka(nilai) {
-                        belajar
-                            .preferensi_teramati
-                            .push((slot.to_string(), format!("{}", angka as u64)));
-                    }
-                }
-            }
-        }
+        let belajar = self.belajar_view_lengkap();
         // Keputusan klasifikasi utas ini dibersihkan dulu,
         // lalu yang lahir dari tafsir ini ditulis ke audit log
         // (diterima maupun ditolak gerbang), tanpa isi perintah.
@@ -4078,6 +5367,38 @@ impl Engine {
                 tafsiran.intent.as_deref().unwrap_or("none")
             ),
         );
+        // Routing ambigu: tafsir bank contoh berkeyakinan
+        // rendah (<85) untuk perintah beraksi tidak final
+        // lokal bila planner tersedia; naik ke planner untuk
+        // diputuskan model, bukan tebakan lokal. Perintah
+        // pasti lokal (hitung/buka aplikasi/volume/tanggal,
+        // pola deterministik, bank >=85) tetap lokal. Planner
+        // tidak tersedia/privasi nyala/memori pribadi =
+        // perilaku lokal lama sebagai cadangan offline.
+        if tafsiran.intent.as_deref() == Some("bank_contoh")
+            && tafsiran.keyakinan < 85
+            && !tafsiran.langkah.is_empty()
+            && source != CommandSource::AiPlan
+            && self.planner_tersedia()
+            && !self.privacy_state().on
+            && !crate::memory::memory_intent(effective)
+        {
+            self.audit_best_effort(
+                "routing_ambigu_planner",
+                &format!(
+                    "source={} bytes={} keyakinan={}",
+                    source.label(),
+                    effective.len(),
+                    tafsiran.keyakinan
+                ),
+            );
+            return Some(self.bridge_miss_outcome(
+                transcript.to_string(),
+                effective,
+                source,
+                "Perintah ini",
+            ));
+        }
         if tafsiran.langkah.is_empty() {
             // Negasi Bos dicatat sebagai episode negasi
             // termasker; jawaban pengetahuan/hitung/obrolan
@@ -4308,13 +5629,30 @@ impl Engine {
             goal,
             now_unix() as i64,
         );
-        match (episodik, konsolidasi) {
-            (Some(a), Some(b)) => {
-                let gabung = format!("{a}\n{b}");
-                Some(gabung.chars().take(900).collect())
-            }
-            (Some(a), None) => Some(a),
-            (None, b) => b,
+        // Memori titipan Bos (preferensi/fakta relevan/larangan)
+        // wajib ikut konteks planner: tanpa ini planner
+        // mengarang nilai slot dan bisa memilih aplikasi
+        // terlarang.
+        let memori = {
+            let entri = self
+                .memory
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .list(now_unix(), None)
+                .unwrap_or_default();
+            crate::otak::konteks_memori_untuk_prompt(&entri, goal)
+        };
+        let bagian: Vec<String> = [memori, episodik, konsolidasi]
+            .into_iter()
+            .flatten()
+            .collect();
+        if bagian.is_empty() {
+            None
+        } else {
+            Some(crate::mandor::pangkas_konteks_baris(
+                &bagian.join("\n"),
+                1400,
+            ))
         }
     }
 
@@ -4847,11 +6185,25 @@ impl Engine {
     ) -> Vec<crate::transaksi::SyaratPasca> {
         let mut syarat = Vec::new();
         for action in actions {
-            syarat.extend(crate::transaksi::syarat_dari_aksi(
-                action,
-                sebelum,
-                &|path| self.resolve_path_transaksi(action, path),
-            ));
+            let mut syarat_aksi = crate::transaksi::syarat_dari_aksi(action, sebelum, &|path| {
+                self.resolve_path_transaksi(action, path)
+            });
+            // Buka Chrome: post-condition-nya jendela Chrome
+            // non-picker terbukti ada (diverifikasi mesin saat
+            // membuka, fokus dicoba ulang di sana), bukan fokus
+            // sempurna. Syarat fokus generik pernah menggagalkan
+            // "buka chrome" di laptop Bos walau jendelanya ada.
+            if matches!(action, Action::OpenApp { name } | Action::RunApp { name }
+                if name.eq_ignore_ascii_case("chrome"))
+            {
+                syarat_aksi
+                    .retain(|s| !matches!(s, crate::transaksi::SyaratPasca::FokusAplikasi { .. }));
+                syarat_aksi.push(crate::transaksi::SyaratPasca::TidakTerukur {
+                    kind: "open_app",
+                    alasan: "jendela Chrome non-picker diverifikasi mesin, fokus tidak disyaratkan",
+                });
+            }
+            syarat.extend(syarat_aksi);
         }
         syarat
     }
@@ -5824,6 +7176,41 @@ impl Engine {
         for base in &bases {
             let tokens: Vec<&str> = base.split_whitespace().collect();
             for index in 0..tokens.len().min(2) {
+                // Kata umum bahasa Indonesia bukan salah ketik
+                // kata kerja: "yang" tidak boleh jadi "uang"
+                // lalu membajak pertanyaan pengetahuan jadi
+                // recall memori.
+                if matches!(
+                    tokens[index].to_ascii_lowercase().as_str(),
+                    "yang"
+                        | "di"
+                        | "ke"
+                        | "dari"
+                        | "dan"
+                        | "atau"
+                        | "apa"
+                        | "siapa"
+                        | "berapa"
+                        | "kapan"
+                        | "mana"
+                        | "bagaimana"
+                        | "kenapa"
+                        | "mengapa"
+                        | "adalah"
+                        | "itu"
+                        | "ini"
+                        | "dengan"
+                        | "untuk"
+                        | "pada"
+                        | "tidak"
+                        | "bukan"
+                        | "ada"
+                        | "akan"
+                        | "sudah"
+                        | "bisa"
+                ) {
+                    continue;
+                }
                 // Kata kerja katalog + kata benda perintah umum
                 // ("daftar filee", "volume naikk").
                 let mut verbs = fuzzy_catalog_verbs(tokens[index]);
@@ -6053,7 +7440,8 @@ impl Engine {
                         outcome.message,
                         vonis.ringkasan()
                     );
-                    outcome.speak = spoken_summary(&outcome.classification, &outcome.message);
+                    outcome.speak =
+                        ringkasan_ucapan_aman(&outcome.classification, &outcome.message);
                 }
                 let kebalikan = self.kebalikan_dari(&aksi, &before).into_iter().collect();
                 self.catat_checkpoint(vec![aksi], sebelum, &sesudah, syarat, &vonis, kebalikan);
@@ -6156,8 +7544,157 @@ impl Engine {
             let mut tanpa_gerbang: Option<std::sync::MutexGuard<'_, ()>> = None;
             return self.undo_last(transcript, source, &mut tanpa_gerbang, now_ms(), None);
         }
-        if let Some(outcome) = self.handle_module_command(&transcript, &effective, source) {
-            return outcome;
+        // Konversi/hitung didahulukan sebelum parse_command:
+        // "ubah 30 Celsius ke Fahrenheit" pernah jadi
+        // CreateFile file "30" karena parser katalog jalan
+        // sebelum otak lokal. Kalimat berawalan kata kerja
+        // ubah/buat/konversi (dan tanya hitung) yang
+        // jawab_hitung bisa jawab langsung dijawab otak
+        // lokal sebagai hitungan, bukan aksi katalog.
+        // Soal cerita berawalan kata kerja uang juga masuk:
+        // "beli kopi Rp83.500, bayar pakai uang Rp200.000,
+        // kembaliannya berapa" adalah pertanyaan hitung,
+        // bukan transaksi, jadi tidak boleh ditolak kanal
+        // pembayaran; transaksi nyata tanpa pertanyaan
+        // hitung ("beli kopi Rp50.000", "transfer Rp100.000
+        // ke Budi") tetap jatuh ke parser dan ditolak jujur
+        // di sana. Konversi waktu majemuk ("190 menit sama
+        // dengan berapa jam dan berapa menit") juga masuk
+        // utuh supaya kata "dan" tidak membelahnya jadi
+        // majemuk perintah di bawah.
+        // Bingkai isi bebas tidak ikut: "catat/ketik 30
+        // celsius ke fahrenheit" tetap catatan/ketikan
+        // katalog, dan berkas persis ("buat file
+        // catatan.txt isinya halo", "ubah catatan.txt isi
+        // baru") tidak dijawab jawab_hitung. Majemuk
+        // berpenanda urutan tidak ditelan utuh: ia dibelah
+        // di bawah dan segmen konversinya masuk gerbang ini
+        // sendiri-sendiri. Langkah rencana guru dan ekspansi
+        // alias tidak lewat sini; parser tetap menolak
+        // kalimat seperti itu sebagai CreateFile.
+        if source != CommandSource::AiPlan
+            && !follow_up_resolved
+            && pre_resolved.is_none()
+            && !flag_get(&ALIAS_EXPANDED)
+        {
+            let bersih = crate::command::strip_wake_call(effective.trim())
+                .trim()
+                .trim_end_matches(['.', '!', '?'])
+                .to_ascii_lowercase();
+            let mut kata: Vec<&str> = bersih.split_whitespace().collect();
+            while kata.len() > 1
+                && matches!(
+                    kata[0],
+                    "tolong" | "mohon" | "coba" | "please" | "semar" | "bos"
+                )
+            {
+                kata.remove(0);
+            }
+            let majemuk_urutan = [
+                " lalu ",
+                " kemudian ",
+                " setelah itu ",
+                " terus ",
+                " sekalian ",
+            ]
+            .iter()
+            .any(|penanda| format!(" {bersih} ").contains(penanda));
+            let kata_kerja_hitung = kata.first().is_some_and(|verb| {
+                matches!(
+                    *verb,
+                    "ubah"
+                        | "edit"
+                        | "buat"
+                        | "bikin"
+                        | "tulis"
+                        | "create"
+                        | "write"
+                        | "konversi"
+                        | "konversikan"
+                        | "ganti"
+                        | "berapa"
+                        | "hitung"
+                        | "hitungkan"
+                )
+            });
+            fn token_bersih(t: &str) -> &str {
+                t.trim_matches(|c| matches!(c, '.' | ',' | '!' | '?' | ':'))
+            }
+            let ada_kata = |cari: &[&str]| kata.iter().any(|t| cari.contains(&token_bersih(t)));
+            let pertanyaan_hitung = ada_kata(&["berapa", "berapakah", "brp", "brapa"]);
+            // Kata kerja uang + pertanyaan berapa: soal
+            // cerita, bukan transaksi. Tanpa berapa (atau
+            // tanpa jawaban hitung di bawah) kalimatnya
+            // transaksi nyata dan parser yang menolak jujur.
+            let soal_uang = pertanyaan_hitung
+                && kata.first().is_some_and(|verb| {
+                    matches!(
+                        token_bersih(verb),
+                        "beli"
+                            | "buy"
+                            | "jual"
+                            | "sell"
+                            | "bayar"
+                            | "pay"
+                            | "payment"
+                            | "transfer"
+                            | "kirim-uang"
+                            | "uang"
+                    )
+                });
+            // Konversi waktu majemuk jam+menit dalam satu
+            // pertanyaan, berawalan angka sekalipun; bingkai
+            // isi bebas (catat/ketik/ingatkan) tidak ikut.
+            let konversi_waktu_majemuk = pertanyaan_hitung
+                && ada_kata(&["jam"])
+                && ada_kata(&["menit"])
+                && !kata.first().is_some_and(|verb| {
+                    matches!(
+                        token_bersih(verb),
+                        "catat" | "catatkan" | "ketik" | "ketikkan" | "ingatkan" | "memo"
+                    )
+                });
+            if (kata_kerja_hitung || soal_uang || konversi_waktu_majemuk)
+                && !majemuk_urutan
+                && crate::hitung::jawab_hitung(&kata.join(" ")).is_some()
+            {
+                if self.is_stopped() {
+                    return Outcome::new(
+                        transcript,
+                        "GAGAL".to_string(),
+                        "Gagal: SEMAR sedang berhenti darurat. Reset dulu untuk mengaktifkan lagi."
+                            .to_string(),
+                    );
+                }
+                if let Some(outcome) = self.coba_otak_lokal(&transcript, &effective, source) {
+                    return outcome;
+                }
+                // Otak lokal buntu: jatuh ke jalur biasa di
+                // bawah; parser tetap menolaknya sebagai
+                // CreateFile, jadi tidak ada file tercipta.
+            }
+        }
+        // Langkah rencana yang sudah tervalidasi sebagai aksi
+        // katalog persis tidak boleh dibajak handler modul:
+        // "ketik dom 3 halo" tervalidasi type_text, jadi yang
+        // dieksekusi wajib type_text itu, bukan ketik CDP.
+        // Rencana AI tanpa pre_resolved pun tidak masuk rute
+        // modul; frasa modul hanya untuk perintah Bos langsung
+        // (termasuk segmen majemuk/alias Bos).
+        if pre_resolved.is_none() && source != CommandSource::AiPlan {
+            if let Some(outcome) = self.handle_module_command(&transcript, &effective, source) {
+                return outcome;
+            }
+        }
+
+        // Chrome/YouTube/ekstensi/situs: lokal selalu, tidak
+        // pernah lari ke guru (cacat panel: buka ekstensi dan
+        // putar video diteruskan ke Groq lalu 400, aktifkan
+        // ekstensi gagal payload konteks 6632 > 4096).
+        if pre_resolved.is_none() {
+            if let Some(outcome) = self.tangani_chrome_youtube(&transcript, &effective, source) {
+                return outcome;
+            }
         }
 
         // "ketik <teks> di chrome" / "ketik di chrome <teks>"
@@ -6261,7 +7798,13 @@ impl Engine {
                     );
                 }
                 if let Some(gate) = gate_slot.take() {
-                    return self.handle_compound(transcript, segments, source, gate);
+                    return self.handle_compound(
+                        transcript,
+                        effective.clone(),
+                        segments,
+                        source,
+                        gate,
+                    );
                 }
             }
         }
@@ -6332,7 +7875,22 @@ impl Engine {
                     // tidak ditebak lokal: kegagalannya teknis
                     // untuk replan.
                     if source != CommandSource::AiPlan {
-                        if let Some(action) = self.fuzzy_local_action(&effective) {
+                        // Pertanyaan memanggil ingatan tanpa
+                        // penanda milik ("sebutkan warna
+                        // favorit", "warna favorit apa") hanya
+                        // dijawab dari memori bila entri persis
+                        // atau bentuk miliknya memang tersimpan;
+                        // yang tidak tersimpan tetap pertanyaan
+                        // umum untuk otak lokal, bukan karangan
+                        // slot aplikasi dari planner.
+                        let memory_recall = if !follow_up_resolved && !flag_get(&ALIAS_EXPANDED) {
+                            self.memory_recall_question_action(&effective)
+                        } else {
+                            None
+                        };
+                        if let Some(action) = memory_recall {
+                            action
+                        } else if let Some(action) = self.fuzzy_local_action(&effective) {
                             self.audit_best_effort(
                                 "command_guess",
                                 &format!(
@@ -6392,9 +7950,12 @@ impl Engine {
             self.audit_best_effort("voice_command", &format!("kind={}", action.kind()));
         }
         // Label audit sadar-asal: baca/daftar konten tak
-        // tepercaya, notifikasi, berhenti, reset, tangkap layar,
-        // klik koordinat, dan aksi harian sensitif dari AI
-        // berlabel BERISIKO. Label saja: tetap langsung jalan.
+        // tepercaya, berhenti, reset, tangkap layar, klik
+        // koordinat, dan aksi harian sensitif dari AI berlabel
+        // BERISIKO. Label saja: tetap langsung jalan.
+        // Notifikasi jawaban tidak naik kelas: katalognya
+        // SEPELE, dan pertanyaan aman yang dijawab guru lewat
+        // notifikasi tidak boleh tampil BERISIKO.
         let sensitive_open_app = match &action {
             Action::OpenApp { name } => self
                 .apps
@@ -6412,7 +7973,6 @@ impl Engine {
                         | Action::ListWindows
                         | Action::ListElements
                         | Action::ActiveWindow
-                        | Action::Notify { .. }
                         | Action::Stop
                         | Action::Reset
                         | Action::Screenshot { .. }
@@ -6946,6 +8506,200 @@ impl Engine {
             .collect()
     }
 
+    /// Sesudah Chrome diluncurkan: pastikan jendela Chrome
+    /// benar-benar terbuka, bukan berhenti di layar pemilih
+    /// profil. Bila picker terlanjur muncul, klik profil lama
+    /// terdeteksi sekali lalu verifikasi lagi. Jendela yang
+    /// terbukti ada tetapi belum berfokus difokuskan ulang
+    /// sekali; fokus yang tetap belum sempurna bukan kegagalan
+    /// selama jendelanya terbukti ada.
+    fn verifikasi_chrome(&self) -> HasilVerifikasiChrome {
+        let profil = crate::apps::profil_chrome_terdeteksi("chrome");
+        let nama_tampil = profil.as_ref().and_then(|p| p.nama_tampil.as_deref());
+        let mut picker_diklik = false;
+        let mut backend_bisa_baca = false;
+        for putaran in 0..20 {
+            if self.is_stopped() {
+                return HasilVerifikasiChrome::Berhenti;
+            }
+            match self.desktop.windows() {
+                Ok(windows) => {
+                    backend_bisa_baca = true;
+                    if let Some(jendela) = jendela_chrome_non_picker(&windows) {
+                        let berfokus = if jendela.focused {
+                            true
+                        } else {
+                            // Fokuskan ulang jendela yang terbukti
+                            // ada; hasilnya dicatat, bukan
+                            // menggagalkan peluncuran.
+                            let _ = self.desktop.activate_window(&jendela.id);
+                            let _ = self.desktop.focus_app("chrome");
+                            self.desktop
+                                .windows()
+                                .ok()
+                                .and_then(|ws| jendela_chrome_non_picker(&ws).map(|w| w.focused))
+                                .unwrap_or(false)
+                        };
+                        return HasilVerifikasiChrome::Terverifikasi {
+                            picker_diklik,
+                            berfokus,
+                        };
+                    }
+                    let picker = windows.iter().find(|w| {
+                        skor_proses_chrome(&w.app, &w.title).is_some_and(|s| s >= 90)
+                            && judul_picker_profil_chrome(&w.title)
+                    });
+                    if let Some(picker) = picker {
+                        if !picker_diklik {
+                            picker_diklik = true;
+                            let diklik = self.desktop.elements().ok().and_then(|elements| {
+                                let elemen =
+                                    elemen_profil_picker(&elements, &picker.id, nama_tampil)?;
+                                let b = elemen.bounds?;
+                                let x = b.x + (b.width / 2) as i32;
+                                let y = b.y + (b.height / 2) as i32;
+                                // Klik dari resolusi elemen terikat
+                                // jendela picker itu: jendela lain
+                                // yang bergeser ke titik ini di
+                                // antara resolusi dan klik tidak
+                                // ikut terklik.
+                                self.desktop
+                                    .click_mouse_terikat(
+                                        crate::desktop::MouseButton::Left,
+                                        1,
+                                        Some((x, y)),
+                                        &ikatan_dari_elemen(elemen),
+                                    )
+                                    .ok()
+                            });
+                            if diklik.is_none() {
+                                return HasilVerifikasiChrome::PickerMacet;
+                            }
+                        }
+                    }
+                }
+                Err(_) => {
+                    // Backend tidak bisa membaca jendela: jangan
+                    // mengarang verifikasi, jangan pula menunggu.
+                    break;
+                }
+            }
+            if putaran < 19 {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+        }
+        if backend_bisa_baca {
+            HasilVerifikasiChrome::TidakTerlihat
+        } else {
+            HasilVerifikasiChrome::TidakTerbaca
+        }
+    }
+
+    fn verifikasi_buka_chrome(&self) -> String {
+        match self.verifikasi_chrome() {
+            HasilVerifikasiChrome::Terverifikasi {
+                picker_diklik: true,
+                ..
+            } => "Membuka aplikasi chrome. Layar pemilih profil dilewati dengan memilih profil lama, jendela Chrome terverifikasi terbuka."
+                .to_string(),
+            HasilVerifikasiChrome::Terverifikasi {
+                berfokus: true, ..
+            } => "Membuka aplikasi chrome. Jendela Chrome terverifikasi terbuka.".to_string(),
+            HasilVerifikasiChrome::Terverifikasi {
+                berfokus: false, ..
+            } => "Membuka aplikasi chrome. Jendela Chrome terverifikasi terbuka dan sudah dicoba difokuskan ulang; fokusnya belum sempurna, tetapi jendelanya terbukti ada."
+                .to_string(),
+            HasilVerifikasiChrome::PickerMacet => "Gagal: Chrome berhenti di layar pemilih profil dan profil lama tidak bisa diklik otomatis. Pilih profil Bos sekali di layar itu; peluncuran berikutnya memakai profil terakhir."
+                .to_string(),
+            HasilVerifikasiChrome::Berhenti => {
+                "Gagal: Chrome diluncurkan, tetapi verifikasi berhenti karena berhenti darurat."
+                    .to_string()
+            }
+            HasilVerifikasiChrome::TidakTerlihat => {
+                "Gagal: Chrome diluncurkan, tetapi jendela Chrome tidak terverifikasi terbuka dalam 5 detik."
+                    .to_string()
+            }
+            HasilVerifikasiChrome::TidakTerbaca => {
+                "Membuka aplikasi chrome. Jendela belum bisa diverifikasi dari backend desktop ini."
+                    .to_string()
+            }
+        }
+    }
+
+    /// Sesudah aplikasi umum diluncurkan: tunggu jendelanya
+    /// terbukti ada (polling daftar jendela maks ±5 detik,
+    /// fokus dicoba ulang) sebelum mengklaim terbuka. Backend
+    /// yang tidak bisa membaca jendela disebut jujur belum
+    /// terverifikasi, bukan sukses buta (bukti lapangan
+    /// 31 Des 2026 kalkulator/explorer gagal cek fokus).
+    fn verifikasi_buka_app(&self, name: &str) -> String {
+        let alias: &[&str] = match name {
+            "calculator" => &["calculator", "kalkulator"],
+            "explorer" => &["explorer", "file explorer"],
+            "notepad" => &["notepad"],
+            "settings" => &["settings", "pengaturan"],
+            _ => &[],
+        };
+        let nama_lower = name.to_ascii_lowercase();
+        let cocok = |windows: &[crate::desktop_state::WindowSnapshot]| {
+            windows.iter().position(|w| {
+                let app = w.app.to_ascii_lowercase();
+                let title = w.title.to_ascii_lowercase();
+                app.contains(&nama_lower)
+                    || title.contains(&nama_lower)
+                    || alias.iter().any(|a| app.contains(a) || title.contains(a))
+            })
+        };
+        match self.tunggu_jendela(&cocok, name) {
+            Ok(Some(jendela)) => format!(
+                "Membuka aplikasi {name}. Jendela terverifikasi terbuka: {}.",
+                jendela.title
+            ),
+            Ok(None) => format!(
+                "Membuka aplikasi {name}. Jendela belum bisa diverifikasi dari backend desktop ini."
+            ),
+            Err(alasan) => format!("Dijalankan tetapi tidak terverifikasi: aplikasi {name} diluncurkan, tetapi {alasan}."),
+        }
+    }
+
+    /// Tunggu jendela yang cocok dengan predikat sampai ±5
+    /// detik. Ok(Some) = terbukti ada (fokus dicoba ulang bila
+    /// belum berfokus), Ok(None) = backend tak terbaca,
+    /// Err = terbaca tetapi tidak muncul / berhenti darurat.
+    fn tunggu_jendela(
+        &self,
+        cocok: &dyn Fn(&[crate::desktop_state::WindowSnapshot]) -> Option<usize>,
+        nama: &str,
+    ) -> Result<Option<crate::desktop_state::WindowSnapshot>, String> {
+        let mut bisa_baca = false;
+        for putaran in 0..20 {
+            if self.is_stopped() {
+                return Err("berhenti darurat di tengah verifikasi".to_string());
+            }
+            match self.desktop.windows() {
+                Ok(windows) => {
+                    bisa_baca = true;
+                    if let Some(indeks) = cocok(&windows) {
+                        let jendela = windows[indeks].clone();
+                        if !jendela.focused {
+                            let _ = self.desktop.activate_window(&jendela.id);
+                        }
+                        return Ok(Some(jendela));
+                    }
+                }
+                Err(_) => break,
+            }
+            if putaran < 19 {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+        }
+        if bisa_baca {
+            Err(format!("jendela {nama} tidak terbaca dalam 5 detik"))
+        } else {
+            Ok(None)
+        }
+    }
+
     fn execute_trivial_inner(&self, action: &Action) -> String {
         // Berhenti darurat yang tiba sesudah cek awal tidak boleh
         // kalah balapan: hanya Status/Stop yang jalan saat berhenti.
@@ -7020,7 +8774,11 @@ impl Engine {
                             "open_app",
                             &format!("app={}", audit_app_label(name)),
                         );
-                        format!("Membuka aplikasi {name}.")
+                        if name == "chrome" {
+                            self.verifikasi_buka_chrome()
+                        } else {
+                            self.verifikasi_buka_app(name)
+                        }
                     }
                     Err(reason) => format!("Gagal: {reason}"),
                 },
@@ -7265,6 +9023,9 @@ impl Engine {
     fn stop_locked(&self) {
         let was_stopped = self.is_stopped();
         self.set_stopped(true);
+        // Antrian ekstensi lama tidak boleh hidup lagi
+        // sesudah reset: perintah pra-berhenti dibuang.
+        self.kosongkan_antrian_ext_chrome();
         self.desktop.abort();
         self.clear_context_refs(self.stop_epoch());
         // Stop pertama episode ini tercatat utuh; stop berikutnya
@@ -7305,6 +9066,7 @@ impl Engine {
         // ringkasan audit; aksinya sendiri tidak dibatasi.
         let changed =
             self.is_stopped() || self.receipt_count() > 0 || self.context_snapshot().updated_ms > 0;
+        self.kosongkan_antrian_ext_chrome();
         self.set_stopped(false);
         *self
             .stop_audit_recorded
@@ -7498,6 +9260,9 @@ impl Engine {
                 }
             }
         };
+        // Env anak dibersihkan: shell eksplisit Bos jalan,
+        // token SEMAR/rahasia induk tidak ikut terbaca.
+        terapkan_env_anak_aman(&mut cmd);
         cmd.current_dir(&workdir)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -7544,6 +9309,16 @@ impl Engine {
                                     if tx.send(chunk[..take].to_vec()).is_err() {
                                         break;
                                     }
+                                } else if tx.send(Vec::new()).is_err() {
+                                    // Di atas cap keluaran dibuang,
+                                    // tetapi pembaca tidak boleh
+                                    // menguras pipa selamanya:
+                                    // detak kosong ini mendeteksi
+                                    // pengumpul yang sudah pergi,
+                                    // lalu pipa ditutup dan penulis
+                                    // latar menerima SIGPIPE alih-alih
+                                    // thread+fd bocor per perintah.
+                                    break;
                                 }
                             }
                         }
@@ -7557,31 +9332,113 @@ impl Engine {
         // pipa diam sebentar (proses latar masih memegangnya)
         // dengan batas total keras, bukan menunggu tenggat tetap
         // yang panjang. Keluaran parsial tetap dikembalikan.
-        fn collect(rx: std::sync::mpsc::Receiver<Vec<u8>>, cap: usize) -> (Vec<u8>, bool) {
+        fn collect(
+            rx: std::sync::mpsc::Receiver<Vec<u8>>,
+            cap: usize,
+            grup_hidup: bool,
+            peer_tidak_lengkap: &std::sync::atomic::AtomicBool,
+        ) -> (Vec<u8>, bool) {
             use std::sync::mpsc::RecvTimeoutError;
             let mulai = std::time::Instant::now();
-            let batas_total = mulai + std::time::Duration::from_millis(1200);
-            let mut tenggat = mulai + std::time::Duration::from_millis(400);
+            // Dua keadaan yang dulu dicampur satu tenggat diam:
+            // (1) grup proses sudah kosong sesudah shell keluar —
+            // tidak ada penulis pipa yang tersisa, EOF PASTI
+            // datang dan satu-satunya penundaan adalah thread
+            // pembaca yang belum terjadwal di mesin terbebani.
+            // Menyerah pada 250 ms di sini menyatakan keluaran
+            // normal "tidak lengkap" secara acak (cacat loop).
+            // Tunggu disconnect sampai batas keras panjang; dalam
+            // keadaan normal disconnect tiba seketika.
+            // (2) proses latar masih hidup memegang pipa — keluaran
+            // sah shell sudah di pipa, menunggu lama hanya memberi
+            // proses latar kesempatan menahan jawaban, jadi
+            // tenggat diam pendek + batas total keras.
+            // Grup kosong tetap dibatasi 1,5 detik: proses latar
+            // yang melepaskan diri ke grup/sesi baru (setsid)
+            // tidak terlihat pemeriksaan grup tetapi bisa tetap
+            // memegang pipa, dan itu tidak boleh menggantung
+            // jawaban lebih lama dari itu.
+            let (batas_total, diam_awal, diam_lanjut) = if grup_hidup {
+                (800, 250, 100)
+            } else {
+                (1_500, 1_500, 500)
+            };
+            let batas_total = mulai + std::time::Duration::from_millis(batas_total);
+            let mut tenggat = mulai + std::time::Duration::from_millis(diam_awal);
             let mut buf = Vec::new();
+            // Pipa kosong (mis. stderr perintah setsid) tidak boleh
+            // menunggu diam_awal penuh sesudah pipa pasangannya
+            // sudah menyerah tidak lengkap: keduanya dipegang
+            // proses latar yang sama. Periksa bendera peer tiap
+            // irisan 50 ms; potongan yang sudah antre tetap
+            // dikuras sebelum menyerah.
+            let menyerah = |buf: Vec<u8>| {
+                peer_tidak_lengkap.store(true, std::sync::atomic::Ordering::SeqCst);
+                (buf, false)
+            };
             loop {
                 let sisa = tenggat
                     .min(batas_total)
                     .saturating_duration_since(std::time::Instant::now());
                 if sisa.is_zero() {
-                    return (buf, false);
+                    return menyerah(buf);
                 }
-                match rx.recv_timeout(sisa) {
+                match rx.recv_timeout(sisa.min(std::time::Duration::from_millis(50))) {
                     Ok(chunk) => {
+                        // Detak kosong pembaca di atas cap bukan
+                        // keluaran baru: tidak memperpanjang diam.
+                        if chunk.is_empty() {
+                            continue;
+                        }
                         if buf.len() < cap {
                             let take = (cap - buf.len()).min(chunk.len());
                             buf.extend_from_slice(&chunk[..take]);
                         }
-                        tenggat = std::time::Instant::now() + std::time::Duration::from_millis(200);
+                        tenggat = std::time::Instant::now()
+                            + std::time::Duration::from_millis(diam_lanjut);
                     }
-                    Err(RecvTimeoutError::Timeout) => return (buf, false),
+                    Err(RecvTimeoutError::Timeout) => {
+                        if peer_tidak_lengkap.load(std::sync::atomic::Ordering::SeqCst) {
+                            while let Ok(chunk) = rx.try_recv() {
+                                if buf.len() < cap {
+                                    let take = (cap - buf.len()).min(chunk.len());
+                                    buf.extend_from_slice(&chunk[..take]);
+                                }
+                            }
+                            return menyerah(buf);
+                        }
+                        if std::time::Instant::now() >= tenggat.min(batas_total) {
+                            return menyerah(buf);
+                        }
+                    }
                     Err(RecvTimeoutError::Disconnected) => return (buf, true),
                 }
             }
+        }
+        // Kedua pipa dikumpulkan sejajar di semua jalur (selesai,
+        // stop, timeout): berurutan menggandakan tenggat diam.
+        fn collect_both(
+            out_rx: std::sync::mpsc::Receiver<Vec<u8>>,
+            err_rx: std::sync::mpsc::Receiver<Vec<u8>>,
+            cap: usize,
+            child_pid: u32,
+        ) -> ((Vec<u8>, bool), (Vec<u8>, bool)) {
+            #[cfg(unix)]
+            let grup_hidup = crate::sandbox::process_group_alive(child_pid);
+            #[cfg(not(unix))]
+            let grup_hidup = {
+                let _ = child_pid;
+                true
+            };
+            let peer = std::sync::atomic::AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                let out = scope.spawn(|| collect(out_rx, cap, grup_hidup, &peer));
+                let err = scope.spawn(|| collect(err_rx, cap, grup_hidup, &peer));
+                (
+                    out.join().unwrap_or((Vec::new(), false)),
+                    err.join().unwrap_or((Vec::new(), false)),
+                )
+            })
         }
         fn kill_tree(child: &mut std::process::Child) {
             #[cfg(unix)]
@@ -7593,7 +9450,9 @@ impl Engine {
                     "taskkill.exe",
                 )
                 .unwrap_or_else(|| "C:\\Windows\\System32\\taskkill.exe".to_string());
-                let _ = Command::new(taskkill)
+                let mut cmd = Command::new(taskkill);
+                terapkan_env_anak_aman(&mut cmd);
+                let _ = cmd
                     .args(["/T", "/F", "/PID", &child.id().to_string()])
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
@@ -7615,8 +9474,7 @@ impl Engine {
                     if self.is_stopped() {
                         kill_tree(&mut child);
                         let _ = child.wait();
-                        let _ = collect(out_rx, cap);
-                        let _ = collect(err_rx, cap);
+                        let _ = collect_both(out_rx, err_rx, cap, child.id());
                         self.audit_best_effort("executed", "kind=shell hasil=berhenti_darurat");
                         return Err(
                             "perintah shell dihentikan darurat di tengah jalan; pohon proses dibunuh, dampak sebagian tidak diketahui"
@@ -7626,8 +9484,7 @@ impl Engine {
                     if std::time::Instant::now() >= deadline {
                         kill_tree(&mut child);
                         let _ = child.wait();
-                        let _ = collect(out_rx, cap);
-                        let _ = collect(err_rx, cap);
+                        let _ = collect_both(out_rx, err_rx, cap, child.id());
                         self.audit_best_effort("executed", "kind=shell hasil=timeout");
                         return Err(format!(
                             "perintah shell melewati batas waktu {timeout_secs} detik; pohon proses dihentikan, dampak sebagian tidak diketahui"
@@ -7641,14 +9498,8 @@ impl Engine {
         // Shell keluar tetapi proses latar bisa masih memegang
         // pipa: kumpulkan kedua pipa sejajar hanya sampai diam
         // sebentar, keluaran yang sudah tiba tetap dibawa.
-        let ((out_buf, out_complete), (err_buf, err_complete)) = std::thread::scope(|scope| {
-            let out = scope.spawn(move || collect(out_rx, cap));
-            let err = scope.spawn(move || collect(err_rx, cap));
-            (
-                out.join().unwrap_or((Vec::new(), false)),
-                err.join().unwrap_or((Vec::new(), false)),
-            )
-        });
+        let ((out_buf, out_complete), (err_buf, err_complete)) =
+            collect_both(out_rx, err_rx, cap, child.id());
         let stdout = String::from_utf8_lossy(&out_buf).into_owned();
         let stderr = String::from_utf8_lossy(&err_buf).into_owned();
         let output_incomplete = !out_complete || !err_complete;
@@ -8096,6 +9947,36 @@ impl Engine {
                     "executed",
                     &format!("kind=open_url host={}", url_host(url)),
                 );
+                // http/https dibuka di Chrome profil terakhir
+                // (bukan browser bawaan/Edge): verifikasi jendela
+                // Chrome non-picker bila desktop bisa dibaca,
+                // jangan klaim sukses buta bila bisa dicek.
+                // Fokus tak sempurna bukan gagal selama
+                // jendelanya terbukti ada.
+                if matches!(skema_url(url).as_deref(), Some("http" | "https")) {
+                    return Ok(match self.verifikasi_chrome() {
+                        HasilVerifikasiChrome::Terverifikasi { .. } => format!(
+                            "Selesai: membuka {url} di Chrome profil terakhir. Jendela Chrome terverifikasi terbuka (bukan pemilih profil)."
+                        ),
+                        HasilVerifikasiChrome::TidakTerbaca => format!(
+                            "Selesai: membuka {url} di Chrome profil terakhir. Jendela belum bisa diverifikasi dari backend desktop ini."
+                        ),
+                        HasilVerifikasiChrome::PickerMacet => {
+                            return Err(
+                                "Chrome berhenti di layar pemilih profil dan profil lama tidak bisa diklik otomatis. Pilih profil Bos sekali di layar itu; peluncuran berikutnya memakai profil terakhir."
+                                    .to_string(),
+                            )
+                        }
+                        HasilVerifikasiChrome::Berhenti => {
+                            return Err(
+                                "verifikasi berhenti karena berhenti darurat".to_string()
+                            )
+                        }
+                        HasilVerifikasiChrome::TidakTerlihat => format!(
+                            "Dijalankan tetapi tidak terverifikasi: membuka {url} di Chrome profil terakhir; jendela Chrome non-picker tidak terbaca dalam 5 detik."
+                        ),
+                    });
+                }
                 Ok(format!("Selesai: membuka {url}."))
             }
             Action::Reset => {
@@ -8450,7 +10331,7 @@ impl Engine {
                 );
                 if verdict.is_verified() {
                     Ok(format!(
-                        "Selesai: tangkapan layar tersimpan di {} ({}x{}, {written} byte). {}",
+                        "Selesai: tangkapan layar monitor primer saja tersimpan di {} (geometri {}x{} piksel, {written} byte; monitor lain tidak ikut). {}",
                         path.display(),
                         info.width,
                         info.height,
@@ -8641,13 +10522,18 @@ impl Engine {
         // daftar dirender untuk keluar.
         self.check_egress(Some(epoch)).ok()?;
         let rendered = snapshot.render_for_bridge();
-        Some(
-            rendered
+        // Batas payload tingkat kecil 4096 byte: konteks elemen
+        // dipadatkan di sini (maks 2400 byte) supaya daftar
+        // elemen halaman besar tidak menggagalkan perintah
+        // dengan payload melebihi batas.
+        Some(padatkan_konteks_elemen(
+            &rendered
                 .lines()
                 .map(crate::routing::redact_sensitive)
                 .collect::<Vec<_>>()
                 .join("\n"),
-        )
+            2400,
+        ))
     }
 
     fn resolve_numbered_description(
@@ -9315,15 +11201,49 @@ impl Engine {
     fn handle_compound(
         &self,
         transcript: String,
+        goal: String,
         segments: Vec<String>,
         source: CommandSource,
         _gate: std::sync::MutexGuard<'_, ()>,
     ) -> Outcome {
+        // Tujuan utuh dipertahankan persis seperti kata Bos,
+        // tidak disambung ulang dari segmen dengan "lalu":
+        // pemisah aslinya bisa "kemudian"/"dan"/"then" yang
+        // artinya beda ("10 hari kemudian hari apa" bukan
+        // "10 hari lalu", "a=7 dan b=4" bukan urutan perintah).
+        // Menyambung dengan "lalu" membalik arah soal tanggal
+        // dan merusak soal aljabar sebelum otak lokal menilai.
+        // Gerbang majemuk routing ambigu: satu segmen bank
+        // contoh berkeyakinan rendah membuat SELURUH majemuk
+        // naik ke planner (bila planner tersedia, privasi
+        // mati, bukan memori pribadi) sebelum langkah apa
+        // pun dieksekusi lokal — segmen ambigu tidak boleh
+        // jadi tebakan lokal hanya karena segmen lain jelas.
+        // Planner tidak tersedia/privasi nyala/memori pribadi/
+        // berhenti darurat = perilaku lokal lama (cadangan
+        // offline), sama seperti gerbang perintah tunggal.
+        if source != CommandSource::AiPlan
+            && !self.is_stopped()
+            && self.planner_tersedia()
+            && !self.privacy_state().on
+            && !crate::memory::memory_intent(&goal)
+            && self.ada_segmen_bank_contoh_rendah_majemuk(&segments)
+        {
+            self.audit_best_effort(
+                "routing_ambigu_planner",
+                &format!(
+                    "source={} bytes={} segmen={} majemuk=1",
+                    source.label(),
+                    goal.len(),
+                    segments.len()
+                ),
+            );
+            return self.bridge_miss_outcome(transcript, &goal, source, "Perintah majemuk ini");
+        }
         if segments.len() > 4 {
             // Lebih dari 4 segmen: otak lokal mencoba menyusun
             // urutannya sendiri (maks 8 langkah tervalidasi);
             // buntu baru diteruskan ke guru opsional.
-            let goal = segments.join(" lalu ");
             if let Some(outcome) = self.coba_otak_lokal(&transcript, &goal, source) {
                 return outcome;
             }
@@ -9345,7 +11265,6 @@ impl Engine {
                 ) && self.fuzzy_local_action(&expanded).is_none()
             });
             if ada_miss {
-                let goal = segments.join(" lalu ");
                 if let Some(outcome) = self.coba_otak_lokal(&transcript, &goal, source) {
                     return outcome;
                 }
@@ -9363,7 +11282,6 @@ impl Engine {
             if expanded != *segment
                 && (split_compound(&expanded).is_some() || parse_follow_up(&expanded).is_some())
             {
-                let goal = segments.join(" lalu ");
                 return self.bridge_miss_outcome(transcript, &goal, source, "Perintah majemuk ini");
             }
             let classified = classify_command_with_context(
@@ -9379,7 +11297,6 @@ impl Engine {
                     // Katalog gagal di satu langkah: seluruh
                     // perintah jatuh ke rencana Otak AI, belum
                     // ada langkah yang jalan sebagian.
-                    let goal = segments.join(" lalu ");
                     return self.bridge_miss_outcome(
                         transcript,
                         &goal,
@@ -9389,7 +11306,6 @@ impl Engine {
                 }
                 (_, Some(mut action)) => {
                     if self.check_action_prerequisite(&mut action, false).is_err() {
-                        let goal = segments.join(" lalu ");
                         return self.bridge_miss_outcome(
                             transcript,
                             &goal,
@@ -9403,7 +11319,6 @@ impl Engine {
                     // koreksi yang sama.
                 }
                 (_, None) if self.fuzzy_local_action(&expanded).is_none() => {
-                    let goal = segments.join(" lalu ");
                     return self.bridge_miss_outcome(
                         transcript,
                         &goal,
@@ -9601,6 +11516,470 @@ impl Engine {
     /// yang hanya menyebut chrome di dalam kutip bukan penanda
     /// tujuan, kecuali penanda "di chrome" juga ada di akhir
     /// perintah di luar kutip.
+    ///
+    /// Perintah Chrome/YouTube/ekstensi/situs ditangani lokal
+    /// di sini, sebelum parser katalog dan sebelum guru:
+    /// "buka ekstensi", "aktifkan ekstensi", dan "putar video"
+    /// pernah lari ke guru (Groq 400, payload konteks elemen
+    /// 6632 > 4096) padahal semuanya bisa lokal. None = bukan
+    /// perintah kelas ini.
+    fn tangani_chrome_youtube(
+        &self,
+        transcript: &str,
+        effective: &str,
+        source: CommandSource,
+    ) -> Option<Outcome> {
+        let tafsiran = crate::pola::tafsir_pola(effective, &self.app_names())?;
+        let pola = tafsiran.pola;
+        if !matches!(
+            pola,
+            "situs_chrome"
+                | "situs_edge"
+                | "cari_youtube"
+                | "cari_youtube_kosong"
+                | "ekstensi_halaman"
+                | "ekstensi_aktifkan"
+                | "youtube_putar_jeda"
+                | "youtube_layar_penuh"
+                | "youtube_layar_penuh_keluar"
+                | "youtube_volume_naik"
+                | "youtube_volume_turun"
+                | "youtube_video_berikutnya"
+                | "youtube_kembali"
+        ) {
+            return None;
+        }
+        let langkah = tafsiran.langkah.first()?.clone();
+        let hasil: Result<String, String> = (|| {
+            if self.is_stopped() {
+                return Err("SEMAR sedang berhenti darurat; perintah dibatalkan".to_string());
+            }
+            if self.privacy_state().on
+                && (pola.starts_with("youtube_") || pola == "ekstensi_aktifkan")
+            {
+                return Err(
+                    "Mode Privasi nyala, Bos: kendali YouTube/ekstensi dibekukan. Matikan Mode Privasi bila mau memakainya."
+                        .to_string(),
+                );
+            }
+            self.audit(
+                "chrome_youtube",
+                &format!("pola={pola} source={}", source.label()),
+            )?;
+            match pola {
+                "cari_youtube_kosong" => Err(
+                    "kueri pencarian YouTube belum disebut, Bos; sebutkan yang mau dicari"
+                        .to_string(),
+                ),
+                "situs_chrome" | "cari_youtube" => {
+                    let url = langkah.strip_prefix("buka ").unwrap_or(&langkah);
+                    self.buka_situs_di_browser("chrome", url)
+                }
+                "situs_edge" => {
+                    let url = langkah
+                        .strip_prefix("buka ")
+                        .and_then(|s| s.strip_suffix(" di edge"))
+                        .unwrap_or(&langkah);
+                    self.buka_situs_di_browser("edge", url)
+                }
+                "ekstensi_halaman" => self.buka_halaman_ekstensi().map(|_| {
+                    "Selesai: halaman ekstensi Chrome dibuka di profil terakhir. Jendela ekstensi terverifikasi terbuka."
+                        .to_string()
+                }),
+                "ekstensi_aktifkan" => {
+                    let nama = langkah
+                        .strip_prefix("aktifkan ekstensi")
+                        .map(str::trim)
+                        .filter(|n| !n.is_empty());
+                    self.aktifkan_ekstensi(nama)
+                }
+                "youtube_putar_jeda" => self.tekan_youtube(
+                    "k",
+                    "putar/jeda video YouTube (tombol k dikirim; keadaan putar akhir tidak dibaca, jadi arahnya mengikuti keadaan pemutar saat ini)",
+                    true,
+                ),
+                "youtube_layar_penuh" => self.tekan_youtube(
+                    "f",
+                    "layar penuh YouTube (tombol f dikirim; keadaan layar penuh akhir tidak dibaca)",
+                    true,
+                ),
+                "youtube_layar_penuh_keluar" => self.tekan_youtube(
+                    "esc",
+                    "keluar layar penuh YouTube (tombol esc dikirim)",
+                    true,
+                ),
+                "youtube_volume_naik" => self.tekan_youtube(
+                    "up",
+                    "volume video YouTube dinaikkan (tombol up, bukan volume sistem; level akhir tidak dibaca)",
+                    true,
+                ),
+                "youtube_volume_turun" => self.tekan_youtube(
+                    "down",
+                    "volume video YouTube diturunkan (tombol down, bukan volume sistem; level akhir tidak dibaca)",
+                    true,
+                ),
+                "youtube_video_berikutnya" => self.tekan_youtube(
+                    "shift+n",
+                    "video YouTube berikutnya (tombol shift+n dikirim)",
+                    true,
+                ),
+                "youtube_kembali" => self.tekan_youtube(
+                    "alt+left",
+                    "kembali ke halaman sebelumnya di Chrome (tombol alt+left dikirim)",
+                    false,
+                ),
+                _ => Err("pola chrome/youtube tidak dikenal".to_string()),
+            }
+        })();
+        let mut outcome = match hasil {
+            Ok(message) => Outcome::new(transcript.to_string(), "BERISIKO".to_string(), message),
+            Err(reason) => Outcome::new(
+                transcript.to_string(),
+                "GAGAL".to_string(),
+                format!("Gagal: {reason}"),
+            ),
+        };
+        outcome.sumber = Some("lokal".to_string());
+        Some(outcome)
+    }
+
+    /// Buka situs di browser eksplisit lalu verifikasi
+    /// jendelanya. Situs akun (Gmail/WhatsApp Web) hanya
+    /// dibuka: tidak ada aksi akun, ketik, atau klik sesudahnya.
+    fn buka_situs_di_browser(&self, browser: &str, url: &str) -> Result<String, String> {
+        if self.privacy_state().on && !url_boleh_mode_privasi(url) {
+            return Err(
+                "Mode Privasi nyala, Bos: URL non-loopback tidak dibuka. Matikan Mode Privasi bila mau membuka URL itu."
+                    .to_string(),
+            );
+        }
+        if self.is_stopped() {
+            return Err("SEMAR sedang berhenti darurat; URL tidak dibuka".to_string());
+        }
+        self.launcher.open_url_di_browser(browser, url)?;
+        self.audit_best_effort(
+            "executed",
+            &format!("kind=open_url browser={browser} host={}", url_host(url)),
+        );
+        if browser == "edge" {
+            return Ok(match self.tunggu_jendela(
+                &|ws| jendela_edge(ws).map(|w| ws.iter().position(|x| x.id == w.id).unwrap_or(0)),
+                "Edge",
+            ) {
+                Ok(Some(_)) => format!(
+                    "Selesai: membuka {url} di Microsoft Edge. Jendela Edge terverifikasi terbuka."
+                ),
+                Ok(None) => format!(
+                    "Selesai: membuka {url} di Microsoft Edge. Jendela belum bisa diverifikasi dari backend desktop ini."
+                ),
+                Err(alasan) => format!(
+                    "Dijalankan tetapi tidak terverifikasi: membuka {url} di Microsoft Edge; {alasan}."
+                ),
+            });
+        }
+        // YouTube: jendela Chrome berjudul YouTube yang terbukti
+        // ada adalah bukti cukup; fokus dicoba ulang di dalam
+        // verifikasi, fokus tak sempurna bukan gagal.
+        if url.contains("youtube.com") {
+            return Ok(match self.tunggu_jendela(
+                &|ws| {
+                    jendela_youtube_chrome(ws)
+                        .map(|w| ws.iter().position(|x| x.id == w.id).unwrap_or(0))
+                },
+                "YouTube di Chrome",
+            ) {
+                Ok(Some(_)) => format!(
+                    "Selesai: membuka {url} di Chrome profil terakhir. Jendela Chrome YouTube terverifikasi terbuka."
+                ),
+                Ok(None) => format!(
+                    "Selesai: membuka {url} di Chrome profil terakhir. Jendela belum bisa diverifikasi dari backend desktop ini."
+                ),
+                Err(alasan) => format!(
+                    "Dijalankan tetapi tidak terverifikasi: membuka {url} di Chrome profil terakhir; {alasan}."
+                ),
+            });
+        }
+        Ok(match self.verifikasi_chrome() {
+            HasilVerifikasiChrome::Terverifikasi { .. } => format!(
+                "Selesai: membuka {url} di Chrome profil terakhir. Jendela Chrome terverifikasi terbuka (bukan pemilih profil)."
+            ),
+            HasilVerifikasiChrome::TidakTerbaca => format!(
+                "Selesai: membuka {url} di Chrome profil terakhir. Jendela belum bisa diverifikasi dari backend desktop ini."
+            ),
+            HasilVerifikasiChrome::PickerMacet => {
+                return Err(
+                    "Chrome berhenti di layar pemilih profil dan profil lama tidak bisa diklik otomatis. Pilih profil Bos sekali di layar itu; peluncuran berikutnya memakai profil terakhir."
+                        .to_string(),
+                )
+            }
+            HasilVerifikasiChrome::Berhenti => {
+                return Err("verifikasi berhenti karena berhenti darurat".to_string())
+            }
+            HasilVerifikasiChrome::TidakTerlihat => format!(
+                "Dijalankan tetapi tidak terverifikasi: membuka {url} di Chrome profil terakhir; jendela Chrome non-picker tidak terbaca dalam 5 detik."
+            ),
+        })
+    }
+
+    /// Buka chrome://extensions di Chrome profil terakhir dan
+    /// kembalikan id jendela halaman ekstensinya. Gagal jujur
+    /// bila jendela/halaman tidak terverifikasi.
+    fn buka_halaman_ekstensi(&self) -> Result<String, String> {
+        if self.is_stopped() {
+            return Err("SEMAR sedang berhenti darurat; halaman ekstensi tidak dibuka".into());
+        }
+        self.launcher
+            .open_url_di_browser("chrome", "chrome://extensions")?;
+        self.audit_best_effort("executed", "kind=open_extensions browser=chrome");
+        match self.tunggu_jendela(
+            &|ws| {
+                ws.iter().position(|w| {
+                    skor_proses_chrome(&w.app, &w.title).is_some_and(|s| s >= 90)
+                        && judul_halaman_ekstensi(&w.title)
+                })
+            },
+            "halaman ekstensi Chrome",
+        ) {
+            Ok(Some(jendela)) => Ok(jendela.id),
+            Ok(None) => Err(
+                "halaman ekstensi sudah dibuka di Chrome profil terakhir, tetapi jendelanya tidak bisa diverifikasi dari backend desktop ini"
+                    .to_string(),
+            ),
+            Err(alasan) => Err(format!(
+                "halaman ekstensi sudah dibuka di Chrome profil terakhir, tetapi {alasan}"
+            )),
+        }
+    }
+
+    /// Aktifkan ekstensi nonaktif dari halaman ekstensi:
+    /// buka halaman, baca sakelar yang statusnya terbaca, klik
+    /// hanya yang nonaktif (sekali per ekstensi), lalu baca
+    /// ulang statusnya. Tanpa hapus data/ekstensi, tanpa mode
+    /// pengembang, tanpa klik buta. Bila verifikasi elemen
+    /// tidak tersedia, gagal jujur menyebut halaman sudah dibuka.
+    fn aktifkan_ekstensi(&self, nama: Option<&str>) -> Result<String, String> {
+        let window_id = self.buka_halaman_ekstensi()?;
+        let elements = self.desktop.elements().map_err(|alasan| {
+            format!(
+                "halaman ekstensi sudah dibuka, tetapi daftar elemen tidak terbaca ({alasan}); tidak ada sakelar yang diklik"
+            )
+        })?;
+        let sakelar = daftar_sakelar_ekstensi(&elements, &window_id);
+        if sakelar.is_empty() {
+            return Err(
+                "halaman ekstensi sudah dibuka, tetapi status sakelar ekstensi tidak terbaca dari elemen desktop ini; tidak ada sakelar yang diklik buta"
+                    .to_string(),
+            );
+        }
+        // Pilih sasaran: bernama persis/mendekati, atau semua
+        // yang nonaktif (maks 20 per perintah).
+        let sasaran: Vec<SakelarEkstensi> = match nama {
+            Some(nama) => {
+                let cari = nama.trim().to_ascii_lowercase();
+                let cocok: Vec<&SakelarEkstensi> = sakelar
+                    .iter()
+                    .filter(|s| {
+                        let punya = s.nama.to_ascii_lowercase();
+                        punya == cari || punya.contains(&cari) || cari.contains(&punya)
+                    })
+                    .collect();
+                match cocok.as_slice() {
+                    [] => {
+                        return Err(format!(
+                            "halaman ekstensi sudah dibuka, tetapi ekstensi '{nama}' tidak ditemukan berstatus terbaca di halaman itu; tidak ada yang diklik"
+                        ))
+                    }
+                    [satu] => {
+                        if satu.aktif {
+                            return Ok(format!(
+                                "Ekstensi {} sudah aktif; sakelarnya tidak diklik.",
+                                satu.nama
+                            ));
+                        }
+                        vec![(*satu).clone()]
+                    }
+                    banyak => {
+                        let nama_nama: Vec<&str> =
+                            banyak.iter().map(|s| s.nama.as_str()).collect();
+                        return Err(format!(
+                            "nama ekstensi '{nama}' ambigu ({}); sebutkan nama persisnya, tidak ada yang diklik",
+                            nama_nama.join(", ")
+                        ));
+                    }
+                }
+            }
+            None => sakelar
+                .iter()
+                .filter(|s| !s.aktif)
+                .take(20)
+                .cloned()
+                .collect(),
+        };
+        if sasaran.is_empty() {
+            return Ok(
+                "Halaman ekstensi terbuka; semua ekstensi berstatus terbaca sudah aktif, tidak ada sakelar yang diklik."
+                    .to_string(),
+            );
+        }
+        let mut berhasil: Vec<String> = Vec::new();
+        for target in &sasaran {
+            if self.is_stopped() {
+                return Err(format!(
+                    "berhenti darurat; ekstensi yang sudah diaktifkan: {}",
+                    if berhasil.is_empty() {
+                        "belum ada".to_string()
+                    } else {
+                        berhasil.join(", ")
+                    }
+                ));
+            }
+            // Baca ulang tepat sebelum klik: identitas + status
+            // wajib masih nonaktif pada snapshot segar.
+            let segar = self.desktop.elements().map_err(|alasan| {
+                format!(
+                    "halaman ekstensi sudah dibuka, tetapi elemen tidak terbaca ulang ({alasan}); sakelar {} tidak diklik",
+                    target.nama
+                )
+            })?;
+            let kini = daftar_sakelar_ekstensi(&segar, &window_id)
+                .into_iter()
+                .find(|s| {
+                    s.nama.eq_ignore_ascii_case(&target.nama)
+                        && (target.element.element_id.is_empty()
+                            || s.element.element_id == target.element.element_id)
+                });
+            let Some(kini) = kini else {
+                return Err(format!(
+                    "sakelar ekstensi {} tidak ditemukan lagi pada pembacaan ulang; tidak diklik. Yang sudah diaktifkan: {}",
+                    target.nama,
+                    if berhasil.is_empty() { "belum ada".into() } else { berhasil.join(", ") }
+                ));
+            };
+            if kini.aktif {
+                berhasil.push(format!("{} (sudah aktif)", kini.nama));
+                continue;
+            }
+            self.desktop
+                .activate_element(&kini.element.identity())
+                .map_err(|alasan| {
+                    format!(
+                        "halaman ekstensi sudah dibuka, tetapi sakelar {} gagal diklik ({alasan})",
+                        kini.nama
+                    )
+                })?;
+            // Verifikasi status sesudah klik dari pembacaan ulang.
+            let mut terverifikasi = false;
+            for _ in 0..5 {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                if let Ok(sesudah) = self.desktop.elements() {
+                    if daftar_sakelar_ekstensi(&sesudah, &window_id)
+                        .iter()
+                        .any(|s| s.nama.eq_ignore_ascii_case(&kini.nama) && s.aktif)
+                    {
+                        terverifikasi = true;
+                        break;
+                    }
+                }
+            }
+            if !terverifikasi {
+                return Err(format!(
+                    "sakelar ekstensi {} sudah diklik sekali, tetapi status aktifnya tidak terverifikasi dari pembacaan ulang; tidak diklik ulang membabi buta. Yang sudah terverifikasi aktif: {}",
+                    kini.nama,
+                    if berhasil.is_empty() { "belum ada".into() } else { berhasil.join(", ") }
+                ));
+            }
+            self.audit_best_effort("extension_enabled", "kind=toggle verified=true");
+            berhasil.push(kini.nama.clone());
+        }
+        Ok(format!(
+            "Selesai: ekstensi diaktifkan dan statusnya terverifikasi aktif: {}.",
+            berhasil.join(", ")
+        ))
+    }
+
+    /// Kirim tombol pemutar hanya ke jendela Chrome yang
+    /// terbukti (YouTube bila diminta). Jendela yang ada tetapi
+    /// belum berfokus difokuskan ulang dulu; kolom teks yang
+    /// berfokus dilepas dengan esc supaya huruf tidak mengetik
+    /// ke pencarian.
+    fn tekan_youtube(
+        &self,
+        combo: &str,
+        label: &str,
+        perlu_youtube: bool,
+    ) -> Result<String, String> {
+        let windows = self.desktop.windows().map_err(|alasan| {
+            format!(
+                "daftar jendela tidak terbaca ({alasan}); fokus Chrome tidak terbukti, tombol {combo} tidak dikirim"
+            )
+        })?;
+        let target = if perlu_youtube {
+            jendela_youtube_chrome(&windows)
+        } else {
+            jendela_chrome_non_picker(&windows)
+        }
+        .ok_or_else(|| {
+            if perlu_youtube {
+                "jendela Chrome YouTube tidak ditemukan; tombol tidak dikirim. Buka YouTube dulu, Bos.".to_string()
+            } else {
+                "jendela Chrome tidak ditemukan; tombol tidak dikirim.".to_string()
+            }
+        })?
+        .clone();
+        if !target.focused {
+            let _ = self.desktop.activate_window(&target.id);
+            let _ = self.desktop.focus_app("chrome");
+            let sesudah = self.desktop.windows().map_err(|alasan| {
+                format!("fokus Chrome tidak terverifikasi sesudah difokuskan ulang ({alasan}); tombol {combo} tidak dikirim")
+            })?;
+            let berfokus = sesudah.iter().any(|w| {
+                w.focused
+                    && skor_proses_chrome(&w.app, &w.title).is_some_and(|s| s >= 90)
+                    && (!perlu_youtube || w.title.to_ascii_lowercase().contains("youtube"))
+            });
+            if !berfokus {
+                return Err(format!(
+                    "jendela Chrome{} terbukti ada tetapi fokusnya belum berpindah sesudah dicoba difokuskan ulang; tombol {combo} tidak dikirim ke jendela lain",
+                    if perlu_youtube { " YouTube" } else { "" }
+                ));
+            }
+        }
+        // Kolom teks berfokus (kotak pencarian) akan menelan
+        // huruf sebagai ketikan: lepas fokusnya dengan esc dan
+        // periksa ulang sebelum tombol pemutar dikirim.
+        if let Ok(elements) = self.desktop.elements() {
+            let kolom_fokus = elements
+                .iter()
+                .any(|e| e.window_id == target.id && e.focused && e.role == ElementRole::TextField);
+            if kolom_fokus {
+                self.desktop.keyboard_guard()?;
+                self.desktop.press_key("esc")?;
+                let sesudah = self.desktop.elements().unwrap_or_default();
+                if sesudah.iter().any(|e| {
+                    e.window_id == target.id && e.focused && e.role == ElementRole::TextField
+                }) {
+                    return Err(
+                        "kotak teks YouTube masih berfokus sesudah esc; tombol pemutar tidak dikirim supaya huruf tidak mengetik ke pencarian"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        if self.is_stopped() {
+            return Err("SEMAR sedang berhenti darurat; tombol tidak dikirim".to_string());
+        }
+        self.desktop.keyboard_guard()?;
+        self.desktop.press_key(combo)?;
+        self.audit_best_effort(
+            "executed",
+            &format!(
+                "kind=press_key combo={} konteks=youtube",
+                audit_combo_label(combo)
+            ),
+        );
+        Ok(format!("Selesai: {label}."))
+    }
+
     fn langkah_ketik_chrome(&self, effective: &str) -> Option<Vec<String>> {
         let tafsiran = crate::pola::tafsir_pola(effective, &self.app_names())?;
         if tafsiran.pola != "ketik_chrome" {
@@ -9722,8 +12101,9 @@ impl Engine {
     ) -> Outcome {
         // Label risiko sama dengan module_route_for (semar
         // check): cdp dan tulis/lupa fakta temporal BERISIKO.
-        let berisiko =
-            kind.starts_with("cdp_") || matches!(kind, "temporal_assert" | "temporal_forget");
+        let berisiko = kind.starts_with("cdp_")
+            || kind == "ext_chrome"
+            || matches!(kind, "temporal_assert" | "temporal_forget");
         match result {
             Ok(message) => {
                 self.audit_best_effort("modul", &format!("kind={kind} hasil=ok"));
@@ -9742,6 +12122,60 @@ impl Engine {
                 )
             }
         }
+    }
+
+    /// Antrikan perintah ekstensi pendamping. Berhenti
+    /// Darurat dan Mode Privasi membekukan antrian: perintah
+    /// baru tidak diantrikan (false) dan antrian lama tidak
+    /// diserahkan selama salah satunya nyala.
+    pub fn antri_ext_chrome(&self, perintah_json: String) -> bool {
+        if self.is_stopped() || self.privacy_state().on {
+            return false;
+        }
+        let mut g = self.ext_chrome.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_stopped() || self.privacy_state().on {
+            return false;
+        }
+        if g.0.len() >= 16 {
+            g.0.pop_front();
+        }
+        g.0.push_back(perintah_json);
+        true
+    }
+    pub fn ambil_perintah_ext_chrome(&self) -> Option<String> {
+        if self.is_stopped() {
+            return None;
+        }
+        let mut g = self.ext_chrome.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_stopped() {
+            return None;
+        }
+        // Mode Privasi membekukan penyerahan semua perintah
+        // ekstensi yang terantri sebelum privasi menyala
+        // (daftar ekstensi pun antrian kendali, bukan baca
+        // lokal murni).
+        if self.privacy_state().on {
+            return None;
+        }
+        g.0.pop_front()
+    }
+    pub fn lapor_ext_chrome(&self, hasil: String) {
+        if self.is_stopped() {
+            return;
+        }
+        self.ext_chrome.lock().unwrap_or_else(|e| e.into_inner()).1 =
+            Some(hasil.chars().take(4000).collect());
+    }
+    fn kosongkan_antrian_ext_chrome(&self) {
+        let mut g = self.ext_chrome.lock().unwrap_or_else(|e| e.into_inner());
+        g.0.clear();
+    }
+    pub fn hasil_ext_chrome(&self) -> Option<String> {
+        self.ext_chrome
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .1
+            .clone()
     }
 
     /// Satu pesan JSON-RPC MCP masuk, satu balasan keluar
@@ -9818,12 +12252,19 @@ impl Engine {
     ) -> Option<Outcome> {
         let text = crate::command::strip_wake_call(effective.trim()).trim();
         let lower_probe = text.to_lowercase();
-        let module_phrase = MODULE_ROUTES.iter().any(|(phrase, _)| {
-            let head = phrase.split(" <").next().unwrap_or(phrase);
-            let head = head.split(" [").next().unwrap_or(head);
-            lower_probe == head || lower_probe.starts_with(&format!("{head} "))
-        }) || lower_probe.starts_with("fakta ");
-        if module_phrase && self.is_stopped() {
+        // Pintu masuk + gerbang pusat membaca SATU tabel
+        // frasa handler (RUTE_HANDLER_MODUL): alias yang
+        // ditangani cabang di bawah tidak bisa melewati
+        // Berhenti Darurat/privasi/audit, dan frasa di luar
+        // tabel tidak pernah masuk handler ini.
+        let rute = rute_handler_modul(&lower_probe)?;
+        // Berhenti Darurat membekukan semua frasa handler
+        // (termasuk alias dan baca lokal); Mode Privasi hanya
+        // mengizinkan baca lokal murni dan kendali ber-URL
+        // loopback persis, kendali/sambung/antri/egress lain
+        // dibekukan; audit aksi berisiko wajib berhasil
+        // SEBELUM eksekusi (fail-closed, bukan best-effort).
+        if self.is_stopped() {
             self.audit_best_effort("berhenti_darurat", "kind=modul");
             return Some(Outcome::new(
                 transcript.to_string(),
@@ -9832,10 +12273,45 @@ impl Engine {
                     .to_string(),
             ));
         }
-        // Audit pra-eksekusi untuk rute modul berisiko (label
-        // sama dengan module_route_for), bukan hanya sesudah.
-        if let Some((_, module, true)) = module_route_for(text) {
-            self.audit_best_effort("aksi_berisiko", &format!("kind=modul module={module}"));
+        if self.privacy_state().on && rute.dibekukan_privasi(&lower_probe) {
+            self.audit_best_effort("privasi", "kind=modul_egress");
+            return Some(Outcome::new(
+                transcript.to_string(),
+                "GAGAL".to_string(),
+                "Gagal: Mode Privasi nyala, Bos: kendali/sambungan/antrian Chrome dan egress dibekukan. Matikan Mode Privasi bila mau memakainya; baca lokal murni dan URL loopback persis tetap jalan."
+                    .to_string(),
+            ));
+        }
+        if rute.berisiko() {
+            if let Err(alasan) =
+                self.audit("aksi_berisiko", &format!("kind=modul module={}", rute.modul))
+            {
+                return Some(Outcome::new(
+                    transcript.to_string(),
+                    "GAGAL".to_string(),
+                    format!(
+                        "Gagal: audit aksi berisiko tidak bisa ditulis ({alasan}); aksi modul tidak dijalankan tanpa jejak audit."
+                    ),
+                ));
+            }
+            // Berhenti bisa masuk selagi audit ditulis.
+            if self.is_stopped() {
+                return Some(Outcome::new(
+                    transcript.to_string(),
+                    "GAGAL".to_string(),
+                    "Gagal: SEMAR sedang berhenti darurat. Reset dulu untuk mengaktifkan lagi."
+                        .to_string(),
+                ));
+            }
+            // Privasi bisa menyala selagi audit ditulis.
+            if self.privacy_state().on && rute.dibekukan_privasi(&lower_probe) {
+                return Some(Outcome::new(
+                    transcript.to_string(),
+                    "GAGAL".to_string(),
+                    "Gagal: Mode Privasi nyala, Bos: kendali/sambungan/antrian Chrome dan egress dibekukan. Matikan Mode Privasi bila mau memakainya; baca lokal murni dan URL loopback persis tetap jalan."
+                        .to_string(),
+                ));
+            }
         }
         let lower = text.to_lowercase();
         let arg_after = |prefix: &str| -> Option<String> {
@@ -9946,7 +12422,17 @@ impl Engine {
         }
 
         // --- layar: rincian persis dari bukti terbaca ---
-        if is(&["rincian layar", "bacakan layar", "apa yang ada di layar"]) {
+        if is(&[
+            "rincian layar",
+            "bacakan layar",
+            "baca layar",
+            "lihat layar",
+            "isi layar",
+            "apa yang ada di layar",
+            "apa isi layar saya",
+            "tolong baca layar",
+            "tolong baca layar saya",
+        ]) {
             let mut galat: Vec<String> = Vec::new();
             let windows = match self.desktop.windows() {
                 Ok(w) => w,
@@ -9988,7 +12474,7 @@ impl Engine {
             return Some(self.module_outcome(transcript, "cdp_attach", result));
         }
         if is(&["buka browser mode kendali"]) {
-            let result = buka_browser_mode_kendali().and_then(|nama| {
+            let result = buka_browser_mode_kendali(self.sandbox.root()).and_then(|nama| {
                 // Beri browser waktu membuka port debug, lalu sambung.
                 for _ in 0..20 {
                     std::thread::sleep(std::time::Duration::from_millis(250));
@@ -10201,6 +12687,10 @@ impl Engine {
                      atau navigasi ke alamat loopback/lokal saja."
                         .to_string(),
                 )
+            } else if let Err(alasan) =
+                crate::cdp::validasi_url_tab_baru(url.trim(), source == CommandSource::AiPlan)
+            {
+                Err(alasan)
             } else {
                 let mut slot = self.browser.lock().unwrap_or_else(|e| e.into_inner());
                 match slot.as_mut() {
@@ -10226,6 +12716,212 @@ impl Engine {
                 }
             };
             return Some(self.module_outcome(transcript, "cdp_text", result));
+        }
+
+        // --- Jembatan Chrome penuh: tab/YouTube/Gmail/ekstensi ---
+        if is(&["daftar tab chrome", "tab chrome apa saja"]) {
+            let result = crate::cdp::daftar_tab_chrome().map(|tabs| {
+                if tabs.is_empty() {
+                    "Tidak ada tab Chrome terbaca, Bos.".to_string()
+                } else {
+                    tabs.iter()
+                        .enumerate()
+                        .map(|(i, t)| format!("{}. {} — {}", i + 1, t.title, t.url))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                }
+            });
+            return Some(self.module_outcome(transcript, "cdp_tabs", result));
+        }
+        if let Some(url) = arg_after("buka tab chrome ") {
+            let result =
+                crate::cdp::buka_tab_chrome_dari(url.trim(), source == CommandSource::AiPlan)
+                    .map(|t| format!("Tab baru dibuka: {} — {}", t.title, t.url));
+            return Some(self.module_outcome(transcript, "cdp_tab_new", result));
+        }
+        if let Some(n) = arg_after("pindah tab chrome ") {
+            let result = (|| {
+                let idx: usize = n
+                    .trim()
+                    .parse()
+                    .map_err(|_| "nomor tab harus angka".to_string())?;
+                let tabs = crate::cdp::daftar_tab_chrome()?;
+                let t = tabs
+                    .get(idx.wrapping_sub(1))
+                    .ok_or("nomor tab di luar daftar")?;
+                crate::cdp::pindah_tab_chrome(&t.id)
+            })();
+            return Some(self.module_outcome(transcript, "cdp_tab_switch", result));
+        }
+        if let Some(n) = arg_after("tutup tab chrome ") {
+            let result = (|| {
+                let idx: usize = n
+                    .trim()
+                    .parse()
+                    .map_err(|_| "nomor tab harus angka".to_string())?;
+                let tabs = crate::cdp::daftar_tab_chrome()?;
+                let t = tabs
+                    .get(idx.wrapping_sub(1))
+                    .ok_or("nomor tab di luar daftar")?;
+                crate::cdp::tutup_tab_chrome(&t.id)
+            })();
+            return Some(self.module_outcome(transcript, "cdp_tab_close", result));
+        }
+        if is(&["tunggu halaman chrome", "cek halaman chrome"]) {
+            let result = {
+                let mut slot = self.browser.lock().unwrap_or_else(|e| e.into_inner());
+                match slot.as_mut() {
+                    Some(s) => s.tunggu_muat(),
+                    None => Err("browser belum tersambung; sambung browser otomatis dulu".into()),
+                }
+            };
+            return Some(self.module_outcome(transcript, "cdp_wait", result));
+        }
+        for (frasa, aksi) in [
+            ("youtube chrome play", "play"),
+            ("youtube chrome pause", "pause"),
+            ("youtube chrome fullscreen", "fullscreen"),
+        ] {
+            if is(&[frasa]) {
+                let result = {
+                    let mut slot = self.browser.lock().unwrap_or_else(|e| e.into_inner());
+                    match slot.as_mut() {
+                        Some(s) => s.youtube(aksi),
+                        None => {
+                            Err("browser belum tersambung; sambung browser otomatis dulu".into())
+                        }
+                    }
+                };
+                return Some(self.module_outcome(transcript, "cdp_youtube", result));
+            }
+        }
+        if let Some(q) = arg_after("cari youtube chrome ") {
+            let bersih = q.trim().trim_end_matches(" di youtube").trim();
+            let url = format!(
+                "https://www.youtube.com/results?search_query={}",
+                crate::pola::encode_kueri(bersih)
+            );
+            let result = crate::cdp::buka_tab_chrome(&url).map(|t| {
+                format!(
+                    "Pencarian YouTube dibuka di tab baru: {} — {}",
+                    t.title, t.url
+                )
+            });
+            return Some(self.module_outcome(transcript, "cdp_youtube_search", result));
+        }
+        if let Some(q) = arg_after("putar youtube chrome ") {
+            // Pilih hasil pertama + verifikasi berputar;
+            // gagal di tengah dijawab jujur baru sampai
+            // hasil pencarian, tidak diklaim terputar.
+            let bersih = q.trim().trim_end_matches(" di youtube").trim().to_string();
+            let result = (|| {
+                if bersih.is_empty() {
+                    return Err("kueri video YouTube belum disebut, Bos".to_string());
+                }
+                let url = format!(
+                    "https://www.youtube.com/results?search_query={}",
+                    crate::pola::encode_kueri(&bersih)
+                );
+                let tab = crate::cdp::buka_tab_chrome(&url)?;
+                if tab.ws_url.is_empty() {
+                    return Ok(format!(
+                        "Baru sampai hasil pencarian YouTube untuk {bersih} (tab {}); sambungan kendali tab tidak terbaca, jadi video belum dipilih/diputar.",
+                        tab.url
+                    ));
+                }
+                let transport = crate::cdp::TcpWsTransport::connect(&tab.ws_url)?;
+                let mut sesi = crate::cdp::BrowserSession::new(transport);
+                match sesi.youtube_putar_hasil_pertama() {
+                    Ok(pesan) => {
+                        let mut slot = self.browser.lock().unwrap_or_else(|e| e.into_inner());
+                        *slot = Some(sesi);
+                        Ok(pesan)
+                    }
+                    Err(alasan) => Ok(format!(
+                        "Baru sampai hasil pencarian YouTube untuk {bersih}: {alasan}"
+                    )),
+                }
+            })();
+            return Some(self.module_outcome(transcript, "cdp_youtube_putar", result));
+        }
+        if is(&["baca gmail chrome", "gmail chrome baca"]) {
+            let result = {
+                let mut slot = self.browser.lock().unwrap_or_else(|e| e.into_inner());
+                match slot.as_mut() {
+                    Some(s) => s.gmail_baca(),
+                    None => Err("browser belum tersambung; sambung browser otomatis dulu".into()),
+                }
+            };
+            return Some(self.module_outcome(transcript, "cdp_gmail_read", result));
+        }
+        if is(&["kirim gmail chrome"]) {
+            return Some(self.module_outcome(
+                transcript,
+                "cdp_gmail_send",
+                Err("format: kirim email ke <alamat> subjek <subjek> isi <isi> (compose Gmail harus terbuka); penerima/subjek/isi belum lengkap, tidak ada yang dikirim".into()),
+            ));
+        }
+        if let Some(rest) = arg_after("kirim gmail chrome ") {
+            // Format: kirim gmail chrome <alamat> | <subjek> | <isi>
+            let bagian: Vec<&str> = rest.splitn(3, '|').map(|x| x.trim()).collect();
+            let result = if bagian.len() < 3 {
+                Err("format: kirim gmail chrome <alamat> | <subjek> | <isi> (compose Gmail harus terbuka)".into())
+            } else {
+                let mut slot = self.browser.lock().unwrap_or_else(|e| e.into_inner());
+                match slot.as_mut() {
+                    Some(s) => s.gmail_kirim(bagian[0], bagian[1], bagian[2]),
+                    None => Err("browser belum tersambung; sambung browser otomatis dulu".into()),
+                }
+            };
+            return Some(self.module_outcome(transcript, "cdp_gmail_send", result));
+        }
+        if is(&["daftar ekstensi chrome"]) {
+            let result = if self.antri_ext_chrome("{\"aksi\":\"daftar_ekstensi\"}".to_string()) {
+                Ok("Perintah daftar ekstensi diantrikan ke ekstensi pendamping SEMAR, Bos. Hasilnya: 'hasil ekstensi chrome' sesudah beberapa detik.".into())
+            } else {
+                Err("antrian ekstensi dibekukan (berhenti darurat/Mode Privasi); perintah ekstensi tidak diantrikan".into())
+            };
+            return Some(self.module_outcome(transcript, "ext_chrome", result));
+        }
+        if let Some(nama) = arg_after("aktifkan ekstensi chrome ") {
+            let nama = nama.trim().to_string();
+            // Nama kosong/terlalu pendek tidak pernah
+            // dicocokkan substring ke ekstensi pertama.
+            let result = if nama.chars().count() < 2 {
+                Err("nama ekstensi wajib disebut persis (minimal 2 karakter); tidak ada yang diantrikan".into())
+            } else if self.antri_ext_chrome(format!(
+                "{{\"aksi\":\"atur_ekstensi\",\"nama\":{},\"aktif\":true}}",
+                crate::mandor::escape_json(&nama)
+            )) {
+                Ok(format!(
+                    "Perintah mengaktifkan ekstensi {nama} diantrikan, Bos."
+                ))
+            } else {
+                Err("antrian ekstensi dibekukan (berhenti darurat/Mode Privasi); perintah ekstensi tidak diantrikan".into())
+            };
+            return Some(self.module_outcome(transcript, "ext_chrome", result));
+        }
+        if let Some(nama) = arg_after("nonaktifkan ekstensi chrome ") {
+            let nama = nama.trim().to_string();
+            // Nama kosong/terlalu pendek tidak pernah
+            // dicocokkan substring ke ekstensi pertama.
+            let result = if nama.chars().count() < 2 {
+                Err("nama ekstensi wajib disebut persis (minimal 2 karakter); tidak ada yang diantrikan".into())
+            } else if self.antri_ext_chrome(format!(
+                "{{\"aksi\":\"atur_ekstensi\",\"nama\":{},\"aktif\":false}}",
+                crate::mandor::escape_json(&nama)
+            )) {
+                Ok(format!(
+                    "Perintah menonaktifkan ekstensi {nama} diantrikan, Bos."
+                ))
+            } else {
+                Err("antrian ekstensi dibekukan (berhenti darurat/Mode Privasi); perintah ekstensi tidak diantrikan".into())
+            };
+            return Some(self.module_outcome(transcript, "ext_chrome", result));
+        }
+        if is(&["hasil ekstensi chrome"]) {
+            let hasil = self.hasil_ext_chrome().unwrap_or_else(|| "Belum ada laporan ekstensi pendamping, Bos. Pastikan ekstensi SEMAR terpasang dan port + token ekstensi (dari tombol Token Ekstensi Chrome di panel, bukan token panel) terisi di opsinya.".into());
+            return Some(self.module_outcome(transcript, "ext_chrome", Ok(hasil)));
         }
 
         // --- voice_offline: transkrip WAV lokal ---
@@ -10980,19 +13676,38 @@ impl Engine {
     /// mentah watcher, jadi tidak ada tafsir ulang/fuzzy/guru
     /// di jalur otonom.
     pub fn watcher_poll(&self) -> Vec<String> {
-        let paths: Vec<PathBuf> = self
-            .watcher_daftar()
+        let daftar = self.watcher_daftar();
+        // Tanpa watcher aktif tidak ada keputusan yang mungkin:
+        // jangan sentuh desktop sama sekali. Jalur ini dipanggil
+        // tiap detik oleh SSE panel dan tiap /poll; windows() di
+        // Linux menelurkan xdotool+xprop per jendela (batas alat
+        // 15 detik), sehingga panel/SSE ikut menggantung di mesin
+        // ber-X11 terbebani walau tidak ada watcher sama sekali
+        // (cacat loop putaran 38-40).
+        if !daftar.iter().any(|w| w.aktif) {
+            return Vec::new();
+        }
+        let paths: Vec<PathBuf> = daftar
             .iter()
             .filter_map(|w| match &w.pemicu {
                 crate::fase4::PemicuWatcher::Berkas { path } => Some(path.clone()),
                 _ => None,
             })
             .collect();
-        let judul: Vec<String> = self
-            .desktop
-            .windows()
-            .map(|ws| ws.into_iter().map(|w| w.title).collect())
-            .unwrap_or_default();
+        // Judul jendela hanya dibaca bila ada watcher aktif yang
+        // pemicunya memang judul; watcher berkas/jadwal tidak
+        // boleh membayar biaya enumerasi jendela tiap poll.
+        let judul: Vec<String> = if daftar
+            .iter()
+            .any(|w| w.aktif && matches!(w.pemicu, crate::fase4::PemicuWatcher::Jendela { .. }))
+        {
+            self.desktop
+                .windows()
+                .map(|ws| ws.into_iter().map(|w| w.title).collect())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let lokal = now_unix() as i64 + self.tz_offset_minutes() as i64 * 60;
         let keadaan = crate::fase4::KeadaanWatcher {
             berkas: crate::fase4::keadaan_berkas_nyata(&paths),
@@ -11141,6 +13856,25 @@ impl Engine {
             .interrupt_decision(speaking_text, heard, confidence, at_ms)
     }
 
+    /// Aksi recall untuk pertanyaan ingatan bentuk longgar
+    /// tanpa penanda milik, hanya bila entrinya memang ada
+    /// (atau rujukannya ambigu/rusak, yang wajib disebut
+    /// jujur). `None` berarti bukan ingatan tersimpan:
+    /// pertanyaan umum diteruskan ke jalur biasa.
+    fn memory_recall_question_action(&self, effective: &str) -> Option<Action> {
+        let key = crate::memory::recall_question_key(effective)?;
+        let mut store = self.memory.lock().unwrap_or_else(|e| e.into_inner());
+        match store.recall(now_unix(), None, &key) {
+            Ok(Some(_)) | Err(_) => {
+                Some(Action::Daily(DailyAction::Memory(MemoryAction::Recall {
+                    layer: None,
+                    key,
+                })))
+            }
+            Ok(None) => None,
+        }
+    }
+
     /// Prasyarat tulis memori sebelum eksekusi: konflik,
     /// kunci belum ada, dan ambiguitas lapisan adalah klarifikasi
     /// di muka, bukan kegagalan di tengah eksekusi langsung.
@@ -11149,7 +13883,10 @@ impl Engine {
         let mut store = self.memory.lock().unwrap_or_else(|e| e.into_inner());
         match memory {
             MemoryAction::Remember { layer, key, .. } => {
-                match store.recall(now, Some(*layer), key) {
+                // Konflik hanya untuk kunci persis yang sama:
+                // entri bentuk milik tetangga ("warna favorit"
+                // vs "warna favoritku") adalah entitas berbeda.
+                match store.recall_exact(now, Some(*layer), key) {
                     Ok(Some(existing)) => Err(crate::memory::MemoryError::Conflict {
                         layer: *layer,
                         key: key.clone(),
@@ -11161,40 +13898,16 @@ impl Engine {
                 }
             }
             MemoryAction::Update { layer, key, .. } | MemoryAction::Forget { layer, key } => {
-                // Pakai jalur tulis yang sama untuk ambiguitas:
-                // recall berlapisan tidak cukup, jadi periksa
-                // keberadaan per lapisan di sini.
-                let found: Vec<MemoryLayer> = match layer {
-                    Some(layer) => {
-                        if store
-                            .recall(now, Some(*layer), key)
-                            .map_err(|e| e.to_string())?
-                            .is_some()
-                        {
-                            vec![*layer]
-                        } else {
-                            Vec::new()
-                        }
-                    }
-                    None => MemoryLayer::ALL
-                        .iter()
-                        .copied()
-                        .filter(|layer| matches!(store.recall(now, Some(*layer), key), Ok(Some(_))))
-                        .collect(),
-                };
-                match found.len() {
-                    1 => Ok(()),
-                    0 => Err(format!(
+                // Jalur tulis yang sama dengan eksekusi:
+                // kunci persis menang, bentuk milik tunggal
+                // menyelesaikan rujukan, dan ambiguitas
+                // lapisan/bentuk disebut di muka.
+                match store.find_write_target(now, *layer, key) {
+                    Ok(Some(_)) => Ok(()),
+                    Ok(None) => Err(format!(
                         "memori '{key}' belum ada; pakai 'ingat {key} adalah <nilai>' dulu"
                     )),
-                    _ => Err(format!(
-                        "memori '{key}' ada di beberapa lapisan ({}); sebutkan lapisannya",
-                        found
-                            .iter()
-                            .map(|layer| layer.label())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    )),
+                    Err(reason) => Err(reason.to_string()),
                 }
             }
             MemoryAction::Recall { .. }
@@ -11223,7 +13936,7 @@ impl Engine {
                     .remember(now, *layer, *kind, key, value, *ttl_secs)
                     .map_err(|e| e.to_string())?;
                 let verified = store
-                    .recall(now, Some(*layer), key)
+                    .recall_exact(now, Some(*layer), key)
                     .ok()
                     .flatten()
                     .is_some_and(|entry| entry.value == outcome.entry.value);
@@ -11273,7 +13986,7 @@ impl Engine {
                 ttl_secs,
             } => {
                 let previous = store
-                    .recall(now, *layer, key)
+                    .find_write_target(now, *layer, key)
                     .ok()
                     .flatten()
                     .map(|entry| entry.value);
@@ -11289,16 +14002,21 @@ impl Engine {
                         self.wave
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            .forget_memory(key);
+                            .forget_memory(&outcome.entry.key);
                     }
                 } else if outcome.entry.layer.is_persistent() {
                     let mut wave = self.wave.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(old) = previous {
                         if old != *value {
-                            wave.record_memory_correction(key, &old, value, now as i64);
+                            wave.record_memory_correction(
+                                &outcome.entry.key,
+                                &old,
+                                value,
+                                now as i64,
+                            );
                         }
                     }
-                    wave.mirror_memory(key, value, now as i64);
+                    wave.mirror_memory(&outcome.entry.key, value, now as i64);
                 }
                 self.audit_best_effort(
                     "memory",
@@ -11377,7 +14095,7 @@ impl Engine {
                     // Kunci sama di lapisan lain yang masih hidup
                     // dicerminkan ulang: yang dicabut hanya lapisan
                     // yang dilupakan, bukan kembarannya.
-                    if let Ok(Some(survivor)) = store.recall(now, None, &removed.key) {
+                    if let Ok(Some(survivor)) = store.recall_exact(now, None, &removed.key) {
                         // Hanya kembaran persisten yang dicerminkan
                         // ulang; kembaran sesi tetap RAM saja.
                         if survivor.layer.is_persistent() {
@@ -11386,7 +14104,7 @@ impl Engine {
                     }
                 }
                 let verified = store
-                    .recall(now, Some(removed.layer), key)
+                    .recall_exact(now, Some(removed.layer), &removed.key)
                     .ok()
                     .flatten()
                     .is_none();
@@ -11911,6 +14629,16 @@ impl Engine {
                 })
             }
             DailyAction::Media { action } => {
+                // Judul jendela target sebelum tombol media
+                // dikirim, supaya laporan menyebut sasaran
+                // nyatanya, bukan sukses buta.
+                let target = self
+                    .desktop
+                    .active_window()
+                    .ok()
+                    .flatten()
+                    .map(|w| w.title)
+                    .filter(|t| !t.trim().is_empty());
                 self.desktop.media_control(*action).map_err(|reason| {
                     format!("media {} tidak tercapai: {reason}", action.label())
                 })?;
@@ -11920,15 +14648,19 @@ impl Engine {
                     (MediaAction::Play | MediaAction::PlayPause, Some("Playing"))
                         | (MediaAction::Pause | MediaAction::PlayPause, Some("Paused"))
                 );
+                let sasaran = target
+                    .as_deref()
+                    .map(|t| format!(" Sasaran jendela aktif: {t}."))
+                    .unwrap_or_default();
                 Ok(if verified {
                     format!(
-                        "Selesai: media {}. Terverifikasi: status pemutar {}.",
+                        "Selesai: media {}. Terverifikasi: status pemutar {}.{sasaran}",
                         action.label(),
                         status.unwrap_or_default()
                     )
                 } else {
                     format!(
-                        "Dijalankan tetapi tidak terverifikasi: media {} (status pemutar {}).",
+                        "Dijalankan tetapi tidak terverifikasi: media {} (status pemutar {}).{sasaran}",
                         action.label(),
                         status.as_deref().unwrap_or("tidak terbaca")
                     )
@@ -12100,6 +14832,16 @@ impl Engine {
                     battery.percent
                 ))
             }
+            DailyAction::WifiStatus => {
+                let wifi = self
+                    .desktop
+                    .wifi_status()
+                    .map_err(|reason| format!("wifi tidak bisa dibaca: {reason}"))?;
+                Ok(match wifi.ssid {
+                    Some(ssid) => format!("Wifi terhubung ke {ssid}, Bos."),
+                    None => "Wifi tidak terhubung ke jaringan mana pun, Bos.".to_string(),
+                })
+            }
             DailyAction::LockScreen => {
                 self.desktop
                     .lock_screen()
@@ -12211,7 +14953,9 @@ impl Engine {
                     .sandbox
                     .create_bytes(path, &png, MAX_SCREENSHOT_BYTES)?;
                 let scope_label = match scope {
-                    ScreenshotScope::Full => "layar penuh",
+                    // DXGI hanya output primer: label jujur,
+                    // bukan "layar penuh" semua monitor.
+                    ScreenshotScope::Full => "monitor primer saja",
                     ScreenshotScope::Window => "jendela aktif",
                     ScreenshotScope::Area { .. } => "area",
                 };
@@ -12220,10 +14964,15 @@ impl Engine {
                 }
                 self.audit_best_effort("screenshot", &audit_screenshot_detail(path, Some(written)));
                 Ok(format!(
-                    "Selesai: tangkapan layar {scope_label} tersimpan di {} ({}x{}, {written} byte). Terverifikasi: berkas PNG terbaca.",
+                    "Selesai: tangkapan layar {scope_label} tersimpan di {} (geometri {}x{} piksel, {written} byte{}). Terverifikasi: berkas PNG terbaca.",
                     path.display(),
                     info.width,
-                    info.height
+                    info.height,
+                    if *scope == ScreenshotScope::Full {
+                        "; monitor lain tidak ikut"
+                    } else {
+                        ""
+                    }
                 ))
             }
             DailyAction::StateDiff => Ok(self.state_diff()),
@@ -12489,8 +15238,13 @@ impl Engine {
             // Majemuk tanpa aksi tunggal: kelas keseluruhannya
             // tetap dilaporkan, bukan "tidak dikenali".
             (Classification::Trivial, None) => {
-                "Cek perintah (tidak dijalankan): SEPELE — perintah majemuk, semua langkah sepele"
-                    .to_string()
+                if pertanyaan_aman(inner) {
+                    "Cek perintah (tidak dijalankan): SEPELE — pertanyaan aman, dijawab tanpa aksi nyata"
+                        .to_string()
+                } else {
+                    "Cek perintah (tidak dijalankan): SEPELE — perintah majemuk, semua langkah sepele"
+                        .to_string()
+                }
             }
             (Classification::Risky, None) => {
                 "Cek perintah (tidak dijalankan): BERISIKO — perintah majemuk, semua langkah langsung jalan"
@@ -12519,8 +15273,11 @@ impl Engine {
 // (maks 2 kali, langkah patch langsung jalan), atau
 // berhenti melapor.
 //
-// Anggaran keras satu run: maks 8 langkah termasuk retry, maks 2
-// langkah berisiko, timeout total 60 detik, timeout per langkah
+// Anggaran keras satu run: maks 8 langkah termasuk retry, maks 8
+// langkah berisiko (tugas gabungan biasa seperti buka YouTube
+// lalu cari tidak boleh dibatalkan batas 2; guard loopnya
+// batas langkah + timeout + verifikasi tiap langkah),
+// timeout total 60 detik, timeout per langkah
 // lebih pendek dan tercatat. Perencana tidak bisa menaikkannya:
 // anggaran yang diminta selalu dijepit ke batas keras ini.
 //
@@ -12530,7 +15287,7 @@ impl Engine {
 // berikutnya berlabel berisiko (audit) dan langsung jalan. Run baru bersih.
 
 pub const LOOP_MAX_STEPS: usize = 8;
-pub const LOOP_MAX_RISKY: usize = 2;
+pub const LOOP_MAX_RISKY: usize = 8;
 pub const LOOP_TOTAL_TIMEOUT_MS: u64 = 60_000;
 pub const LOOP_STEP_TIMEOUT_MS: u64 = 15_000;
 pub const LOOP_MAX_RETRIES: usize = 2;
@@ -12926,7 +15683,19 @@ pub struct ReplanRequest {
     pub sisa_waktu_ms: u64,
     pub plan_hash: String,
     pub replans_done: usize,
+    /// Jenis langkah yang sudah terverifikasi selesai
+    /// (jenis saja, tanpa isi/judul) untuk prompt patch
+    /// mandiri: jangan diulang.
+    pub langkah_selesai: Vec<&'static str>,
+    /// Observasi ringkas tersaring (label verifikasi +
+    /// kosakata diff, tanpa isi layar mentah/judul/rahasia).
+    pub observasi_ringkas: String,
 }
+
+/// Callback progres live loop: (langkah ke, total langkah,
+/// label verifikasi terakhir, replans terpakai). Hanya
+/// membaca keadaan untuk meter panel.
+pub type ProgresLoop<'a> = dyn Fn(usize, usize, &str, usize) + Send + Sync + 'a;
 
 /// Patch usulan hook: perintah pengganti sufiks + waktu bridge
 /// yang terpakai (mengonsumsi anggaran run).
@@ -12934,6 +15703,11 @@ pub struct ReplanRequest {
 pub struct ReplanPatch {
     pub steps: Vec<String>,
     pub elapsed_ms: u64,
+    /// Provider + model yang benar-benar menjawab patch ini
+    /// (meter per tugas, bukan snapshot global percobaan per
+    /// penyedia). Kosong bila hook tidak tahu (tes/mock lama).
+    pub provider: String,
+    pub model_dipakai: String,
 }
 
 /// Hook refleksi replan. Implementasi nyata (mandor) memanggil
@@ -13009,6 +15783,14 @@ pub struct LoopCarry {
     /// Tuple persis langkah yang sudah terverifikasi selesai:
     /// patch replan tidak boleh mengulang langkah selesai.
     pub completed_tuples: Vec<Vec<u8>>,
+    /// Sasaran terlarang memori Bos untuk validasi patch bebas
+    /// run ini (diisi jalur produksi dari engine; kosong =
+    /// hanya whitelist niat yang berlaku).
+    pub sasaran_terlarang_memori: Vec<String>,
+    /// Provider + model penjawab patch terakhir run ini
+    /// (meter per tugas); kosong bila belum ada patch.
+    pub provider_patch_terakhir: String,
+    pub model_patch_terakhir: String,
 }
 
 impl LoopCarry {
@@ -13274,14 +16056,17 @@ fn state_summary(state: &ObservedState) -> String {
 
 pub(crate) fn step_is_risky(action: &Action) -> bool {
     // Langkah rencana AI: berisiko menurut jenis, membaca konten
-    // tak tepercaya, atau naik kelas karena asalnya (notifikasi,
-    // berhenti, reset, klik koordinat, aksi harian berlabel berisiko
-    // dari AI) semuanya langsung jalan tanpa izin.
+    // tak tepercaya, atau naik kelas karena asalnya (berhenti,
+    // reset, klik koordinat, aksi harian berlabel berisiko dari
+    // AI) semuanya langsung jalan tanpa izin. Notifikasi
+    // jawaban sesuai katalog SEPELE, bukan berisiko: rencana
+    // menjawab pertanyaan aman tidak menghabiskan anggaran
+    // langkah berisiko dan labelnya tidak BERISIKO.
     classify_action(action) == Classification::Risky
         || reads_untrusted_content(action)
         || matches!(
             action,
-            Action::Notify { .. } | Action::Stop | Action::Reset | Action::ClickMouse { .. }
+            Action::Stop | Action::Reset | Action::ClickMouse { .. }
         )
         || matches!(action, Action::Daily(daily) if daily.risky_from_ai())
 }
@@ -13314,6 +16099,17 @@ pub struct StepCommit {
 pub trait LoopSink {
     /// Commit satu langkah dan kembalikan id receipt-nya.
     fn commit_step(&mut self, commit: StepCommit) -> u64;
+
+    /// Progres live sesudah satu langkah/replan. Bawaan
+    /// tidak melakukan apa-apa.
+    fn progres(
+        &mut self,
+        _step_current: usize,
+        _step_total: usize,
+        _verification: &str,
+        _replans: usize,
+    ) {
+    }
 }
 
 struct LocalSink<'a> {
@@ -13739,6 +16535,12 @@ pub struct LoopReport {
     pub events: Vec<String>,
     /// Aksi undo untuk receipt reversibel yang tercipta di run ini.
     pub undo_actions: Vec<(u64, Action, Option<String>)>,
+    /// Sasaran terlarang memori yang berlaku untuk patch run ini.
+    pub sasaran_terlarang_memori: Vec<String>,
+    /// Provider + model penjawab patch terakhir run ini
+    /// (meter per tugas); kosong bila belum ada patch.
+    pub provider_patch_terakhir: String,
+    pub model_patch_terakhir: String,
 }
 
 impl LoopReport {
@@ -13758,6 +16560,9 @@ impl LoopReport {
             hash_konteks: self.hash_konteks.clone(),
             ack_sesi: self.ack_sesi.clone(),
             completed_tuples: self.completed_tuples.clone(),
+            sasaran_terlarang_memori: self.sasaran_terlarang_memori.clone(),
+            provider_patch_terakhir: self.provider_patch_terakhir.clone(),
+            model_patch_terakhir: self.model_patch_terakhir.clone(),
         }
     }
     /// Laporan untuk pemilik: langkah yang terjadi, langkah yang
@@ -13959,6 +16764,9 @@ pub fn run_observed_loop_sink<D: LoopDriver>(
         completed_tuples: carry.completed_tuples.clone(),
         events: Vec::new(),
         undo_actions: Vec::new(),
+        sasaran_terlarang_memori: carry.sasaran_terlarang_memori.clone(),
+        provider_patch_terakhir: carry.provider_patch_terakhir.clone(),
+        model_patch_terakhir: carry.model_patch_terakhir.clone(),
     };
     // Run baru mulai bersih; kelanjutan run yang sama membawa
     // taint-nya. Taint tidak pernah lepas di tengah run.
@@ -13974,7 +16782,20 @@ pub fn run_observed_loop_sink<D: LoopDriver>(
         let action = &planned_action;
         let is_patch_step = report.patch_from.is_some_and(|from| index >= from);
         let risky = step_is_risky(action);
-        let classification = if risky { "BERISIKO" } else { "SEPELE" }.to_string();
+        // Label tampilan langkah mengikuti maksud tujuannya:
+        // pertanyaan hitung/pengetahuan/aman yang dijawab lewat
+        // aksi jawaban aman berlabel SEPELE, bukan BERISIKO
+        // hanya karena langkahnya susunan guru. Anggaran
+        // berisiko internal (`risky`) tidak berubah, dan aksi
+        // nyata tetap BERISIKO sesuai katalog/asainya.
+        let jawaban_pertanyaan_aman =
+            report.goal.as_deref().is_some_and(pertanyaan_aman) && aksi_jawaban_aman(action);
+        let classification = if risky && !jawaban_pertanyaan_aman {
+            "BERISIKO"
+        } else {
+            "SEPELE"
+        }
+        .to_string();
         report.events.push(format!(
             "usulan langkah={} kind={} kelas={}",
             index + 1,
@@ -14183,6 +17004,12 @@ pub fn run_observed_loop_sink<D: LoopDriver>(
                 duration_ms: outcome.duration_ms,
             });
 
+            sink.progres(
+                index + 1,
+                commands.len(),
+                verification.label(),
+                report.replans,
+            );
             if timed_out {
                 report.halted_reason = Some(format!(
                     "langkah {} ({}) timeout ambigu; tidak di-retry otomatis, receipt #{receipt_id}",
@@ -14193,11 +17020,13 @@ pub fn run_observed_loop_sink<D: LoopDriver>(
                 report.remaining_from = index + 1;
                 break 'steps;
             }
-            match outcome.status {
-                StepStatus::Clarify | StepStatus::Failed => {
-                    // Kegagalan eksekusi tidak di-retry: dampak
-                    // sebagian tidak bisa dibedakan dari belum jalan.
-                    // Destruktif/eksternal/berisiko apalagi.
+            // Kegagalan yang boleh direfleksi replan:
+            // verifikasi gagal, eksekusi gagal, dan invariant
+            // tidak terverifikasi. Timeout ambigu (hasil tidak
+            // pasti) dan Clarify (ambigu) tidak pernah; langkah
+            // destruktif/eksternal disaring di can_replan.
+            let kegagalan: Option<(&'static str, String)> = match outcome.status {
+                StepStatus::Clarify => {
                     report.halted_reason = Some(format!(
                         "langkah {} ({}) gagal dijalankan: {}; sisa rencana tidak dijalankan, receipt #{receipt_id}",
                         index + 1,
@@ -14208,231 +17037,273 @@ pub fn run_observed_loop_sink<D: LoopDriver>(
                     report.remaining_from = index + 1;
                     break 'steps;
                 }
-                StepStatus::TimeoutAmbiguous => unreachable!("timeout ditangani di atas"),
-                StepStatus::Executed => {}
+                StepStatus::TimeoutAmbiguous => {
+                    unreachable!("timeout ditangani di atas")
+                }
+                StepStatus::Failed => Some(("eksekusi_gagal", sanitize_line(&outcome.message))),
+                StepStatus::Executed => match &verification {
+                    Invariant::Verified(_) => {
+                        report.completed_tuples.push(action_tuple_key(action));
+                        if report.elapsed_ms > budget.total_timeout_ms {
+                            report.halted_reason = Some(format!(
+                                "timeout total {} ms terlampaui sesudah langkah {}",
+                                budget.total_timeout_ms,
+                                index + 1
+                            ));
+                            report.remaining = commands[index + 1..].to_vec();
+                            report.remaining_from = index + 1;
+                            break 'steps;
+                        }
+                        break; // lanjut ke langkah berikutnya
+                    }
+                    Invariant::Unverifiable(detail) => {
+                        Some(("tidak_terverifikasi", detail.clone()))
+                    }
+                    Invariant::Failed(detail) => Some(("verifikasi_gagal", detail.clone())),
+                },
+            };
+            let (jenis_kegagalan, detail) = kegagalan.expect("kegagalan selalu ada di cabang ini");
+            let label_kegagalan = match jenis_kegagalan {
+                "verifikasi_gagal" => "gagal verifikasi",
+                "eksekusi_gagal" => "gagal dijalankan",
+                _ => "tidak_terverifikasi",
+            };
+            // Retry deterministik hanya verifikasi gagal pada
+            // aksi yang mengulanginya tidak menggandakan
+            // dampak: fokus/pengaturan/baca.
+            let retryable = jenis_kegagalan == "verifikasi_gagal"
+                && !risky
+                && matches!(
+                    action,
+                    Action::FocusApp { .. }
+                        | Action::OpenSettings { .. }
+                        | Action::Status
+                        | Action::VolumeStatus
+                )
+                && !is_destructive_or_external(action)
+                && retries < LOOP_MAX_RETRIES
+                && report.attempts < budget.max_steps
+                && report.elapsed_ms < budget.total_timeout_ms;
+            if retryable {
+                retries += 1;
+                report.events.push(format!(
+                    "retry langkah={} kind={} ke={}",
+                    index + 1,
+                    action.kind(),
+                    retries
+                ));
+                continue;
             }
-            match &verification {
-                Invariant::Verified(_) => {
-                    report.completed_tuples.push(action_tuple_key(action));
-                    if report.elapsed_ms > budget.total_timeout_ms {
+            // Refleksi replan terbatas: sesudah retry
+            // deterministik habis, untuk verifikasi
+            // gagal / eksekusi gagal / tidak
+            // terverifikasi langkah non-destruktif/
+            // eksternal, maks 2 patch dan maks 8
+            // langkah total per run, sisa anggaran
+            // cukup, tidak berhenti darurat. Pemicu
+            // baru (eksekusi/tidak terverifikasi) wajib
+            // tujuan Bos diketahui supaya patch bebas
+            // tetap terikat provenance tujuan; tanpa
+            // tujuan perilaku lama (hanya verifikasi
+            // gagal, amplop asli) yang berlaku.
+            let suffix_len = commands.len() - index;
+            let suffix_risky = actions[index..].iter().filter(|a| step_is_risky(a)).count();
+            let remaining_attempts = budget.max_steps.saturating_sub(report.attempts);
+            let remaining_risky = budget.max_risky.saturating_sub(report.risky_executed);
+            let remaining_ms = budget.total_timeout_ms.saturating_sub(report.elapsed_ms);
+            let ada_tujuan = report.goal.as_deref().is_some_and(|g| !g.trim().is_empty());
+            let can_replan = hook.is_some()
+                && !is_destructive_or_external(action)
+                && (jenis_kegagalan == "verifikasi_gagal" || ada_tujuan)
+                && report.replans < LOOP_MAX_REPLANS
+                && remaining_attempts >= 1
+                && remaining_ms > 0;
+            if can_replan && !driver.is_stopped() {
+                let envelope = report
+                    .envelope
+                    .clone()
+                    .expect("amplop selalu dibangun di awal loop");
+                let request = ReplanRequest {
+                    task_id: task_id.to_string(),
+                    goal: report.goal.clone().unwrap_or_default(),
+                    langkah_ke: index + 1,
+                    jenis_kegagalan,
+                    diff_kinds: replan_diff_kinds(&outcome.observation),
+                    failed_kind: action.kind(),
+                    suffix_kinds: actions[index..].iter().map(|a| a.kind()).collect(),
+                    envelope_kinds: envelope.kinds.iter().copied().collect(),
+                    sisa_langkah: suffix_len.min(remaining_attempts),
+                    sisa_berisiko: if ada_tujuan {
+                        remaining_risky
+                    } else {
+                        suffix_risky.min(remaining_risky)
+                    },
+                    sisa_waktu_ms: remaining_ms,
+                    plan_hash: envelope.plan_hash.clone(),
+                    replans_done: report.replans,
+                    langkah_selesai: report
+                        .steps
+                        .iter()
+                        .filter(|st| matches!(st.verification, Invariant::Verified(_)))
+                        .map(|st| st.action_kind)
+                        .collect(),
+                    observasi_ringkas: format!(
+                        "{}; diff {}",
+                        verification.label(),
+                        replan_diff_kinds(&outcome.observation).join(", ")
+                    ),
+                };
+                report.events.push(format!(
+                    "replan_diminta langkah={} kind={} ke={}",
+                    index + 1,
+                    action.kind(),
+                    report.replans + 1
+                ));
+                // Panggilan bridge di luar gerbang serial:
+                // loop ini tidak memegang kunci mesin.
+                let patch_result = hook.expect("hook ada").request_patch(&request);
+                match patch_result {
+                    Err(reason) => {
+                        // Auth/mati/timeout bridge: berhenti
+                        // jujur, tanpa langkah pengganti.
+                        report.events.push(format!(
+                            "replan_gagal langkah={} kind={}",
+                            index + 1,
+                            action.kind()
+                        ));
                         report.halted_reason = Some(format!(
-                            "timeout total {} ms terlampaui sesudah langkah {}",
-                            budget.total_timeout_ms,
-                            index + 1
-                        ));
-                        report.remaining = commands[index + 1..].to_vec();
-                        report.remaining_from = index + 1;
-                        break 'steps;
-                    }
-                    break; // lanjut ke langkah berikutnya
-                }
-                Invariant::Unverifiable(detail) => {
-                    report.halted_reason = Some(format!(
-                        "langkah {} ({}) tidak_terverifikasi: {detail}; tidak dianggap berhasil, receipt #{receipt_id}",
-                        index + 1,
-                        action.kind()
-                    ));
-                    report.remaining = commands[index + 1..].to_vec();
-                    report.remaining_from = index + 1;
-                    break 'steps;
-                }
-                Invariant::Failed(detail) => {
-                    // Retry hanya aksi yang mengulanginya tidak
-                    // menggandakan dampak: fokus/pengaturan/baca.
-                    // Volume naik dan buka aplikasi yang gagal
-                    // verifikasi bisa saja sebenarnya mendarat
-                    // (bacaan basi); mengulanginya mengubah
-                    // keadaan dua kali dari langkah persisnya.
-                    let retryable = !risky
-                        && matches!(
-                            action,
-                            Action::FocusApp { .. }
-                                | Action::OpenSettings { .. }
-                                | Action::Status
-                                | Action::VolumeStatus
-                        )
-                        && !is_destructive_or_external(action)
-                        && retries < LOOP_MAX_RETRIES
-                        && report.attempts < budget.max_steps
-                        && report.elapsed_ms < budget.total_timeout_ms;
-                    if retryable {
-                        retries += 1;
-                        report.events.push(format!(
-                            "retry langkah={} kind={} ke={}",
-                            index + 1,
-                            action.kind(),
-                            retries
-                        ));
-                        continue;
-                    }
-                    // Refleksi replan terbatas: hanya sesudah retry
-                    // deterministik habis, hanya langkah yang
-                    // benar-benar jalan (Executed) tetapi gagal
-                    // verifikasi, bukan destruktif/eksternal, maks
-                    // 2 patch per run, sisa anggaran cukup, dan
-                    // tidak berhenti darurat. Unverifiable, timeout,
-                    // Clarify, gagal eksekusi, dan resolve gagal
-                    // tidak pernah sampai cabang ini.
-                    let suffix_len = commands.len() - index;
-                    let suffix_risky = actions[index..].iter().filter(|a| step_is_risky(a)).count();
-                    let remaining_attempts = budget.max_steps.saturating_sub(report.attempts);
-                    let remaining_risky = budget.max_risky.saturating_sub(report.risky_executed);
-                    let remaining_ms = budget.total_timeout_ms.saturating_sub(report.elapsed_ms);
-                    let can_replan = hook.is_some()
-                        && !is_destructive_or_external(action)
-                        && report.replans < LOOP_MAX_REPLANS
-                        && remaining_attempts >= 1
-                        && remaining_ms > 0;
-                    if can_replan && !driver.is_stopped() {
-                        let envelope = report
-                            .envelope
-                            .clone()
-                            .expect("amplop selalu dibangun di awal loop");
-                        let request = ReplanRequest {
-                            task_id: task_id.to_string(),
-                            goal: report.goal.clone().unwrap_or_default(),
-                            langkah_ke: index + 1,
-                            jenis_kegagalan: "verifikasi_gagal",
-                            diff_kinds: replan_diff_kinds(&outcome.observation),
-                            failed_kind: action.kind(),
-                            suffix_kinds: actions[index..].iter().map(|a| a.kind()).collect(),
-                            envelope_kinds: envelope.kinds.iter().copied().collect(),
-                            sisa_langkah: suffix_len.min(remaining_attempts),
-                            sisa_berisiko: suffix_risky.min(remaining_risky),
-                            sisa_waktu_ms: remaining_ms,
-                            plan_hash: envelope.plan_hash.clone(),
-                            replans_done: report.replans,
-                        };
-                        report.events.push(format!(
-                            "replan_diminta langkah={} kind={} ke={}",
-                            index + 1,
-                            action.kind(),
-                            report.replans + 1
-                        ));
-                        // Panggilan bridge di luar gerbang serial:
-                        // loop ini tidak memegang kunci mesin.
-                        let patch_result = hook.expect("hook ada").request_patch(&request);
-                        match patch_result {
-                            Err(reason) => {
-                                // Auth/mati/timeout bridge: berhenti
-                                // jujur, tanpa langkah pengganti.
-                                report.events.push(format!(
-                                    "replan_gagal langkah={} kind={}",
-                                    index + 1,
-                                    action.kind()
-                                ));
-                                report.halted_reason = Some(format!(
-                                    "langkah {} ({}) gagal verifikasi: {detail}; patch replan tidak didapat ({}), berhenti tanpa langkah pengganti, receipt #{receipt_id}",
+                                    "langkah {} ({}) {label_kegagalan}: {detail}; patch replan tidak didapat ({}), berhenti tanpa langkah pengganti, receipt #{receipt_id}",
                                     index + 1,
                                     action.kind(),
                                     sanitize_line(&reason)
                                 ));
-                                report.remaining = commands[index + 1..].to_vec();
-                                report.remaining_from = index + 1;
-                                break 'steps;
-                            }
-                            Ok(patch) => {
-                                let deadline_ms = REPLAN_DEADLINE_MS.min(remaining_ms);
-                                // Waktu bridge mengonsumsi anggaran
-                                // run yang sama (8/2/60 detik).
-                                report.elapsed_ms =
-                                    report.elapsed_ms.saturating_add(patch.elapsed_ms);
-                                if driver.is_stopped() {
-                                    report.halted_reason = Some(format!(
+                        report.remaining = commands[index + 1..].to_vec();
+                        report.remaining_from = index + 1;
+                        break 'steps;
+                    }
+                    Ok(patch) => {
+                        let deadline_ms = REPLAN_DEADLINE_MS.min(remaining_ms);
+                        // Waktu bridge mengonsumsi anggaran
+                        // run yang sama (8/2/60 detik).
+                        report.elapsed_ms = report.elapsed_ms.saturating_add(patch.elapsed_ms);
+                        if driver.is_stopped() {
+                            report.halted_reason = Some(format!(
                                         "berhenti darurat aktif sesudah permintaan patch langkah {}; patch dibuang, receipt #{receipt_id}",
                                         index + 1
                                     ));
-                                    report.remaining = commands[index + 1..].to_vec();
-                                    report.remaining_from = index + 1;
-                                    break 'steps;
-                                }
-                                if patch.elapsed_ms > deadline_ms
-                                    || report.elapsed_ms >= budget.total_timeout_ms
-                                {
-                                    report.halted_reason = Some(format!(
+                            report.remaining = commands[index + 1..].to_vec();
+                            report.remaining_from = index + 1;
+                            break 'steps;
+                        }
+                        if patch.elapsed_ms > deadline_ms
+                            || report.elapsed_ms >= budget.total_timeout_ms
+                        {
+                            report.halted_reason = Some(format!(
                                         "patch replan langkah {} melewati deadline {} ms; patch dibuang dan run berhenti, receipt #{receipt_id}",
                                         index + 1,
                                         deadline_ms
                                     ));
-                                    report.remaining = commands[index + 1..].to_vec();
-                                    report.remaining_from = index + 1;
-                                    break 'steps;
-                                }
-                                // Langkah selesai tidak pernah diulang;
-                                // langkah gagal hanya boleh diulang
-                                // patch bila idempoten/transien
-                                // (fokus/status/pengaturan), bukan
-                                // aksi berefek samping.
-                                let mut excluded = report.completed_tuples.clone();
-                                let failed_retryable =
-                                    crate::command::failed_step_retryable(action);
-                                if !failed_retryable {
-                                    excluded.push(action_tuple_key(action));
-                                }
-                                match validate_patch_with_completed(
-                                    &patch.steps,
-                                    apps,
-                                    &envelope,
-                                    suffix_len.min(remaining_attempts),
-                                    suffix_risky.min(remaining_risky),
-                                    &excluded,
-                                ) {
-                                    Err(reason) => {
-                                        // Satu langkah patch tidak sah
-                                        // menolak seluruh patch dan
-                                        // mengakhiri run.
-                                        report.events.push(format!(
-                                            "replan_ditolak langkah={} kind={}",
-                                            index + 1,
-                                            action.kind()
-                                        ));
-                                        report.halted_reason = Some(format!(
+                            report.remaining = commands[index + 1..].to_vec();
+                            report.remaining_from = index + 1;
+                            break 'steps;
+                        }
+                        // Langkah selesai tidak pernah diulang;
+                        // langkah gagal hanya boleh diulang
+                        // patch bila idempoten/transien
+                        // (fokus/status/pengaturan), bukan
+                        // aksi berefek samping.
+                        let mut excluded = report.completed_tuples.clone();
+                        let failed_retryable = crate::command::failed_step_retryable(action);
+                        if !failed_retryable {
+                            excluded.push(action_tuple_key(action));
+                        }
+                        let hasil_validasi = if ada_tujuan {
+                            validate_patch_bebas(
+                                &patch.steps,
+                                apps,
+                                report.goal.as_deref().unwrap_or_default(),
+                                suffix_len.min(remaining_attempts),
+                                remaining_risky,
+                                &excluded,
+                                &report.sasaran_terlarang_memori,
+                            )
+                        } else {
+                            validate_patch_with_completed(
+                                &patch.steps,
+                                apps,
+                                &envelope,
+                                suffix_len.min(remaining_attempts),
+                                suffix_risky.min(remaining_risky),
+                                &excluded,
+                            )
+                        };
+                        match hasil_validasi {
+                            Err(reason) => {
+                                // Satu langkah patch tidak sah
+                                // menolak seluruh patch dan
+                                // mengakhiri run.
+                                report.events.push(format!(
+                                    "replan_ditolak langkah={} kind={}",
+                                    index + 1,
+                                    action.kind()
+                                ));
+                                report.halted_reason = Some(format!(
                                             "patch replan langkah {} ditolak seluruhnya ({reason}); run berhenti, receipt #{receipt_id}",
                                             index + 1
                                         ));
-                                        report.remaining = commands[index + 1..].to_vec();
-                                        report.remaining_from = index + 1;
-                                        break 'steps;
-                                    }
-                                    Ok(patch_actions) => {
-                                        report.replans += 1;
-                                        // Patch memaksa taint: semua
-                                        // langkah patch langsung jalan
-                                        // sekali pakai alasan Replan.
-                                        taint.mark_untrusted_read();
-                                        report.tainted = true;
-                                        if report.patch_from.is_none() {
-                                            report.patch_from = Some(index + 1);
-                                        }
-                                        report.events.push(format!(
-                                            "replan_diterima langkah={} patch_langkah={} ke={}",
-                                            index + 1,
-                                            patch.steps.len(),
-                                            report.replans
-                                        ));
-                                        // Patch mengganti sufiks saja;
-                                        // indeks lanjut sesudah langkah
-                                        // yang gagal, task_id sama.
-                                        commands.truncate(index + 1);
-                                        commands.extend(patch.steps.iter().cloned());
-                                        actions.truncate(index + 1);
-                                        actions.extend(patch_actions);
-                                        break; // lanjut ke langkah patch pertama
-                                    }
+                                report.remaining = commands[index + 1..].to_vec();
+                                report.remaining_from = index + 1;
+                                break 'steps;
+                            }
+                            Ok(patch_actions) => {
+                                report.replans += 1;
+                                if !patch.provider.is_empty() {
+                                    report.provider_patch_terakhir = patch.provider.clone();
                                 }
+                                if !patch.model_dipakai.is_empty() {
+                                    report.model_patch_terakhir = patch.model_dipakai.clone();
+                                }
+                                // Patch memaksa taint: semua
+                                // langkah patch langsung jalan
+                                // sekali pakai alasan Replan.
+                                taint.mark_untrusted_read();
+                                report.tainted = true;
+                                if report.patch_from.is_none() {
+                                    report.patch_from = Some(index + 1);
+                                }
+                                report.events.push(format!(
+                                    "replan_diterima langkah={} patch_langkah={} ke={}",
+                                    index + 1,
+                                    patch.steps.len(),
+                                    report.replans
+                                ));
+                                // Patch mengganti sufiks saja;
+                                // indeks lanjut sesudah langkah
+                                // yang gagal, task_id sama.
+                                commands.truncate(index + 1);
+                                commands.extend(patch.steps.iter().cloned());
+                                actions.truncate(index + 1);
+                                actions.extend(patch_actions);
+                                sink.progres(
+                                    index + 1,
+                                    commands.len(),
+                                    verification.label(),
+                                    report.replans,
+                                );
+                                break; // lanjut ke langkah patch pertama
                             }
                         }
                     }
-                    report.halted_reason = Some(format!(
-                        "langkah {} ({}) gagal verifikasi: {detail}; berhenti tanpa langkah pengganti, receipt #{receipt_id}",
+                }
+            }
+            report.halted_reason = Some(format!(
+                        "langkah {} ({}) {label_kegagalan}: {detail}; berhenti tanpa langkah pengganti, receipt #{receipt_id}",
                         index + 1,
                         action.kind()
                     ));
-                    report.remaining = commands[index + 1..].to_vec();
-                    report.remaining_from = index + 1;
-                    break 'steps;
-                }
-            }
+            report.remaining = commands[index + 1..].to_vec();
+            report.remaining_from = index + 1;
+            break 'steps;
         }
         index += 1;
     }
@@ -14499,6 +17370,85 @@ pub fn validate_patch_with_completed(
         if !envelope.contains(&action) {
             return Err(format!(
                 "langkah patch {} ({}) di luar amplop rencana asli",
+                i + 1,
+                action.kind()
+            ));
+        }
+        if excluded_tuples.contains(&action_tuple_key(&action)) {
+            return Err(format!(
+                "langkah patch {} mengulang langkah yang sudah selesai/gagal",
+                i + 1
+            ));
+        }
+        if seen.iter().any(|seen| seen == &action.display_exact()) {
+            return Err("patch memuat langkah berulang persis".to_string());
+        }
+        seen.push(action.display_exact());
+        if step_is_risky(&action) {
+            risky += 1;
+            if risky > max_risky {
+                return Err(format!(
+                    "patch memuat lebih dari {max_risky} langkah berisiko (sufiks/sisa)"
+                ));
+            }
+        }
+        actions.push(action);
+    }
+    Ok(actions)
+}
+
+/// Validasi patch bebas (model memilih langkah lain):
+/// patch boleh memakai langkah di luar amplop tuple rencana
+/// asli selama lolos validate_plan_subset terhadap tujuan
+/// Bos (provenance kategori tujuan), bukan jenis terlarang
+/// patch, tidak mengulang langkah selesai/gagal berefek
+/// samping, tanpa duplikat, dan dalam sisa langkah/berisiko.
+/// Tanpa BLOCK/izin baru: ini validasi bentuk/provenance
+/// yang sama seperti rencana awal.
+pub fn validate_patch_bebas(
+    steps: &[String],
+    apps: &BTreeSet<String>,
+    goal: &str,
+    max_len: usize,
+    max_risky: usize,
+    excluded_tuples: &[Vec<u8>],
+    sasaran_terlarang_memori: &[String],
+) -> Result<Vec<Action>, String> {
+    if steps.is_empty() {
+        return Err("patch kosong".to_string());
+    }
+    if steps.len() > max_len {
+        return Err(format!(
+            "patch {} langkah melebihi sufiks/sisa {} langkah",
+            steps.len(),
+            max_len
+        ));
+    }
+    let plan = crate::mandor::Plan {
+        summary: String::new(),
+        steps: steps.to_vec(),
+    };
+    crate::mandor::validate_plan_subset(&plan, apps, goal)?;
+    // Whitelist niat risiko + sasaran terlarang memori yang
+    // sama seperti patch jalur mandor: patch bebas tidak
+    // boleh menciptakan langkah destruktif/eksternal baru
+    // tanpa niat eksplisit Bos, dan tidak memakai sasaran
+    // yang Bos larang di memori.
+    crate::mandor::periksa_patch_tanpa_niat_dan_larangan(
+        steps,
+        goal,
+        apps,
+        sasaran_terlarang_memori,
+    )?;
+    let mut actions = Vec::with_capacity(steps.len());
+    let mut risky = 0usize;
+    let mut seen: Vec<String> = Vec::new();
+    for (i, step) in steps.iter().enumerate() {
+        let action = parse_command(step.trim(), apps)
+            .map_err(|reason| format!("langkah patch {} tidak terurai ({reason})", i + 1))?;
+        if replan_forbidden(&action) {
+            return Err(format!(
+                "langkah patch {} memakai jenis di luar provenance patch {}",
                 i + 1,
                 action.kind()
             ));
@@ -14657,6 +17607,7 @@ struct EngineSink<'a> {
     engine: &'a Engine,
     base_seq: u64,
     epoch: u64,
+    progres: Option<&'a ProgresLoop<'a>>,
 }
 
 impl LoopSink for EngineSink<'_> {
@@ -14711,6 +17662,18 @@ impl LoopSink for EngineSink<'_> {
             }
         }
         receipt_id
+    }
+
+    fn progres(
+        &mut self,
+        step_current: usize,
+        step_total: usize,
+        verification: &str,
+        replans: usize,
+    ) {
+        if let Some(progres) = self.progres {
+            progres(step_current, step_total, verification, replans);
+        }
     }
 }
 
@@ -15062,7 +18025,15 @@ impl Engine {
         commands: &[String],
         carry: LoopCarry,
     ) -> Result<LoopReport, String> {
-        self.run_plan_observed_inner(task_id, commands, LoopBudget::hard(), now_ms(), carry, None)
+        self.run_plan_observed_inner(
+            task_id,
+            commands,
+            LoopBudget::hard(),
+            now_ms(),
+            carry,
+            None,
+            None,
+        )
     }
 
     /// Seperti `run_plan_observed_with_carry`, dengan hook
@@ -15076,7 +18047,28 @@ impl Engine {
         carry: LoopCarry,
         hook: Option<&dyn ReplanHook>,
     ) -> Result<LoopReport, String> {
-        self.run_plan_observed_inner(task_id, commands, LoopBudget::hard(), now_ms(), carry, hook)
+        self.run_plan_observed_replan_progres(task_id, commands, carry, hook, None)
+    }
+
+    /// Seperti `run_plan_observed_replan`, dengan callback
+    /// progres live per langkah untuk meter panel.
+    pub fn run_plan_observed_replan_progres(
+        &self,
+        task_id: &str,
+        commands: &[String],
+        carry: LoopCarry,
+        hook: Option<&dyn ReplanHook>,
+        progres: Option<&ProgresLoop<'_>>,
+    ) -> Result<LoopReport, String> {
+        self.run_plan_observed_inner(
+            task_id,
+            commands,
+            LoopBudget::hard(),
+            now_ms(),
+            carry,
+            hook,
+            progres,
+        )
     }
 
     pub fn run_plan_observed_at(
@@ -15086,9 +18078,18 @@ impl Engine {
         budget: LoopBudget,
         at_ms: u64,
     ) -> Result<LoopReport, String> {
-        self.run_plan_observed_inner(task_id, commands, budget, at_ms, LoopCarry::default(), None)
+        self.run_plan_observed_inner(
+            task_id,
+            commands,
+            budget,
+            at_ms,
+            LoopCarry::default(),
+            None,
+            None,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_plan_observed_inner(
         &self,
         task_id: &str,
@@ -15097,6 +18098,7 @@ impl Engine {
         at_ms: u64,
         carry: LoopCarry,
         hook: Option<&dyn ReplanHook>,
+        progres: Option<&ProgresLoop<'_>>,
     ) -> Result<LoopReport, String> {
         if self.is_stopped() {
             return Err(
@@ -15127,6 +18129,7 @@ impl Engine {
                 engine: self,
                 base_seq,
                 epoch: epoch_awal,
+                progres,
             };
             run_observed_loop_sink(
                 task_id,
@@ -17645,6 +20648,30 @@ mod reminder_wake_tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(engine.drain_notifications().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pin_metadata_sama_tanpa_hash_isi_berubah_terdeteksi() {
+        // Regresi demo >30 detik: buka aplikasi tidak boleh
+        // hash ulang seluruh biner besar bila metadata persis
+        // sama; isi yang berubah tetap terdeteksi hash penuh.
+        let dir =
+            std::env::temp_dir().join(format!("semar-pin-{}-{}", std::process::id(), now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("app.bin");
+        std::fs::write(&path, b"isi awal aplikasi").unwrap();
+        let pin = fingerprint_app(&path).expect("pin awal");
+        assert!(pin.sha256.is_some());
+        let metadata = identitas_metadata_app(&path).expect("metadata");
+        assert!(metadata.sha256.is_none(), "jalur cepat tanpa hash isi");
+        assert!(pin.metadata_sama(&metadata));
+
+        std::fs::write(&path, b"isi lain yang lebih panjang").unwrap();
+        let metadata_baru = identitas_metadata_app(&path).expect("metadata baru");
+        assert!(!pin.metadata_sama(&metadata_baru));
+        let pin_baru = fingerprint_app(&path).expect("pin baru");
+        assert_ne!(pin.sha256, pin_baru.sha256);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

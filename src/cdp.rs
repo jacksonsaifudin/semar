@@ -2554,3 +2554,517 @@ fn buang_konteks<T: WsTransport>(
     )?;
     Ok(())
 }
+
+// ----------------------------------------------------------------
+// Jembatan Chrome penuh: tab, tunggu muat, YouTube, Gmail.
+// Semua HTTP hanya ke 127.0.0.1:9222 (IP literal, tanpa DNS).
+// ----------------------------------------------------------------
+
+fn http_debug(method: &str, path: &str) -> Result<String, String> {
+    if !path.starts_with("/json/") || path.chars().any(|c| c.is_control() || c == ' ') {
+        return Err("CDP: path debug tidak sah".into());
+    }
+    let addr: std::net::SocketAddr = (std::net::Ipv4Addr::LOCALHOST, CDP_DEBUG_PORT).into();
+    let mut stream = TcpStream::connect_timeout(&addr, TARGET_LIST_TIMEOUT)
+        .map_err(|e| format!("CDP: gagal sambung 127.0.0.1:{CDP_DEBUG_PORT}: {e}"))?;
+    let _ = stream.set_read_timeout(Some(TARGET_LIST_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(TARGET_LIST_TIMEOUT));
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{CDP_DEBUG_PORT}\r\nAccept: application/json\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+    );
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("CDP: kirim {path} gagal: {e}"))?;
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 16384];
+    loop {
+        let n = stream
+            .read(&mut chunk)
+            .map_err(|e| format!("CDP: baca {path} gagal: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        if buf.len() + n > MAX_TARGET_LIST_BYTES + 16384 {
+            return Err("CDP: balasan debug melewati batas ukuran".into());
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if http_response_complete(&buf) {
+            break;
+        }
+    }
+    parse_target_list_http_response(&buf)
+}
+
+fn persen_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Daftar tab Chrome nyata dari /json/list (judul+URL bukti).
+pub fn daftar_tab_chrome() -> Result<Vec<CdpTarget>, String> {
+    parse_target_list(&fetch_target_list_body()?)
+}
+
+/// Host metadata/link-local yang SELALU ditolak untuk tab
+/// baru, siapa pun yang meminta (Bos langsung maupun
+/// langkah model): alamat metadata cloud dan link-local
+/// bukan tujuan browsing yang sah.
+fn host_metadata_atau_link_local(host: &str) -> bool {
+    let rendah = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if matches!(
+        rendah.as_str(),
+        "metadata.google.internal" | "metadata" | "instance-data" | "instance-data-compute"
+    ) {
+        return true;
+    }
+    match rendah.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4.is_link_local() || v4.octets() == [169, 254, 169, 254],
+        Ok(std::net::IpAddr::V6(v6)) => {
+            (v6.segments()[0] & 0xffc0) == 0xfe80
+                || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_link_local())
+        }
+        Err(_) => false,
+    }
+}
+
+/// Validasi URL tab baru Chrome. Aturan sama semua jalur:
+/// - `chrome://` hanya `chrome://extensions` persis;
+/// - metadata/link-local selalu ditolak;
+/// - URL berkredensial ditolak;
+/// - privat/loopback/CGNAT/ULA hanya bila Bos menyebut
+///   alamat persis di perintah langsung (`dari_model`
+///   false); langkah rencana model tidak pernah membuka
+///   alamat lokal/privat;
+/// - selain itu http/https publik dan `about:blank`.
+pub fn validasi_url_tab_baru(url: &str, dari_model: bool) -> Result<(), String> {
+    let url = url.trim();
+    if url.is_empty() || url.len() > 4096 || url.chars().any(|c| c.is_control() || c == ' ') {
+        return Err("URL tab kosong/terlalu panjang/berkarakter kontrol".into());
+    }
+    if url == "about:blank" || matches!(url, "chrome://extensions" | "chrome://extensions/") {
+        return Ok(());
+    }
+    let lower = url.to_ascii_lowercase();
+    if lower.starts_with("chrome://") || lower.starts_with("chrome-extension://") {
+        return Err(format!(
+            "URL internal Chrome selain chrome://extensions persis tidak dibuka: {url}"
+        ));
+    }
+    if !(lower.starts_with("https://") || lower.starts_with("http://")) {
+        return Err(format!("URL tab harus http/https eksplisit: {url}"));
+    }
+    let otoritas = url
+        .split_once("://")
+        .map(|(_, sisa)| sisa.split(['/', '?', '#']).next().unwrap_or(""))
+        .unwrap_or("");
+    if otoritas.contains('@') {
+        return Err("URL tab berkredensial (userinfo) tidak dibuka".into());
+    }
+    let Some((_, host, _port)) = crate::otak::urai_url(url) else {
+        return Err(format!("URL tab tidak terbaca host-nya: {url}"));
+    };
+    if host_metadata_atau_link_local(&host) {
+        return Err(format!(
+            "URL metadata/link-local tidak dibuka di tab Chrome: {host}"
+        ));
+    }
+    if dari_model
+        && !matches!(
+            crate::otak::kelas_host(&host),
+            crate::otak::KelasHost::Publik | crate::otak::KelasHost::NamaHost
+        )
+    {
+        return Err(format!(
+            "langkah model tidak membuka URL privat/loopback ({host}); alamat lokal hanya dari perintah Bos langsung yang menyebutnya persis"
+        ));
+    }
+    Ok(())
+}
+
+/// Buka tab baru ke URL atas perintah Bos langsung.
+pub fn buka_tab_chrome(url: &str) -> Result<CdpTarget, String> {
+    buka_tab_chrome_dari(url, false)
+}
+
+/// Buka tab baru; `dari_model` true untuk langkah rencana
+/// Otak AI (privat/loopback ditolak, lihat validasi).
+pub fn buka_tab_chrome_dari(url: &str, dari_model: bool) -> Result<CdpTarget, String> {
+    let url = url.trim();
+    validasi_url_tab_baru(url, dari_model)?;
+    let body = http_debug("PUT", &format!("/json/new?{}", persen_encode(url)))?;
+    let v = json::parse(&body)?;
+    let id = v
+        .get("id")
+        .and_then(json::Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let ws = v
+        .get("webSocketDebuggerUrl")
+        .and_then(json::Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if !ws.is_empty() {
+        validate_debug_ws_url(&ws)?;
+    }
+    Ok(CdpTarget {
+        id,
+        title: v
+            .get("title")
+            .and_then(json::Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        url: v
+            .get("url")
+            .and_then(json::Value::as_str)
+            .unwrap_or(url)
+            .to_string(),
+        ws_url: ws,
+    })
+}
+
+fn id_tab_sah(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Pindah ke tab (activate) lalu kembalikan bukti judul+URL.
+pub fn pindah_tab_chrome(id: &str) -> Result<String, String> {
+    if !id_tab_sah(id) {
+        return Err("id tab tidak sah".into());
+    }
+    http_debug("GET", &format!("/json/activate/{id}"))?;
+    let tabs = daftar_tab_chrome()?;
+    let t = tabs
+        .iter()
+        .find(|t| t.id == id)
+        .ok_or("tab tidak ditemukan sesudah activate")?;
+    Ok(format!("Tab aktif: {} — {}", t.title, t.url))
+}
+
+pub fn tutup_tab_chrome(id: &str) -> Result<String, String> {
+    if !id_tab_sah(id) {
+        return Err("id tab tidak sah".into());
+    }
+    let sebelum = daftar_tab_chrome()?;
+    let t = sebelum
+        .iter()
+        .find(|t| t.id == id)
+        .cloned()
+        .ok_or("tab tidak ditemukan")?;
+    http_debug("GET", &format!("/json/close/{id}"))?;
+    Ok(format!("Tab ditutup: {} — {}", t.title, t.url))
+}
+
+/// Origin YouTube persis yang boleh dikendalikan.
+pub fn origin_youtube_sah(origin: &str) -> bool {
+    matches!(
+        origin,
+        "https://www.youtube.com"
+            | "https://youtube.com"
+            | "https://m.youtube.com"
+            | "https://music.youtube.com"
+    )
+}
+
+/// Origin Gmail persis yang boleh dibaca/dikirimi.
+pub fn origin_gmail_sah(origin: &str) -> bool {
+    origin == "https://mail.google.com"
+}
+
+/// JS keadaan pemutar YouTube (tanpa aksi): bukti origin,
+/// paused, layar penuh, URL, judul.
+pub const JS_YOUTUBE_KEADAAN: &str = "(()=>{const v=document.querySelector('video');return JSON.stringify({origin:location.origin,ada_video:!!v,paused:v?v.paused:null,fullscreen:!!document.fullscreenElement,url:location.href,title:document.title})})()";
+
+/// JS YouTube: play/pause/fullscreen HANYA di origin
+/// YouTube persis. Fullscreen berarti masuk layar penuh
+/// (sudah penuh = tetap, tidak ditoggle keluar). Hasil JS
+/// ini BUKTI AWAL saja; pemanggil wajib menunggu dan
+/// membaca ulang keadaan akhir sebelum mengklaim berhasil.
+pub fn js_youtube(aksi: &str) -> Option<String> {
+    let inti = match aksi {
+        "play" => "const p=v.play();if(p&&p.catch)p.catch(()=>{});",
+        "pause" => "v.pause();",
+        "fullscreen" => "if(!document.fullscreenElement){const el=document.querySelector('.html5-video-player')||v;const p=el.requestFullscreen&&el.requestFullscreen();if(p&&p.catch)p.catch(()=>{});}",
+        _ => return None,
+    };
+    Some(format!(
+        "(()=>{{const sah=['https://www.youtube.com','https://youtube.com','https://m.youtube.com','https://music.youtube.com'].includes(location.origin);const v=document.querySelector('video');if(!sah||!v)return JSON.stringify({{ok:false,origin:location.origin,ada_video:!!v,url:location.href,title:document.title}});{inti}return JSON.stringify({{ok:true,origin:location.origin,paused:v.paused,fullscreen:!!document.fullscreenElement,url:location.href,title:document.title}})}})()"
+    ))
+}
+
+/// JS klik hasil pertama pencarian YouTube, hanya di
+/// halaman hasil origin YouTube persis.
+pub const JS_YOUTUBE_HASIL_PERTAMA: &str = "(()=>{const sah=['https://www.youtube.com','https://youtube.com','https://m.youtube.com'].includes(location.origin);if(!sah||location.pathname!=='/results')return JSON.stringify({ok:false,origin:location.origin,url:location.href});const a=document.querySelector('ytd-video-renderer a#video-title, ytd-video-renderer a[href^=\"/watch\"], a#video-title[href^=\"/watch\"]');if(!a)return JSON.stringify({ok:false,origin:location.origin,url:location.href,alasan:'hasil video pertama belum terbaca'});const judul=(a.textContent||'').trim();a.click();return JSON.stringify({ok:true,origin:location.origin,judul,url:location.href})})()";
+
+/// JS Gmail baca: HANYA origin mail.google.com persis;
+/// halaman lain yang kebetulan punya tr.zA tidak dibaca.
+pub const JS_GMAIL_BACA: &str = "(()=>{if(location.origin!=='https://mail.google.com')return JSON.stringify({ok:false,origin:location.origin,url:location.href,title:document.title,rows:[]});const rows=[...document.querySelectorAll('tr.zA')].slice(0,10).map(r=>(r.innerText||'').replace(/\\s+/g,' ').trim().slice(0,200));return JSON.stringify({ok:true,origin:location.origin,url:location.href,title:document.title,rows})})()";
+
+/// Validasi penerima Gmail: satu alamat email polos.
+pub fn penerima_gmail_sah(ke: &str) -> bool {
+    let ke = ke.trim();
+    if ke.is_empty() || ke.len() > 254 || ke.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let mut it = ke.split('@');
+    match (it.next(), it.next(), it.next()) {
+        (Some(lokal), Some(domain), None) => {
+            !lokal.is_empty()
+                && domain.contains('.')
+                && !domain.starts_with('.')
+                && !domain.ends_with('.')
+                && domain
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+        }
+        _ => false,
+    }
+}
+
+/// JS Gmail kirim tahap isi+klik: origin persis, compose
+/// wajib terbuka, draf yang sudah terisi TIDAK ditimpa
+/// (field terisi beda = gagal jujur), penerima/subjek/isi
+/// dibaca ulang sesudah diisi dan wajib cocok, tombol
+/// wajib teks persis Send/Kirim (bukan Kirim nanti/
+/// Schedule send) dan tunggal. Klik di sini belum bukti
+/// terkirim; pemanggil menunggu compose tertutup/toast.
+pub fn js_gmail_kirim(ke: &str, subjek: &str, isi: &str) -> String {
+    format!(
+        "(()=>{{const gagal=(alasan)=>JSON.stringify({{ok:false,alasan,origin:location.origin,url:location.href,title:document.title}});if(location.origin!=='https://mail.google.com')return gagal('bukan halaman Gmail (origin bukan mail.google.com)');const keEl=document.querySelector('input[name=\"to\"],textarea[name=\"to\"],[aria-label=\"To recipients\"],[aria-label=\"Penerima\"]');const subEl=document.querySelector('input[name=\"subjectbox\"]');const bodyEl=document.querySelector('div[aria-label=\"Message Body\"],div[aria-label=\"Isi pesan\"],div[g_editable=\"true\"]');if(!keEl||!bodyEl)return gagal('compose Gmail belum terbuka');const baca=(el)=>((el.value!==undefined?el.value:el.innerText)||'').replace(/\\s+/g,' ').trim();const mau={{ke:{},subjek:{},isi:{}}};const kini={{ke:baca(keEl),subjek:subEl?baca(subEl):'',isi:baca(bodyEl)}};const norm=(x)=>String(x).replace(/\\s+/g,' ').trim();if((kini.ke&&norm(kini.ke)!==norm(mau.ke))||(kini.subjek&&norm(kini.subjek)!==norm(mau.subjek))||(kini.isi&&norm(kini.isi)!==norm(mau.isi)))return gagal('compose sudah berisi draf lain; tidak ditimpa diam-diam');const set=(el,val)=>{{if(norm(baca(el))===norm(val))return;el.focus();document.execCommand('selectAll',false,null);document.execCommand('insertText',false,val);el.dispatchEvent(new Event('input',{{bubbles:true}}))}};set(keEl,mau.ke);if(subEl)set(subEl,mau.subjek);set(bodyEl,mau.isi);const ulang={{ke:baca(keEl),subjek:subEl?baca(subEl):'',isi:baca(bodyEl)}};if(!norm(ulang.ke).includes(norm(mau.ke)))return gagal('penerima tidak terbaca ulang sesudah diisi; tidak dikirim');if(subEl&&norm(ulang.subjek)!==norm(mau.subjek))return gagal('subjek tidak terbaca ulang sesudah diisi; tidak dikirim');if(norm(ulang.isi)!==norm(mau.isi))return gagal('isi tidak terbaca ulang sesudah diisi; tidak dikirim');const tombol=[...document.querySelectorAll('div[role=\"button\"],button')].filter(b=>{{const t=(b.innerText||b.getAttribute('aria-label')||'').replace(/\\s+/g,' ').trim();return t==='Send'||t==='Kirim'}});if(tombol.length===0)return gagal('tombol Kirim persis tidak ditemukan');if(tombol.length>1)return gagal('tombol Kirim ambigu (lebih dari satu)');tombol[0].click();return JSON.stringify({{ok:true,terklik:true,origin:location.origin,url:location.href,title:document.title}})}})()",
+        json::Value::Str(ke.to_string()).to_string_compact(),
+        json::Value::Str(subjek.to_string()).to_string_compact(),
+        json::Value::Str(isi.to_string()).to_string_compact(),
+    )
+}
+
+/// JS cek terkirim: compose tertutup atau toast terkirim
+/// terlihat di origin Gmail persis.
+pub const JS_GMAIL_CEK_TERKIRIM: &str = "(()=>{const compose=document.querySelector('div[aria-label=\"Message Body\"],div[aria-label=\"Isi pesan\"],div[g_editable=\"true\"]');const teks=(document.body?document.body.innerText:'');const toast=/Message sent|Pesan terkirim|Email sent/.test(teks);return JSON.stringify({origin:location.origin,compose_terbuka:!!compose,toast,url:location.href})})()";
+
+fn parse_bukti(s: &str) -> Result<json::Value, String> {
+    json::parse(s).map_err(|e| format!("bukti halaman tidak terbaca: {e}"))
+}
+
+impl<T: WsTransport> BrowserSession<T> {
+    /// Tunggu document.readyState complete (maks ~10 dtk),
+    /// kembalikan bukti judul+URL akhir.
+    pub fn tunggu_muat(&mut self) -> Result<String, String> {
+        for _ in 0..50 {
+            let v = self.client.evaluate(
+                "JSON.stringify({state:document.readyState,url:location.href,title:document.title})",
+            )?;
+            let s = v.as_str().unwrap_or("").to_string();
+            if s.contains("\"complete\"") {
+                return Ok(s);
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        Err("halaman belum selesai dimuat dalam 10 detik".into())
+    }
+
+    fn bukti_youtube(&mut self) -> Result<json::Value, String> {
+        let v = self.client.evaluate(JS_YOUTUBE_KEADAAN)?;
+        parse_bukti(v.as_str().unwrap_or(""))
+    }
+
+    /// Play/pause/fullscreen YouTube dengan verifikasi
+    /// keadaan AKHIR: origin persis, lalu tunggu sampai
+    /// paused/fullscreenElement benar-benar sesuai aksi.
+    /// Klaim ok hanya dari bacaan ulang itu.
+    pub fn youtube(&mut self, aksi: &str) -> Result<String, String> {
+        let js = js_youtube(aksi).ok_or_else(|| format!("aksi YouTube tidak dikenal: {aksi}"))?;
+        let awal = self.bukti_youtube()?;
+        let origin = awal
+            .get("origin")
+            .and_then(json::Value::as_str)
+            .unwrap_or("");
+        if !origin_youtube_sah(origin) {
+            return Err(format!(
+                "tab aktif bukan YouTube (origin {origin}); aksi {aksi} tidak dikirim"
+            ));
+        }
+        if awal.get("ada_video").and_then(json::Value::as_bool) != Some(true) {
+            return Err("tidak ada pemutar video di tab YouTube ini; aksi tidak dikirim".into());
+        }
+        let v = self.client.evaluate(&js)?;
+        self.actions_executed += 1;
+        let bukti = parse_bukti(v.as_str().unwrap_or(""))?;
+        if bukti.get("ok").and_then(json::Value::as_bool) != Some(true) {
+            return Err(format!(
+                "aksi YouTube {aksi} ditolak halaman: {}",
+                v.as_str().unwrap_or("")
+            ));
+        }
+        // Tunggu keadaan akhir (play/fullscreen asinkron).
+        let mut terakhir = String::new();
+        for _ in 0..25 {
+            std::thread::sleep(Duration::from_millis(200));
+            let keadaan = self.bukti_youtube()?;
+            terakhir = keadaan.to_string_compact();
+            let paused = keadaan.get("paused").and_then(json::Value::as_bool);
+            let penuh = keadaan
+                .get("fullscreen")
+                .and_then(json::Value::as_bool)
+                .unwrap_or(false);
+            let cocok = match aksi {
+                "play" => paused == Some(false),
+                "pause" => paused == Some(true),
+                "fullscreen" => penuh,
+                _ => false,
+            };
+            if cocok {
+                return Ok(format!(
+                    "YouTube {aksi} terverifikasi dari keadaan akhir: {terakhir}"
+                ));
+            }
+        }
+        Err(format!(
+            "YouTube {aksi} sudah dikirim tetapi keadaan akhir tidak terverifikasi dalam 5 detik: {terakhir}"
+        ))
+    }
+
+    /// Putar hasil pertama halaman pencarian YouTube yang
+    /// sedang terbuka di sesi ini, lalu verifikasi video
+    /// benar-benar berputar (paused == false).
+    pub fn youtube_putar_hasil_pertama(&mut self) -> Result<String, String> {
+        let _ = self.tunggu_muat();
+        let mut judul = String::new();
+        let mut terklik = false;
+        for _ in 0..25 {
+            let v = self.client.evaluate(JS_YOUTUBE_HASIL_PERTAMA)?;
+            let bukti = parse_bukti(v.as_str().unwrap_or(""))?;
+            if bukti.get("ok").and_then(json::Value::as_bool) == Some(true) {
+                judul = bukti
+                    .get("judul")
+                    .and_then(json::Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                terklik = true;
+                self.actions_executed += 1;
+                break;
+            }
+            let origin = bukti
+                .get("origin")
+                .and_then(json::Value::as_str)
+                .unwrap_or("");
+            if !origin.is_empty() && !origin_youtube_sah(origin) {
+                return Err(format!(
+                    "tab aktif bukan YouTube (origin {origin}); hasil pertama tidak diklik"
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        if !terklik {
+            return Err(
+                "baru sampai hasil pencarian YouTube; hasil video pertama belum terbaca untuk diklik, jadi video belum terputar"
+                    .into(),
+            );
+        }
+        // Halaman watch: tunggu pemutar, paksa play bila
+        // autoplay tertahan, verifikasi paused == false.
+        for putaran in 0..30 {
+            std::thread::sleep(Duration::from_millis(250));
+            if let Ok(keadaan) = self.bukti_youtube() {
+                if keadaan.get("paused").and_then(json::Value::as_bool) == Some(false) {
+                    return Ok(format!(
+                        "Selesai: video pertama diputar dan terverifikasi berputar: {judul} — {}",
+                        keadaan
+                            .get("url")
+                            .and_then(json::Value::as_str)
+                            .unwrap_or("")
+                    ));
+                }
+                if putaran == 8
+                    && keadaan.get("ada_video").and_then(json::Value::as_bool) == Some(true)
+                {
+                    let _ = self.youtube("play");
+                }
+            }
+        }
+        Err(format!(
+            "hasil pertama sudah dibuka ({judul}) tetapi keadaan berputar tidak terverifikasi; video mungkin tertahan autoplay"
+        ))
+    }
+
+    pub fn gmail_baca(&mut self) -> Result<String, String> {
+        let v = self.client.evaluate(JS_GMAIL_BACA)?;
+        let s = v.as_str().unwrap_or("").to_string();
+        let bukti = parse_bukti(&s)?;
+        let origin = bukti
+            .get("origin")
+            .and_then(json::Value::as_str)
+            .unwrap_or("");
+        if !origin_gmail_sah(origin) {
+            return Err(format!(
+                "tab aktif bukan Gmail (origin {origin}); kotak masuk tidak dibaca dari halaman lain"
+            ));
+        }
+        Ok(s)
+    }
+
+    pub fn gmail_kirim(&mut self, ke: &str, subjek: &str, isi: &str) -> Result<String, String> {
+        let ke = ke.trim();
+        if !penerima_gmail_sah(ke) {
+            return Err(format!(
+                "penerima email tidak sah: {ke:?}; format kirim gmail chrome <alamat> | <subjek> | <isi>"
+            ));
+        }
+        if subjek.trim().is_empty() || isi.trim().is_empty() {
+            return Err("subjek dan isi email wajib disebut; tidak dikirim".into());
+        }
+        let v = self.client.evaluate(&js_gmail_kirim(ke, subjek, isi))?;
+        let s = v.as_str().unwrap_or("").to_string();
+        let bukti = parse_bukti(&s)?;
+        if bukti.get("ok").and_then(json::Value::as_bool) != Some(true) {
+            let alasan = bukti
+                .get("alasan")
+                .and_then(json::Value::as_str)
+                .unwrap_or("alasan tidak terbaca");
+            return Err(format!("email tidak dikirim: {alasan}"));
+        }
+        self.actions_executed += 1;
+        // Klik bukan bukti terkirim: tunggu compose tertutup
+        // atau toast terkirim, baca ulang keadaannya.
+        let mut terakhir = String::new();
+        for _ in 0..25 {
+            std::thread::sleep(Duration::from_millis(200));
+            let cek = self.client.evaluate(JS_GMAIL_CEK_TERKIRIM)?;
+            let keadaan = parse_bukti(cek.as_str().unwrap_or(""))?;
+            terakhir = keadaan.to_string_compact();
+            let origin = keadaan
+                .get("origin")
+                .and_then(json::Value::as_str)
+                .unwrap_or("");
+            if !origin_gmail_sah(origin) {
+                return Err(format!(
+                    "halaman berpindah dari Gmail sesudah klik Kirim (origin {origin}); terkirim tidak terverifikasi"
+                ));
+            }
+            let compose_terbuka = keadaan
+                .get("compose_terbuka")
+                .and_then(json::Value::as_bool)
+                .unwrap_or(true);
+            let toast = keadaan
+                .get("toast")
+                .and_then(json::Value::as_bool)
+                .unwrap_or(false);
+            if toast || !compose_terbuka {
+                return Ok(format!(
+                    "Selesai: email ke {ke} terkirim dan terverifikasi (compose tertutup/toast terkirim): {terakhir}"
+                ));
+            }
+        }
+        Err(format!(
+            "tombol Kirim sudah diklik tetapi compose masih terbuka tanpa toast terkirim dalam 5 detik; email belum terverifikasi terkirim: {terakhir}"
+        ))
+    }
+}

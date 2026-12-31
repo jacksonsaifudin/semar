@@ -1,0 +1,18 @@
+<!doctype html><html lang="id"><meta charset="utf-8">
+<title>SEMAR Jembatan Chrome</title>
+<body style="font-family:sans-serif;max-width:520px;margin:40px auto;line-height:1.5">
+<h2>SEMAR Jembatan Chrome</h2>
+<p>Port panel SEMAR berubah tiap SEMAR dimulai (port acak),
+jadi tidak ada port bawaan. Cara mengisi:</p>
+<ol>
+<li>Buka panel SEMAR, klik tombol <b>Token Ekstensi Chrome</b>.</li>
+<li>Salin <b>port</b> dan <b>token ekstensi</b> yang tampil ke kolom di bawah.</li>
+<li>Klik Simpan. Ulangi bila SEMAR dimulai ulang (port/token berganti).</li>
+</ol>
+<p>Token ekstensi ini <b>bukan token panel</b>: ia hanya bisa
+mengambil perintah ekstensi dan melapor hasil ke 127.0.0.1,
+tidak bisa memerintah SEMAR. Token hanya disimpan di Chrome ini.</p>
+<label>Port <input id="port" type="number" min="1" max="65535" placeholder="dari panel SEMAR"></label><br><br>
+<label>Token ekstensi <input id="token" type="password" size="48" placeholder="dari tombol Token Ekstensi Chrome"></label><br><br>
+<button id="simpan">Simpan</button> <span id="ok"></span>
+<script src="options.js"></script></body></html>
