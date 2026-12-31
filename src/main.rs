@@ -1431,6 +1431,16 @@ fn install_stop_handler() -> Arc<std::sync::atomic::AtomicBool> {
 }
 
 fn cmd_serve(args: &[String]) -> Result<(), String> {
+    // Penangan Ctrl+C dipasang PERTAMA, sebelum kunci instans,
+    // token sesi, sidecar, dan pembukaan browser: SIGINT yang
+    // tiba di jendela penyiapan itu dulu membunuh proses dengan
+    // aksi bawaan (status bukan sukses, kunci+token tertinggal)
+    // karena handler baru dipasang tepat sebelum serve_until,
+    // padahal token sesi sudah terlihat pengamat luar (cacat
+    // loop putaran 39). Bendera yang menyala selama penyiapan
+    // membuat serve_until langsung berhenti dan Drop kunci
+    // membersihkan seperti Ctrl+C biasa.
+    let stop = install_stop_handler();
     let mut sandbox_dir: Option<PathBuf> = None;
     let mut mandor_url: Option<String> = None;
     let mut mandor_token_file: Option<String> = None;
@@ -1607,7 +1617,6 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     // Token sesi disimpan di folder kunci supaya klik ulang bisa
     // membuka panel ini; ikut terhapus saat SEMAR berhenti.
     let _ = instance_lock.write_session_token(server.token(), server.port());
-    println!("SEMAR berjalan, Bos.");
     // Sidecar llama-server otomatis: bila folder runtime di
     // sebelah semar(.exe) berisi llama-server + model .gguf,
     // nyalakan di 127.0.0.1 dan pakai sebagai guru lokal
@@ -1672,7 +1681,12 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
         }
     };
     println!("Tekan Ctrl+C untuk berhenti.");
-    let stop = install_stop_handler();
+    // Baris kesiapan dicetak paling akhir sesudah semua pesan
+    // startup: pembaca yang berhenti di baris ini (tes kunci
+    // instans, pengawas proses) tidak menutup pipa sebelum
+    // pesan lain tercetak dan membunuh SEMAR lewat panik
+    // println pipa-tertutup di tengah startup.
+    println!("SEMAR berjalan, Bos.");
     server.serve_until(stop);
     drop(sidecar);
     drop(instance_lock);
@@ -1709,6 +1723,60 @@ impl Launcher for RecordingLauncher {
             .unwrap_or_else(|e| e.into_inner())
             .push(format!("url {url}"));
         Ok(())
+    }
+}
+
+/// Desktop demo: tidak memanggil alat eksternal apa pun
+/// (xdotool/pactl/tangkapan layar masing-masing bisa menunggu
+/// sampai batas alat bantu di mesin terbebani, dan demo pernah
+/// melewati 30 detik karenanya). Demo membuktikan klasifikasi
+/// dan mesin, bukan backend desktop mesin ini.
+struct DemoDesktop;
+
+impl semar::desktop::Desktop for DemoDesktop {
+    fn keyboard_guard(&self) -> Result<(), String> {
+        Ok(())
+    }
+    fn pointer_guard(&self) -> Result<(), String> {
+        Ok(())
+    }
+    fn type_text(&self, _text: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn press_key(&self, _combo: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn move_mouse(&self, _x: i32, _y: i32) -> Result<(), String> {
+        Ok(())
+    }
+    fn click_mouse(
+        &self,
+        _button: semar::desktop::MouseButton,
+        _count: u32,
+        _at: Option<(i32, i32)>,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+    fn scroll(&self, _clicks: i32) -> Result<(), String> {
+        Ok(())
+    }
+    fn focus_app(&self, _name: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn close_app(&self, _name: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn volume(&self, _action: semar::desktop::VolumeAction) -> Result<(), String> {
+        Ok(())
+    }
+    fn open_settings(&self, _page: semar::desktop::SettingsPage) -> Result<(), String> {
+        Ok(())
+    }
+    fn windows(&self) -> Result<Vec<semar::desktop_state::WindowSnapshot>, String> {
+        Ok(Vec::new())
+    }
+    fn elements(&self) -> Result<Vec<semar::desktop_state::ElementSnapshot>, String> {
+        Ok(Vec::new())
     }
 }
 
@@ -1796,6 +1864,20 @@ fn cmd_mandor(args: &[String]) -> Result<(), String> {
     let sandbox = Sandbox::open(&sandbox_dir)?;
     let engine = Engine::new(sandbox, apps, Box::new(SystemLauncher))?;
     catalog.apply(&engine)?;
+    // Guru siap ditentukan SEBELUM handle_command supaya
+    // gerbang routing ambigu (bank contoh keyakinan rendah,
+    // termasuk segmen majemuk) tahu planner tersedia dan
+    // tidak mengeksekusi tebakan lokal. Sidecar hanya
+    // dideteksi (belum dinyalakan) di titik ini.
+    let otak_store = Arc::new(OtakStore::new(OtakStore::default_path()));
+    let sidecar_siap = matches!(
+        semar::sidecar::deteksi_dari(&semar::sidecar::folder_exe(), &|k| {
+            std::env::var(k).ok()
+        }),
+        semar::sidecar::Deteksi::Siap { .. }
+    );
+    let guru_siap_awal = config.is_some() || otak_store.status().has_key || sidecar_siap;
+    engine.set_planner_tersedia(guru_siap_awal);
     // Otak lokal dulu, sesuai bantuan CLI: perintah persis,
     // fuzzy, majemuk, follow-up, dan bahasa bebas yang bisa
     // ditafsir lokal selesai tanpa guru. Guru hanya bila lokal
@@ -1809,7 +1891,6 @@ fn cmd_mandor(args: &[String]) -> Result<(), String> {
         }
         return Ok(());
     }
-    let otak_store = Arc::new(OtakStore::new(OtakStore::default_path()));
     // Sidecar llama-server otomatis: bila folder runtime di
     // sebelah semar(.exe) berisi llama-server + model .gguf,
     // nyalakan di 127.0.0.1 dan pakai sebagai guru lokal
@@ -1941,11 +2022,16 @@ fn cmd_demo() -> Result<(), String> {
 
 fn run_demo(dir: &Path) -> Result<(), String> {
     let sandbox = Sandbox::open(dir)?;
-    // Aplikasi terdaftar contoh = biner SEMAR sendiri: ada di semua
-    // platform (tidak ada /bin/true di Windows) dan launcher
-    // pencatat demo tidak pernah benar-benar meluncurkannya.
-    let contoh = std::env::current_exe()
-        .map_err(|e| format!("tidak bisa menentukan path biner SEMAR sendiri: {e}"))?;
+    // Aplikasi contoh = berkas kecil di sandbox demo. Launcher
+    // pencatat tidak pernah meluncurkannya. Dulu contoh menunjuk
+    // biner SEMAR sendiri; pin identitas meng-hash seluruh biner
+    // (±93 MB di debug) sehingga demo melewati 30 detik di mesin
+    // terbebani (cacat Michael putaran 33).
+    let contoh = dir.join("contoh-app.bin");
+    std::fs::write(&contoh, b"aplikasi contoh demo SEMAR\n")
+        .map_err(|e| format!("tidak bisa membuat aplikasi contoh demo: {e}"))?;
+    let contoh = std::fs::canonicalize(&contoh)
+        .map_err(|e| format!("tidak bisa menentukan path aplikasi contoh demo: {e}"))?;
     let mut apps = BTreeMap::new();
     apps.insert(
         "contoh".to_string(),
@@ -1955,7 +2041,13 @@ fn run_demo(dir: &Path) -> Result<(), String> {
         },
     );
     let launcher = RecordingLauncher::default();
-    let engine = Engine::new(sandbox, apps, Box::new(launcher.clone()))?;
+    let engine = Engine::with_desktop_discover(
+        sandbox,
+        apps,
+        Box::new(launcher.clone()),
+        Box::new(DemoDesktop),
+        false,
+    )?;
 
     let check = |label: &str, ok: bool| -> Result<(), String> {
         println!("[{}] {label}", if ok { "OK" } else { "GAGAL" });
@@ -2117,7 +2209,18 @@ fn run_demo(dir: &Path) -> Result<(), String> {
             })
         }
     }
-    let (plan, validated) = fetch_plan(&engine, &DemoPlanner, "siapkan catatan")?;
+    // Demo sandbox: planner contoh lokal, privasi dimatikan
+    // eksplisit di sandbox sementara ini saja.
+    engine.handle_command("mode privasi mati");
+    // Tujuan demo eksplisit kata kerja + objek persisnya,
+    // sama seperti perintah Bos sungguhan: whitelist niat
+    // rencana hanya meloloskan langkah buat file yang
+    // memang diminta eksplisit.
+    let (plan, validated) = fetch_plan(
+        &engine,
+        &DemoPlanner,
+        "buatkan file rencana.txt isi dari Otak AI lalu tampilkan status",
+    )?;
     println!("{}", plan_display(&plan, &validated));
     let report = execute_plan(&engine, &plan)?;
     println!("{}", report.display());
@@ -2219,6 +2322,7 @@ fn cmd_routing(args: &[String]) -> Result<(), String> {
                 hash_konteks: "0".repeat(32),
                 ack_sesi: "0".repeat(32),
                 konteks: Default::default(),
+                prompt_mandiri: String::new(),
             };
             (
                 tier.label(),

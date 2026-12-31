@@ -118,8 +118,10 @@ fn kupas_di_chrome(isi: &str) -> String {
     }
 }
 
-/// Enkode kueri untuk URL pencarian.
-fn encode_kueri(kueri: &str) -> String {
+/// Enkode kueri untuk URL pencarian: satu encoder bersama
+/// semua jalur (pola, jembatan Chrome) supaya `&`, `#`, `+`,
+/// dan spasi tidak pernah mengubah arti URL.
+pub fn encode_kueri(kueri: &str) -> String {
     let mut out = String::new();
     for b in kueri.bytes() {
         match b {
@@ -222,6 +224,502 @@ fn objek_langsung_mesin(teks: &str) -> bool {
     langsung || ulang_mesin
 }
 
+/// Kirim email alami terstruktur -> langkah kanonik
+/// `kirim gmail chrome <alamat> | <subjek> | <isi>`.
+/// Bentuk yang diterima:
+/// - kirim email/gmail/surel ke <alamat> subjek <s> isi <i>
+/// - kirim email ke <alamat> dengan subjek <s> isi <i>
+/// - kirim email ke <alamat> | <subjek> | <isi>
+/// - email ke <alamat> subjek <s> isi <i>
+///
+/// Alamat wajib berbentuk alamat email; subjek/isi wajib
+/// disebut. Kurang bagian tetap dikenali sebagai maksud
+/// kirim (langkah penanda `kirim gmail chrome`) supaya
+/// mesin meminta formatnya, bukan menebak penerima/isi.
+fn pola_kirim_email(mentah: &str, urutan: &[&str]) -> Option<TafsirPola> {
+    let maksud_kirim = (matches!(urutan.first(), Some(&"kirim"))
+        && urutan
+            .iter()
+            .take(3)
+            .any(|k| matches!(*k, "email" | "gmail" | "surel")))
+        || (matches!(urutan.first(), Some(&"email" | &"gmail" | &"surel"))
+            && urutan.get(1) == Some(&"ke"));
+    if !maksud_kirim {
+        return None;
+    }
+    let kurang = || satu("kirim gmail chrome".into(), 90, "kirim_gmail_kurang");
+    let lower = mentah.to_ascii_lowercase();
+    let Some(pos_ke) = lower.find(" ke ") else {
+        return kurang();
+    };
+    let sesudah_ke = mentah[pos_ke + 4..].trim();
+    let mut bagian = sesudah_ke.splitn(2, char::is_whitespace);
+    let alamat = bagian
+        .next()
+        .unwrap_or("")
+        .trim_matches(|c| matches!(c, ',' | ';'));
+    let sisa = bagian.next().unwrap_or("").trim();
+    let alamat_sah = {
+        let mut it = alamat.split('@');
+        matches!((it.next(), it.next(), it.next()), (Some(lokal), Some(domain), None)
+            if !lokal.is_empty()
+                && domain.contains('.')
+                && !domain.starts_with('.')
+                && !domain.ends_with('.')
+                && alamat.chars().all(|c| !c.is_whitespace() && c != '|' && c != '<' && c != '>'))
+    };
+    if !alamat_sah {
+        return kurang();
+    }
+    // Bentuk pipa: | subjek | isi
+    if let Some(pipa) = sisa.strip_prefix('|') {
+        let mut it = pipa.splitn(2, '|');
+        let subjek = it.next().unwrap_or("").trim();
+        let isi = it.next().unwrap_or("").trim();
+        if subjek.is_empty() || isi.is_empty() {
+            return kurang();
+        }
+        return satu(
+            format!("kirim gmail chrome {alamat} | {subjek} | {isi}"),
+            92,
+            "kirim_gmail",
+        );
+    }
+    // Bentuk kata: [dengan] subjek/judul <s> isi <i>
+    let sisa_lower = sisa.to_ascii_lowercase();
+    let subjek_awal = ["dengan subjek ", "subjek ", "subjek: ", "judul ", "judul: "]
+        .iter()
+        .find_map(|awalan| sisa_lower.strip_prefix(awalan).map(|_| awalan.len()));
+    let Some(awal) = subjek_awal else {
+        return kurang();
+    };
+    let sesudah_subjek = &sisa[awal..];
+    let sesudah_lower = sesudah_subjek.to_ascii_lowercase();
+    let Some(pos_isi) = [" isi ", " isi: ", ", isi ", ", isi: "]
+        .iter()
+        .filter_map(|penanda| sesudah_lower.find(penanda).map(|pos| (pos, penanda.len())))
+        .min_by_key(|(pos, _)| *pos)
+    else {
+        return kurang();
+    };
+    let subjek = sesudah_subjek[..pos_isi.0].trim().trim_end_matches(',');
+    let isi = sesudah_subjek[pos_isi.0 + pos_isi.1..].trim();
+    if subjek.is_empty() || isi.is_empty() {
+        return kurang();
+    }
+    satu(
+        format!("kirim gmail chrome {alamat} | {subjek} | {isi}"),
+        92,
+        "kirim_gmail",
+    )
+}
+
+/// Pola Chrome/YouTube/ekstensi/situs umum. Langkah kanoniknya
+/// sengaja berbentuk persis yang dikenali mesin: situs dibuka
+/// sebagai `buka <url>` (mesin membukanya di Chrome profil
+/// terakhir), bentuk Edge dan ekstensi disebut eksplisit di
+/// langkahnya, dan kendali video memakai tombol pemutar
+/// YouTube (`k`/`f`/panah/`shift+n`/`alt+left`), bukan tombol
+/// media/volume sistem.
+fn tafsir_chrome_youtube(teks: &str) -> Option<TafsirPola> {
+    let mentah = teks.trim().trim_end_matches(['.', '!', '?']).trim();
+    let lower = mentah.to_ascii_lowercase();
+    // Bentuk mentah halaman ekstensi: hanya URL internal persis
+    // ini; `chrome://` lain tidak pernah lolos dari pola bebas.
+    if matches!(
+        lower.as_str(),
+        "buka chrome://extensions" | "buka chrome://extensions/"
+    ) {
+        return satu(
+            "buka halaman ekstensi chrome".into(),
+            95,
+            "ekstensi_halaman",
+        );
+    }
+    if lower.contains("chrome://") {
+        return None;
+    }
+    // Token mentah (tanpa stemming) minus kata sopan/panggilan,
+    // supaya nama situs dan kata perintah dinilai persis.
+    let kata: Vec<String> = token(teks)
+        .into_iter()
+        .filter(|t| {
+            !matches!(
+                t.as_str(),
+                "tolong" | "dong" | "ya" | "semar" | "please" | "hei" | "halo" | "oke" | "coba"
+            )
+        })
+        .collect();
+    if kata.is_empty() {
+        return None;
+    }
+    let urutan: Vec<&str> = kata.iter().map(String::as_str).collect();
+
+    // --- Aktifkan ekstensi [nama] ---
+    if urutan.len() >= 2
+        && matches!(urutan[0], "aktifkan" | "nyalakan" | "hidupkan")
+        && urutan[1] == "ekstensi"
+    {
+        // Nama ekstensi diambil dari teks asli (huruf aslinya
+        // dipertahankan untuk pencocokan nama kartu).
+        let nama = sisa_sesudah(
+            teks,
+            &[
+                "aktifkan ekstensi",
+                "nyalakan ekstensi",
+                "hidupkan ekstensi",
+            ],
+        )
+        .map(|n| {
+            n.trim()
+                .trim_end_matches(['.', '!', '?'])
+                .trim()
+                .to_string()
+        })
+        .filter(|n| !n.is_empty());
+        return match nama.as_deref() {
+            None => satu("aktifkan ekstensi".into(), 94, "ekstensi_aktifkan"),
+            Some(nama)
+                if matches!(
+                    nama.to_ascii_lowercase().as_str(),
+                    "semua"
+                        | "semua yang nonaktif"
+                        | "yang nonaktif"
+                        | "yang mati"
+                        | "di chrome"
+                        | "chrome"
+                ) =>
+            {
+                satu("aktifkan ekstensi".into(), 94, "ekstensi_aktifkan")
+            }
+            Some(nama) => {
+                let nama = nama
+                    .strip_suffix(" di chrome")
+                    .or_else(|| nama.strip_suffix(" di Chrome"))
+                    .unwrap_or(nama)
+                    .trim();
+                if nama.is_empty() || nama.len() > 128 {
+                    return None;
+                }
+                satu(format!("aktifkan ekstensi {nama}"), 94, "ekstensi_aktifkan")
+            }
+        };
+    }
+
+    // --- Halaman ekstensi ---
+    if matches!(
+        urutan.as_slice(),
+        ["buka", "halaman", "ekstensi"]
+            | ["buka", "halaman", "ekstensi", "chrome"]
+            | ["buka", "ekstensi", "chrome"]
+            | ["buka", "ekstensi"]
+            | ["tampilkan", "ekstensi"]
+            | ["tampilkan", "ekstensi", "chrome"]
+            | ["tampilkan", "halaman", "ekstensi", "chrome"]
+    ) {
+        return satu(
+            "buka halaman ekstensi chrome".into(),
+            94,
+            "ekstensi_halaman",
+        );
+    }
+
+    // --- Cari di YouTube: dua bentuk, kueri wajib ada ---
+    if urutan.first() == Some(&"cari") && urutan.contains(&"youtube") {
+        let kueri = if lower.contains("cari di youtube") {
+            sisa_sesudah(teks, &["cari di youtube"])
+        } else if urutan.len() >= 4 && urutan[urutan.len() - 2..] == ["di", "youtube"] {
+            sisa_sesudah(teks, &["cari"]).and_then(|sisa| {
+                let sisa_lower = sisa.to_ascii_lowercase();
+                sisa_lower
+                    .rfind(" di youtube")
+                    .map(|pos| sisa[..pos].trim().to_string())
+            })
+        } else {
+            None
+        };
+        if let Some(kueri) = kueri {
+            let kueri = kueri.trim().trim_end_matches(['.', '!', '?']).trim();
+            if !kueri.is_empty()
+                && !matches!(
+                    kueri.to_ascii_lowercase().as_str(),
+                    "youtube" | "di youtube"
+                )
+            {
+                return satu(
+                    format!(
+                        "buka https://www.youtube.com/results?search_query={}",
+                        encode_kueri(kueri)
+                    ),
+                    92,
+                    "cari_youtube",
+                );
+            }
+        }
+        // Kueri kosong: pola penanda supaya mesin menjawab
+        // lokal "kueri belum disebut", bukan membuka pencarian
+        // kosong dan bukan lari ke guru/pola lain.
+        return satu("cari di youtube".into(), 90, "cari_youtube_kosong");
+    }
+
+    // --- Putar/tonton video YouTube: buka hasil pencarian
+    // bersih; SEMAR tidak mengklaim video langsung terputar
+    // sebelum bukti CDP. ---
+    if matches!(urutan[0], "putar" | "putarkan" | "tonton" | "mainkan")
+        && urutan.contains(&"youtube")
+    {
+        let mut kueri =
+            sisa_sesudah(teks, &["putarkan", "putar", "tonton", "mainkan"]).unwrap_or_default();
+        for awalan in ["video ", "lagu ", "musik "] {
+            if let Some(sisa) = kueri.to_ascii_lowercase().strip_prefix(awalan) {
+                kueri = kueri[kueri.len() - sisa.len()..].to_string();
+                break;
+            }
+        }
+        let rendah = kueri.to_ascii_lowercase();
+        if let Some(pos) = rendah.rfind(" di youtube") {
+            kueri = kueri[..pos].trim().to_string();
+        }
+        let kueri = kueri.trim().trim_end_matches(['.', '!', '?']).trim();
+        if !kueri.is_empty() {
+            // Bukan sekadar membuka hasil pencarian: langkah
+            // kanonik ini memilih hasil pertama lalu
+            // memverifikasi video benar-benar berputar, atau
+            // menjawab jujur baru sampai hasil pencarian.
+            return satu(format!("putar youtube chrome {kueri}"), 92, "putar_youtube");
+        }
+        return satu("buka https://www.youtube.com".into(), 90, "putar_youtube");
+    }
+
+    // --- Kirim email terstruktur ---
+    // "kirim email ke <alamat> subjek <subjek> isi <isi>"
+    // (juga bentuk pipa). Kurang bagian = langkah penanda
+    // supaya mesin menjawab formatnya jujur, bukan None
+    // yang lari ke guru dan bukan kirim tebakan.
+    if let Some(tafsir) = pola_kirim_email(mentah, &urutan) {
+        return Some(tafsir);
+    }
+
+    // --- Gmail/email alami: baca lewat jembatan Chrome,
+    // isi email tidak masuk log. Hanya bila maksud UTAMA
+    // memang membaca: kata kerja dominan lain (hapus/catat/
+    // ketik/balas/...) atau rangkaian majemuk ("baca gmail
+    // lalu hapus") bukan baca-saja — pola ini diam supaya
+    // jalur majemuk/pola lain menangani maksud sebenarnya.
+    let ada_email = urutan
+        .iter()
+        .any(|k| matches!(*k, "gmail" | "email" | "surel"));
+    let dominan_lain = urutan.iter().any(|k| {
+        matches!(
+            *k,
+            "hapus"
+                | "hapuskan"
+                | "buang"
+                | "catat"
+                | "catatkan"
+                | "ketik"
+                | "ketikkan"
+                | "tulis"
+                | "ingatkan"
+                | "arsip"
+                | "arsipkan"
+                | "tandai"
+                | "balas"
+                | "teruskan"
+                | "unduh"
+                | "cetak"
+                | "pindah"
+                | "pindahkan"
+                | "simpan"
+                | "lalu"
+                | "kemudian"
+                | "sekalian"
+        )
+    });
+    if ada_email && !dominan_lain {
+        let kerja_baca = matches!(
+            urutan[0],
+            "baca" | "cek" | "lihat" | "periksa" | "tampilkan" | "bukakan"
+        );
+        let bentuk_baca = (kerja_baca && (ada_email || lower.contains("kotak masuk")))
+            || (matches!(urutan[0], "gmail" | "email" | "surel")
+                && urutan
+                    .get(1)
+                    .is_some_and(|k| matches!(*k, "baca" | "cek" | "lihat" | "masuk")))
+            || (matches!(urutan[0], "apa" | "ada") && urutan.contains(&"masuk"));
+        if bentuk_baca {
+            return satu("baca gmail chrome".into(), 92, "baca_gmail");
+        }
+    }
+
+    // --- Situs umum: buka <situs> [di chrome|di edge] ---
+    if matches!(urutan[0], "buka" | "bukakan" | "bukain" | "kunjungi") && urutan.len() >= 2 {
+        let mut inti = &urutan[1..];
+        let mut browser = "chrome";
+        if inti.len() >= 3 && inti[inti.len() - 2] == "di" {
+            match inti[inti.len() - 1] {
+                "chrome" => inti = &inti[..inti.len() - 2],
+                "edge" => {
+                    browser = "edge";
+                    inti = &inti[..inti.len() - 2];
+                }
+                _ => {}
+            }
+        }
+        let url = match inti {
+            ["youtube"] => Some("https://www.youtube.com"),
+            ["google"] => Some("https://www.google.com"),
+            ["wikipedia"] => Some("https://id.wikipedia.org"),
+            ["gmail"] => Some("https://mail.google.com"),
+            ["maps"] | ["google", "maps"] => Some("https://www.google.com/maps"),
+            ["whatsapp", "web"] => Some("https://web.whatsapp.com"),
+            _ => None,
+        };
+        if let Some(url) = url {
+            return if browser == "edge" {
+                satu(format!("buka {url} di edge"), 94, "situs_edge")
+            } else {
+                satu(format!("buka {url}"), 94, "situs_chrome")
+            };
+        }
+        // Domain telanjang: "buka youtube.com" tokennya pecah
+        // jadi youtube/com, jadi nilai dari teks mentah.
+        // Bentuknya ketat: satu kata domain ber-TLD huruf.
+        let kata_mentah: Vec<&str> = lower.split_whitespace().collect();
+        if kata_mentah.len() == 2 && matches!(kata_mentah[0], "buka" | "bukakan" | "kunjungi") {
+            let domain = kata_mentah[1].trim_end_matches('/');
+            let sah = domain.len() >= 4
+                && domain.contains('.')
+                && !domain.starts_with('.')
+                && !domain.ends_with('.')
+                && domain
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+                && domain.rsplit('.').next().is_some_and(|tld| {
+                    tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic())
+                });
+            if sah {
+                let host = if domain.matches('.').count() == 1 {
+                    format!("www.{domain}")
+                } else {
+                    domain.to_string()
+                };
+                return satu(format!("buka https://{host}"), 94, "domain_telanjang");
+            }
+        }
+    }
+
+    // --- Kendali video YouTube ---
+    // Sufiks konteks "youtube"/"di youtube" boleh ikut.
+    let mut inti = urutan.as_slice();
+    if inti.len() >= 3 && inti[inti.len() - 2..] == ["di", "youtube"] {
+        inti = &inti[..inti.len() - 2];
+    } else if inti.len() >= 2 && inti[inti.len() - 1] == "youtube" {
+        inti = &inti[..inti.len() - 1];
+    }
+    match inti {
+        ["putar", "video"] | ["jeda", "video"] | ["putar", "jeda", "video"] => {
+            return satu("tekan k".into(), 92, "youtube_putar_jeda");
+        }
+        ["layar", "penuh"] | ["fullscreen"] => {
+            return satu("tekan f".into(), 92, "youtube_layar_penuh");
+        }
+        ["keluar", "layar", "penuh"] => {
+            return satu("tekan esc".into(), 92, "youtube_layar_penuh_keluar");
+        }
+        ["video", "berikutnya"] | ["video", "selanjutnya"] => {
+            return satu("tekan shift+n".into(), 92, "youtube_video_berikutnya");
+        }
+        ["kembali"] | ["kembali", "di", "chrome"] => {
+            return satu("tekan alt+left".into(), 90, "youtube_kembali");
+        }
+        _ => {}
+    }
+    // Volume pemutar: wajib menyebut video/youtube supaya tidak
+    // tertukar volume sistem ("besarkan volume" tetap sistem).
+    if inti.contains(&"volume")
+        && (inti.contains(&"video") || inti.contains(&"youtube"))
+        && inti.len() <= 5
+    {
+        if inti
+            .iter()
+            .any(|t| matches!(*t, "naik" | "naikkan" | "besarkan" | "tambah" | "keraskan"))
+        {
+            return satu("tekan up".into(), 92, "youtube_volume_naik");
+        }
+        if inti.iter().any(|t| {
+            matches!(
+                *t,
+                "turun" | "turunkan" | "kecilkan" | "kurang" | "pelankan"
+            )
+        }) {
+            return satu("tekan down".into(), 92, "youtube_volume_turun");
+        }
+    }
+    None
+}
+
+/// Kalimat hitung yang tidak boleh jadi aksi file/aplikasi:
+/// konversi satuan/suhu ("ubah 30 Celsius ke Fahrenheit",
+/// "konversikan 5 km ke meter"), urutkan angka, dan bulatkan
+/// desimal. Kata kerja "ubah/ganti" di kalimat konversi bukan
+/// perintah mengubah berkas; kalimatnya jatuh ke hitung lokal
+/// yang menjawabnya, jadi pola wajib diam (None).
+///
+/// Penentunya penafsir hitung sendiri, bukan daftar satuan
+/// duplikat di sini: bila konversi lokal bisa menjawabnya,
+/// itu soal hitung. Bingkai isi bebas dikecualikan karena
+/// frasa konversi di dalamnya adalah isi yang diketik/dicatat
+/// atau label pengingat ("ketik \"ubah 30 celsius ...\"",
+/// "catat 30 celsius ke fahrenheit"), dan objek file/nama
+/// eksplisit dikecualikan supaya ganti nama berkas yang
+/// kebetulan bernama satuan ("ganti nama celsius.txt menjadi
+/// fahrenheit.txt") tetap jalan.
+fn kalimat_hitung_bukan_aksi(teks: &str) -> bool {
+    if teks_kutip(teks).is_some() {
+        return false;
+    }
+    let kata = token(teks);
+    let ada = |dicari: &[&str]| kata.iter().any(|t| dicari.contains(&t.as_str()));
+    if ada(&[
+        "ketik",
+        "ketikkan",
+        "ketikin",
+        "tulis",
+        "tuliskan",
+        "tulisin",
+        "catat",
+        "catatkan",
+        "catetin",
+        "catatan",
+        "memo",
+        "ingatkan",
+        "ingetin",
+        "pengingat",
+        "file",
+        "berkas",
+        "folder",
+        "dokumen",
+        "nama",
+    ]) {
+        return false;
+    }
+    if crate::hitung::konversi(teks).is_some() {
+        return true;
+    }
+    // Urutkan/bulatkan hanya hitungan bila penafsir hitung
+    // mengakuinya ("urutkan berkas di folder unduhan" dan
+    // "bulatkan adonan" bukan soal angka).
+    ada(&[
+        "urutkan",
+        "urutkanlah",
+        "mengurutkan",
+        "bulatkan",
+        "bulatkanlah",
+        "pembulatan",
+    ]) && crate::hitung::tampak_hitung(teks)
+}
+
 /// Tafsir satu kalimat bebas menjadi langkah kanonik.
 /// `apps` = aplikasi terdaftar yang boleh dibuka.
 pub fn tafsir_pola(teks: &str, apps: &BTreeSet<String>) -> Option<TafsirPola> {
@@ -232,7 +730,18 @@ pub fn tafsir_pola(teks: &str, apps: &BTreeSet<String>) -> Option<TafsirPola> {
     }
     // Metakarakter shell bukan bahasa bebas: jangan tafsirkan
     // sebagian ("daftar file | sh" bukan perintah daftar file).
+    // Pengecualian tunggal: kirim email terstruktur bentuk
+    // pipa ("kirim email ke a@b.id | subjek | isi") — pipa di
+    // sana pemisah field email, bukan shell.
     if teks.contains(['|', ';', '&', '$', '`', '<', '>']) {
+        let kirim_pipa = teks.contains('|')
+            && !teks.contains([';', '&', '$', '`', '<', '>'])
+            && ["kirim email ", "kirim gmail ", "kirim surel "]
+                .iter()
+                .any(|awalan| lower.starts_with(awalan));
+        if kirim_pipa {
+            return tafsir_chrome_youtube(teks);
+        }
         return None;
     }
     // Negasi perintah: jangan pernah jalankan kebalikannya.
@@ -276,6 +785,13 @@ pub fn tafsir_pola(teks: &str, apps: &BTreeSet<String>) -> Option<TafsirPola> {
                 .iter()
                 .any(|t| matches!(t.as_str(), "gimana" | "bagaimana" | "apa")))
     {
+        return None;
+    }
+    // Konversi satuan/suhu, urutkan angka, bulatkan desimal:
+    // hitungan lokal, bukan aksi file/aplikasi. Wajib sebelum
+    // cabang aplikasi/berkas/bank contoh mana pun supaya kata
+    // "ubah/ganti/ke" tidak pernah ditafsir perintah berkas.
+    if kalimat_hitung_bukan_aksi(teks) {
         return None;
     }
 
@@ -413,6 +929,16 @@ pub fn tafsir_pola(teks: &str, apps: &BTreeSet<String>) -> Option<TafsirPola> {
                 return satu(format!("matikan {objek}"), 92, "sakelar_mati");
             }
         }
+    }
+
+    // --- Chrome / YouTube / ekstensi / situs umum ---
+    // Wajib lokal dan wajib mendahului volume/media/aplikasi:
+    // "volume video naik" adalah volume pemutar YouTube, bukan
+    // volume sistem; "buka youtube" bukan aplikasi; "aktifkan
+    // ekstensi" bukan sakelar wifi. Bentuknya ketat supaya
+    // kalimat majemuk tidak tertangkap sebagian.
+    if let Some(t) = tafsir_chrome_youtube(teks) {
+        return Some(t);
     }
 
     // --- Tujuan multi-langkah bertemplat ---
@@ -589,13 +1115,95 @@ pub fn tafsir_pola(teks: &str, apps: &BTreeSet<String>) -> Option<TafsirPola> {
     {
         return satu("cek baterai".into(), 92, "baterai");
     }
-    if (ada("jam") || ada("pukul")) && ada_salah_satu(&["berapa", "sekarang", "ini"]) {
+    // Jam/hari/tanggal sekarang hanya pertanyaan pendek
+    // tanpa angka dan tanpa konteks soal: "dalam 8 jam ...
+    // berapa botol dalam 5 jam", "15 km per jam selama 2,4
+    // jam", "hari apa 100 hari lagi", dan "hari apa sesudah
+    // Kamis" adalah soal hitung/tanggal relatif, bukan jam
+    // dinding. Kata "jam/hari" saja tidak cukup.
+    let ada_angka = tokens
+        .iter()
+        .any(|t| t.chars().next().is_some_and(|c| c.is_ascii_digit()));
+    let konteks_jadwal = ada_salah_satu(&[
+        "biasanya",
+        "bangun",
+        "acara",
+        "mulai",
+        "berangkat",
+        "tiba",
+        "sampai",
+        "rapat",
+        "kerja",
+        "sekolah",
+        "janji",
+        "per",
+        "kecepatan",
+        "jarak",
+        "selama",
+        "dalam",
+    ]);
+    // Frasa jam/hari/tanggal sekarang wajib seluruh tokennya
+    // kata pengisi: satu kata isi lain ("kemerdekaan",
+    // "acara", "lahir") berarti pertanyaan lain, bukan jam
+    // dinding. Bukti lapangan 31 Des 2026: "hari kemerdekaan
+    // Indonesia tanggal berapa" dijawab tanggal hari ini.
+    let semua_pengisi = |pengisi: &[&str]| {
+        !tokens.is_empty() && tokens.iter().all(|t| pengisi.contains(&t.as_str()))
+    };
+    if (ada("jam") || ada("pukul"))
+        && ada_salah_satu(&["berapa", "sekarang", "ini"])
+        && !ada_angka
+        && !konteks_jadwal
+        && (ada_salah_satu(&["sekarang", "ini"]) || tokens.len() <= 4)
+        && semua_pengisi(&[
+            "jam", "pukul", "berapa", "sekarang", "ini", "saat", "semar", "bos", "tolong", "dong",
+            "ya", "sih", "nih",
+        ])
+    {
         return satu("jam berapa sekarang".into(), 92, "jam");
     }
-    if ada("hari") && ada_salah_satu(&["apa", "ini", "sekarang"]) && !ada("ulang") {
+    let nama_hari_lain = ada_salah_satu(&[
+        "senin", "selasa", "rabu", "kamis", "jumat", "sabtu", "minggu",
+    ]);
+    let geser_hari = ada_salah_satu(&[
+        "sesudah", "sebelum", "kemudian", "lagi", "lalu", "besok", "kemarin", "lusa", "datang",
+    ]);
+    if ada("hari")
+        && ada_salah_satu(&["apa", "ini", "sekarang"])
+        && !ada("ulang")
+        && !ada_angka
+        && !nama_hari_lain
+        && !geser_hari
+        && semua_pengisi(&[
+            "hari", "apa", "ini", "sekarang", "saat", "semar", "bos", "tolong", "dong", "ya",
+            "sih", "nih",
+        ])
+    {
         return satu("hari apa ini".into(), 90, "hari");
     }
-    if ada("tanggal") && ada_salah_satu(&["berapa", "hari", "sekarang"]) {
+    if ada("tanggal")
+        && ada_salah_satu(&["berapa", "hari", "sekarang"])
+        && !ada_angka
+        && !geser_hari
+        && semua_pengisi(&[
+            "tanggal", "berapa", "hari", "ini", "sekarang", "saat", "semar", "bos", "tolong",
+            "dong", "ya", "sih", "nih",
+        ])
+        && !ada_salah_satu(&[
+            "januari",
+            "februari",
+            "maret",
+            "april",
+            "mei",
+            "juni",
+            "juli",
+            "agustus",
+            "september",
+            "oktober",
+            "november",
+            "desember",
+        ])
+    {
         return satu("hari ini tanggal berapa".into(), 90, "tanggal");
     }
     if ada("briefing") || (ada("ringkasan") && ada_salah_satu(&["pagi", "hari"])) {
@@ -612,6 +1220,43 @@ pub fn tafsir_pola(teks: &str, apps: &BTreeSet<String>) -> Option<TafsirPola> {
         ])
     {
         return satu("cek status".into(), 90, "status");
+    }
+
+    // Wifi terhubung ke apa / status wifi: pertanyaan keadaan,
+    // bukan sakelar. Langkah katalog "cek wifi" membaca SSID
+    // nyata dari backend.
+    if (ada("wifi") || lower.contains("wi fi"))
+        && ada_salah_satu(&[
+            "terhubung",
+            "tersambung",
+            "nyambung",
+            "status",
+            "cek",
+            "apa",
+            "mana",
+            "nama",
+        ])
+        && !ada_salah_satu(&[
+            "nyalakan",
+            "matikan",
+            "hidupkan",
+            "aktifkan",
+            "nonaktifkan",
+            "gimana",
+            "bagaimana",
+            "harus",
+            "caranya",
+            "cara",
+        ])
+    {
+        return satu("cek wifi".into(), 92, "wifi_status");
+    }
+    // Aplikasi apa yang sedang terbuka = daftar jendela nyata.
+    if ada_salah_satu(&["aplikasi", "app", "program"])
+        && ada_salah_satu(&["terbuka", "kebuka", "buka", "berjalan", "aktif"])
+        && ada_salah_satu(&["apa", "daftar", "lihat", "tampilkan", "mana"])
+    {
+        return satu("daftar jendela".into(), 90, "daftar_jendela");
     }
 
     // --- Daftar / lihat ---
@@ -835,6 +1480,25 @@ pub fn tafsir_pola(teks: &str, apps: &BTreeSet<String>) -> Option<TafsirPola> {
         }
         if ada("tutup") {
             return satu("tutup tab".into(), 92, "tutup_tab");
+        }
+        if ada_salah_satu(&["baru", "new"])
+            && tokens.iter().all(|t| {
+                matches!(
+                    t.as_str(),
+                    "tab"
+                        | "baru"
+                        | "new"
+                        | "buka"
+                        | "bukakan"
+                        | "buat"
+                        | "tambah"
+                        | "semar"
+                        | "tolong"
+                        | "dong"
+                )
+            })
+        {
+            return satu("tekan ctrl+t".into(), 92, "tab_baru");
         }
         if ada("salin") && ada_salah_satu(&["url", "alamat", "link", "tautan"]) {
             return satu("salin url tab".into(), 92, "salin_url");
@@ -1111,7 +1775,16 @@ pub fn tafsir_pola(teks: &str, apps: &BTreeSet<String>) -> Option<TafsirPola> {
             }
         }
     }
-    if ada_salah_satu(&["ketik", "tulis"]) && !minta_draf {
+    // Soal hitung yang memuat benda "buku tulis" ("Harga 7
+    // buku tulis sama adalah Rp63.000, berapa harga 11?")
+    // bukan perintah mengetik: kata "tulis" di sana nama
+    // benda. Ketik eksplisit tetap ketik.
+    let soal_hitung_tulis = !ada("ketik")
+        && ada("berapa")
+        && tokens
+            .iter()
+            .any(|t| t.chars().next().is_some_and(|c| c.is_ascii_digit()));
+    if ada_salah_satu(&["ketik", "tulis"]) && !minta_draf && !soal_hitung_tulis {
         if let Some(isi) = teks_kutip(teks).or_else(|| {
             sisa_sesudah(
                 teks,
@@ -1143,9 +1816,33 @@ pub fn tafsir_pola(teks: &str, apps: &BTreeSet<String>) -> Option<TafsirPola> {
         (&["cari", "temukan"], "ctrl+f"),
         (&["cetak", "print"], "ctrl+p"),
     ];
+    // Kata kerja pintasan wajib bentuk imperatif mentahnya
+    // ("potong teks ini"), bukan bentuk pasif dalam soal
+    // ("kue dipotong 12 bagian, berapa persen..."): stemming
+    // kanonik menyamakan keduanya, jadi token mentah yang
+    // menilai. Soal berangka pun bukan pintasan kecuali
+    // kata pintasan/keyboard disebut eksplisit.
+    let kata_kerja_pintasan = token(teks).iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "salin"
+                | "salinkan"
+                | "tempel"
+                | "tempelkan"
+                | "potong"
+                | "potongkan"
+                | "simpan"
+                | "simpankan"
+        )
+    });
+    let soal_berangka = ada("berapa")
+        && tokens
+            .iter()
+            .any(|t| t.chars().next().is_some_and(|c| c.is_ascii_digit()));
     if lower.contains("pilih semua")
         || ada_salah_satu(&["pintasan", "shortcut", "tombol", "keyboard"])
-        || (ada_salah_satu(&["salin", "tempel", "potong", "simpan"])
+        || (kata_kerja_pintasan
+            && !soal_berangka
             && !ada_salah_satu(&["catatan", "berkas", "file", "tab", "url", "judul"]))
     {
         for (kata, combo) in pintasan {

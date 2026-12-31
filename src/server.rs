@@ -16,7 +16,7 @@ use crate::avatar_data::{avatar_asset, avatar_font};
 use crate::engine::Engine;
 use crate::engine::LoopCarry;
 use crate::mandor::{
-    execute_plan_replan, fetch_plan_routed, plan_display, HttpPlanner, MandorConfig,
+    execute_plan_replan_progres, fetch_plan_routed, plan_display, HttpPlanner, MandorConfig,
     MandorReplanHook, Plan, Planner,
 };
 use crate::otak::{
@@ -24,7 +24,7 @@ use crate::otak::{
 };
 use crate::routing::ModelTier;
 use crate::sha256::{constant_time_eq, random_hex};
-use crate::voice::{is_urgent_voice, spoken_summary, voice_cooldown_key, CommandSource};
+use crate::voice::{is_urgent_voice, voice_cooldown_key, CommandSource};
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 16 * 1024;
@@ -88,6 +88,8 @@ struct MandorState {
     /// Nomor urut operasi: hasil lama tidak menimpa yang lebih baru.
     seq: u64,
     panel_seq: u64,
+    /// Id tugas meter berikutnya (naik tiap tugas mulai).
+    tugas_berikut: u64,
     /// Transkrip suara terakhir + waktu + id reservasi: cooldown
     /// anti-dobel 600 ms.
     last_voice: Option<(String, Instant, u64)>,
@@ -106,7 +108,7 @@ struct MandorState {
     mesin_daemon: crate::daemon::MesinDaemon,
     /// Pilar 6: manifest kapabilitas tersimpan sesi ini.
     manifest: Vec<crate::kapabilitas::ManifestKapabilitas>,
-    /// Pilar 6: remote companion LAN/Tailscale berjalan.
+    /// Pilar 6: remote companion loopback 127.0.0.1 berjalan.
     companion: Option<crate::kapabilitas::CompanionHandle>,
     /// Tiket SSE sekali pakai (EventSource tidak bisa mengirim
     /// header token; tiket pendek ini diterbitkan lewat POST
@@ -155,6 +157,90 @@ struct LoopPanel {
     memory_summary: String,
     /// Ringkasan gelombang besar + saran proaktif tampilan-saja.
     wave_summary: String,
+    /// Meter jujur tugas ini: jalur lokal/otak_ai/bridge/
+    /// pilot, provider, model snapshot yang benar-benar
+    /// menjawab, waktu mulai server (unix ms), replans.
+    /// Tanpa kunci, isi email, isi layar mentah,
+    /// account_id, atau base_url.
+    jalur: String,
+    provider: String,
+    model_dipakai: String,
+    mulai_unix_ms: u64,
+    replans: usize,
+    /// Id tugas pemilik meter ini; pembaruan tugas lama
+    /// tidak boleh menimpa meter tugas yang lebih baru.
+    tugas_id: u64,
+}
+
+/// Waktu server sekarang dalam unix milidetik.
+fn sekarang_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Mulai meter tugas baru di panel: id tugas naik,
+/// jalur/provider/model tugas ini, dan sisa error/status
+/// tugas sebelumnya dibersihkan supaya tidak basi lulus.
+/// Mengembalikan id tugas untuk pembaruan berikutnya.
+fn mulai_meter(mandor_state: &Mutex<MandorState>, jalur: &str, provider: &str, model: &str) -> u64 {
+    let mut state = mandor_state.lock().unwrap_or_else(|e| e.into_inner());
+    state.tugas_berikut = state.tugas_berikut.wrapping_add(1).max(1);
+    let id = state.tugas_berikut;
+    state.panel.tugas_id = id;
+    state.panel.jalur = saring_alasan_aman(jalur);
+    state.panel.provider = saring_alasan_aman(provider);
+    state.panel.model_dipakai = saring_alasan_aman(model);
+    state.panel.mulai_unix_ms = sekarang_unix_ms();
+    state.panel.replans = 0;
+    state.panel.stop_reason = String::new();
+    state.panel.status = "berjalan".to_string();
+    state.panel.verification = "belum_dijalankan".to_string();
+    state.panel.bridge_auth_rejected = false;
+    id
+}
+
+/// Perbarui meter HANYA bila panel masih milik tugas ini
+/// (tugas bersamaan yang lebih baru tidak tertimpa).
+fn perbarui_meter_tugas(
+    mandor_state: &Mutex<MandorState>,
+    tugas_id: u64,
+    jalur: &str,
+    provider: &str,
+    model: &str,
+) {
+    let mut state = mandor_state.lock().unwrap_or_else(|e| e.into_inner());
+    if state.panel.tugas_id != tugas_id {
+        return;
+    }
+    state.panel.jalur = saring_alasan_aman(jalur);
+    if !provider.is_empty() {
+        state.panel.provider = saring_alasan_aman(provider);
+    }
+    if !model.is_empty() {
+        state.panel.model_dipakai = saring_alasan_aman(model);
+    }
+}
+
+/// Catat error tugas ini ke meter (tersaring), hanya bila
+/// panel masih milik tugas ini.
+fn catat_error_meter(mandor_state: &Mutex<MandorState>, tugas_id: u64, alasan: &str) {
+    let mut state = mandor_state.lock().unwrap_or_else(|e| e.into_inner());
+    if state.panel.tugas_id != tugas_id {
+        return;
+    }
+    state.panel.status = "berhenti".to_string();
+    state.panel.stop_reason = saring_alasan_aman(alasan);
+    state.panel.fase = crate::pilar::FaseKerja::Selesai.label().to_string();
+}
+
+/// Fase hanya untuk tugas pemilik panel saat ini.
+fn set_fase_tugas(mandor_state: &Mutex<MandorState>, tugas_id: u64, fase: crate::pilar::FaseKerja) {
+    let mut state = mandor_state.lock().unwrap_or_else(|e| e.into_inner());
+    if state.panel.tugas_id == tugas_id {
+        state.panel.fase = fase.label().to_string();
+    }
 }
 
 /// Penjaga tugas aktif: terdaftar saat dibuat, terhapus saat
@@ -328,7 +414,9 @@ fn kuras_daemon(state: &mut MandorState) -> Vec<String> {
 fn panel_json(panel: &LoopPanel) -> String {
     format!(
         "\"loop_status\":{{\"step_current\":{},\"step_total\":{},\"status\":{},\
-         \"verification\":{},\"fase\":{},\"stop_reason\":{}}},\"receipt\":{},\
+         \"verification\":{},\"fase\":{},\"stop_reason\":{},\"jalur\":{},\
+         \"provider\":{},\"model_dipakai\":{},\"mulai_unix_ms\":{},\"replans\":{},\"tugas_id\":{}}},\
+         \"receipt\":{},\
          \"bridge_auth\":{{\"rejected\":{},\"message\":{}}},\
          \"privacy\":{{\"on\":{},\"epoch\":{}}},\"token_usage\":{},\"memory\":{},\"wave\":{},\"wave_summary\":{}",
         panel.step_current,
@@ -348,8 +436,16 @@ fn panel_json(panel: &LoopPanel) -> String {
         } else {
             &panel.fase
         }),
-        escape_json(&panel.stop_reason),
-        escape_json(&panel.receipt),
+        // stop_reason disaring di batas panel: alasan
+        // berhenti bisa memuat judul/kunci/isi mentah.
+        escape_json(&saring_alasan_aman(&panel.stop_reason)),
+        escape_json(&saring_alasan_aman(&panel.jalur)),
+        escape_json(&saring_alasan_aman(&panel.provider)),
+        escape_json(&saring_alasan_aman(&panel.model_dipakai)),
+        panel.mulai_unix_ms,
+        panel.replans,
+        panel.tugas_id,
+        escape_json(&saring_alasan_aman(&panel.receipt)),
         panel.bridge_auth_rejected,
         escape_json(if panel.bridge_auth_rejected {
             "kunci tidak cocok"
@@ -358,10 +454,10 @@ fn panel_json(panel: &LoopPanel) -> String {
         }),
         panel.privacy_on,
         panel.privacy_epoch,
-        escape_json(&panel.token_usage),
-        escape_json(&panel.memory_summary),
-        escape_json(&panel.wave_summary),
-        escape_json(&panel.wave_summary),
+        escape_json(&saring_alasan_aman(&panel.token_usage)),
+        escape_json(&saring_alasan_aman(&panel.memory_summary)),
+        escape_json(&saring_alasan_aman(&panel.wave_summary)),
+        escape_json(&saring_alasan_aman(&panel.wave_summary)),
     )
 }
 
@@ -400,6 +496,162 @@ fn is_bridge_auth_rejection(reason: &str) -> bool {
         || lower.contains("bridge menolak kunci")
 }
 
+/// Saring nilai satu token sesudah setiap kemunculan `label`
+/// pada satu baris. Kursor selalu maju melewati kemunculan yang
+/// tidak cocok (awalan palsu seperti `account_id_info`, nilai
+/// kosong, atau penanda `[disaring]` lama) alih-alih berhenti:
+/// kemunculan asli sesudahnya tetap wajib tersaring, dan dua
+/// kemunculan asli dalam satu baris dua-duanya tersaring.
+pub fn saring_label_token(baris: &str, label: &str) -> String {
+    if label.is_empty() {
+        return baris.to_string();
+    }
+    let rendah = baris.to_ascii_lowercase();
+    let label_rendah = label.to_ascii_lowercase();
+    let mut keluar = String::with_capacity(baris.len());
+    let mut kursor = 0usize;
+    while let Some(rel) = rendah[kursor..].find(&label_rendah) {
+        let pos = kursor + rel;
+        let sesudah_label = pos + label.len();
+        let sisa = &baris[sesudah_label..];
+        let pemisah = sisa.len() - sisa.trim_start_matches([' ', ':', '=', '"', '\'']).len();
+        if pemisah == 0 {
+            // Bukan label bernilai (mis. account_id_info):
+            // salin apa adanya dan lanjut sesudah label ini.
+            keluar.push_str(&baris[kursor..sesudah_label]);
+            kursor = sesudah_label;
+            continue;
+        }
+        let nilai_awal = sesudah_label + pemisah;
+        let nilai = &baris[nilai_awal..];
+        let nilai_len = nilai
+            .find(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '"' | '\''))
+            .unwrap_or(nilai.len());
+        if nilai_len == 0 || nilai[..nilai_len].starts_with("[disaring") {
+            // Nilai kosong / penanda kita sendiri: lewati
+            // kemunculan ini saja, jangan berhenti memindai.
+            keluar.push_str(&baris[kursor..nilai_awal]);
+            kursor = nilai_awal;
+            continue;
+        }
+        keluar.push_str(&baris[kursor..nilai_awal]);
+        keluar.push_str("[disaring]");
+        kursor = nilai_awal + nilai_len;
+    }
+    keluar.push_str(&baris[kursor..]);
+    keluar
+}
+
+/// Posisi kemunculan pertama `label` yang benar-benar diikuti
+/// pemisah nilai (`:`, `=`, atau spasi). Pola kursor maju yang
+/// sama dengan `saring_label_token`: kemunculan tak cocok
+/// (mis. "subject" di dalam "subjective") tidak boleh
+/// menyembunyikan label asli sesudahnya.
+fn posisi_label_baris(rendah: &str, label: &str) -> Option<usize> {
+    let mut kursor = 0usize;
+    while let Some(rel) = rendah[kursor..].find(label) {
+        let pos = kursor + rel;
+        let sesudah = &rendah[pos + label.len()..];
+        if sesudah.starts_with([':', '=', ' ']) {
+            return Some(pos);
+        }
+        kursor = pos + label.len();
+    }
+    None
+}
+
+/// Saring teks alasan/ringkasan sebelum panel, ucapan, atau
+/// log: account_id, base_url, URL, label isi email/subjek,
+/// kata sandi/password (termasuk bentuk "password hunter2"
+/// tanpa tanda sama dengan), token/kunci, dan bearer tidak
+/// pernah tampil apa adanya. Ini lapisan server di atas
+/// `receipt::sanitize_text` yang belum meredaksi semuanya.
+pub fn saring_alasan_aman(teks: &str) -> String {
+    let dasar = crate::receipt::sanitize_text(teks);
+    // Label yang nilainya wajib disaring sampai akhir baris
+    // (isi email/subjek) atau satu token (sandi/kunci/id).
+    const LABEL_BARIS: &[&str] = &[
+        "isi email",
+        "email body",
+        "body email",
+        "isi pesan email",
+        "subjek email",
+        "subject",
+        "subjek",
+    ];
+    const LABEL_TOKEN: &[&str] = &[
+        "account_id",
+        "accountid",
+        "account id",
+        "base_url",
+        "baseurl",
+        "base url",
+        "kata sandi",
+        "password",
+        "passwd",
+        "api_key",
+        "api key",
+        "apikey",
+        "access_token",
+        "token",
+        "secret",
+        "kunci",
+        "bearer",
+        "authorization",
+    ];
+    let mut hasil = String::with_capacity(dasar.len());
+    for baris in dasar.lines() {
+        let rendah = baris.to_ascii_lowercase();
+        let mut potong: Option<usize> = None;
+        for label in LABEL_BARIS {
+            // Hanya kemunculan yang diikuti pemisah nilai;
+            // kemunculan tak cocok dilewati berkursor maju.
+            if let Some(pos) = posisi_label_baris(&rendah, label) {
+                potong = Some(match potong {
+                    Some(p) => p.min(pos),
+                    None => pos,
+                });
+            }
+        }
+        if let Some(pos) = potong {
+            hasil.push_str(&baris[..pos]);
+            hasil.push_str("[isi disaring]");
+            hasil.push('\n');
+            continue;
+        }
+        // Label token: ganti nilai sesudah label+pemisah,
+        // semua kemunculan (kursor maju di saring_label_token).
+        let mut keluar = baris.to_string();
+        for label in LABEL_TOKEN {
+            keluar = saring_label_token(&keluar, label);
+        }
+        // URL apa pun: host/path bisa memuat account_id/kunci.
+        let mut bersih = String::with_capacity(keluar.len());
+        let mut sisa = keluar.as_str();
+        loop {
+            let rendah3 = sisa.to_ascii_lowercase();
+            let pos = ["https://", "http://"]
+                .iter()
+                .filter_map(|skema| rendah3.find(skema))
+                .min();
+            let Some(pos) = pos else {
+                bersih.push_str(sisa);
+                break;
+            };
+            bersih.push_str(&sisa[..pos]);
+            bersih.push_str("[url disaring]");
+            let ekor = &sisa[pos..];
+            let len = ekor
+                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')'))
+                .unwrap_or(ekor.len());
+            sisa = &ekor[len..];
+        }
+        hasil.push_str(&bersih);
+        hasil.push('\n');
+    }
+    hasil.trim_end_matches('\n').to_string()
+}
+
 /// Alasan galat bridge yang aman ditampilkan: penolakan kunci
 /// digenerikkan utuh (alasan mentah tidak pernah dipantulkan, bisa
 /// saja memuat potongan kunci dari bridge yang rusak), dan alasan
@@ -416,7 +668,7 @@ fn safe_bridge_reason(reason: &str) -> String {
     {
         return "bridge lama tidak menerima permintaan (kunci/format tidak cocok)".to_string();
     }
-    reason.to_string()
+    saring_alasan_aman(reason)
 }
 
 /// Catat penolakan kunci bridge ke panel HUD (tanpa nilai kunci).
@@ -455,9 +707,9 @@ fn receipt_panel_text(engine: &Engine, previous: &LoopPanel) -> String {
             format!(
                 "Receipt #{} — {} pada {}; verifikasi: {}; kelas: {}.",
                 receipt.id,
-                crate::receipt::sanitize_text(&receipt.action),
-                crate::receipt::sanitize_text(&receipt.target),
-                crate::receipt::sanitize_text(&receipt.verification),
+                saring_alasan_aman(&receipt.action),
+                saring_alasan_aman(&receipt.target),
+                saring_alasan_aman(&receipt.verification),
                 reversibility,
             )
         }
@@ -492,7 +744,7 @@ fn panel_from_report(
         status,
         verification,
         fase: crate::pilar::FaseKerja::Selesai.label().to_string(),
-        stop_reason: report.halted_reason.clone().unwrap_or_default(),
+        stop_reason: saring_alasan_aman(report.halted_reason.as_deref().unwrap_or_default()),
         receipt: receipt_panel_text(engine, previous),
         bridge_auth_rejected: previous.bridge_auth_rejected,
         privacy_on: previous.privacy_on,
@@ -500,6 +752,23 @@ fn panel_from_report(
         token_usage: previous.token_usage.clone(),
         memory_summary: previous.memory_summary.clone(),
         wave_summary: previous.wave_summary.clone(),
+        jalur: previous.jalur.clone(),
+        // Meter per tugas: patch terakhir yang menjawab
+        // mengganti provider/model rencana awal tugas ini;
+        // tanpa patch, meter rencana awal tetap tampil.
+        provider: if report.provider_patch_terakhir.is_empty() {
+            previous.provider.clone()
+        } else {
+            saring_alasan_aman(&report.provider_patch_terakhir)
+        },
+        model_dipakai: if report.model_patch_terakhir.is_empty() {
+            previous.model_dipakai.clone()
+        } else {
+            saring_alasan_aman(&report.model_patch_terakhir)
+        },
+        mulai_unix_ms: previous.mulai_unix_ms,
+        replans: report.replans,
+        tugas_id: previous.tugas_id,
     }
 }
 
@@ -535,6 +804,43 @@ fn hentikan_layanan_latar(mandor_state: &Mutex<MandorState>) {
     }
 }
 
+/// Rute v0.9.8 yang mengubah keadaan (overlay/shadow/
+/// workflow): dibekukan Berhenti Darurat seperti mutasi
+/// lain. Rute status baca-saja tetap boleh.
+fn v098_mutasi(path: &str) -> bool {
+    matches!(
+        path,
+        "/overlay/aktifkan" | "/shadow/buka" | "/shadow/jendela" | "/workflow/cocok"
+    )
+}
+
+/// Rute POST mutasi yang dibekukan Berhenti Darurat di
+/// gerbang pusat server (sebelum handler mana pun).
+/// /stop, /reset, berhenti daemon/companion, dan status
+/// baca-saja tidak dibekukan; /command ditangani engine
+/// (frasa berhenti sendiri harus lolos).
+fn rute_mutasi_dibekukan(path: &str) -> bool {
+    v098_mutasi(path)
+        || fase4_mutasi(path)
+        || pilar56_mutasi(path)
+        || matches!(
+            path,
+            "/skill/hapus"
+                | "/episode/hapus"
+                | "/mcp"
+                | "/ext/poll"
+                | "/ext/lapor"
+                | "/pilot/mulai"
+                | "/eval/pilot-nyata"
+                | "/otak/simpan"
+                | "/otak/hapus"
+                | "/otak/tes"
+                | "/pencarian/simpan"
+                | "/voiceprint/enroll"
+                | "/voiceprint/clear"
+        )
+}
+
 /// Ember batas laju per rute POST: `None` = tidak dibatasi
 /// (`/stop`, `/reset`, dan frasa berhenti suara yang persis
 /// tidak pernah tercekik banjir). Mutasi hapus skill/episode
@@ -543,7 +849,8 @@ fn rate_route(path: &str, urgent_stop: bool) -> Option<&'static str> {
     match path {
         "/command" if urgent_stop => None,
         "/command" | "/mcp" | "/skill/hapus" | "/episode/hapus" | "/events/ticket"
-        | "/shadow/buka" | "/shadow/jendela" | "/overlay/aktifkan" => Some("command"),
+        | "/ext/poll" | "/ext/lapor" | "/ext/token" | "/shadow/buka" | "/shadow/jendela"
+        | "/overlay/aktifkan" => Some("command"),
         "/muse" | "/mandor" | "/otak/tes" | "/otak/simpan" | "/pencarian/simpan" => Some("mandor"),
         "/pilot/mulai" | "/eval/pilot-nyata" => Some("mandor"),
         // /pilot/status baca-saja dipolling HUD: bebas ember command.
@@ -610,6 +917,29 @@ impl Brain {
         }
     }
 
+    /// Jalur/provider/model untuk meter SEBELUM fetch
+    /// mulai, supaya selama berpikir panel tidak mengaku
+    /// lokal. Tanpa account_id/base_url/kunci.
+    fn meter_awal(&self) -> (String, String, String) {
+        if let Some(store) = self.otak.as_ref() {
+            let status = store.status();
+            if let Some(provider) = status.provider {
+                return (
+                    "otak_ai".to_string(),
+                    provider.id().to_string(),
+                    status.model.clone(),
+                );
+            }
+        }
+        let label = self
+            .label
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .unwrap_or_default();
+        ("otak_ai".to_string(), label, String::new())
+    }
+
     fn snapshot(&self) -> Option<Arc<dyn Planner + Send + Sync>> {
         self.planner
             .lock()
@@ -623,6 +953,9 @@ pub struct Server {
     port: u16,
     brain: Arc<Brain>,
     token: Arc<TokenBytes>,
+    /// Token ekstensi pendamping Chrome: terpisah dari
+    /// token panel, berlingkup hanya /ext/poll + /ext/lapor.
+    token_ekstensi: Arc<TokenBytes>,
     engine: Arc<Engine>,
     mandor_state: Arc<Mutex<MandorState>>,
 }
@@ -694,6 +1027,7 @@ impl Server {
                 bridge_locked,
             }),
             token: Arc::new(TokenBytes(random_hex(32).into_bytes())),
+            token_ekstensi: Arc::new(TokenBytes(random_hex(32).into_bytes())),
             engine,
             mandor_state: Arc::default(),
         })
@@ -713,6 +1047,12 @@ impl Server {
 
     pub fn token(&self) -> &str {
         std::str::from_utf8(&self.token.0).unwrap_or("")
+    }
+
+    /// Token ekstensi pendamping (hanya /ext/*; ditolak
+    /// di /command dan rute panel lain).
+    pub fn token_ekstensi(&self) -> &str {
+        std::str::from_utf8(&self.token_ekstensi.0).unwrap_or("")
     }
 
     /// URL HUD untuk dibuka pemilik mesin; token di fragment supaya
@@ -776,6 +1116,7 @@ impl Server {
                 let brain = Arc::clone(&self.brain);
                 let mandor_state = Arc::clone(&self.mandor_state);
                 let token = Arc::clone(&self.token);
+                let token_ekstensi = Arc::clone(&self.token_ekstensi);
                 let port = self.port;
                 let reject_clone = Arc::clone(&reject_active);
                 let planner_clone = Arc::clone(&planner_active);
@@ -801,6 +1142,7 @@ impl Server {
                             &brain,
                             &mandor_state,
                             &token.0,
+                            &token_ekstensi.0,
                             port,
                             &planner_clone,
                             Duration::from_secs(2),
@@ -818,6 +1160,7 @@ impl Server {
             let brain = Arc::clone(&self.brain);
             let mandor_state = Arc::clone(&self.mandor_state);
             let token = Arc::clone(&self.token);
+            let token_ekstensi = Arc::clone(&self.token_ekstensi);
             let port = self.port;
             let active_clone = Arc::clone(&active);
             let planner_clone = Arc::clone(&planner_active);
@@ -836,6 +1179,7 @@ impl Server {
                     &brain,
                     &mandor_state,
                     &token.0,
+                    &token_ekstensi.0,
                     port,
                     &planner_clone,
                     Duration::from_secs(10),
@@ -1659,13 +2003,72 @@ impl JsonParser<'_> {
     }
 }
 
+/// Rencana guru yang hanya menjawab pertanyaan
+/// hitung/pengetahuan/aman lewat aksi jawaban aman
+/// (notifikasi/status/jam/baterai/volume/katalog/cek):
+/// label panelnya SEPELE, bukan BERISIKO hanya karena
+/// langkahnya susunan guru. Satu saja langkah aksi nyata
+/// (baca/daftar, ketik, hapus, buka URL, shell, berhenti,
+/// reset, dan seterusnya) membatalkan keringanan label ini;
+/// aksi itu tetap BERISIKO sesuai katalog/asainya.
+fn rencana_jawaban_pertanyaan_aman(
+    goal: &str,
+    commands: &[String],
+    apps: &std::collections::BTreeSet<String>,
+) -> bool {
+    crate::command::pertanyaan_aman(goal)
+        && !commands.is_empty()
+        && commands.iter().all(|command| {
+            crate::command::parse_command(command, apps)
+                .is_ok_and(|action| crate::command::aksi_jawaban_aman(&action))
+        })
+}
+
+/// Tampilan rencana untuk panel: sama seperti `plan_display`,
+/// tetapi label langkah jawaban pertanyaan aman ditampilkan
+/// SEPELE dan hitungan langkah berisikonya mengikuti label
+/// yang tampil, supaya panel tidak mengaku BERISIKO untuk
+/// pertanyaan sepele yang dijawab benar.
+fn plan_text_panel(
+    goal: &str,
+    plan: &Plan,
+    validated: &[crate::mandor::ValidatedStep],
+    apps: &std::collections::BTreeSet<String>,
+) -> String {
+    let commands: Vec<String> = validated.iter().map(|v| v.command.clone()).collect();
+    if !rencana_jawaban_pertanyaan_aman(goal, &commands, apps) {
+        return plan_display(plan, validated);
+    }
+    let satu_baris =
+        |text: &str| crate::engine::sanitize_display(text.trim()).replace(['\n', '\t'], " ");
+    let mut out = String::new();
+    if !plan.summary.trim().is_empty() {
+        out.push_str(&format!(
+            "Usulan guru kepintaran: {}\n",
+            satu_baris(&plan.summary)
+        ));
+    }
+    out.push_str("Rencana persisnya:\n");
+    for (index, step) in validated.iter().enumerate() {
+        out.push_str(&format!(
+            "{}. [SEPELE] {}\n",
+            index + 1,
+            satu_baris(&step.action_display)
+        ));
+    }
+    out.push_str("0 langkah berlabel berisiko; pertanyaan aman dijawab tanpa aksi nyata.");
+    out
+}
+
 fn outcome_json(transcript: &str, classification: &str, message: &str) -> String {
     outcome_json_speak(transcript, classification, message, None)
 }
 
 /// Seperti `outcome_json`, ucapan bisa dipaksa dari luar.
 /// Bawaan tanpa paksaan: rincian jawaban dibacakan utuh lewat
-/// `spoken_summary` (kata rahasia saja yang disembunyikan).
+/// `ringkasan_ucapan_aman` (rahasia sungguhan saja yang
+/// disembunyikan; H2O, waktu, langkah, dan detik tetap tampil
+/// di caption avatar).
 /// Tidak ada field pending: tidak ada yang menunggu izin.
 fn outcome_json_speak(
     transcript: &str,
@@ -1673,10 +2076,10 @@ fn outcome_json_speak(
     message: &str,
     speak_override: Option<&str>,
 ) -> String {
-    let speak = match speak_override {
+    let speak = saring_alasan_aman(&match speak_override {
         Some(text) => text.to_string(),
-        None => spoken_summary(classification, message),
-    };
+        None => crate::engine::ringkasan_ucapan_aman(classification, message),
+    });
     format!(
         "{{\"transcript\":{},\"classification\":{},\"message\":{},\"speak\":{}}}",
         escape_json(transcript),
@@ -1698,10 +2101,29 @@ fn run_plan_panel(
     step_total: Option<usize>,
     planner: Option<&dyn Planner>,
     goal: Option<&str>,
+    meter: Option<(&str, &str, &str)>,
 ) -> Result<crate::mandor::PlanReport, String> {
     let (generation, seq) = {
         let mut state = mandor_state.lock().unwrap_or_else(|e| e.into_inner());
         state.seq = state.seq.wrapping_add(1);
+        // Meter tugas ini: jalur/provider/model snapshot dari
+        // rencana yang diambil; mulai server dipertahankan
+        // dari awal tugas bila sudah dicatat.
+        if let Some((jalur, provider, model)) = meter {
+            state.panel.jalur = saring_alasan_aman(jalur);
+            state.panel.provider = saring_alasan_aman(provider);
+            state.panel.model_dipakai = saring_alasan_aman(model);
+        }
+        // Run ini pemilik panel sekarang; progres run lama
+        // (seq lebih kecil) tidak menimpa.
+        state.panel_seq = state.seq;
+        if state.panel.mulai_unix_ms == 0 {
+            state.panel.mulai_unix_ms = sekarang_unix_ms();
+        }
+        state.panel.replans = 0;
+        state.panel.step_current = step_offset;
+        state.panel.step_total = step_total.unwrap_or(plan.steps.len());
+        state.panel.status = "berjalan".to_string();
         (state.generation, state.seq)
     };
     // Semua langkah langsung jalan tanpa izin. Hook patch hanya
@@ -1718,7 +2140,26 @@ fn run_plan_panel(
         .with_session(carry.hash_konteks.clone(), carry.ack_sesi.clone())
     });
     set_fase(mandor_state, crate::pilar::FaseKerja::Bertindak);
-    let report = match execute_plan_replan(
+    // Progres live per langkah ke meter panel; callback
+    // hanya menulis panel generasi/seq tugas ini.
+    let progres =
+        |step_current: usize, step_total_live: usize, verification: &str, replans: usize| {
+            let mut state = mandor_state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.generation != generation || seq != state.panel_seq {
+                return;
+            }
+            state.panel.step_current = step_offset + step_current;
+            state.panel.step_total = step_total.unwrap_or(step_total_live);
+            state.panel.verification = match verification {
+                "terverifikasi" => "lulus",
+                "gagal" => "gagal",
+                _ => "tidak_terverifikasi",
+            }
+            .to_string();
+            state.panel.replans = replans;
+            state.panel.status = "berjalan".to_string();
+        };
+    let report = match execute_plan_replan_progres(
         engine,
         plan,
         carry,
@@ -1726,6 +2167,7 @@ fn run_plan_panel(
         goal,
         hook.as_ref()
             .map(|hook| hook as &dyn crate::engine::ReplanHook),
+        Some(&progres as &crate::engine::ProgresLoop<'_>),
     ) {
         Ok(report) => report,
         Err(reason) => {
@@ -1755,8 +2197,8 @@ fn run_plan_panel(
     let mut state = mandor_state.lock().unwrap_or_else(|e| e.into_inner());
     // Hasil basi (stop/reset di tengah, atau operasi lebih baru
     // sudah menulis) dibuang: tidak menimpa, tidak menghapus baru.
-    if state.generation == generation && seq >= state.panel_seq && !engine.is_stopped() {
-        state.panel_seq = seq;
+    if state.generation == generation && seq == state.panel_seq && !engine.is_stopped() {
+        state.panel_seq = state.seq;
         state.panel = panel_from_report(engine, &report, &state.panel.clone(), step_offset, total);
     } else {
         // Hasil basi tidak menimpa panel, tetapi fase run ini
@@ -1776,13 +2218,65 @@ fn handle_otak_route(engine: &Engine, brain: &Brain, path: &str, body: &str) -> 
             "{\"ok\":false,\"message\":\"SEMAR ini memakai bridge lama (--bridge-url). Jalankan SEMAR tanpa argumen untuk memakai upgrade kepintaran dari panel.\"}".to_string(),
         );
     };
-    let status_json = |ok: bool, message: &str| -> String {
+    // JSON status panel: `model`/`provider` adalah yang
+    // tersimpan, kecuali respons tes yang menyebut penyedia/
+    // model yang benar-benar dites; `model_tersimpan`
+    // selalu model tersimpan, dan `model_dicoba`/
+    // `model_dipakai` adalah percobaan terakhir yang
+    // benar-benar terjadi (failover tidak diklaim
+    // tersimpan).
+    let status_json_penuh = |ok: bool, message: &str, dites: Option<&OtakConfig>| -> String {
         let status = store.status();
+        let percobaan = dites.and_then(|c| crate::otak::percobaan_model_terakhir(c.provider));
+        let (
+            provider_tampil,
+            model_tampil,
+            eksplisit_tampil,
+            has_key,
+            is_local,
+            base_tampil,
+            account_tampil,
+        ) = match dites {
+            Some(c) => (
+                c.provider.id().to_string(),
+                c.model_efektif().to_string(),
+                c.model_eksplisit,
+                c.has_key(),
+                c.is_local_provider(),
+                c.base_url
+                    .clone()
+                    .unwrap_or_else(|| c.provider.preset_base_url().to_string()),
+                c.account_id.clone().unwrap_or_default(),
+            ),
+            None => (
+                status.provider.map(|p| p.id()).unwrap_or("").to_string(),
+                status.model.clone(),
+                status.model_eksplisit,
+                status.has_key,
+                status.is_local,
+                status.base_url.clone(),
+                status.account_id.clone(),
+            ),
+        };
+        let (dicoba, dipakai) = match (&percobaan, dites) {
+            (Some(p), Some(_)) => (p.dicoba.clone(), p.dipakai.clone()),
+            _ => (status.model_dicoba.clone(), status.model_dipakai.clone()),
+        };
+        let dicoba_json: Vec<String> = dicoba.iter().map(|m| escape_json(m)).collect();
         let providers: Vec<String> = Provider::all_with_custom()
             .iter()
             .map(|p| {
+                // base_url preset + daftar model gratis dari
+                // sumber yang sama dengan panggilan nyata
+                // (otak.rs), supaya panel tidak menampilkan
+                // base URL/model basi hasil salinan JS:
+                // Gemini tampil
+                // generativelanguage.googleapis.com/v1beta/openai
+                // dengan model gemini-3.5-flash-lite saja.
+                let free_models: Vec<String> =
+                    p.free_models().iter().map(|m| escape_json(m)).collect();
                 format!(
-                    "{{\"id\":{},\"label\":{},\"model\":{},\"local\":{},\"requires_key\":{},\"custom\":{},\"needs_account_id\":{},\"format\":{}}}",
+                    "{{\"id\":{},\"label\":{},\"model\":{},\"local\":{},\"requires_key\":{},\"custom\":{},\"needs_account_id\":{},\"format\":{},\"base_url\":{},\"free_models\":[{}]}}",
                     escape_json(p.id()),
                     escape_json(p.label()),
                     escape_json(p.default_model()),
@@ -1790,24 +2284,31 @@ fn handle_otak_route(engine: &Engine, brain: &Brain, path: &str, body: &str) -> 
                     p.requires_api_key(),
                     p.is_custom(),
                     p.needs_account_id(),
-                    escape_json(p.format().id())
+                    escape_json(p.format().id()),
+                    escape_json(p.preset_base_url()),
+                    free_models.join(",")
                 )
             })
             .collect();
         format!(
-            "{{\"ok\":{},\"message\":{},\"provider\":{},\"model\":{},\"has_key\":{},\"is_local\":{},\"base_url\":{},\"account_id\":{},\"bridge_locked\":{},\"providers\":[{}]}}",
+            "{{\"ok\":{},\"message\":{},\"provider\":{},\"model\":{},\"model_tersimpan\":{},\"model_eksplisit\":{},\"model_dicoba\":[{}],\"model_dipakai\":{},\"has_key\":{},\"is_local\":{},\"base_url\":{},\"account_id\":{},\"bridge_locked\":{},\"providers\":[{}]}}",
             ok,
             escape_json(message),
-            escape_json(status.provider.map(|p| p.id()).unwrap_or("")),
+            escape_json(&provider_tampil),
+            escape_json(&model_tampil),
             escape_json(&status.model),
-            status.has_key,
-            status.is_local,
-            escape_json(&status.base_url),
-            escape_json(&status.account_id),
+            eksplisit_tampil,
+            dicoba_json.join(","),
+            escape_json(dipakai.as_deref().unwrap_or("")),
+            has_key,
+            is_local,
+            escape_json(&base_tampil),
+            escape_json(&account_tampil),
             brain.bridge_locked,
             providers.join(",")
         )
     };
+    let status_json = |ok: bool, message: &str| status_json_penuh(ok, message, None);
     // Berhenti Darurat membekukan perubahan upgrade kepintaran;
     // status tetap boleh dibaca. Mode Privasi menahan egress
     // tes sambungan ke penyedia.
@@ -1850,10 +2351,24 @@ fn handle_otak_route(engine: &Engine, brain: &Brain, path: &str, body: &str) -> 
             };
             let key = json_string_field(body, "key").unwrap_or_default();
             let model = json_string_field(body, "model").unwrap_or_default();
-            let model_opt = if model.trim().is_empty() {
+            // Combobox "otomatis" eksplisit dari panel;
+            // payload lama tanpa field ini: model kosong
+            // berarti pertahankan model tersimpan, bukan
+            // reset ke bawaan diam-diam.
+            let model_otomatis = json_bool_field(body, "model_otomatis").unwrap_or(false);
+            let model_tersimpan = store
+                .config()
+                .filter(|existing| existing.provider == provider)
+                .map(|existing| existing.model_efektif().to_string());
+            let model_efektif_payload = if model.trim().is_empty() && !model_otomatis {
+                model_tersimpan.clone().unwrap_or_default()
+            } else {
+                model.clone()
+            };
+            let model_opt = if model_efektif_payload.trim().is_empty() {
                 None
             } else {
-                Some(model.as_str())
+                Some(model_efektif_payload.as_str())
             };
             let base_url = json_string_field(body, "base_url").unwrap_or_default();
             let base_opt = if base_url.trim().is_empty() {
@@ -1898,10 +2413,21 @@ fn handle_otak_route(engine: &Engine, brain: &Brain, path: &str, body: &str) -> 
             } else {
                 OtakConfig::new_lengkap(provider, model_opt, &key, base_opt, account_opt)
             };
-            let config = match config {
+            let mut config = match config {
                 Ok(config) => config,
                 Err(reason) => return (200, status_json(false, &reason)),
             };
+            if model_otomatis && !provider.is_custom() {
+                // Pilihan otomatis yang disengaja: bawaan
+                // penyedia, bukan eksplisit, walau retarget
+                // sempat mempertahankan model tersimpan.
+                config.model = provider.default_model().to_string();
+                config.model_eksplisit = false;
+            } else if model.trim().is_empty() && !model_otomatis {
+                if let Some(existing) = store.config().filter(|e| e.provider == provider) {
+                    config.model_eksplisit = existing.model_eksplisit;
+                }
+            }
             if path == "/otak/tes" {
                 return match test_connection_abortable(
                     &config,
@@ -1909,9 +2435,27 @@ fn handle_otak_route(engine: &Engine, brain: &Brain, path: &str, body: &str) -> 
                         as std::sync::Arc<dyn crate::otak::Transport>),
                     Some(&engine.bendera_berhenti()),
                 ) {
-                    Ok(message) => (200, status_json(true, &message)),
-                    Err(reason) => (200, status_json(false, &reason)),
+                    Ok(message) => (200, status_json_penuh(true, &message, Some(&config))),
+                    Err(reason) => (200, status_json_penuh(false, &reason, Some(&config))),
                 };
+            }
+            // Beberapa API sekaligus: penyedia lama yang
+            // berbeda menjadi cadangan, cadangan lama tetap
+            // dipertahankan. Bos tempel kunci sekali per
+            // penyedia; failover antar-penyedia otomatis.
+            if path == "/otak/simpan" {
+                if let Some(lama) = store.config() {
+                    let mut daftar = lama.cadangan.clone();
+                    if lama.provider != config.provider
+                        && !daftar.iter().any(|c| c.provider == lama.provider)
+                    {
+                        let mut bekas = lama.clone();
+                        bekas.cadangan = Vec::new();
+                        daftar.push(bekas);
+                    }
+                    daftar.retain(|c| c.provider != config.provider);
+                    config.cadangan = daftar;
+                }
             }
             match store.save(config) {
                 Ok(status) => {
@@ -2452,7 +2996,8 @@ fn handle_pilot_route(
                         .to_string(),
                 );
             }
-            set_fase(mandor_state, crate::pilar::FaseKerja::Berpikir);
+            let tugas_id = mulai_meter(mandor_state, "pilot", "", "");
+            set_fase_tugas(mandor_state, tugas_id, crate::pilar::FaseKerja::Berpikir);
             // FaseKerja HUD mengikuti fase pilot per iterasi:
             // pemantau memetakan status pilot engine ke panel
             // selagi loop jalan di utas ini.
@@ -2466,7 +3011,7 @@ fn handle_pilot_route(
                             "selesai" => crate::pilar::FaseKerja::Selesai,
                             _ => crate::pilar::FaseKerja::Berpikir,
                         };
-                        set_fase(mandor_state, fase);
+                        set_fase_tugas(mandor_state, tugas_id, fase);
                         std::thread::sleep(std::time::Duration::from_millis(100));
                     }
                 });
@@ -2477,7 +3022,7 @@ fn handle_pilot_route(
                 selesai_pantau.store(true, std::sync::atomic::Ordering::SeqCst);
                 hasil
             });
-            set_fase(mandor_state, crate::pilar::FaseKerja::Selesai);
+            set_fase_tugas(mandor_state, tugas_id, crate::pilar::FaseKerja::Selesai);
             match hasil {
                 Ok(laporan) => (
                     200,
@@ -2796,7 +3341,7 @@ fn handle_pilar56_route(
                 match alamat_teks.trim().parse() {
                     Ok(alamat) => alamat,
                     Err(_) => return gagal(
-                        "Alamat companion wajib IP:port LAN/Tailscale, contoh 192.168.1.5:8765."
+                        "Alamat companion wajib 127.0.0.1:port persis, contoh 127.0.0.1:8765 (bind LAN ditolak; akses jauh lewat terowongan SSH)."
                             .to_string(),
                     ),
                 };
@@ -2987,7 +3532,27 @@ fn layani_sse(
     stream.flush()?;
     let mut terakhir = String::new();
     let mut diam_detik: u32 = 0;
+    // Klien yang putus harus membebaskan slot SSE + thread
+    // secepatnya, bukan menunggu ping 15 detik atau payload
+    // berubah: slot yang tertahan membuat sambungan ulang HUD
+    // ditolak 401 (sse_active penuh) dan thread menumpuk di
+    // mesin terbebani. Peek nonblocking: Ok(0) = FIN klien,
+    // WouldBlock = masih hidup, data tak terduga diabaikan
+    // (permintaan sudah habis dibaca; klien SSE tidak mengirim
+    // apa pun lagi). Soket dikembalikan blocking untuk tulis.
+    let klien_putus = |stream: &TcpStream| -> bool {
+        if stream.set_nonblocking(true).is_err() {
+            return false;
+        }
+        let mut intip = [0u8; 1];
+        let putus = matches!(stream.peek(&mut intip), Ok(0));
+        let _ = stream.set_nonblocking(false);
+        putus
+    };
     loop {
+        if klien_putus(stream) {
+            return Ok(());
+        }
         let payload = kumpulkan_status_panel(engine, mandor_state);
         if payload != terakhir {
             // Data SSE satu baris JSON (escape_json tidak pernah
@@ -3007,7 +3572,15 @@ fn layani_sse(
                 diam_detik = 0;
             }
         }
-        std::thread::sleep(Duration::from_secs(1));
+        // Tidur sepotong-sepotong supaya putusnya klien terdeteksi
+        // dalam ±250 ms, bukan sesudah tidur 1 detik penuh;
+        // payload tetap dikumpulkan sekali per detik.
+        for _ in 0..4 {
+            std::thread::sleep(Duration::from_millis(250));
+            if klien_putus(stream) {
+                return Ok(());
+            }
+        }
     }
 }
 
@@ -3018,6 +3591,7 @@ fn handle_connection(
     brain: &Brain,
     mandor_state: &Mutex<MandorState>,
     token: &[u8],
+    token_ekstensi: &[u8],
     port: u16,
     planner_active: &std::sync::atomic::AtomicUsize,
     deadline: Duration,
@@ -3046,10 +3620,18 @@ fn handle_connection(
             None,
         );
     }
-    // Origin, bila dikirim browser, harus persis asal HUD ini.
+    let path_only = request.path.split('?').next().unwrap_or("/");
+    // Origin, bila dikirim browser, harus persis asal HUD
+    // ini — kecuali ekstensi pendamping Chrome pada rute
+    // /ext/* saja (origin chrome-extension://<id 32 huruf
+    // a-p>), yang tetap wajib token ekstensi terpisah.
     if let Some(origin) = request.header("origin") {
         let expected_origin = format!("http://127.0.0.1:{port}");
-        if origin != expected_origin {
+        let origin_ekstensi = matches!(path_only, "/ext/poll" | "/ext/lapor")
+            && origin
+                .strip_prefix("chrome-extension://")
+                .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| (b'a'..=b'p').contains(&b)));
+        if origin != expected_origin && !origin_ekstensi {
             return respond(
                 &mut stream,
                 403,
@@ -3059,8 +3641,6 @@ fn handle_connection(
             );
         }
     }
-
-    let path_only = request.path.split('?').next().unwrap_or("/");
 
     if request.method == "GET" {
         if path_only == "/" || path_only == "/hud/ringkas" {
@@ -3174,14 +3754,24 @@ fn handle_connection(
         );
     }
 
-    // Semua POST wajib token sesi + JSON (pertahanan CSRF berlapis).
+    // Semua POST wajib token + JSON. Token ekstensi
+    // terpisah berlingkup HANYA /ext/poll + /ext/lapor:
+    // token ekstensi ditolak di /command/rute panel, dan
+    // token panel ditolak di rute ekstensi (ekstensi tidak
+    // lagi memegang kendali penuh panel).
     let given_token = request.header("x-semar-token").unwrap_or("");
-    if !constant_time_eq(given_token.as_bytes(), token) {
+    let rute_ekstensi = matches!(path_only, "/ext/poll" | "/ext/lapor");
+    let token_sah = if rute_ekstensi {
+        constant_time_eq(given_token.as_bytes(), token_ekstensi)
+    } else {
+        constant_time_eq(given_token.as_bytes(), token)
+    };
+    if !token_sah {
         return respond(
             &mut stream,
             401,
             "application/json",
-            "{\"error\":\"token sesi salah atau tidak ada\"}",
+            "{\"error\":\"token salah atau tidak ada untuk rute ini\"}",
             None,
         );
     }
@@ -3256,9 +3846,57 @@ fn handle_connection(
         }
     }
 
+    // Gerbang pusat Berhenti Darurat: mutasi (termasuk
+    // v0.9.8 dan antrian ekstensi) dibekukan sebelum
+    // handler mana pun; pengiriman antrian ekstensi ikut
+    // berhenti, bukan hanya perintah barunya.
+    if engine.is_stopped() && rute_mutasi_dibekukan(path_only) {
+        if path_only == "/ext/poll" {
+            return respond(
+                &mut stream,
+                200,
+                "application/json",
+                "{\"perintah\":null,\"berhenti_darurat\":true}",
+                None,
+            );
+        }
+        return respond(
+            &mut stream,
+            403,
+            "application/json",
+            "{\"error\":\"Berhenti darurat aktif; mutasi dibekukan sampai reset\"}",
+            None,
+        );
+    }
+
     // Rute wiring v0.9.8: token sesi + JSON sudah diverifikasi
     // di atas, pola yang sama dengan rute HUD lain. Tanpa
     // gerbang konfirmasi baru untuk pemegang token.
+    if v098_mutasi(path_only) {
+        if let Err(alasan) = engine.audit_mutasi_server(path_only) {
+            return respond(
+                &mut stream,
+                500,
+                "application/json",
+                &format!(
+                    "{{\"error\":{}}}",
+                    escape_json(&format!(
+                        "audit aksi berisiko tidak bisa ditulis ({alasan}); mutasi tidak dijalankan"
+                    ))
+                ),
+                None,
+            );
+        }
+        if engine.is_stopped() {
+            return respond(
+                &mut stream,
+                403,
+                "application/json",
+                "{\"error\":\"Berhenti darurat aktif; mutasi dibekukan sampai reset\"}",
+                None,
+            );
+        }
+    }
     let jembatan_v098 = {
         let state = mandor_state.lock().unwrap_or_else(|e| e.into_inner());
         Arc::clone(&state.jembatan_v098)
@@ -3392,9 +4030,11 @@ fn handle_connection(
                 state.last_voice = Some((normalized, Instant::now(), state.voice_seq));
             }
             let _ = voice_reservation;
-            set_fase(mandor_state, crate::pilar::FaseKerja::Bertindak);
+            engine.set_planner_tersedia(brain.guru_siap());
+            let tugas_id = mulai_meter(mandor_state, "lokal", "", "");
+            set_fase_tugas(mandor_state, tugas_id, crate::pilar::FaseKerja::Bertindak);
             let outcome = engine.handle_command_features(&command, source, features.as_deref());
-            set_fase(mandor_state, crate::pilar::FaseKerja::Selesai);
+            set_fase_tugas(mandor_state, tugas_id, crate::pilar::FaseKerja::Selesai);
             if engine.is_stopped() {
                 // Berhenti lewat perintah (termasuk frasa suara
                 // darurat) mematikan layanan latar yang sama
@@ -3487,10 +4127,12 @@ fn handle_connection(
             // majemuk, follow-up) langsung dijalankan di sini,
             // tanpa perlu bridge. Miss yang tidak ditawarkan
             // (memori pribadi/mode privasi) dijawab apa adanya.
-            {
-                set_fase(mandor_state, crate::pilar::FaseKerja::Bertindak);
+            let tugas_id = {
+                engine.set_planner_tersedia(brain.guru_siap());
+                let tugas_id = mulai_meter(mandor_state, "lokal", "", "");
+                set_fase_tugas(mandor_state, tugas_id, crate::pilar::FaseKerja::Bertindak);
                 let outcome = engine.handle_command(&goal);
-                set_fase(mandor_state, crate::pilar::FaseKerja::Selesai);
+                set_fase_tugas(mandor_state, tugas_id, crate::pilar::FaseKerja::Selesai);
                 if engine.is_stopped() {
                     // Sama persis /command: berhenti lewat jalur
                     // lokal /muse|/mandor (mis. frasa "berhenti")
@@ -3507,7 +4149,8 @@ fn handle_connection(
                     );
                     return respond(&mut stream, 200, "application/json", &json, None);
                 }
-            }
+                tugas_id
+            };
             if !brain.guru_siap() {
                 let json = outcome_json(&goal, "KLARIFIKASI", &pesan_buntu_lokal(&goal));
                 let json = format!("{},\"sumber\":\"lokal\"}}", json.trim_end_matches('}'));
@@ -3542,7 +4185,17 @@ fn handle_connection(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .generation;
-            set_fase(mandor_state, crate::pilar::FaseKerja::Berpikir);
+            // Fetch mulai: meter langsung mengaku Otak AI
+            // dengan provider/model awal, bukan lokal.
+            let (jalur_awal, provider_awal, model_awal) = brain.meter_awal();
+            perbarui_meter_tugas(
+                mandor_state,
+                tugas_id,
+                &jalur_awal,
+                &provider_awal,
+                &model_awal,
+            );
+            set_fase_tugas(mandor_state, tugas_id, crate::pilar::FaseKerja::Berpikir);
             match fetch_plan_routed(engine, planner as &dyn Planner, &goal) {
                 Ok(fetched) => {
                     // Berhenti darurat/privasi yang berubah selama
@@ -3556,7 +4209,11 @@ fn handle_connection(
                         || generation_now != generation
                         || engine.privacy_state().epoch != fetched.epoch
                     {
-                        set_fase(mandor_state, crate::pilar::FaseKerja::Selesai);
+                        catat_error_meter(
+                            mandor_state,
+                            tugas_id,
+                            "keadaan berubah selama Otak AI merencanakan",
+                        );
                         let json = outcome_json(
                             &goal,
                             "GAGAL",
@@ -3591,9 +4248,21 @@ fn handle_connection(
                         ack_sesi: Some(fetched.ack_sesi.clone()),
                         ..LoopCarry::default()
                     };
+                    perbarui_meter_tugas(
+                        mandor_state,
+                        tugas_id,
+                        &fetched.jalur,
+                        &fetched.provider,
+                        &fetched.model_dipakai,
+                    );
                     let plan_text = format!(
                         "{}\nTingkat model: {} (routing {}, jalur {}: {}); payload {} byte.",
-                        plan_display(&fetched.plan, &fetched.validated),
+                        plan_text_panel(
+                            &goal,
+                            &fetched.plan,
+                            &fetched.validated,
+                            &engine.app_names(),
+                        ),
                         fetched.tier.label(),
                         fetched.decision.reason,
                         fetched.jalur_hybrid,
@@ -3610,6 +4279,11 @@ fn handle_connection(
                         None,
                         mandor.map(|p| p as &dyn Planner),
                         Some(&goal),
+                        Some((
+                            fetched.jalur.as_str(),
+                            fetched.provider.as_str(),
+                            fetched.model_dipakai.as_str(),
+                        )),
                     ) {
                         Ok(report) => {
                             // Guru mengajari otak lokal: rencana
@@ -3638,12 +4312,29 @@ fn handle_connection(
                                     );
                                 }
                             }
+                            // Pertanyaan aman yang dijawab guru
+                            // lewat aksi jawaban aman berlabel
+                            // SEPELE di panel; aksi nyata tetap
+                            // BERISIKO sesuai katalog/asainya.
+                            let langkah_jawaban_aman = {
+                                let commands: Vec<String> = report
+                                    .steps
+                                    .iter()
+                                    .map(|step| step.command.clone())
+                                    .collect();
+                                rencana_jawaban_pertanyaan_aman(
+                                    &goal,
+                                    &commands,
+                                    &engine.app_names(),
+                                )
+                            };
                             let classification = if report.halted_reason.is_some() {
                                 "GAGAL"
-                            } else if report
-                                .steps
-                                .iter()
-                                .any(|step| step.classification == "BERISIKO")
+                            } else if !langkah_jawaban_aman
+                                && report
+                                    .steps
+                                    .iter()
+                                    .any(|step| step.classification == "BERISIKO")
                             {
                                 "BERISIKO"
                             } else {
@@ -3661,6 +4352,7 @@ fn handle_connection(
                             respond(&mut stream, 200, "application/json", &json, None)
                         }
                         Err(reason) => {
+                            catat_error_meter(mandor_state, tugas_id, &safe_bridge_reason(&reason));
                             if is_bridge_auth_rejection(&reason) {
                                 record_bridge_auth_rejection(mandor_state);
                             }
@@ -3678,8 +4370,9 @@ fn handle_connection(
                 }
                 Err(reason) => {
                     // Fase berpikir tidak menggantung sesudah
-                    // guru gagal merencanakan.
-                    set_fase(mandor_state, crate::pilar::FaseKerja::Selesai);
+                    // guru gagal merencanakan; meter error
+                    // tugas ini tercatat tersaring.
+                    catat_error_meter(mandor_state, tugas_id, &safe_bridge_reason(&reason));
                     if is_bridge_auth_rejection(&reason) {
                         record_bridge_auth_rejection(mandor_state);
                     }
@@ -3759,6 +4452,35 @@ fn handle_connection(
             let json = format!("{{\"ticket\":{}}}", escape_json(&tiket));
             respond(&mut stream, 200, "application/json", &json, None)
         }
+        "/ext/token" => {
+            // Hanya pemegang token PANEL yang bisa membaca
+            // port + token ekstensi untuk diisi ke opsi
+            // ekstensi. Token ekstensi sendiri berlingkup
+            // /ext/poll + /ext/lapor saja.
+            let json = format!(
+                "{{\"ok\":true,\"port\":{},\"token_ekstensi\":{},\"message\":\"Isi port dan token ekstensi ini di halaman opsi ekstensi SEMAR Jembatan Chrome. Token ini bukan token panel dan hanya bisa poll/lapor ekstensi.\"}}",
+                port,
+                escape_json(std::str::from_utf8(token_ekstensi).unwrap_or(""))
+            );
+            respond(&mut stream, 200, "application/json", &json, None)
+        }
+        "/ext/poll" => {
+            // Ekstensi pendamping Chrome (token ekstensi
+            // terpisah terverifikasi di atas, hanya
+            // loopback, gerbang berhenti di atas): ambil
+            // satu perintah antrian.
+            let json = match engine.ambil_perintah_ext_chrome() {
+                Some(perintah) => format!("{{\"perintah\":{perintah}}}"),
+                None => "{\"perintah\":null}".to_string(),
+            };
+            respond(&mut stream, 200, "application/json", &json, None)
+        }
+        "/ext/lapor" => {
+            let hasil = json_string_field(&body, "hasil").unwrap_or_default();
+            engine.lapor_ext_chrome(hasil);
+            respond(&mut stream, 200, "application/json", "{\"ok\":true}", None)
+        }
+
         "/poll" => {
             // Cadangan polling bila SSE putus: payload yang sama
             // persis dengan event SSE. Label pemilik hanya tampil
@@ -4544,6 +5266,8 @@ fn hud_page(nonce: &str) -> String {
     background: rgba(8, 11, 18, 0.84);
     color: #fff2ce;
     font-size: 12.5px;
+    line-height: 1.35;
+    overflow-wrap: break-word;
     text-align: center;
     opacity: 0;
     transition: opacity 0.24s, transform 0.24s;
@@ -5319,6 +6043,7 @@ fn hud_page(nonce: &str) -> String {
       <button id="cek-pembaruan" type="button">Cek Pembaruan</button>
       <button id="status-v098-tombol" type="button">Status Subsistem</button>
       <button id="status-v099-tombol" type="button">Status Subsistem</button>
+      <button id="token-ekstensi-tombol" type="button">Token Ekstensi Chrome</button>
     </div>
   </section>
   <section class="card" id="otak-card">
@@ -5416,9 +6141,9 @@ fn hud_page(nonce: &str) -> String {
       <button id="manifest-daftar" type="button">Daftar manifest</button>
       <button id="eval-golden" type="button">Golden eval</button>
     </div>
-    <label for="companion-alamat">Remote companion LAN/Tailscale (IP:port)</label>
+    <label for="companion-alamat">Remote companion loopback saja (127.0.0.1:port, akses jauh via terowongan SSH)</label>
     <input type="text" id="companion-alamat" autocomplete="off"
-      placeholder="192.168.1.5:8765">
+      placeholder="127.0.0.1:8765">
     <div class="row">
       <button id="companion-mulai" type="button">Mulai companion</button>
       <button id="companion-pairing" type="button">Token pairing baru</button>
@@ -5467,6 +6192,84 @@ var avatarFallbackUntil = 0;
 // Bangunkan mesin avatar satu frame (dipakai saat reduced-motion:
 // loop rAF berhenti, transisi keadaan/suara membangunkan sekali).
 function avatarWake() {{ if (window.__avatarWake) window.__avatarWake(); }}
+// Caption di bawah avatar: redaksi langkah + waktu kerja yang
+// sedang berjalan wajib tampil terbaca selama pekerjaan jalan,
+// bukan disembunyikan sesudah pengakuan awal. Sensor hanya
+// menutupi nilai rahasia (token/API key/kata sandi); kata
+// langkah, fase, dan angka detik tidak pernah ikut terhapus.
+var avatarCaptionText = '';
+var avatarCaptionUntil = 0;
+var avatarStepText = '';
+var avatarAckText = '';
+var avatarWorkStartedAt = 0;
+// Nilai aman yang tidak boleh ikut tertutup sensor hanya
+// karena menempel pada label seperti "kunci:" — rumus kimia
+// (H2O), waktu (01.02), angka, dan kata waktu/langkah/detik
+// adalah isi jawaban biasa, bukan rahasia.
+function nilaiAmanCaption(nilai) {{
+  var v = String(nilai || '').replace(/[.,;:!?)]+$/, '');
+  return /^(H2O|CO2|O2|H2|N2|NaCl|HCl|KOH|NaOH|\d{{1,2}}[.:]\d{{2}}(:\d{{2}})?|\d+([.,]\d+)?|detik|menit|jam|waktu|langkah|hari|persen|UTC[+-]\d{{1,2}}(:\d{{2}})?)$/i.test(v);
+}}
+function sensorRahasiaCaption(text) {{
+  return String(text || '')
+    .replace(/\bBearer\s+\S+/gi, 'Bearer [rahasia]')
+    .replace(/\bsk-[A-Za-z0-9_-]{{8,}}/g, '[rahasia]')
+    .replace(/\b(api[_ -]?key|token|password|kata sandi|secret|kunci)\s*[:=]\s*(\S+)/gi,
+      function (cocok, label, nilai) {{
+        return nilaiAmanCaption(nilai) ? cocok : label + '=[rahasia]';
+      }})
+    .replace(/\b[A-Za-z0-9_-]{{40,}}\b/g, '[rahasia]');
+}}
+// Reset indikator bekerja: dipanggil saat jawaban selesai,
+// gagal, timeout/abort, dan berhenti darurat. Baris status
+// "SEMAR bekerja… N detik" dan caption pengakuan/kerja tidak
+// boleh menggantung sesudah pekerjaan berakhir; caption
+// langkah akhir yang bukan teks bekerja tetap tampil sesaat.
+function resetIndikatorBekerja() {{
+  avatarWorkStartedAt = 0;
+  avatarStepText = '';
+  avatarAckText = '';
+  var vs = document.getElementById('voice-status');
+  if (vs && /bekerja|menunggu|dikerjakan|kerjakan|diterima|menyusun rencana/.test(vs.textContent)) {{
+    vs.textContent = '';
+  }}
+  if (/bekerja|menunggu|kerjakan|diterima|menyusun rencana/.test(avatarCaptionText)) {{
+    avatarCaptionText = '';
+    avatarCaptionUntil = 0;
+    var sub = document.getElementById('avatar-subtitle');
+    var sedangBicara = (typeof speaking !== 'undefined' && speaking) ||
+      performance.now() < avatarFallbackUntil;
+    if (sub && !sedangBicara) {{
+      sub.textContent = '';
+      sub.classList.remove('tampil');
+    }}
+  }} else if (avatarCaptionText) {{
+    avatarCaptionUntil = performance.now() + 6000;
+  }}
+  avatarWake();
+}}
+function setAvatarCaption(text, holdMs) {{
+  avatarCaptionText = sensorRahasiaCaption(text);
+  avatarCaptionUntil = holdMs ? performance.now() + holdMs : 0;
+  var sub = document.getElementById('avatar-subtitle');
+  // Saat bicara, frame avatar yang menulis subtitle ucapan;
+  // caption langkah/waktu kembali tampil sesudahnya.
+  var sedangBicara = (typeof speaking !== 'undefined' && speaking) ||
+    performance.now() < avatarFallbackUntil;
+  if (sub && avatarCaptionText && !sedangBicara) {{
+    sub.textContent = avatarCaptionText;
+    sub.classList.add('tampil');
+  }}
+  avatarWake();
+}}
+function refreshAvatarWorkCaption() {{
+  if (!avatarWorkStartedAt) return 0;
+  var secs = Math.max(0, Math.round((Date.now() - avatarWorkStartedAt) / 1000));
+  var head = avatarStepText || avatarAckText || 'SEMAR bekerja…';
+  setAvatarCaption(head + ' · ' + secs + ' detik' +
+    (secs >= 10 ? ' · masih menunggu (batas server 85 detik)' : ''));
+  return secs;
+}}
 var micLocked = false;
 function cancelDelayed() {{
   if (sendTimer !== null) {{ clearTimeout(sendTimer); sendTimer = null; return true; }}
@@ -5505,9 +6308,9 @@ function ackStatus(text) {{
   show(text);
   var vs = document.getElementById('voice-status');
   if (vs) vs.textContent = text;
-  var sub = document.getElementById('avatar-subtitle');
-  if (sub) {{ sub.textContent = text; sub.classList.add('tampil'); }}
-  avatarWake();
+  avatarAckText = text;
+  if (avatarWorkStartedAt) refreshAvatarWorkCaption();
+  else setAvatarCaption(text, 6000);
 }}
 var activeControllers = [];
 function abortInFlight() {{
@@ -5534,6 +6337,7 @@ function post(path, payload) {{
   var ackTimer = null;
   var tickTimer = null;
   if (thinking) {{
+    if (!avatarWorkStartedAt) avatarWorkStartedAt = startedAt;
     // Pengakuan seketika berupa status+subtitle; suara menyusul
     // bila pekerjaan melewati 700 ms (perintah lokal cepat tidak
     // jadi bicara dua kali).
@@ -5545,16 +6349,24 @@ function post(path, payload) {{
         speakAloud('Siap, Bos, saya kerjakan.');
       }}
     }}, 700);
-    tickTimer = setInterval(function () {{
+    var tickCaption = function () {{
       if (settled) return;
-      var secs = Math.round((Date.now() - startedAt) / 1000);
+      // Waktu berjalan tampil di caption avatar juga, bukan
+      // hanya di baris status suara.
+      var secs = refreshAvatarWorkCaption();
       var vs = document.getElementById('voice-status');
       if (vs) vs.textContent = secs < 10
         ? 'SEMAR bekerja… ' + secs + ' detik'
         : 'guru kepintaran lambat, masih menunggu… ' + secs + ' detik (batas server 85 detik; jangan ulangi perintah yang sama, tugas dobel ditolak server)';
-    }}, 1000);
+    }};
+    tickCaption();
+    tickTimer = setInterval(tickCaption, 1000);
   }}
   var doneThinking = function () {{
+    // Idempoten: selesai, gagal, dan timeout/abort semuanya
+    // lewat sini tepat sekali; panggilan kedua tidak boleh
+    // mengurangi thinkCount pekerjaan lain.
+    if (settled) return;
     settled = true;
     if (controller) {{
       var idx = activeControllers.indexOf(controller);
@@ -5563,17 +6375,28 @@ function post(path, payload) {{
     if (abortTimer !== null) clearTimeout(abortTimer);
     if (ackTimer !== null) clearTimeout(ackTimer);
     if (tickTimer !== null) clearInterval(tickTimer);
-    if (thinking) {{ thinkCount = Math.max(0, thinkCount - 1); avatarWake(); }}
+    if (thinking) {{
+      thinkCount = Math.max(0, thinkCount - 1);
+      if (!thinkCount) resetIndikatorBekerja();
+      avatarWake();
+    }}
   }};
-  return fetch(path, {{
-    method: 'POST',
-    headers: {{
-      'Content-Type': 'application/json',
-      'X-Semar-Token': tokenInput.value.trim()
-    }},
-    body: JSON.stringify(payload),
-    signal: controller ? controller.signal : undefined
-  }}).then(function (res) {{
+  var janjiFetch;
+  try {{
+    janjiFetch = fetch(path, {{
+      method: 'POST',
+      headers: {{
+        'Content-Type': 'application/json',
+        'X-Semar-Token': tokenInput.value.trim()
+      }},
+      body: JSON.stringify(payload),
+      signal: controller ? controller.signal : undefined
+    }});
+  }} catch (errFetch) {{
+    doneThinking();
+    return Promise.reject(errFetch);
+  }}
+  return janjiFetch.then(function (res) {{
     return res.json().catch(function () {{ return {{}}; }}).then(function (data) {{
       data = data || {{}};
       if (!res.ok && !data.message && !data.error) data.error = 'HTTP ' + res.status;
@@ -5601,17 +6424,58 @@ function post(path, payload) {{
 
 // Panel upgrade kepintaran: pilih penyedia, tempel kunci sekali, tes, simpan.
 // Kunci tidak pernah diminta balik dari server.
-var otakDefaults = {{ nvidia: 'meta/llama-3.3-70b-instruct', gemini: 'gemini-2.5-flash-lite', openai: 'gpt-4o-mini (berbayar)', claude: 'claude-3-5-sonnet-latest (berbayar)', openrouter: 'openrouter/free', groq: 'openai/gpt-oss-120b', cerebras: 'gpt-oss-120b (trial)', together: 'meta-llama/Llama-3.3-70B-Instruct-Turbo (berbayar)', deepseek: 'deepseek-chat (berbayar)', mistral: 'mistral-small-latest', xai: 'grok-4 (berbayar)', cloudflare: '@cf/meta/llama-3.3-70b-instruct-fp8-fast', lokal: 'llama3.2', 'kustom-openai': 'nama model dari penyedia', 'kustom-anthropic': 'nama model dari penyedia' }};
-var otakFreeModels = {{ nvidia: ['meta/llama-3.3-70b-instruct','meta/llama-3.1-8b-instruct','nvidia/llama-3.1-nemotron-70b-instruct'], gemini: ['gemini-2.5-flash-lite','gemini-2.5-flash'], openai: [], claude: [], openrouter: ['openrouter/free'], groq: ['openai/gpt-oss-120b','openai/gpt-oss-20b'], cerebras: ['gpt-oss-120b'], together: [], deepseek: [], mistral: ['mistral-small-latest'], xai: [], cloudflare: ['@cf/meta/llama-3.3-70b-instruct-fp8-fast','@cf/meta/llama-3.1-8b-instruct'], lokal: ['llama3.2','qwen2.5:3b','llama3.2:1b'], 'kustom-openai': [], 'kustom-anthropic': [] }};
+var otakDefaults = {{ nvidia: 'meta/llama-3.3-70b-instruct', gemini: 'gemini-3.5-flash-lite', openai: 'gpt-4o-mini (berbayar)', claude: 'claude-3-5-sonnet-latest (berbayar)', openrouter: 'openrouter/free', groq: 'openai/gpt-oss-120b', cerebras: 'gpt-oss-120b (trial)', together: 'meta-llama/Llama-3.3-70B-Instruct-Turbo (berbayar)', deepseek: 'deepseek-chat (berbayar)', mistral: 'mistral-small-latest', xai: 'grok-4 (berbayar)', cloudflare: '@cf/meta/llama-3.3-70b-instruct-fp8-fast', lokal: 'llama3.2', 'kustom-openai': 'nama model dari penyedia', 'kustom-anthropic': 'nama model dari penyedia' }};
+var otakFreeModels = {{ nvidia: ['meta/llama-3.3-70b-instruct','meta/llama-3.1-8b-instruct','nvidia/llama-3.1-nemotron-70b-instruct'], gemini: ['gemini-3.5-flash-lite'], openai: [], claude: [], openrouter: ['openrouter/free'], groq: ['openai/gpt-oss-120b','openai/gpt-oss-20b'], cerebras: ['gpt-oss-120b'], together: [], deepseek: [], mistral: ['mistral-small-latest'], xai: [], cloudflare: ['@cf/meta/llama-3.3-70b-instruct-fp8-fast','@cf/meta/llama-3.1-8b-instruct'], lokal: ['llama3.2','qwen2.5:3b','llama3.2:1b'], 'kustom-openai': [], 'kustom-anthropic': [] }};
+// Base URL preset tampil apa adanya di panel (Gemini:
+// generativelanguage.googleapis.com/v1beta/openai) dan
+// terkunci, karena panggilan preset memang ke sana; hanya
+// Kustom yang base URL-nya diisi Bos. Peta ini disegarkan
+// dari respons status server (providers[].base_url) supaya
+// tidak basi terhadap otak.rs.
+var otakPresetBaseUrls = {{ nvidia: 'https://integrate.api.nvidia.com/v1', gemini: 'https://generativelanguage.googleapis.com/v1beta/openai', openai: 'https://api.openai.com/v1', claude: 'https://api.anthropic.com/v1', openrouter: 'https://openrouter.ai/api/v1', groq: 'https://api.groq.com/openai/v1', cerebras: 'https://api.cerebras.ai/v1', together: 'https://api.together.xyz/v1', deepseek: 'https://api.deepseek.com/v1', mistral: 'https://api.mistral.ai/v1', xai: 'https://api.x.ai/v1', cloudflare: '', lokal: 'http://127.0.0.1:11434/v1', 'kustom-openai': '', 'kustom-anthropic': '' }};
+var otakBaseUrlKustom = '';
+function otakTampilBaseUrl(provider, tersimpan) {{
+  var el = document.getElementById('otak-base-url');
+  if (!el) return;
+  var nilaiPreset = Object.keys(otakPresetBaseUrls).some(function (id) {{
+    return otakPresetBaseUrls[id] && otakPresetBaseUrls[id] === el.value;
+  }});
+  if (provider.indexOf('kustom') === 0) {{
+    el.readOnly = false;
+    if (typeof tersimpan === 'string') {{
+      el.value = tersimpan;
+      otakBaseUrlKustom = tersimpan;
+    }} else if (nilaiPreset) {{
+      // Base URL preset penyedia sebelumnya tidak boleh
+      // ikut terkirim sebagai base URL kustom.
+      el.value = otakBaseUrlKustom;
+    }}
+    el.placeholder = 'Base URL wajib, contoh https://api.contoh.com/v1';
+  }} else {{
+    if (!el.readOnly && el.value && !nilaiPreset) otakBaseUrlKustom = el.value;
+    el.readOnly = true;
+    el.value = otakPresetBaseUrls[provider] || '';
+    el.placeholder = el.value || 'Base URL preset (hanya Kustom yang diisi sendiri)';
+  }}
+}}
 function otakIsiModelGratis(provider) {{
   var sel = document.getElementById('otak-model-gratis');
   if (!sel) return;
   sel.innerHTML = '';
-  var daftar = otakFreeModels[provider] || [];
+  var daftar = (otakFreeModels[provider] || []).slice();
+  // Dropdown Gemini wajib selalu memuat pengganti yang
+  // masih tersedia, walau daftar dari respons status basi/
+  // kosong; model usang gemini-2.5-* tidak pernah ditawarkan.
+  if (provider === 'gemini') {{
+    daftar = daftar.filter(function (m) {{ return !/^gemini-2\.5-/i.test(m); }});
+    if (daftar.indexOf('gemini-3.5-flash-lite') === -1) {{
+      daftar.unshift('gemini-3.5-flash-lite');
+    }}
+  }}
   var awal = document.createElement('option');
   awal.value = '';
   awal.textContent = daftar.length
-    ? 'Model gratis bawaan (otomatis failover)'
+    ? 'Model gratis bawaan (otomatis failover: ' + daftar.join(' -> ') + ')'
     : 'Penyedia ini tidak punya model gratis permanen';
   sel.appendChild(awal);
   daftar.forEach(function (model) {{
@@ -5626,46 +6490,96 @@ function otakShow(text) {{
   if (el) el.textContent = text;
 }}
 function otakPayload() {{
+  var model = document.getElementById('otak-model').value;
   return {{
     provider: document.getElementById('otak-provider').value,
     key: document.getElementById('otak-key').value,
-    model: document.getElementById('otak-model').value,
+    model: model,
+    // Otomatis hanya bila combobox memang di posisi
+    // otomatis DAN textbox kosong; textbox terisi adalah
+    // model eksplisit yang wajib dihormati semua jalur.
+    model_otomatis: !model.trim() &&
+      !document.getElementById('otak-model-gratis').value,
     base_url: document.getElementById('otak-base-url').value,
     account_id: document.getElementById('otak-account-id').value
   }};
 }}
+var otakTersimpan = {{ provider: '', model: '' }};
 function otakCall(path, payload, busyText) {{
   if (busyText) otakShow(busyText);
   return post(path, payload).then(function (data) {{
     if (data.message) otakShow(data.message);
+    if (data.providers) {{
+      data.providers.forEach(function (p) {{
+        if (!p.id) return;
+        otakPresetBaseUrls[p.id] = p.base_url || '';
+        if (p.free_models) otakFreeModels[p.id] = p.free_models;
+      }});
+    }}
+    if (data.model_tersimpan) {{
+      otakTersimpan = {{ provider: data.provider || otakTersimpan.provider,
+        model: data.model_tersimpan }};
+    }}
     if (data.provider) {{
+      var selGratis = document.getElementById('otak-model-gratis');
+      var pilihanSebelumnya = selGratis ? selGratis.value : '';
       document.getElementById('otak-provider').value = data.provider;
       otakIsiModelGratis(data.provider);
       document.getElementById('otak-key').placeholder = data.is_local
         ? 'Tanpa API key (Ollama di komputer ini)'
         : 'Tempel API key (Lokal: kosongkan)';
-      if (data.base_url) document.getElementById('otak-base-url').value = data.base_url;
+      otakTampilBaseUrl(data.provider, data.base_url || '');
       if (data.account_id) document.getElementById('otak-account-id').value = data.account_id;
-      if (data.model) document.getElementById('otak-model').placeholder = data.model;
-    }}
-    if (data.has_key && data.model) {{
-      document.getElementById('otak-model').placeholder = data.model;
+      // Textbox wajib tetap terisi model yang benar-benar
+      // tersimpan (status/simpan) atau yang dites (tes),
+      // bukan kosong dengan placeholder saja; model usang
+      // gemini-2.5-* apa pun diganti nama efektif server.
+      var modelTampil = (path === '/otak/tes')
+        ? data.model
+        : (data.model_tersimpan || data.model);
+      if (modelTampil) {{
+        var modelEl = document.getElementById('otak-model');
+        modelEl.placeholder = modelTampil;
+        modelEl.value = modelTampil;
+      }}
+      // Combobox sinkron: status/simpan menunjuk model
+      // tersimpan bila ada di daftar gratis (failover yang
+      // dipakai tidak mengubah pilihan tersimpan); tes
+      // mempertahankan pilihan Bos apa adanya.
+      if (selGratis) {{
+        var target = (path === '/otak/tes')
+          ? pilihanSebelumnya
+          : (data.model_tersimpan || '');
+        selGratis.value = Array.prototype.some.call(selGratis.options, function (o) {{
+          return o.value === target;
+        }}) ? target : '';
+      }}
+    }} else if (path === '/otak/hapus') {{
+      document.getElementById('otak-model').value = '';
+      var selHapus = document.getElementById('otak-model-gratis');
+      if (selHapus) selHapus.value = '';
     }}
     return data;
   }}).catch(function (err) {{ otakShow('Gagal menghubungi SEMAR: ' + err); }});
 }}
 document.getElementById('otak-provider').addEventListener('change', function () {{
   var provider = document.getElementById('otak-provider').value;
-  document.getElementById('otak-model').value = '';
+  // Kembali ke penyedia tersimpan: textbox + combobox
+  // kembali ke model tersimpan, bukan kosong/otomatis.
+  var kembaliTersimpan = provider === otakTersimpan.provider && otakTersimpan.model;
+  document.getElementById('otak-model').value = kembaliTersimpan ? otakTersimpan.model : '';
   otakIsiModelGratis(provider);
+  if (kembaliTersimpan) {{
+    var selKembali = document.getElementById('otak-model-gratis');
+    selKembali.value = Array.prototype.some.call(selKembali.options, function (o) {{
+      return o.value === otakTersimpan.model;
+    }}) ? otakTersimpan.model : '';
+  }}
   document.getElementById('otak-model').placeholder = otakDefaults[provider] || 'model bawaan';
   document.getElementById('otak-key').placeholder = provider === 'lokal'
     ? 'Tanpa API key (Ollama di komputer ini)'
     : 'Tempel API key (Lokal: kosongkan)';
-  document.getElementById('otak-base-url').placeholder =
-    provider.indexOf('kustom') === 0
-      ? 'Base URL wajib, contoh https://api.contoh.com/v1'
-      : 'Base URL (khusus Kustom, contoh https://api.contoh.com/v1)';
+  otakTampilBaseUrl(provider);
   document.getElementById('otak-account-id').placeholder =
     provider === 'cloudflare'
       ? 'Account ID Cloudflare wajib (dashboard Cloudflare, Workers & Pages)'
@@ -5676,6 +6590,7 @@ document.getElementById('otak-model-gratis').addEventListener('change', function
     document.getElementById('otak-model-gratis').value;
 }});
 otakIsiModelGratis(document.getElementById('otak-provider').value);
+otakTampilBaseUrl(document.getElementById('otak-provider').value);
 document.getElementById('otak-tes').addEventListener('click', function () {{
   otakCall('/otak/tes', otakPayload(), 'Mengetes sambungan ke penyedia AI…');
 }});
@@ -5751,6 +6666,15 @@ document.getElementById('status-v098-tombol').addEventListener('click', function
       tampilV098('Status subsistem gagal: ' + ((d && d.error) || 'respons tidak dikenal'));
     }}
   }}).catch(function (err) {{ tampilV098('Status subsistem gagal: ' + err); }});
+}});
+document.getElementById('token-ekstensi-tombol').addEventListener('click', function () {{
+  post('/ext/token', {{}}).then(function (d) {{
+    if (d && d.ok) {{
+      tampilV098('Ekstensi Chrome: isi port ' + d.port + ' dan token ekstensi ' + d.token_ekstensi + ' di halaman opsi ekstensi (bukan token panel).');
+    }} else {{
+      tampilV098('Token ekstensi gagal dibaca.');
+    }}
+  }}).catch(function (err) {{ tampilV098('Token ekstensi gagal: ' + err); }});
 }});
 function tampilV099(teks) {{
   var el = document.getElementById('status-v099');
@@ -5942,7 +6866,7 @@ function terimaStatusPanel(data) {{
     window.__semarPilStatus(data.pilot);
   }}
   if (data && data.notifications && data.notifications.length) {{
-    show(data.notifications.join('\\n'));
+    show(data.notifications.join('\n'));
     speakAloud('Pengingat jatuh tempo, Bos. ' + data.notifications.join('. '));
   }}
 }}
@@ -6103,9 +7027,37 @@ function renderLoopPanel(data) {{
   if (ls.fase) parts.push('Fase: ' + ls.fase);
   if (ls.status && ls.status !== 'belum_ada') parts.push(ls.status);
   if (ls.verification && ls.verification !== 'belum_dijalankan') parts.push('verifikasi: ' + ls.verification);
+  // Satu baris meter jujur tugas ini.
+  if (ls.jalur) {{
+    var meter = 'Jalur: ' + ls.jalur;
+    if (ls.provider) meter += ' · ' + ls.provider;
+    if (ls.model_dipakai) meter += ' · ' + ls.model_dipakai;
+    if (ls.replans) meter += ' · replan ' + ls.replans;
+    if (ls.mulai_unix_ms) meter += ' · mulai ' + new Date(ls.mulai_unix_ms).toLocaleTimeString();
+    parts.push(meter);
+  }}
   if (ls.stop_reason) parts.push(ls.stop_reason);
   if (data.receipt) parts.push(data.receipt);
   el.textContent = parts.join(' · ');
+  // Redaksi langkah yang sama wajib tampil di caption avatar,
+  // digabung waktu berjalan oleh refreshAvatarWorkCaption.
+  // Alasan berhenti/receipt tidak masuk caption (bisa panjang);
+  // langkah/fase/status/verifikasi saja, tetap lewat sensor.
+  var stepParts = [];
+  if (ls.step_total) stepParts.push('Langkah ' + ls.step_current + '/' + ls.step_total);
+  if (ls.fase) stepParts.push('Fase: ' + ls.fase);
+  if (ls.status && ls.status !== 'belum_ada') stepParts.push(ls.status);
+  if (ls.verification && ls.verification !== 'belum_dijalankan') {{
+    stepParts.push('verifikasi: ' + ls.verification);
+  }}
+  var stepText = sensorRahasiaCaption(stepParts.join(' · '));
+  if (stepText && stepText !== avatarStepText) {{
+    avatarStepText = stepText;
+    if (avatarWorkStartedAt) refreshAvatarWorkCaption();
+    else setAvatarCaption(stepText, 6000);
+  }} else if (stepText && avatarWorkStartedAt) {{
+    refreshAvatarWorkCaption();
+  }}
 }}
 // Follow-up diteruskan sebagai perintah teks biasa dan langsung
 // jalan; yang ambigu diteruskan ke guru kepintaran.
@@ -6428,6 +7380,7 @@ function applyStoppedPanel() {{
   pttHeld = false; pttWanted = false;
   if (typeof stopFeatures === 'function') stopFeatures();
   if (typeof syncMicButton === 'function') syncMicButton();
+  resetIndikatorBekerja();
   setVisual('berhenti');
   avatarWake();
 }}
@@ -6544,7 +7497,7 @@ var micRestartTimer = null;
 var micConfirmed = false; // ON hanya sesudah recognition onstart
 var micBackoff = 400;
 var micErrorDelay = 0; // delay galat terakhir; onend tidak menimpanya
-try {{ cloudConfirmed = window.localStorage.getItem('semar.voice.cloud') === '1'; }} catch (e) {{}}
+try {{ window.localStorage.removeItem('semar.voice.cloud'); cloudConfirmed = window.localStorage.getItem('semar.voice.cloud.v2') === '1'; }} catch (e) {{}}
 function syncMicButton() {{
   // Tombol mengaku ON hanya sesudah onaudiostart benar-benar
   // mengonfirmasi audio masuk (micConfirmed), bukan saat
@@ -7178,6 +8131,15 @@ function startListening(fromWake) {{
   }}
   if (!RecognitionCtor) return;
   if (listening) return;
+  // Gerbang cloud di titik terakhir sebelum mikrofon dibuka:
+  // jalur restart/wake yang melewati prepareVoice tidak boleh
+  // memulai recognition cloud sebelum Bos mengklik konfirmasi.
+  // Mode lokal selalu lolos gerbang ini.
+  if (!localMode && !cloudConfirmed) {{
+    voiceWanted = true;
+    askCloud(function () {{ startListening(fromWake); }});
+    return;
+  }}
   // Jalur otomatis tidak membuka mikrofon selama SEMAR bicara
   // + jeda pengaman gema; dibuka lagi sesudahnya.
   if (fromWake && speakGuardLeft() > 0) {{
@@ -7205,11 +8167,13 @@ function startListening(fromWake) {{
     if (listenTimer !== null) {{ clearTimeout(listenTimer); listenTimer = null; }}
     // Sesi dengar biasa (tombol mik / tahan-untuk-bicara) mati
     // sendiri sesudah 30 detik supaya mikrofon tidak terbuka lupa.
-    // Mode dengar-terus dikecualikan secara eksplisit.
-    if (!wakeMode) {{
+    // Mode dengar-terus/siaga (wakeMode atau micAlways) tidak
+    // pernah dimatikan timer ini: mikrofon siaga mati sendiri
+    // adalah cacat lapangan 31 Des 2026.
+    if (!wakeMode && !micAlways) {{
       listenTimer = setTimeout(function () {{
         listenTimer = null;
-        if (recognition === rec && listening && !wakeMode) {{
+        if (recognition === rec && listening && !wakeMode && !micAlways) {{
           stopListening();
           setVoiceStatus('Mikrofon berhenti sendiri sesudah 30 detik.');
         }}
@@ -7314,18 +8278,14 @@ function askCloud(callback) {{
   var born = stopEpoch;
   var confirmCloud = function () {{
     cloudConfirmed = true;
-    try {{ window.localStorage.setItem('semar.voice.cloud', '1'); }} catch (e) {{}}
+    try {{ window.localStorage.setItem('semar.voice.cloud.v2', '1'); }} catch (e) {{}}
     micBtn.onclick = null;
     voicePrivacy.textContent = 'Mode cloud aktif: audio dikirim ke layanan pengenalan suara browser.';
     callback();
   }};
-  if (navigator.permissions && navigator.permissions.query) {{
-    navigator.permissions.query({{ name: 'microphone' }}).then(function (st) {{
-      if (st.state === 'granted' && born === stopEpoch && voiceWanted && !privacyOn) {{
-        confirmCloud();
-      }}
-    }}).catch(function () {{}});
-  }}
+  // Izin mikrofon browser yang sudah granted BUKAN
+  // konfirmasi cloud: hanya klik Bos pada tombol di bawah
+  // yang mengonfirmasi audio dikirim ke layanan browser.
   voicePrivacy.textContent = 'Mode lokal tidak tersedia. Mode cloud mengirim audio ke layanan browser (Google di Chrome, Microsoft di Edge). Izinkan sekali, sesudah itu mikrofon menyala sendiri.';
   setVoiceStatus('Klik "Izinkan mikrofon sekali" — sesudah itu SEMAR mendengar terus tanpa klik lagi.');
   micBtn.textContent = 'Izinkan mikrofon sekali';
@@ -8137,11 +9097,17 @@ maybeAutoMic();
           ',' + (1 + phase * 0.55).toFixed(3) + ')';
       }} else micPulse.style.opacity = '0';
     }}
-    // Subtitle pill kaca: muncul naik+fade, bertahan 900ms sesudah
-    // ucapan selesai untuk dibaca, lalu fade hilang.
-    var subtitle = state !== 'bicara' ? '' :
+    // Subtitle pill kaca: ucapan tampil saat bicara; di luar itu
+    // caption langkah/waktu tetap tampil selama pekerjaan jalan
+    // atau masa tahannya belum habis, lalu bertahan 900ms untuk
+    // dibaca sebelum fade hilang. Sensor rahasia tetap jalan,
+    // redaksi langkah/detik tidak ikut disembunyikan.
+    var spoken = state !== 'bicara' ? '' :
       avatarChunkAt >= 0 ? (avatarChunks[avatarChunkAt] || '') :
       now < avatarFallbackUntil ? avatarFallbackText : '';
+    var caption = (thinkCount > 0 || now < avatarCaptionUntil)
+      ? avatarCaptionText : '';
+    var subtitle = sensorRahasiaCaption(spoken || caption);
     if (subtitle) {{
       subtitleHideAt = 0;
       if (subtitle !== subtitleShown) {{
@@ -8177,6 +9143,10 @@ maybeAutoMic();
       last = 0;
       var wakeAt = 0;
       if (subtitleHideAt > now) wakeAt = subtitleHideAt;
+      if (avatarCaptionUntil > now) {{
+        wakeAt = wakeAt ? Math.min(wakeAt, avatarCaptionUntil)
+          : avatarCaptionUntil;
+      }}
       if (avatarFallbackUntil > now) {{
         wakeAt = wakeAt ? Math.min(wakeAt, avatarFallbackUntil)
           : avatarFallbackUntil;
@@ -9071,6 +10041,37 @@ mod loop_panel_tests {
     }
 
     #[test]
+    fn caption_avatar_tampilkan_langkah_dan_waktu_tetap_sensor_rahasia() {
+        let page = hud_page("nonce-uji");
+        for needle in [
+            "function sensorRahasiaCaption(text)",
+            "function setAvatarCaption(text, holdMs)",
+            "function refreshAvatarWorkCaption()",
+            "avatarStepText",
+            "avatarWorkStartedAt",
+            "'Langkah ' + ls.step_current + '/' + ls.step_total",
+            "head + ' · ' + secs + ' detik'",
+            "tickCaption();",
+            "thinkCount > 0 || now < avatarCaptionUntil",
+            "sensorRahasiaCaption(spoken || caption)",
+            "Bearer [rahasia]",
+            "label + '=[rahasia]'",
+            "function nilaiAmanCaption(nilai)",
+            "function resetIndikatorBekerja()",
+            "if (!thinkCount) resetIndikatorBekerja();",
+            "if (settled) return;",
+        ] {
+            assert!(page.contains(needle), "caption avatar kehilangan {needle}");
+        }
+        // Pola lama yang menyembunyikan caption di luar keadaan
+        // bicara (langkah/waktu ikut hilang) tidak boleh kembali.
+        assert!(
+            !page.contains("var subtitle = state !== 'bicara' ? '' :"),
+            "caption langkah/waktu disembunyikan lagi"
+        );
+    }
+
+    #[test]
     fn http_reason_sesuai_status() {
         assert_eq!(http_reason(200), "OK");
         assert_eq!(http_reason(404), "Not Found");
@@ -9094,6 +10095,12 @@ mod loop_panel_tests {
             token_usage: "Pemakaian token (estimasi): 10".to_string(),
             memory_summary: "Memori lokal: 0 entri.".to_string(),
             wave_summary: "Gelombang: uji.".to_string(),
+            jalur: "otak_ai".to_string(),
+            provider: "Uji".to_string(),
+            model_dipakai: "model-uji".to_string(),
+            mulai_unix_ms: 1_700_000_000_000,
+            replans: 1,
+            tugas_id: 7,
         };
         let json = with_panel("{\"message\":\"x\"}".to_string(), &panel);
         assert!(json.contains("\"loop_status\""), "{json}");

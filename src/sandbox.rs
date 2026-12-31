@@ -357,6 +357,31 @@ pub(crate) fn kill_process_group(pid: u32) {
     }
 }
 
+/// Apakah masih ada anggota grup proses `pid` yang hidup?
+/// Sinyal 0 tidak mengirim apa pun, hanya memeriksa keberadaan:
+/// 0 = ada anggota, EPERM = ada tetapi bukan milik kita, ESRCH =
+/// grup kosong. Dipakai sesudah shell langsung keluar untuk
+/// membedakan "proses latar masih memegang pipa keluaran" dari
+/// "EOF pasti datang, thread pembaca hanya belum terjadwal" —
+/// tanpa ini pengumpul keluaran menebak dengan tenggat diam dan
+/// di mesin terbebani menyatakan keluaran normal tidak lengkap.
+#[cfg(unix)]
+pub(crate) fn process_group_alive(pid: u32) -> bool {
+    #[link(name = "c")]
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    // SAFETY: sinyal 0 ke grup anak yang baru di-spawn sebagai
+    // pemimpin grupnya sendiri; tidak ada sinyal yang terkirim.
+    #[allow(unsafe_code)]
+    let hasil = unsafe { kill(-(pid as i32), 0) };
+    if hasil == 0 {
+        return true;
+    }
+    // EPERM (1) berarti grup ada; ESRCH (3) berarti kosong.
+    std::io::Error::last_os_error().raw_os_error() == Some(1)
+}
+
 #[derive(Debug, Clone)]
 pub struct Sandbox {
     root: PathBuf, // sudah dikanonikalisasi
