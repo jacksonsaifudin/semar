@@ -443,6 +443,306 @@ pub fn estimate_tokens(text: &str) -> usize {
     text.chars().count().div_ceil(4)
 }
 
+// ------------------------------------------------------------------
+// Kunci cache intent+entitas persis.
+//
+// Akar jawaban basi antarpertanyaan berurutan: contoh/cache
+// semantik mencocokkan bingkai pertanyaan yang mirip
+// ("ibu kota ... apa", "... terbesar di Indonesia apa",
+// "besok bahasa Inggrisnya apa") lalu mengembalikan jawaban
+// entitas sebelumnya (Tokyo untuk Australia, sungai Kapuas
+// untuk gunung tertinggi, tomorrow untuk kemarin/past tense).
+// Kemiripan bingkai bukan kesamaan subjek. Karena itu
+// pertanyaan yang intentnya jelas (pengetahuan/hitung/bahasa,
+// termasuk pola ibu kota/mata uang/terbesar/berasal daerah)
+// hanya boleh dijawab contoh/cache yang intent DAN token
+// subjek/entitasnya persis sama, dengan ambang kemiripan dan
+// margin yang ketat. Entitas beda = bukan cache hit: jalur
+// deterministik subjeknya sendiri atau guru yang menilai,
+// tidak pernah jawaban lama.
+// ------------------------------------------------------------------
+
+/// Ambang kemiripan contoh untuk pertanyaan intent jelas.
+pub const AMBANG_CONTOH_PERTANYAAN: f64 = 0.85;
+/// Margin top1-top2 contoh untuk pertanyaan intent jelas.
+pub const MARGIN_CONTOH_PERTANYAAN: f64 = 0.15;
+/// Ambang kemiripan contoh perintah (bukan pertanyaan jelas).
+pub const AMBANG_CONTOH_PERINTAH: f64 = 0.65;
+/// Margin top1-top2 contoh perintah.
+pub const MARGIN_CONTOH_PERINTAH: f64 = 0.10;
+
+fn token_mentah_cache(teks: &str) -> Vec<String> {
+    let mut tokens: Vec<String> = Vec::new();
+    let mut kini = String::new();
+    for c in teks.chars() {
+        if c.is_alphanumeric() {
+            kini.extend(c.to_lowercase());
+        } else if !kini.is_empty() {
+            tokens.push(std::mem::take(&mut kini));
+        }
+    }
+    if !kini.is_empty() {
+        tokens.push(kini);
+    }
+    // Frasa tanggal relatif dan bentuk rapat dinormalkan jadi
+    // satu token subjek: kemarin/yesterday, hari ini/today,
+    // besok/tomorrow adalah subjek berbeda yang tidak boleh
+    // tertukar oleh kemiripan bingkai.
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        let sisa = &tokens[i..];
+        let (token, lompat): (String, usize) = if sisa.starts_with(&[
+            "the".to_string(),
+            "day".to_string(),
+            "after".to_string(),
+            "tomorrow".to_string(),
+        ]) {
+            ("lusa".to_string(), 4)
+        } else if sisa.starts_with(&["hari".to_string(), "ini".to_string()]) {
+            ("hari_ini".to_string(), 2)
+        } else if sisa.starts_with(&["tadi".to_string(), "malam".to_string()])
+            || sisa.starts_with(&["last".to_string(), "night".to_string()])
+        {
+            ("tadi_malam".to_string(), 2)
+        } else {
+            let t = match tokens[i].as_str() {
+                "yesterday" => "kemarin",
+                "today" => "hari_ini",
+                "tomorrow" => "besok",
+                "inggrisnya" => "inggris",
+                "indonesianya" => "indonesia",
+                "matauang" => "matauang",
+                lain => lain,
+            };
+            (t.to_string(), 1)
+        };
+        out.push(token);
+        i += lompat;
+    }
+    out
+}
+
+/// Kunci cache (intent, token subjek/entitas terurut) untuk
+/// pertanyaan yang intentnya jelas. `None` berarti kalimat
+/// ini bukan pertanyaan pengetahuan/hitung/bahasa yang jelas
+/// (mis. perintah laptop), jadi penjaga entitas tidak
+/// menghalangi parafrase perintah yang subjeknya sama.
+///
+/// Entitas adalah token isi sesudah bingkai intent dan kata
+/// tanya dibuang: "ibu kota Korea Selatan apa" ->
+/// ("ibu_kota", ["korea", "selatan"]), "suku terbesar di
+/// Indonesia" -> ("superlative:terbesar", ["indonesia",
+/// "suku"]), "past tense dari go" -> ("terjemahan", ["go"]).
+pub fn kunci_intent_entitas(teks: &str) -> Option<(String, Vec<String>)> {
+    let tokens = token_mentah_cache(teks);
+    if tokens.is_empty() {
+        return None;
+    }
+    let ada = |k: &str| tokens.iter().any(|t| t == k);
+    let berurutan = |a: &str, b: &str| tokens.windows(2).any(|w| w[0] == a && w[1] == b);
+    let ada_angka = tokens.iter().any(|t| t.chars().any(|c| c.is_ascii_digit()));
+    let operator = [
+        "tambah",
+        "kurang",
+        "kali",
+        "bagi",
+        "akar",
+        "kuadrat",
+        "persen",
+        "rata",
+        "pangkat",
+        "faktorial",
+    ]
+    .iter()
+    .any(|k| ada(k));
+    let superlatif = tokens
+        .iter()
+        .find(|t| {
+            // Token superlatif adalah bagian intent, bukan entitas.
+            matches!(
+                t.as_str(),
+                "terbesar"
+                    | "terkecil"
+                    | "tertinggi"
+                    | "terpanjang"
+                    | "terluas"
+                    | "terdekat"
+                    | "terjauh"
+                    | "tercepat"
+                    | "terlambat"
+                    | "terbanyak"
+                    | "tersedikit"
+                    | "terberat"
+                    | "teringan"
+                    | "terdalam"
+                    | "terpanas"
+                    | "terdingin"
+            )
+        })
+        .cloned();
+    let kata_tanya = [
+        "apa",
+        "siapa",
+        "kapan",
+        "mana",
+        "berapa",
+        "bagaimana",
+        "gimana",
+        "mengapa",
+        "kenapa",
+        "apakah",
+    ]
+    .iter()
+    .any(|k| ada(k))
+        || teks.trim_end().ends_with('?');
+
+    let (intent, bingkai): (String, &[&str]) =
+        if ada("ibukota") || berurutan("ibu", "kota") || ada("capital") {
+            (
+                "ibu_kota".to_string(),
+                &[
+                    "ibu", "kota", "ibukota", "capital", "of", "negara", "provinsi",
+                ],
+            )
+        } else if berurutan("mata", "uang") || ada("matauang") || ada("currency") {
+            (
+                "mata_uang".to_string(),
+                &["mata", "uang", "matauang", "currency", "negara"],
+            )
+        } else if ada("berasal") || berurutan("asal", "daerah") || (ada("daerah") && ada("mana")) {
+            ("berasal_daerah".to_string(), &["berasal", "asal", "daerah"])
+        } else if (ada("bahasa") && (ada("resmi") || ada("nasional"))) && kata_tanya {
+            (
+                "bahasa_negara".to_string(),
+                &["bahasa", "resmi", "nasional", "negara"],
+            )
+        } else if berurutan("past", "tense")
+            || ada("terjemahkan")
+            || ada("terjemahan")
+            || ada("translate")
+            || ada("artinya")
+            || (ada("bahasa") && (ada("inggris") || ada("indonesia")))
+        {
+            (
+                "terjemahan".to_string(),
+                &[
+                    "bahasa",
+                    "inggris",
+                    "indonesia",
+                    "terjemahkan",
+                    "terjemahan",
+                    "translate",
+                    "artinya",
+                    "arti",
+                    "kata",
+                    "past",
+                    "tense",
+                    "dalam",
+                ],
+            )
+        } else if let Some(s) = &superlatif {
+            (format!("superlative:{s}"), &[])
+        } else if ada("paling") && kata_tanya {
+            ("superlative:paling".to_string(), &["paling"])
+        } else if (ada("berapa") || operator) && (ada_angka || operator) {
+            ("hitung".to_string(), &["hitung", "hasil"])
+        } else if kata_tanya || ada("jelaskan") || ada("ceritakan") || ada("sebutkan") {
+            ("pengetahuan".to_string(), &[])
+        } else {
+            return None;
+        };
+
+    const KATA_TANYA_DAN_ISI: &[&str] = &[
+        "apa",
+        "siapa",
+        "kapan",
+        "mana",
+        "berapa",
+        "bagaimana",
+        "gimana",
+        "mengapa",
+        "kenapa",
+        "apakah",
+        "yang",
+        "di",
+        "dari",
+        "ke",
+        "dan",
+        "atau",
+        "itu",
+        "adalah",
+        "tolong",
+        "dong",
+        "ya",
+        "sih",
+        "bos",
+        "semar",
+        "jelaskan",
+        "ceritakan",
+        "sebutkan",
+        "untuk",
+        "dengan",
+        "pada",
+        "oleh",
+        "sebagai",
+        "ada",
+    ];
+    let mut entitas: Vec<String> = tokens
+        .into_iter()
+        .filter(|t| {
+            !KATA_TANYA_DAN_ISI.contains(&t.as_str())
+                && !bingkai.contains(&t.as_str())
+                && Some(t.as_str()) != superlatif.as_deref()
+        })
+        .collect();
+    entitas.sort();
+    entitas.dedup();
+    Some((intent, entitas))
+}
+
+/// Apakah teks pola entitas yang jelas (ibu kota, mata uang,
+/// terbesar/superlatif, berasal daerah, terjemahan, bahasa
+/// negara): pertanyaan seperti ini tidak boleh berubah jadi
+/// perintah eksekusi oleh contoh/klasifikasi longgar.
+pub fn pola_entitas_jelas(teks: &str) -> bool {
+    kunci_intent_entitas(teks)
+        .is_some_and(|(intent, _)| intent != "pengetahuan" && intent != "hitung")
+}
+
+/// Dua teks sama persis intent+entitasnya (dan entitasnya
+/// tidak kosong, supaya pertanyaan tanpa subjek tidak pernah
+/// dianggap cache hit).
+pub fn cache_intent_entitas_sama(a: &str, b: &str) -> bool {
+    match (kunci_intent_entitas(a), kunci_intent_entitas(b)) {
+        (Some(x), Some(y)) => x == y && !x.1.is_empty(),
+        _ => false,
+    }
+}
+
+/// Salah satu sisi pertanyaan intent jelas tetapi intent atau
+/// entitasnya berbeda: contoh/cache sisi lain adalah jawaban
+/// basi untuk subjek ini dan wajib ditolak.
+pub fn cache_beda_intent_entitas(a: &str, b: &str) -> bool {
+    (kunci_intent_entitas(a).is_some() || kunci_intent_entitas(b).is_some())
+        && !cache_intent_entitas_sama(a, b)
+}
+
+/// Gerbang contoh distilasi/semantik: pertanyaan intent jelas
+/// hanya lolos bila intent+entitas persis sama dan
+/// kemiripan serta marginnya ketat; perintah biasa
+/// ambangnya tetap ketat (0,65/0,10), bukan longgar
+/// 0,5/0,05 yang mengulang jawaban pertanyaan sebelumnya.
+pub fn contoh_cache_boleh(pertanyaan: &str, kunci_contoh: &str, skor: f64, margin: f64) -> bool {
+    if kunci_intent_entitas(pertanyaan).is_some() || kunci_intent_entitas(kunci_contoh).is_some() {
+        cache_intent_entitas_sama(pertanyaan, kunci_contoh)
+            && skor >= AMBANG_CONTOH_PERTANYAAN
+            && margin >= MARGIN_CONTOH_PERTANYAAN
+    } else {
+        skor >= AMBANG_CONTOH_PERINTAH && margin >= MARGIN_CONTOH_PERINTAH
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct SemanticStore {
     items: Vec<MemoryItem>,
@@ -680,7 +980,27 @@ impl SemanticStore {
         let mut scored: Vec<(usize, Hit)> = Vec::new();
         let mut max_bm25 = 0.0f64;
         let mut raw: Vec<(usize, f64, f64, f64)> = Vec::new();
+        // Kunci cache intent+entitas: kueri pola entitas jelas
+        // (ibu kota/mata uang/terbesar/berasal/terjemahan)
+        // tidak boleh mengambil entri contoh entitas lain
+        // hanya karena bingkainya mirip. Kunci entri adalah
+        // bagian sebelum ':' (format "contoh <kunci>: ...").
+        let kunci_kueri = kunci_intent_entitas(query);
         for &idx in &visible {
+            if let Some(kunci) = &kunci_kueri {
+                let kepala = self.items[idx]
+                    .text
+                    .split(':')
+                    .next()
+                    .unwrap_or_default()
+                    .trim();
+                let kepala = kepala.strip_prefix("contoh ").unwrap_or(kepala);
+                if let Some(kunci_entri) = kunci_intent_entitas(kepala) {
+                    if &kunci_entri != kunci {
+                        continue;
+                    }
+                }
+            }
             let tokens = &doc_tokens[&idx];
             let doc_len = tokens.len().max(1) as f64;
             let mut bm25 = 0.0f64;

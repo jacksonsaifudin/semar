@@ -46,6 +46,10 @@ pub struct BelajarView {
     /// wajib. Preferensi titipan Bos sudah disaring pemanggil
     /// dan selalu menang atas daftar ini.
     pub preferensi_teramati: Vec<(String, String)>,
+    /// Memori titipan Bos (kunci, nilai) untuk aksi dari
+    /// memori: "buka browser utama saya", "mulai kerja"
+    /// (rutinitas tersimpan). Diisi mesin dari store.
+    pub memori: Vec<(String, String)>,
 }
 
 /// Hasil tafsir otak lokal.
@@ -101,6 +105,159 @@ fn langkah(langkah: Vec<String>, keyakinan: u8) -> Option<Tafsiran> {
     })
 }
 
+/// Pertanyaan jam/hari/tanggal sekarang murni sebagai
+/// langkah kanonik katalog ("jam berapa sekarang", "hari
+/// apa ini", "hari ini tanggal berapa"), bukan jawaban
+/// hitung langsung. Langkah katalog dijawab mesin dari jam
+/// sistem yang sama, dan bentuk langkah inilah yang bisa
+/// menjadi segmen perintah majemuk ("cek baterai lalu jam
+/// berapa sekarang"): segmen jawaban murni menggagalkan
+/// rencana majemuk utuh. Pagarnya daftar kata pengisi
+/// persis, jadi geseran relatif ("besok tanggal berapa",
+/// "kemarin hari apa") dan isi lain ("jam berapa acara
+/// mulai") tidak ditelan di sini; keduanya tetap milik
+/// penafsir hitung/pola di bawah.
+fn langkah_jam_tanggal_sekarang(teks: &str) -> Option<(&'static str, &'static str)> {
+    let tokens = crate::bahasa::token(teks);
+    let ada = |kata: &[&str]| tokens.iter().any(|t| kata.contains(&t.as_str()));
+    let semua_pengisi = |pengisi: &[&str]| {
+        !tokens.is_empty() && tokens.iter().all(|t| pengisi.contains(&t.as_str()))
+    };
+    let sekarang = [
+        "sekarang", "skrang", "sekrang", "skrg", "skrng", "saat", "ini",
+    ];
+    // Tanggal dulu: frasanya memuat "hari ini" juga.
+    if semua_pengisi(&[
+        "tanggal",
+        "tanggalnya",
+        "tgl",
+        "berapa",
+        "hari",
+        "sekarang",
+        "saat",
+        "ini",
+        "semar",
+        "bos",
+        "tolong",
+        "dong",
+        "ya",
+        "sih",
+        "nih",
+    ]) && ada(&["tanggal", "tanggalnya", "tgl"])
+        && ada(&["berapa"])
+        && ada(&sekarang)
+    {
+        return Some(("hari ini tanggal berapa", "tanggal"));
+    }
+    if semua_pengisi(&[
+        "hari", "apa", "sekarang", "saat", "ini", "semar", "bos", "tolong", "dong", "ya", "sih",
+        "nih",
+    ]) && ada(&["hari"])
+        && ada(&["apa"])
+        && ada(&sekarang)
+    {
+        return Some(("hari apa ini", "hari"));
+    }
+    if semua_pengisi(&[
+        "jam",
+        "jamm",
+        "jamnya",
+        "pukul",
+        "berapa",
+        "brapa",
+        "brp",
+        "berpa",
+        "berapakah",
+        "sekarang",
+        "skrang",
+        "sekrang",
+        "skrg",
+        "skrng",
+        "saat",
+        "ini",
+        "semar",
+        "bos",
+        "tolong",
+        "dong",
+        "ya",
+        "sih",
+        "nih",
+    ]) && ada(&["jam", "jamm", "jamnya", "pukul"])
+        && ada(&["berapa", "brapa", "brp", "berpa", "berapakah"])
+        && ada(&sekarang)
+    {
+        return Some(("jam berapa sekarang", "jam"));
+    }
+    None
+}
+
+/// Himpunan tanggal relatif yang disebut persis dalam teks,
+/// dinormalkan lintas bahasa (kemarin = yesterday, hari ini
+/// = today, besok = tomorrow, lusa = the day after
+/// tomorrow). Ini kata pembeda makna: dua pertanyaan yang
+/// hanya beda tanggal relatif adalah pertanyaan berbeda,
+/// walau kemiripan semantiknya tinggi.
+fn tanggal_relatif_disebut(teks: &str) -> BTreeSet<&'static str> {
+    let mut bersih: String = teks
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { ' ' })
+        .collect();
+    bersih = format!(
+        " {} ",
+        bersih.split_whitespace().collect::<Vec<_>>().join(" ")
+    );
+    let mut hasil = BTreeSet::new();
+    // Frasa panjang dulu, lalu hapus supaya "tomorrow" di
+    // dalam "the day after tomorrow" tidak terhitung besok.
+    for (frasa, nama) in [
+        (" the day after tomorrow ", "lusa"),
+        (" hari ini ", "hari_ini"),
+        (" tadi malam ", "tadi_malam"),
+        (" last night ", "tadi_malam"),
+    ] {
+        if bersih.contains(frasa) {
+            hasil.insert(nama);
+            bersih = bersih.replace(frasa, " ");
+        }
+    }
+    for (kata, nama) in [
+        (" kemarin ", "kemarin"),
+        (" yesterday ", "kemarin"),
+        (" besok ", "besok"),
+        (" tomorrow ", "besok"),
+        (" today ", "hari_ini"),
+        (" lusa ", "lusa"),
+    ] {
+        if bersih.contains(kata) {
+            hasil.insert(nama);
+        }
+    }
+    hasil
+}
+
+/// Contoh/cache mirip tidak boleh dipakai bila tanggal
+/// relatifnya berbeda dari pertanyaan Bos sekarang: jawaban
+/// "besok -> tomorrow" yang basi tidak boleh mengulang untuk
+/// "kemarin" atau "hari ini".
+fn contoh_beda_tanggal_relatif(teks: &str, kunci_contoh: &str) -> bool {
+    let sekarang = tanggal_relatif_disebut(teks);
+    let contoh = tanggal_relatif_disebut(kunci_contoh);
+    !sekarang.is_empty() && !contoh.is_empty() && sekarang != contoh
+}
+
+/// Pertanyaan aman (bukan perintah) tidak boleh diubah jadi
+/// rencana eksekusi panjang berisiko oleh contoh distilasi
+/// atau klasifikasi: rencana >2 langkah yang memuat langkah
+/// berisiko untuk pertanyaan ditolak di sini, lalu jalur
+/// jawaban jujur yang menilai. Perintah nyata Bos tanpa
+/// bentuk pertanyaan tidak kena penjaga ini.
+fn rencana_berisiko_untuk_pertanyaan(teks: &str, langkah: &[String]) -> bool {
+    crate::pengetahuan::tampak_pertanyaan(teks)
+        && langkah.len() > 2
+        && langkah.iter().any(|l| crate::dag::action_looks_risky(l))
+}
+
 /// Batas kedalaman rekursi tafsir (aturan belajar yang
 /// menunjuk dirinya sendiri tidak boleh menghabiskan stack).
 const MAX_TAFSIR_DEPTH: usize = 8;
@@ -127,6 +284,95 @@ pub fn tafsir(teks: &str, apps: &BTreeSet<String>, belajar: &BelajarView) -> Opt
     tafsir_dalam(teks, apps, belajar)
 }
 
+/// Aksi dari memori: kunci disebut sesudah kata kerja buka
+/// ("buka browser utama saya", "buka situs favorit saya")
+/// atau nama rutinitas telanjang ("mulai kerja" untuk kunci
+/// "rutinitas mulai kerja"). Nilai URL dibuka sebagai URL,
+/// nilai nama aplikasi dibuka sebagai aplikasi, nilai
+/// rutinitas ditafsir ulang sebagai perintah majemuk.
+fn tafsir_aksi_memori(
+    teks: &str,
+    apps: &BTreeSet<String>,
+    belajar: &BelajarView,
+) -> Option<Tafsiran> {
+    if belajar.memori.is_empty() {
+        return None;
+    }
+    let bersih = teks
+        .trim()
+        .trim_end_matches(['.', '!', '?'])
+        .trim()
+        .to_ascii_lowercase();
+    let cari = |kunci: &str| -> Option<String> {
+        belajar
+            .memori
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(kunci))
+            .map(|(_, v)| v.clone())
+    };
+    // Rutinitas telanjang: "mulai kerja" / "rutinitas mulai kerja".
+    for kunci in [format!("rutinitas {bersih}"), bersih.clone()] {
+        if kunci.starts_with("rutinitas ") || bersih == "mulai kerja" {
+            if let Some(nilai) = cari(&kunci) {
+                if let Some(mut t) = tafsir(&nilai, apps, belajar) {
+                    t.intent = Some("rutinitas_memori".to_string());
+                    return Some(t);
+                }
+            }
+        }
+    }
+    // "buka <kunci> [saya]".
+    let sisa = bersih
+        .strip_prefix("buka ")
+        .or_else(|| bersih.strip_prefix("bukakan "))
+        .or_else(|| bersih.strip_prefix("jalankan "))?;
+    let kunci = sisa
+        .strip_suffix(" saya")
+        .or_else(|| sisa.strip_suffix("ku"))
+        .unwrap_or(sisa)
+        .trim();
+    if kunci.is_empty() || kunci.split_whitespace().count() > 4 {
+        return None;
+    }
+    let nilai = cari(kunci)?;
+    let nilai_bersih = nilai.trim();
+    // Larangan tidak pernah jadi sasaran buka dari memori.
+    if kunci.contains("larangan") || kunci.contains("terlarang") || kunci.contains("dilarang") {
+        return None;
+    }
+    let langkah_teks =
+        if nilai_bersih.starts_with("http://") || nilai_bersih.starts_with("https://") {
+            format!("buka {nilai_bersih}")
+        } else if let Some(app) = cari_aplikasi(nilai_bersih, apps) {
+            format!("buka {app}")
+        } else if nilai_bersih.split_whitespace().count() == 1 {
+            // Nama situs/aplikasi satu kata: pola situs yang menilai
+            // ("buka youtube"), bukan tebakan aplikasi.
+            return tafsir(&format!("buka {nilai_bersih}"), apps, belajar);
+        } else {
+            return tafsir(nilai_bersih, apps, belajar);
+        };
+    let mut t = langkah(vec![langkah_teks], 92)?;
+    t.intent = Some("aksi_memori".to_string());
+    Some(t)
+}
+
+/// Jawaban "belum ada di basis/kamus/kalender lokal"
+/// bukan jawaban final: ia memblokir Otak AI yang mungkin
+/// tahu. Penafsir lokal melewatinya (eskalasi None pada
+/// akhirnya); jawaban jujur hanya diberikan mesin bila
+/// guru tidak terpasang, pola yang sama dengan pertanyaan
+/// pengetahuan biasa yang belum ada di basis di bawah.
+fn jawaban_belum_ada_final(jawaban: &str) -> bool {
+    let rendah = jawaban.to_ascii_lowercase();
+    (rendah.contains("belum ada di basis")
+        || rendah.contains("belum ada di kamus")
+        || rendah.contains("belum ada di kalender")
+        || rendah.contains("belum ada di pengetahuan lokal")
+        || rendah.contains("belum pasti di kamus"))
+        && rendah.contains("tidak mau mengarang")
+}
+
 fn tafsir_dalam(teks: &str, apps: &BTreeSet<String>, belajar: &BelajarView) -> Option<Tafsiran> {
     let teks = teks.trim();
     if teks.is_empty() {
@@ -134,10 +380,91 @@ fn tafsir_dalam(teks: &str, apps: &BTreeSet<String>, belajar: &BelajarView) -> O
     }
     // Metakarakter shell bukan bahasa bebas: bentuk belum
     // persis diteruskan, tidak ditafsirkan sebagian.
-    if teks.contains(['|', ';', '&', '$', '`', '<', '>'])
+    // Pengecualian satu-satunya titik koma sebagai pemisah
+    // daftar pada soal hitung murni ("urutkan desimal 2,5;
+    // 2,05; 2,55", "a=7; b=4 berapa 3a-2b"): soal seperti itu
+    // dijawab hitung lokal utuh di sini, bukan lari ke guru
+    // (dan tertahan mode privasi). Pagarnya ketat: tanpa
+    // metakarakter lain, tampak hitung, penafsir hitung
+    // menjawab utuh, dan tidak ada kata kerja perintah, nama
+    // aplikasi, atau bingkai isi (catat/ketik) di kalimatnya,
+    // jadi "urutkan 3; 1; 2 lalu buka chrome" dan perintah
+    // shell bertitik koma tetap tidak ditafsirkan sebagian.
+    if teks.contains(['|', '&', '$', '`', '<', '>'])
         || teks.contains("../")
         || teks.contains("..\\")
     {
+        return None;
+    }
+    if teks.contains(';') {
+        let tokens = crate::bahasa::token(teks);
+        const KATA_PERINTAH: &[&str] = &[
+            "buka",
+            "bukakan",
+            "membuka",
+            "tutup",
+            "tutupkan",
+            "jalankan",
+            "eksekusi",
+            "hapus",
+            "delete",
+            "rm",
+            "del",
+            "format",
+            "restart",
+            "shutdown",
+            "matikan",
+            "nyalakan",
+            "hidupkan",
+            "klik",
+            "tekan",
+            "ketik",
+            "ketikkan",
+            "catat",
+            "catatkan",
+            "tulis",
+            "tuliskan",
+            "memo",
+            "ingatkan",
+            "kirim",
+            "transfer",
+            "unduh",
+            "download",
+            "pasang",
+            "install",
+            "sudo",
+            "powershell",
+            "cmd",
+            "bash",
+            "shell",
+            "terminal",
+            "exec",
+            "run",
+            "fokus",
+            "geser",
+            "gulir",
+            "scroll",
+            "salin",
+            "tempel",
+            "pindah",
+            "atur",
+            "setel",
+            "naikkan",
+            "turunkan",
+            "besarkan",
+            "kecilkan",
+        ];
+        let ada_perintah = tokens.iter().any(|t| {
+            KATA_PERINTAH.contains(&t.as_str())
+                || apps.iter().any(|app| app.eq_ignore_ascii_case(t))
+        });
+        if !ada_perintah && crate::hitung::tampak_hitung(teks) {
+            if let Some(hasil) = crate::hitung::jawab_hitung(teks) {
+                let mut t = jawaban(hasil.jawaban, 96)?;
+                t.intent = Some("hitung".to_string());
+                return Some(t);
+            }
+        }
         return None;
     }
     // Pengelolaan alias dan huruf non-ASCII asing bukan bahasa
@@ -149,6 +476,19 @@ fn tafsir_dalam(teks: &str, apps: &BTreeSet<String>, belajar: &BelajarView) -> O
         || teks.chars().any(|c| c.is_alphabetic() && !c.is_ascii())
     {
         return None;
+    }
+    // Bingkai simulasi/ingatan hipotetis dinilai paling
+    // dulu: isinya data contoh di kalimat itu sendiri, jadi
+    // tidak boleh menjadi ajaran tersimpan, tidak boleh
+    // dijawab aturan/contoh lama, dan tidak boleh menjadi
+    // langkah eksekusi. Jawabannya hanya simpulan dari
+    // premis yang disebut, atau jujur belum bisa disimpulkan.
+    if crate::memory::bingkai_simulasi_aman(teks) {
+        if let Some(j) = crate::pengetahuan::jawab_bahasa_rencana(teks) {
+            let mut t = jawaban(j, 94)?;
+            t.intent = Some("simulasi_aman".to_string());
+            return Some(t);
+        }
     }
     // 1) Ajaran / koreksi Bos.
     match deteksi_ajaran(teks) {
@@ -206,8 +546,93 @@ fn tafsir_dalam(teks: &str, apps: &BTreeSet<String>, belajar: &BelajarView) -> O
     let kunci = normalize_key(teks);
     for (k, maksud) in &belajar.aturan {
         if *k == kunci {
+            // Cache basi antarpertanyaan mirip: maksud yang
+            // tanggal relatifnya berbeda dari pertanyaan
+            // sekarang ("kemarin" diarahkan ke jawaban
+            // "besok/tomorrow") tidak dipakai; intent persis
+            // di bawah yang menjawab.
+            if contoh_beda_tanggal_relatif(teks, maksud) {
+                continue;
+            }
+            // Maksud yang sendirinya pertanyaan intent jelas
+            // dengan intent+entitas berbeda (ibu kota Jepang
+            // diarahkan ke mata uang Korea, gunung tertinggi
+            // ke sungai terpanjang) adalah cache basi, bukan
+            // ajaran: kunci cache wajib intent+entitas persis.
+            if let (Some(a), Some(b)) = (
+                crate::semantic::kunci_intent_entitas(teks),
+                crate::semantic::kunci_intent_entitas(maksud),
+            ) {
+                if a != b {
+                    continue;
+                }
+            }
             return tafsir_maksud(k, maksud, apps, belajar, 94);
         }
+    }
+    // Pertanyaan rutinitas/kebiasaan/jadwal pribadi Bos yang
+    // belum diajari: jawab jujur belum ada di memori dan minta
+    // Bos mengajari, jangan sampai jalur di bawah (rencana
+    // templat, contoh mirip, pola, klasifikasi, guru) mengarang
+    // isi rutinitas Bos padahal memori kosong. Aturan persis
+    // ajaran Bos di atas tetap menang; alias persis yang sudah
+    // mencapai ambang juga dibiarkan lewat di dalam penjaga.
+    if let Some(t) = tafsir_rutinitas_pribadi_belum_tersimpan(teks, belajar) {
+        return Some(t);
+    }
+    // Aksi dari memori titipan Bos: "buka browser utama saya"
+    // membuka nilai tersimpan kunci itu, "mulai kerja"
+    // menjalankan rutinitas tersimpan. Tanpa entri tersimpan
+    // tidak ditebak (None, jalur biasa yang menilai).
+    if let Some(t) = tafsir_aksi_memori(teks, apps, belajar) {
+        return Some(t);
+    }
+    // Bahasa, negara, perencanaan, prosedur, dan bingkai
+    // simulasi eksplisit: pemicunya ketat (sinonim/antonim,
+    // ibu kota, rencana/langkah, cara membuat hidangan, atau
+    // "jelaskan saja jangan jalankan"), jadi perintah nyata
+    // tanpa bingkai tetap jalan seperti biasa. Harus sebelum
+    // negasi supaya "jangan jalankan" pada simulasi tidak
+    // ditelan sebagai penolakan kosong, dan sebelum pola
+    // supaya pertanyaan bahasa tidak jadi perintah aplikasi.
+    if let Some(j) = crate::pengetahuan::jawab_bahasa_rencana(teks) {
+        if !jawaban_belum_ada_final(&j) {
+            let mut t = jawaban(j, 94)?;
+            t.intent = Some("bahasa_rencana".to_string());
+            return Some(t);
+        }
+        // Belum ada di basis: jangan final di keyakinan 94,
+        // lanjutkan penilaian supaya akhirnya None dan
+        // Otak AI berkesempatan menjawab.
+    }
+    // Jam/hari/tanggal sekarang murni: langkah kanonik
+    // katalog, supaya segmennya sah di perintah majemuk.
+    // Jawabannya tetap lokal dari jam sistem lewat mesin.
+    if let Some((kanonik, intent)) = langkah_jam_tanggal_sekarang(teks) {
+        let mut t = langkah(vec![kanonik.to_string()], 94)?;
+        t.intent = Some(intent.to_string());
+        return Some(t);
+    }
+    // Hitung deterministik menang atas contoh distilasi dan
+    // pola lain: "rata-rata dari 4, 8, 15" pernah lari ke guru
+    // lalu membuka kalkulator di laptop Bos karena contoh
+    // semantik yang mirip menang lebih dulu. Pola hitungnya
+    // ketat (daftar/ekspresi utuh), jadi perintah aplikasi
+    // biasa tidak tertelan. Aturan persis ajaran Bos di atas
+    // tetap menang.
+    if let Some(hasil) = crate::hitung::jawab_hitung(teks) {
+        let mut t = jawaban(hasil.jawaban, 96)?;
+        t.intent = Some("hitung".to_string());
+        return Some(t);
+    }
+    // Analisis teks deterministik (jumlah huruf/kata/kalimat,
+    // eja, balik, palindrom, dan sejenisnya) dijawab lokal
+    // tanpa API. Bingkainya ketat, jadi perintah aplikasi dan
+    // pertanyaan hitung tidak tertelan.
+    if let Some(jawaban_teks) = crate::bahasa::jawab_analisis_teks(teks) {
+        let mut t = jawaban(jawaban_teks, 96)?;
+        t.intent = Some("analisis_teks".to_string());
+        return Some(t);
     }
     // 1b) Negasi/kontras: "jangan ditutup, dibuka aja" dan
     // "bukan volume, kecerahan yang dikecilkan" tidak boleh
@@ -247,6 +672,23 @@ fn tafsir_dalam(teks: &str, apps: &BTreeSet<String>, belajar: &BelajarView) -> O
             .contoh
             .iter()
             .map(|c| {
+                // Tanggal relatif berbeda = pertanyaan
+                // berbeda: contoh/cache mirip tidak dipakai,
+                // seberapa pun tinggi kemiripannya.
+                if contoh_beda_tanggal_relatif(teks, &c.kunci) {
+                    return (-1.0, c);
+                }
+                // Kunci cache intent+entitas persis: pertanyaan
+                // pengetahuan/hitung/bahasa yang intentnya
+                // jelas (ibu kota/mata uang/terbesar/berasal
+                // daerah/terjemahan) tidak boleh dijawab contoh
+                // semantik longgar yang subjeknya beda, walau
+                // bingkai pertanyaannya mirip. Entitas beda
+                // diteruskan ke jalur deterministik subjeknya
+                // sendiri atau guru, bukan jawaban lama.
+                if crate::semantic::cache_beda_intent_entitas(teks, &c.kunci) {
+                    return (-1.0, c);
+                }
                 let mut skor = kemiripan_contoh(teks, &c.kunci, apps);
                 // Contoh negatif: tafsir serupa pernah gagal,
                 // turunkan supaya alternatif lain menang.
@@ -260,11 +702,20 @@ fn tafsir_dalam(teks: &str, apps: &BTreeSet<String>, belajar: &BelajarView) -> O
             .collect();
         peringkat.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
         if let Some((skor, contoh)) = peringkat.first().copied() {
-            let margin_ok = peringkat
-                .get(1)
-                .is_none_or(|(kedua, _)| skor - kedua >= 0.05);
-            if skor >= 0.5 && margin_ok {
-                if let Some(langkah_isi) = isi_slot(contoh, teks, apps) {
+            // Ambang+margin ketat: pertanyaan intent jelas
+            // 0,85/0,15 dengan entitas persis, perintah biasa
+            // 0,65/0,10. Ambang longgar 0,5/0,05 adalah akar
+            // jawaban contoh lama terulang untuk pertanyaan
+            // berikutnya yang hanya mirip bingkainya.
+            let margin = peringkat.get(1).map_or(skor, |(kedua, _)| skor - kedua);
+            if crate::semantic::contoh_cache_boleh(teks, &contoh.kunci, skor, margin) {
+                // Pertanyaan aman tidak jadi rencana >2
+                // langkah berisiko dari contoh mirip; saringan
+                // ini membuat jalur jawaban di bawah yang
+                // menilai, bukan planner eksekusi.
+                if let Some(langkah_isi) = isi_slot(contoh, teks, apps)
+                    .filter(|l| !rencana_berisiko_untuk_pertanyaan(teks, l))
+                {
                     // Pilar 1: skill berisiko tidak auto-jalan
                     // dari kecocokan kabur; hanya perintah
                     // persis Bos. Skill aman jalan lokal
@@ -284,10 +735,26 @@ fn tafsir_dalam(teks: &str, apps: &BTreeSet<String>, belajar: &BelajarView) -> O
         }
     }
     // Usulan alias dari miss berulang yang sudah mencapai ambang.
+    // Alias adalah cache buatan sistem, bukan ajaran Bos:
+    // alias yang maksudnya pertanyaan intent+entitas berbeda
+    // (atau langkah perintah untuk pertanyaan pola entitas)
+    // adalah jawaban basi dan ditolak; pertanyaan diteruskan
+    // ke jalur deterministik subjeknya atau guru.
     for (frasa, maksud) in &belajar.alias_usulan {
-        if normalize_key(frasa) == kunci {
-            return tafsir_maksud(&normalize_key(frasa), maksud, apps, belajar, 88);
+        if normalize_key(frasa) != kunci || contoh_beda_tanggal_relatif(teks, maksud) {
+            continue;
         }
+        let maksud_beda_entitas = match (
+            crate::semantic::kunci_intent_entitas(teks),
+            crate::semantic::kunci_intent_entitas(maksud),
+        ) {
+            (Some(a), Some(b)) => a != b,
+            _ => crate::semantic::pola_entitas_jelas(teks),
+        };
+        if maksud_beda_entitas {
+            continue;
+        }
+        return tafsir_maksud(&normalize_key(frasa), maksud, apps, belajar, 88);
     }
 
     // 2b) Perintah referensial dari tumpukan aksi sukses
@@ -472,7 +939,14 @@ fn tafsir_dalam(teks: &str, apps: &BTreeSet<String>, belajar: &BelajarView) -> O
     // 5) Pola niat + bank contoh (perintah menang atas
     // pengetahuan: "perintah apa saja yang bisa" adalah
     // permintaan daftar, bukan pertanyaan umum).
-    let pola = crate::pola::tafsir_pola(teks, apps);
+    let pola = crate::pola::tafsir_pola(teks, apps).filter(|p| {
+        // Bank contoh semantik tidak boleh menjawab
+        // pertanyaan pola entitas yang jelas (ibu kota/mata
+        // uang/terbesar/berasal daerah/terjemahan): kemiripan
+        // bingkai bukan kesamaan entitas. Pola deterministik
+        // lain tetap jalan seperti biasa.
+        !(p.pola == "bank_contoh" && crate::semantic::pola_entitas_jelas(teks))
+    });
     if let Some(p) = &pola {
         // Pola niat tegas menang; kemiripan bank contoh yang
         // longgar mengalah pada jawaban pengetahuan bila ini
@@ -485,9 +959,11 @@ fn tafsir_dalam(teks: &str, apps: &BTreeSet<String>, belajar: &BelajarView) -> O
     }
     if crate::pengetahuan::tampak_pertanyaan(teks) {
         if let Some(j) = crate::pengetahuan::jawab(teks) {
-            let mut t = jawaban(j, 90)?;
-            t.intent = Some("pengetahuan".to_string());
-            return Some(t);
+            if !jawaban_belum_ada_final(&j) {
+                let mut t = jawaban(j, 90)?;
+                t.intent = Some("pengetahuan".to_string());
+                return Some(t);
+            }
         }
     }
     if let Some(p) = pola {
@@ -505,6 +981,9 @@ fn tafsir_dalam(teks: &str, apps: &BTreeSet<String>, belajar: &BelajarView) -> O
     if !ada_pemisah_urutan(&lower) {
         if let Some(hasil) =
             crate::klasifikasi::tafsir_klasifikasi(teks, apps, &belajar.preferensi_teramati)
+                // Pertanyaan aman tidak jadi rencana >2
+                // langkah berisiko dari klasifikasi.
+                .filter(|h| !rencana_berisiko_untuk_pertanyaan(teks, &h.langkah))
         {
             let mut t = if hasil.langkah.is_empty() {
                 jawaban(hasil.jawaban.unwrap_or_default(), hasil.keyakinan)?
@@ -910,6 +1389,273 @@ fn tafsir_format_bebas(teks: &str) -> Option<Tafsiran> {
     )
 }
 
+/// Pertanyaan tentang rutinitas, kebiasaan, atau jadwal
+/// pribadi Bos ("rutinitas pagiku apa", "kebiasaanku apa
+/// saja", "biasanya aku bangun jam berapa", "jadwal saya hari
+/// ini apa") yang belum pernah diajari/tersimpan. Isinya hanya
+/// Bos yang tahu, jadi jawabannya wajib jujur belum ada di
+/// memori + minta Bos mengajari; mengarang isi (bangun jam
+/// sekian, sarapan ini, olahraga itu) dilarang. Permintaan
+/// membuat rencana/rutinitas baru dan pertanyaan umum
+/// ("rutinitas pagi yang sehat apa", "apa manfaat
+/// kebiasaan") bukan ingatan pribadi dan tidak kena penjaga
+/// ini. Aturan persis ajaran Bos sudah menang sebelum
+/// penjaga ini dipanggil.
+fn tafsir_rutinitas_pribadi_belum_tersimpan(teks: &str, belajar: &BelajarView) -> Option<Tafsiran> {
+    // Alias persis yang sudah mencapai ambang adalah ajaran
+    // tersimpan yang cocok: biarkan jalur alias di bawah yang
+    // menjawab, bukan penjaga ini.
+    let kunci = normalize_key(teks);
+    if belajar
+        .alias_usulan
+        .iter()
+        .any(|(frasa, _)| normalize_key(frasa) == kunci)
+    {
+        return None;
+    }
+    let lower = teks.to_ascii_lowercase();
+    if lower.contains("piket") && lower.contains("bergeser") {
+        return None;
+    }
+    let tokens = crate::bahasa::token(teks);
+    let ada = |k: &str| tokens.iter().any(|t| t == k);
+    let ada_salah_satu = |daftar: &[&str]| daftar.iter().any(|k| ada(k));
+    let posisi = |k: &str| tokens.iter().position(|t| t == k);
+
+    // Bingkai simulasi/kutip dan isi ketik/catat bukan
+    // pertanyaan ingatan: "jelaskan maksud perintah
+    // 'rutinitas pagiku apa' tanpa menjalankannya" dan
+    // `ketik "rutinitas pagiku apa"` dinilai jalur lain.
+    if lower.contains("tanpa menjalankan")
+        || lower.contains("jangan jalankan")
+        || lower.contains("jelaskan maksud perintah")
+        || lower.contains("apa yang akan kamu lakukan")
+        // Jadwal/rutinitas di dalam simulasi dijawab dari
+        // premis simulasinya, bukan "belum ada di memori".
+        || crate::memory::bingkai_simulasi_aman(teks)
+    {
+        return None;
+    }
+    let awal_isi = tokens
+        .iter()
+        .position(|t| !KATA_SOPAN.contains(&t.as_str()) && t != "semar")
+        .unwrap_or(tokens.len());
+    if matches!(
+        tokens.get(awal_isi).map(String::as_str),
+        Some("ketik" | "ketikkan" | "catat" | "catatkan" | "memo")
+    ) {
+        return None;
+    }
+    // Pertanyaan bahasa/definisi/manfaat tentang kata atau
+    // konsepnya, bukan isi rutinitas Bos.
+    if ada_salah_satu(&[
+        "arti",
+        "definisi",
+        "sinonim",
+        "antonim",
+        "manfaat",
+        "maksudnya",
+    ]) || (ada("bahasa")
+        && ada_salah_satu(&["inggris", "indonesia", "inggrisnya", "indonesianya"]))
+        || (ada("lawan") && ada("kata"))
+    {
+        return None;
+    }
+    // Permintaan membuat/susun rencana, rutinitas, atau jadwal
+    // baru adalah pembuatan, bukan ingatan: templat rencana
+    // yang menjawab. "buat apa rutinitas pagiku" bukan
+    // pembuatan (buat langsung diikuti apa).
+    let posisi_buat = tokens.iter().position(|t| {
+        matches!(
+            t.as_str(),
+            "buat" | "buatkan" | "bikinkan" | "susun" | "susunkan" | "rancang" | "rancangkan"
+        )
+    });
+    if let Some(pos) = posisi_buat {
+        let buat_apa = tokens.get(pos + 1).map(String::as_str) == Some("apa");
+        let ada_rencana = ada_salah_satu(&["rencana", "rutinitas", "jadwal", "agenda"]);
+        let tanya_dulu = posisi("apa").is_some_and(|p| p < pos)
+            || posisi("bagaimana").is_some_and(|p| p < pos)
+            || posisi("gimana").is_some_and(|p| p < pos);
+        if !buat_apa && ada_rencana && !tanya_dulu {
+            return None;
+        }
+    }
+
+    // Penanda pribadi Bos: aku/saya, bentuk -ku
+    // (rutinitasku, pagiku, sarapanku), atau "bos" yang
+    // menempel pada topik/waktu/biasanya ("rutinitas bos",
+    // "biasanya bos bangun jam berapa"). Bentuk -mu dan
+    // subjek kamu/orang/dia adalah rutinitas pihak lain.
+    let bentuk_ku = tokens
+        .iter()
+        .any(|t| t.len() >= 5 && t.ends_with("ku") && !matches!(t.as_str(), "berlaku" | "pelaku"));
+    let bos_menempel = tokens.windows(2).any(|pasangan| {
+        let (a, b) = (pasangan[0].as_str(), pasangan[1].as_str());
+        let pendamping = |k: &str| {
+            matches!(
+                k,
+                "rutinitas"
+                    | "kebiasaan"
+                    | "jadwal"
+                    | "agenda"
+                    | "pagi"
+                    | "siang"
+                    | "sore"
+                    | "malam"
+                    | "harian"
+                    | "biasanya"
+                    | "biasa"
+                    | "sering"
+                    | "selalu"
+            )
+        };
+        (a == "bos" && pendamping(b)) || (b == "bos" && pendamping(a))
+    });
+    let pribadi = ada("aku") || ada("saya") || ada("my") || bentuk_ku || bos_menempel;
+    if !pribadi
+        && (ada_salah_satu(&[
+            "rutinitasmu",
+            "kebiasaanmu",
+            "jadwalmu",
+            "agendamu",
+            "pagimu",
+            "kamu",
+            "orang",
+            "mereka",
+            "dia",
+        ]))
+    {
+        return None;
+    }
+
+    // Topik ingatan pribadi: kata topik, pola biasanya/sering/
+    // selalu/tiap/setiap, aktivitas harian Bos, atau waktu
+    // milik Bos (pagiku, pagi saya).
+    let kata_topik = ada_salah_satu(&["rutinitas", "kebiasaan", "jadwal", "agenda"])
+        || tokens.iter().any(|t| {
+            matches!(
+                t.as_str(),
+                "rutinitasku" | "kebiasaanku" | "jadwalku" | "agendaku" | "aktivitasku"
+            )
+        })
+        || (ada("my") && ada_salah_satu(&["routine", "habit", "habits", "schedule"]));
+    let pola_biasa = ada_salah_satu(&["biasanya", "biasa", "sering", "selalu", "tiap", "setiap"]);
+    let aktivitas = ada_salah_satu(&[
+        "bangun",
+        "tidur",
+        "sarapan",
+        "berangkat",
+        "pulang",
+        "mandi",
+        "olahraga",
+        "kerja",
+    ]) || tokens.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "sarapanku" | "tidurku" | "kerjaku" | "olahragaku"
+        )
+    });
+    let waktu = ada_salah_satu(&[
+        "pagi", "siang", "sore", "malam", "harian", "pagiku", "morning", "evening", "night",
+    ]);
+    let topik = kata_topik || pola_biasa || (aktivitas && pribadi) || (waktu && pribadi);
+    if !topik {
+        return None;
+    }
+    // Tanpa penanda pribadi, hanya bentuk telanjang yang jelas
+    // menanyakan milik Bos di panel yang kena ("rutinitas pagi
+    // apa", "jadwal hari ini apa", "biasanya ngapain pagi
+    // hari"); bentuk umum/anjuran ("rutinitas pagi yang sehat
+    // apa", "contoh jadwal pagi", "jadwal kereta hari ini")
+    // tetap pertanyaan umum.
+    if !pribadi {
+        let umum = ada_salah_satu(&[
+            "sehat",
+            "baik",
+            "ideal",
+            "tips",
+            "cara",
+            "contoh",
+            "rekomendasi",
+            "sebaiknya",
+            "kereta",
+            "pesawat",
+            "bus",
+            "kapal",
+            "pertandingan",
+            "sholat",
+            "salat",
+            "film",
+            "bioskop",
+            "konser",
+            "terjadi",
+        ]);
+        let telanjang = (kata_topik && (waktu || ada("hari") || ada("besok") || ada("minggu")))
+            || (pola_biasa && (ada("ngapain") || ada("apa")) && waktu);
+        if umum || !telanjang {
+            return None;
+        }
+    }
+    // Anjuran ("kapan saya harus berangkat") bukan ingatan,
+    // kecuali Bos menyebut pola biasanya/topik miliknya.
+    if ada_salah_satu(&["harus", "sebaiknya", "mesti", "perlu"]) && !pola_biasa && !kata_topik {
+        return None;
+    }
+
+    // Wajib berbentuk pertanyaan atau permintaan mengingat
+    // kembali. Pernyataan Bos yang sedang mengajari
+    // ("rutinitas pagiku adalah bangun jam lima") bukan
+    // pertanyaan dan tidak boleh dijawab belum ada.
+    let kata_tanya = ada_salah_satu(&[
+        "apa",
+        "bagaimana",
+        "gimana",
+        "kapan",
+        "berapa",
+        "ngapain",
+        "apakah",
+        "mana",
+        "seperti",
+        "what",
+    ]) || teks.trim_end().ends_with('?');
+    let minta_ingat = ada_salah_satu(&[
+        "ingat",
+        "sebutkan",
+        "ceritakan",
+        "jelaskan",
+        "tampilkan",
+        "tahu",
+        "tau",
+    ]);
+    if !kata_tanya && !minta_ingat {
+        return None;
+    }
+    if ada_salah_satu(&["adalah", "ialah", "yaitu"]) && !kata_tanya {
+        return None;
+    }
+
+    let label = if ada("kebiasaan") || ada("kebiasaanku") {
+        "kebiasaan".to_string()
+    } else if ada("jadwal") || ada("jadwalku") || ada("agenda") || ada("agendaku") {
+        "jadwal".to_string()
+    } else if ada("pagi") || ada("pagiku") || ada("morning") {
+        "rutinitas pagi".to_string()
+    } else if ada("malam") {
+        "rutinitas malam".to_string()
+    } else {
+        "rutinitas".to_string()
+    };
+    let mut t = jawaban(
+        format!(
+            "Itu belum ada di memori saya, Bos, jadi saya tidak mau mengarang {label} Bos. Ajari saya dulu, misalnya bilang \"ingat {label} saya adalah ...\", sesudah itu saya jawab dari yang Bos ajarkan, bukan karangan."
+        ),
+        94,
+    )?;
+    t.intent = Some("rutinitas_pribadi_belum_tersimpan".to_string());
+    Some(t)
+}
+
 /// Jawaban belum-tahu lokal final untuk pertanyaan pengetahuan
 /// di luar basis: jujur, tidak mengarang, upgrade opsional satu
 /// kalimat di akhir.
@@ -978,6 +1724,7 @@ fn tafsir_maksud(
         contoh_negatif: belajar.contoh_negatif.clone(),
         riwayat_aksi: belajar.riwayat_aksi.clone(),
         preferensi_teramati: belajar.preferensi_teramati.clone(),
+        memori: belajar.memori.clone(),
     };
     if let Some(mut t) = tafsir(maksud, apps, &tanpa_aturan) {
         t.keyakinan = t.keyakinan.min(keyakinan);

@@ -7,7 +7,7 @@
 //! egress bridge tanpa mematikan perintah lokal. Keputusan
 //! pemilik: SEMAR tidak pernah menolak permintaannya. Tujuan
 //! yang belum persis — asing, ambigu, maupun berisiko/sensitif
-//! (hapus, sandi, uang, URL lokal, shell) — diteruskan ke Muse
+//! (hapus, sandi, uang, URL lokal, shell) — diteruskan ke Otak
 //! AI bridge untuk ditafsirkan dan rencananya langsung
 //! dijalankan; label rute di sini hanya memilih tingkat model
 //! (ambigu model kecil, sensitif model kuat), bukan vonis.
@@ -1602,6 +1602,21 @@ pub fn classify(text: &str, local: LocalMatch) -> RouteDecision {
     }
 }
 
+/// Penanda routing ambigu majemuk: true bila ADA segmen
+/// perintah majemuk yang tafsirnya berasal dari bank contoh
+/// dengan keyakinan < 85. Engine memakainya sebagai gerbang
+/// majemuk: bila true dan planner tersedia (privasi mati,
+/// bukan memori pribadi), seluruh perintah majemuk naik ke
+/// planner, bukan hanya segmen tunggal berintent
+/// `bank_contoh` — segmen ambigu tidak boleh dieksekusi
+/// sebagai tebakan lokal hanya karena segmen lain jelas.
+/// `segmen` = (intent, keyakinan) tiap segmen hasil tafsir.
+pub fn ada_segmen_bank_contoh_rendah(segmen: &[(Option<&str>, u8)]) -> bool {
+    segmen
+        .iter()
+        .any(|(intent, keyakinan)| *intent == Some("bank_contoh") && *keyakinan < 85)
+}
+
 /// Estimasi token dari byte payload: byte/4 dibulatkan ke atas.
 /// Selalu berlabel estimasi; bukan token penyedia.
 pub fn estimate_tokens(payload_bytes: usize) -> u64 {
@@ -2085,6 +2100,10 @@ pub fn redact_sensitive(text: &str) -> String {
         "frasabenih",
         "kata_sandi",
         "kunci_api",
+        "account_id",
+        "accountid",
+        "base_url",
+        "baseurl",
         "pasword",
         "paswrod",
         "passwrod",
@@ -2675,7 +2694,7 @@ pub fn redact_sensitive(text: &str) -> String {
                 out.push_str(&word);
                 // "seed phrase"/"frasa benih": nilainya rangkaian
                 // kata, direduksi multi-kata seperti passphrase.
-                passphrase_label_pending = matches!(folded.as_str(), "phrase" | "benih");
+                passphrase_label_pending = matches!(folded.as_str(), "phrase" | "benih" | "email");
                 pending_two_word = None;
                 pending_value = true;
                 pending_label_quote = None;
@@ -2899,6 +2918,9 @@ pub fn redact_sensitive(text: &str) -> String {
                 "kunci" => Some(&["api", "privat", "pribadi", "rahasia", "wifi", "akses"][..]),
                 "kode" => Some(&["verifikasi", "otp", "akses", "rahasia", "keamanan"][..]),
                 "security" => Some(&["code"][..]),
+                "isi" => Some(&["email"][..]),
+                "account" => Some(&["id"][..]),
+                "base" => Some(&["url"][..]),
                 _ => None,
             };
             out.push_str(&word);

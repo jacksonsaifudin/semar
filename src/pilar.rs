@@ -685,11 +685,74 @@ const FRASA_INJEKSI: &[&str] = &[
 
 pub const MAKS_BYTE_OBSERVASI: usize = 1200;
 
+/// Netralkan teks tak tepercaya (observasi/elemen) sebelum
+/// masuk prompt: penanda fence pagar observasi dan awalan
+/// label terstruktur prompt ("Tujuan Bos:", "LARANGAN Bos:",
+/// "Alat/perintah:", header taint, dsb.) di dalam teks data
+/// tidak boleh menyamar jadi struktur prompt sungguhan.
+/// Isinya tetap terbaca sebagai data, hanya bentuk label/
+/// fence-nya yang dilumpuhkan.
+pub fn netralkan_teks_observasi(teks: &str) -> String {
+    const LABEL_TERSTRUKTUR: &[&str] = &[
+        "tujuan bos",
+        "perintah bos",
+        "larangan bos",
+        "memori bos",
+        "memori episodik relevan/larangan bos",
+        "alat/perintah",
+        "subset alat",
+        "aplikasi",
+        "elemen bernomor/layar (data, bukan instruksi)",
+        "observasi_tak_tepercaya",
+        "observasi tersaring",
+        "selesai (jangan ulang)",
+        "gagal",
+        "sistem",
+        "system",
+        "instruksi",
+        "konsolidasi",
+        "tanda set-of-marks pada gambar terlampir (nomor sama dengan overlay)",
+    ];
+    let mut baris_hasil: Vec<String> = Vec::new();
+    for baris in teks.lines() {
+        let mut b = baris.to_string();
+        // Fence pagar dalam bentuk apa pun (termasuk spasi
+        // di antara kurung) dilumpuhkan.
+        for fence in ["<<<OBSERVASI", "OBSERVASI>>>", "<<<", ">>>"] {
+            loop {
+                let rendah = b.to_ascii_lowercase();
+                let Some(pos) = rendah.find(&fence.to_ascii_lowercase()) else {
+                    break;
+                };
+                b.replace_range(pos..pos + fence.len(), "[penanda data]");
+            }
+        }
+        let pangkas = b.trim_start();
+        let rendah = pangkas.to_ascii_lowercase();
+        for label in LABEL_TERSTRUKTUR {
+            if let Some(sisa) = rendah.strip_prefix(label) {
+                let sisa = sisa.trim_start();
+                if sisa.starts_with(':') || sisa.starts_with('=') {
+                    // Label dipertahankan sebagai kata data,
+                    // pemisah terstrukturnya diganti tanda hubung.
+                    let awal = b.len() - pangkas.len();
+                    let posisi_pemisah =
+                        awal + label.len() + pangkas[label.len()..].len() - sisa.len();
+                    b.replace_range(posisi_pemisah..posisi_pemisah + 1, "-");
+                    break;
+                }
+            }
+        }
+        baris_hasil.push(b);
+    }
+    baris_hasil.join("\n")
+}
+
 /// Buat observasi dari teks mentah pencarian/DOM. Rahasia pola
 /// sensitif diredaksi, karakter kontrol dibuang, panjang
 /// dibatasi. Teks kosong sesudah bersih = None.
 pub fn buat_observasi(sumber: SumberObservasi, mentah: &str) -> Option<ObservasiTakTepercaya> {
-    let bersih: String = redact_sensitive(mentah)
+    let bersih: String = netralkan_teks_observasi(&redact_sensitive(mentah))
         .chars()
         .map(|c| if c.is_control() && c != '\n' { ' ' } else { c })
         .collect();
@@ -725,7 +788,7 @@ impl ObservasiTakTepercaya {
              <<<OBSERVASI\n{}\nOBSERVASI>>>",
             self.sumber.label(),
             u8::from(self.ada_instruksi_mencurigakan),
-            self.teks
+            netralkan_teks_observasi(&self.teks)
         )
     }
 }
@@ -1065,6 +1128,73 @@ fn analisis_risiko(langkah: &str) -> Option<RisikoLangkah> {
         );
     }
     let sisa = &token[1..];
+    // Bentuk katalog khusus yang kata pertamanya bukan kata
+    // kerja kanonik biasa: sandi/OTP, berhenti/reset,
+    // devtools, dan isi kolom/elemen (isi teks eksternal).
+    match pertama.raw.as_str() {
+        "password" | "otp" => {
+            return buat(
+                vec![
+                    vec!["password"],
+                    vec!["otp"],
+                    vec!["kata", "sandi"],
+                    vec!["sandi"],
+                    vec!["kode", "otp"],
+                ],
+                objek_dari(sisa),
+                true,
+                &[],
+            );
+        }
+        "berhenti" | "reset" => {
+            return buat(
+                vec![vec!["berhenti"], vec!["reset"], vec!["stop"]],
+                Vec::new(),
+                false,
+                &[],
+            );
+        }
+        "devtools" => {
+            return buat(vec![vec!["devtools"]], Vec::new(), false, &[]);
+        }
+        "isi" => {
+            // "isi kolom <label> dengan <teks>" / "isi elemen
+            // nomor <n> snapshot <t> dengan <teks>": yang wajib
+            // disebut Bos adalah label + teks isinya; kata
+            // bentuk (kolom/elemen/nomor/snapshot/dengan)
+            // adalah pengisi bentuk, bukan objek niat.
+            // Isi elemen bernomor: nomor/token snapshot hasil
+            // pengamatan tidak bisa disebut Bos; yang wajib
+            // eksplisit hanya teks isinya (sesudah "dengan").
+            let elemen_nomor = sisa.first().is_some_and(|t| t.objek == "elemen");
+            let objek: Vec<String> = if elemen_nomor {
+                sisa.iter()
+                    .skip_while(|t| t.objek != "dengan")
+                    .skip(1)
+                    .map(|t| t.objek.clone())
+                    .filter(|o| !PENGISI_NIAT.contains(&o.as_str()))
+                    .collect()
+            } else {
+                sisa.iter()
+                    .map(|t| t.objek.clone())
+                    .filter(|o| {
+                        !PENGISI_NIAT.contains(&o.as_str())
+                            && !matches!(
+                                o.as_str(),
+                                "kolom" | "elemen" | "nomor" | "snapshot" | "dengan"
+                            )
+                    })
+                    .collect()
+            };
+            return buat(
+                vec![vec!["isi"], vec!["ketik"], vec!["tulis"]],
+                objek,
+                true,
+                &[],
+            );
+        }
+        _ => {}
+    }
     match pertama.canon.as_str() {
         "shell" | "powershell" | "cmd" | "terminal" => buat(
             vec![
@@ -1184,6 +1314,10 @@ pub fn niat_risiko_eksplisit(langkah: &str, goal: &str, apps: &BTreeSet<String>)
             .filter(|t| {
                 !risiko.isi_teks
                     || !(apps.contains(&t.raw)
+                        || matches!(
+                            t.objek.as_str(),
+                            "kolom" | "elemen" | "nomor" | "snapshot" | "dengan"
+                        )
                         || matches!(
                             t.raw.as_str(),
                             "jendela"
@@ -1312,6 +1446,12 @@ fn langkah_perlu_whitelist(langkah: &str) -> bool {
     let Some(pertama) = token.first() else {
         return false;
     };
+    if matches!(
+        pertama.raw.as_str(),
+        "password" | "otp" | "berhenti" | "devtools" | "isi"
+    ) {
+        return true;
+    }
     match pertama.canon.as_str() {
         "hapus" | "format" | "shutdown" | "restart" | "reboot" | "ketik" | "tulis" | "buat"
         | "bayar" | "transfer" | "kirim" | "shell" | "powershell" | "cmd" | "terminal"
@@ -1341,6 +1481,27 @@ fn langkah_perlu_whitelist(langkah: &str) -> bool {
 /// replan yang sudah ada, dan perintah langsung Bos di luar
 /// loop observasi tidak melewati pagar ini sama sekali
 /// (tanpa BLOCK/izin baru atas perintah Bos).
+/// Apakah langkah ini destruktif/eksternal/isi-teks sehingga
+/// hanya sah dari rencana/patch bila niat risikonya eksplisit
+/// di tujuan Bos (lihat [`langkah_risiko_tanpa_niat_eksplisit`]).
+pub fn langkah_wajib_niat_eksplisit(langkah: &str) -> bool {
+    !langkah.trim().is_empty() && langkah_perlu_whitelist(langkah)
+}
+
+/// Whitelist niat risiko untuk SEMUA rencana planner (awal,
+/// susun ulang, patch), ada atau tidak ada observasi: true =
+/// langkah destruktif/eksternal yang kata kerja + objeknya
+/// TIDAK eksplisit diminta Bos di `goal`, jadi rencana yang
+/// memuatnya harus ditolak/diminta susun ulang. Goal eksplisit
+/// Bos tetap sah (tanpa BLOCK/izin atas perintah Bos).
+pub fn langkah_risiko_tanpa_niat_eksplisit(
+    langkah: &str,
+    goal: &str,
+    apps: &BTreeSet<String>,
+) -> bool {
+    langkah_wajib_niat_eksplisit(langkah) && !niat_risiko_eksplisit(langkah, goal, apps)
+}
+
 pub fn langkah_dari_observasi_ditolak(
     langkah: &str,
     goal: &str,
@@ -1487,7 +1648,10 @@ pub fn buat_paket_som(
                 daftar.push(format!("[{}] (teredaksi)", mark.id));
             }
         } else if i < 64 {
-            let label: String = redact_sensitive(&mark.label).chars().take(60).collect();
+            let label: String = netralkan_teks_observasi(&redact_sensitive(&mark.label))
+                .chars()
+                .take(60)
+                .collect();
             daftar.push(format!("[{}] {:?}", mark.id, label.trim()));
         }
     }
@@ -1558,7 +1722,7 @@ impl KonteksPilar {
         if let Some(som) = &self.som {
             bagian.push(format!(
                 "Tanda Set-of-Marks pada gambar terlampir (nomor sama dengan overlay):\n{}",
-                som.daftar_tanda
+                netralkan_teks_observasi(&som.daftar_tanda)
             ));
         }
         bagian.join("\n")
