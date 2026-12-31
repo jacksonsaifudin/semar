@@ -1609,3 +1609,1091 @@ fn selesaikan_masker(tokens: Vec<String>, apps: &BTreeSet<String>) -> String {
     }
     out.join(" ")
 }
+
+// ---------------------------------------------------------------------------
+// Analisis teks lokal: hitung huruf/kata/kalimat/vokal/konsonan,
+// eja, balik, palindrom, huruf pertama/terakhir, dan kata
+// terpanjang/terpendek. Seluruhnya deterministik dan luring.
+//
+// Bingkainya sengaja ketat: seluruh kalimat harus cocok dengan
+// salah satu pola di bawah, target kata tanpa kutip hanya satu
+// token sesudah kata "kata", dan target frasa/kalimat/teks wajib
+// berkutip. Kalimat yang tidak cocok persis mengembalikan None
+// supaya perintah aplikasi, perintah menulis, dan pertanyaan
+// hitung tetap ditangani jalurnya masing-masing.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+struct TokenAnalisis {
+    asli: String,
+    kecil: String,
+    kunci: String,
+    kutip: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum JenisTargetAnalisis {
+    Kata,
+    Frasa,
+    Kalimat,
+    Teks,
+    Paragraf,
+    Kutip,
+}
+
+#[derive(Clone, Debug)]
+struct TargetAnalisis {
+    teks: String,
+    jenis: JenisTargetAnalisis,
+}
+
+/// Bentuk kunci satu token bingkai: varian imbuhan/akhiran yang
+/// setara disamakan. Token target tidak pernah diubah bentuk
+/// aslinya; kunci hanya dipakai mencocokkan bingkai perintah.
+fn kunci_analisis(kecil: &str) -> String {
+    match kecil {
+        "berapakah" => "berapa",
+        "banyaknya" => "banyak",
+        "jumlahnya" => "jumlah",
+        "hurufnya" => "huruf",
+        "ejaannya" => "ejaan",
+        "ejakan" | "ejakanlah" | "mengeja" => "eja",
+        "balikkan" | "balikin" | "membalik" | "membalikkan" | "baliklah" | "baliknya" => "balik",
+        "dibalikkan" => "dibalik",
+        "kebalikannya" => "kebalikan",
+        "hasilnya" => "hasil",
+        "palindromnya" => "palindrom",
+        "terpanjangnya" => "terpanjang",
+        "terpendeknya" => "terpendek",
+        "pertamanya" => "pertama",
+        "terakhirnya" => "terakhir",
+        "hitungkan" | "hitunglah" => "hitung",
+        "sebutkan" | "sebutlah" => "sebut",
+        "tuliskan" | "tulisin" => "tulis",
+        "periksa" => "cek",
+        "kata-kata" => "kata",
+        "huruf-huruf" => "huruf",
+        "kalimat-kalimat" => "kalimat",
+        "frasa-frasa" => "frasa",
+        lain => lain,
+    }
+    .to_string()
+}
+
+/// Pecah potongan bingkai menjadi token; tanda baca pinggir
+/// dibuang, isi token dibiarkan persis.
+fn token_bingkai_analisis(potongan: &str) -> Vec<TokenAnalisis> {
+    potongan
+        .split_whitespace()
+        .filter_map(|mentah| {
+            let asli = mentah
+                .trim_matches(|c: char| {
+                    matches!(
+                        c,
+                        ',' | ';'
+                            | ':'
+                            | '?'
+                            | '!'
+                            | '('
+                            | ')'
+                            | '['
+                            | ']'
+                            | '{'
+                            | '}'
+                            | '<'
+                            | '>'
+                            | '"'
+                            | '\''
+                            | '“'
+                            | '”'
+                            | '‘'
+                            | '’'
+                            | '.'
+                            | '-'
+                    )
+                })
+                .to_string();
+            if asli.is_empty() {
+                return None;
+            }
+            let kecil = asli.to_lowercase();
+            let kunci = kunci_analisis(&kecil);
+            Some(TokenAnalisis {
+                asli,
+                kecil,
+                kunci,
+                kutip: false,
+            })
+        })
+        .collect()
+}
+
+/// Token seluruh kalimat dengan target berkutip (bila ada) sebagai
+/// satu token utuh. Kutip tidak berpasangan atau lebih dari satu
+/// pasangan kutip berarti bingkainya tidak jelas: None.
+fn token_analisis(teks: &str) -> Option<Vec<TokenAnalisis>> {
+    let mut awal_kutip: Option<(usize, char)> = None;
+    for (i, c) in teks.char_indices() {
+        if matches!(c, '\'' | '"' | '‘' | '“') {
+            awal_kutip = Some((i, c));
+            break;
+        }
+    }
+    let Some((mulai, pembuka)) = awal_kutip else {
+        return Some(token_bingkai_analisis(teks));
+    };
+    let penutup = match pembuka {
+        '‘' => '’',
+        '“' => '”',
+        lain => lain,
+    };
+    let sesudah_pembuka = &teks[mulai + pembuka.len_utf8()..];
+    let akhir = sesudah_pembuka.find(penutup)?;
+    let isi = &sesudah_pembuka[..akhir];
+    let ekor = &sesudah_pembuka[akhir + penutup.len_utf8()..];
+    if isi.trim().is_empty()
+        || ekor
+            .chars()
+            .any(|c| matches!(c, '\'' | '"' | '‘' | '“' | '’' | '”'))
+    {
+        return None;
+    }
+    let mut tokens = token_bingkai_analisis(&teks[..mulai]);
+    tokens.push(TokenAnalisis {
+        asli: isi.to_string(),
+        kecil: isi.to_lowercase(),
+        kunci: String::new(),
+        kutip: true,
+    });
+    tokens.extend(token_bingkai_analisis(ekor));
+    Some(tokens)
+}
+
+/// Kata bingkai yang tidak boleh menjadi target tanpa kutip,
+/// supaya sisa kalimat yang tidak dikenal tidak tertelan sebagai
+/// kata yang dianalisis. Target berkutip tetap boleh apa saja.
+fn kata_target_sah(token: &TokenAnalisis) -> bool {
+    const BINGKAI: &[&str] = &[
+        "berapa",
+        "jumlah",
+        "banyak",
+        "huruf",
+        "kata",
+        "frasa",
+        "kalimat",
+        "teks",
+        "paragraf",
+        "tulisan",
+        "vokal",
+        "konsonan",
+        "eja",
+        "ejaan",
+        "balik",
+        "dibalik",
+        "palindrom",
+        "pertama",
+        "terakhir",
+        "awal",
+        "akhir",
+        "terpanjang",
+        "terpendek",
+        "paling",
+        "panjang",
+        "pendek",
+        "dalam",
+        "pada",
+        "dari",
+        "di",
+        "ke",
+        "yang",
+        "ada",
+        "apakah",
+        "apa",
+        "bagaimana",
+        "hasil",
+        "kebalikan",
+        "termasuk",
+        "merupakan",
+        "atau",
+        "bukan",
+        "tidak",
+        "jadi",
+        "menjadi",
+        "kalau",
+        "jika",
+        "hitung",
+        "sebut",
+        "tulis",
+        "cek",
+        "periksa",
+        "terdiri",
+        "mempunyai",
+        "memiliki",
+        "total",
+        "cara",
+        "mengeja",
+        "urutan",
+        "benar",
+        "itu",
+        "ini",
+        "dan",
+        "serta",
+    ];
+    !BINGKAI.contains(&token.kecil.as_str())
+        && token.asli.chars().any(|c| c.is_alphabetic())
+        && token.asli.chars().all(|c| c.is_alphanumeric() || c == '-')
+        && !token.asli.contains("--")
+}
+
+/// Urai segmen target mulai posisi `mulai`:
+/// [dalam|pada|di|dari] [kata|frasa|kalimat|teks|paragraf|tulisan]
+/// TARGET. Target tanpa kutip hanya sah sesudah kata "kata";
+/// jenis target wajib termasuk `izin`. Mengembalikan target dan
+/// posisi token pertama sesudahnya.
+fn urai_target_analisis(
+    tokens: &[TokenAnalisis],
+    mulai: usize,
+    izin: &[JenisTargetAnalisis],
+) -> Option<(TargetAnalisis, usize)> {
+    use JenisTargetAnalisis as J;
+    let mut i = mulai;
+    if let Some(t) = tokens.get(i) {
+        if !t.kutip && matches!(t.kunci.as_str(), "dalam" | "pada" | "di" | "dari") {
+            i += 1;
+        }
+    }
+    let mut jenis_nomina = None;
+    if let Some(t) = tokens.get(i) {
+        if !t.kutip {
+            jenis_nomina = match t.kunci.as_str() {
+                "kata" => Some(J::Kata),
+                "frasa" => Some(J::Frasa),
+                "kalimat" => Some(J::Kalimat),
+                "teks" | "tulisan" => Some(J::Teks),
+                "paragraf" => Some(J::Paragraf),
+                _ => None,
+            };
+            if jenis_nomina.is_some() {
+                i += 1;
+            }
+        }
+    }
+    let token = tokens.get(i)?;
+    if token.kutip {
+        if let Some(jenis) = jenis_nomina {
+            if !izin.contains(&jenis) {
+                return None;
+            }
+        }
+        return Some((
+            TargetAnalisis {
+                teks: token.asli.clone(),
+                jenis: jenis_nomina.unwrap_or(J::Kutip),
+            },
+            i + 1,
+        ));
+    }
+    if jenis_nomina != Some(J::Kata) || !izin.contains(&J::Kata) || !kata_target_sah(token) {
+        return None;
+    }
+    Some((
+        TargetAnalisis {
+            teks: token.asli.clone(),
+            jenis: J::Kata,
+        },
+        i + 1,
+    ))
+}
+
+/// Label target huruf kecil untuk di tengah kalimat jawaban.
+/// `bawaan_kutip` dipakai bila target berkutip tanpa nomina.
+fn label_target_analisis(target: &TargetAnalisis, bawaan_kutip: &str) -> String {
+    use JenisTargetAnalisis as J;
+    match target.jenis {
+        J::Kata => "kata".to_string(),
+        J::Frasa => "frasa".to_string(),
+        J::Kalimat => "kalimat".to_string(),
+        J::Teks => "teks".to_string(),
+        J::Paragraf => "paragraf".to_string(),
+        J::Kutip => bawaan_kutip.to_string(),
+    }
+}
+
+/// Sebutan target di awal kalimat jawaban, mis. Kata "semar".
+fn sebutan_target_analisis(target: &TargetAnalisis, bawaan_kutip: &str) -> String {
+    let label = label_target_analisis(target, bawaan_kutip);
+    let mut huruf = label.chars();
+    let label_besar = match huruf.next() {
+        Some(pertama) => pertama.to_uppercase().collect::<String>() + huruf.as_str(),
+        None => label,
+    };
+    format!("{label_besar} \"{}\"", target.teks)
+}
+
+/// Label bawaan target berkutip tanpa nomina untuk analisis
+/// setingkat kata/frasa: satu token disebut kata, lebih dari
+/// itu frasa.
+fn bawaan_kutip_kata_frasa(target: &TargetAnalisis) -> &'static str {
+    if target.teks.trim().contains(char::is_whitespace) {
+        "frasa"
+    } else {
+        "kata"
+    }
+}
+
+fn kunci_sama(tokens: &[TokenAnalisis], pola: &[&str]) -> bool {
+    tokens.len() == pola.len()
+        && tokens
+            .iter()
+            .zip(pola)
+            .all(|(t, p)| !t.kutip && t.kunci == *p)
+}
+
+fn awalan_kunci_sama(tokens: &[TokenAnalisis], pola: &[&str]) -> bool {
+    tokens.len() >= pola.len()
+        && tokens
+            .iter()
+            .zip(pola)
+            .all(|(t, p)| !t.kutip && t.kunci == *p)
+}
+
+fn gabung_pola<'a>(bagian: &[&[&'a str]]) -> Vec<&'a str> {
+    bagian.iter().flat_map(|b| b.iter().copied()).collect()
+}
+
+fn huruf_vokal(c: char) -> bool {
+    c.to_lowercase().next().is_some_and(|kecil| {
+        matches!(
+            kecil,
+            'a' | 'i'
+                | 'u'
+                | 'e'
+                | 'o'
+                | 'à'
+                | 'á'
+                | 'â'
+                | 'ä'
+                | 'ã'
+                | 'å'
+                | 'ā'
+                | 'è'
+                | 'é'
+                | 'ê'
+                | 'ë'
+                | 'ē'
+                | 'ì'
+                | 'í'
+                | 'î'
+                | 'ï'
+                | 'ī'
+                | 'ò'
+                | 'ó'
+                | 'ô'
+                | 'ö'
+                | 'õ'
+                | 'ō'
+                | 'ù'
+                | 'ú'
+                | 'û'
+                | 'ü'
+                | 'ū'
+        )
+    })
+}
+
+/// Rangkaian alfanumerik dalam teks, urutan aslinya dipertahankan.
+fn rangkaian_kata_analisis(teks: &str) -> Vec<String> {
+    let mut hasil = Vec::new();
+    let mut berjalan = String::new();
+    for c in teks.chars() {
+        if c.is_alphanumeric() {
+            berjalan.push(c);
+        } else if !berjalan.is_empty() {
+            hasil.push(std::mem::take(&mut berjalan));
+        }
+    }
+    if !berjalan.is_empty() {
+        hasil.push(berjalan);
+    }
+    hasil
+}
+
+/// Jumlah kalimat: pengakhir . ? !, rangkaian pengakhir dihitung
+/// satu, desimal bertitik dan singkatan sederhana (Dr., No.,
+/// dll., inisial satu huruf) tidak memecah kalimat, dan teks
+/// ber-isi tanpa pengakhir dihitung satu kalimat.
+fn hitung_kalimat_analisis(teks: &str) -> usize {
+    const SINGKATAN: &[&str] = &[
+        "dr", "dra", "drs", "prof", "ir", "hj", "h", "no", "jl", "jln", "gg", "rt", "rw", "kec",
+        "kel", "kab", "prov", "dll", "dsb", "dst", "etc", "sdr", "sdri", "bpk", "ny", "tn", "rp",
+    ];
+    let chars: Vec<char> = teks.chars().collect();
+    let mut jumlah = 0usize;
+    let mut ada_isi = false;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if c.is_alphanumeric() {
+            ada_isi = true;
+            i += 1;
+            continue;
+        }
+        if c == '.' {
+            // Elipsis: rangkaian titik adalah satu pengakhir.
+            if chars.get(i + 1) == Some(&'.') {
+                while i < chars.len() && chars[i] == '.' {
+                    i += 1;
+                }
+                if ada_isi {
+                    jumlah += 1;
+                    ada_isi = false;
+                }
+                continue;
+            }
+            let sebelum = if i > 0 { Some(chars[i - 1]) } else { None };
+            let sesudah = chars.get(i + 1).copied();
+            let desimal = sebelum.is_some_and(|p| p.is_ascii_digit())
+                && sesudah.is_some_and(|n| n.is_ascii_digit());
+            // Kata tepat sebelum titik, untuk singkatan/inisial.
+            let mut kata_sebelum = String::new();
+            let mut j = i;
+            while j > 0 && chars[j - 1].is_alphanumeric() {
+                kata_sebelum.push(chars[j - 1]);
+                j -= 1;
+            }
+            let kata_sebelum: String = kata_sebelum
+                .chars()
+                .rev()
+                .collect::<String>()
+                .to_lowercase();
+            let singkatan = SINGKATAN.contains(&kata_sebelum.as_str())
+                || (kata_sebelum.chars().count() == 1
+                    && kata_sebelum
+                        .chars()
+                        .next()
+                        .is_some_and(|k| k.is_alphabetic()));
+            // Titik di tengah rangkaian huruf kecil, mis. nama
+            // domain, bukan pengakhir kalimat.
+            let titik_tengah = sebelum.is_some_and(|p| p.is_alphabetic() && p.is_lowercase())
+                && sesudah.is_some_and(|n| n.is_alphabetic() && n.is_lowercase());
+            if desimal || singkatan || titik_tengah {
+                i += 1;
+                continue;
+            }
+            if ada_isi {
+                jumlah += 1;
+                ada_isi = false;
+            }
+            i += 1;
+            continue;
+        }
+        if c == '?' || c == '!' {
+            // Rangkaian ?! dan titik sesudahnya satu pengakhir.
+            while i < chars.len() && matches!(chars[i], '?' | '!') {
+                i += 1;
+            }
+            while i < chars.len() && chars[i] == '.' {
+                i += 1;
+            }
+            if ada_isi {
+                jumlah += 1;
+                ada_isi = false;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    if ada_isi {
+        jumlah += 1;
+    }
+    jumlah
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FiturHitungAnalisis {
+    Huruf,
+    Kata,
+    Kalimat,
+    Vokal,
+    Konsonan,
+    VokalKonsonan,
+    KonsonanVokal,
+}
+
+fn jawaban_hitung_analisis(fitur: FiturHitungAnalisis, target: &TargetAnalisis) -> String {
+    use FiturHitungAnalisis as F;
+    let bawaan = match fitur {
+        F::Kata | F::Kalimat => "teks",
+        _ => bawaan_kutip_kata_frasa(target),
+    };
+    let sebutan = sebutan_target_analisis(target, bawaan);
+    let huruf = target.teks.chars().filter(|c| c.is_alphabetic()).count();
+    let vokal = target.teks.chars().filter(|c| huruf_vokal(*c)).count();
+    let konsonan = target
+        .teks
+        .chars()
+        .filter(|c| c.is_alphabetic() && !huruf_vokal(*c))
+        .count();
+    match fitur {
+        F::Huruf => format!("{sebutan} mempunyai {huruf} huruf."),
+        F::Kata => {
+            let kata = rangkaian_kata_analisis(&target.teks).len();
+            format!("{sebutan} mempunyai {kata} kata.")
+        }
+        F::Kalimat => {
+            let kalimat = hitung_kalimat_analisis(&target.teks);
+            format!("{sebutan} mempunyai {kalimat} kalimat.")
+        }
+        F::Vokal => format!("{sebutan} mempunyai {vokal} huruf vokal."),
+        F::Konsonan => format!("{sebutan} mempunyai {konsonan} huruf konsonan."),
+        F::VokalKonsonan => {
+            format!("{sebutan} mempunyai {vokal} huruf vokal dan {konsonan} huruf konsonan.")
+        }
+        F::KonsonanVokal => {
+            format!("{sebutan} mempunyai {konsonan} huruf konsonan dan {vokal} huruf vokal.")
+        }
+    }
+}
+
+/// Pertanyaan hitung analisis teks: jumlah huruf/kata/kalimat/
+/// vokal/konsonan, termasuk gabungan vokal dan konsonan.
+type PolaHitungAnalisis = (
+    FiturHitungAnalisis,
+    &'static [&'static [&'static str]],
+    &'static [JenisTargetAnalisis],
+);
+
+fn jawab_hitung_analisis(tokens: &[TokenAnalisis]) -> Option<String> {
+    use FiturHitungAnalisis as F;
+    use JenisTargetAnalisis as J;
+    const SEMUA: &[J] = &[J::Kata, J::Frasa, J::Kalimat, J::Teks, J::Paragraf];
+    const SETINGKAT_TEKS: &[J] = &[J::Frasa, J::Kalimat, J::Teks, J::Paragraf];
+    let daftar: &[PolaHitungAnalisis] = &[
+        (
+            F::VokalKonsonan,
+            &[
+                &["huruf", "vokal", "dan", "konsonan"],
+                &["vokal", "dan", "konsonan"],
+                &["huruf", "vokal", "serta", "konsonan"],
+                &["vokal", "serta", "konsonan"],
+            ],
+            SEMUA,
+        ),
+        (
+            F::KonsonanVokal,
+            &[
+                &["huruf", "konsonan", "dan", "vokal"],
+                &["konsonan", "dan", "vokal"],
+                &["huruf", "konsonan", "serta", "vokal"],
+                &["konsonan", "serta", "vokal"],
+            ],
+            SEMUA,
+        ),
+        (F::Huruf, &[&["huruf"]], SEMUA),
+        (F::Kata, &[&["kata"]], SETINGKAT_TEKS),
+        (F::Kalimat, &[&["kalimat"]], SETINGKAT_TEKS),
+        (F::Vokal, &[&["huruf", "vokal"], &["vokal"]], SEMUA),
+        (F::Konsonan, &[&["huruf", "konsonan"], &["konsonan"]], SEMUA),
+    ];
+    for (fitur, frasa_daftar, izin) in daftar {
+        for frasa in *frasa_daftar {
+            // Bentuk awalan: "berapa jumlah huruf dalam kata X".
+            let awalan_daftar: Vec<Vec<&str>> = vec![
+                gabung_pola(&[&["berapa"], frasa]),
+                gabung_pola(&[&["berapa", "jumlah"], frasa]),
+                gabung_pola(&[&["berapa", "banyak"], frasa]),
+                gabung_pola(&[&["berapa", "total"], frasa]),
+                gabung_pola(&[&["jumlah"], frasa]),
+                gabung_pola(&[&["total"], frasa]),
+                gabung_pola(&[&["total", "jumlah"], frasa]),
+                gabung_pola(&[&["hitung"], frasa]),
+                gabung_pola(&[&["hitung", "jumlah"], frasa]),
+                gabung_pola(&[&["sebut", "jumlah"], frasa]),
+                gabung_pola(&[&["ada", "berapa"], frasa]),
+                gabung_pola(&[&["ada", "berapa", "jumlah"], frasa]),
+                gabung_pola(&[&["berapa"], frasa, &["yang", "ada"]]),
+                gabung_pola(&[&["berapa", "jumlah"], frasa, &["yang", "ada"]]),
+            ];
+            for awalan in &awalan_daftar {
+                if awalan_kunci_sama(tokens, awalan) {
+                    if let Some((target, berikut)) =
+                        urai_target_analisis(tokens, awalan.len(), izin)
+                    {
+                        if berikut == tokens.len() {
+                            return Some(jawaban_hitung_analisis(*fitur, &target));
+                        }
+                    }
+                }
+            }
+            // Bentuk target di depan: "kata X ada berapa huruf".
+            let akhiran_daftar: Vec<Vec<&str>> = vec![
+                gabung_pola(&[&["ada", "berapa"], frasa]),
+                gabung_pola(&[&["ada", "berapa", "jumlah"], frasa]),
+                gabung_pola(&[&["berapa"], frasa]),
+                gabung_pola(&[&["berapa", "jumlah"], frasa]),
+                gabung_pola(&[&["berapa", "banyak"], frasa]),
+                gabung_pola(&[&["terdiri", "dari", "berapa"], frasa]),
+                gabung_pola(&[&["mempunyai", "berapa"], frasa]),
+                gabung_pola(&[&["memiliki", "berapa"], frasa]),
+                gabung_pola(&[&["jumlah"], frasa, &["berapa"]]),
+                gabung_pola(&[frasa, &["berapa"]]),
+            ];
+            if let Some((target, berikut)) = urai_target_analisis(tokens, 0, izin) {
+                if akhiran_daftar
+                    .iter()
+                    .any(|akhiran| kunci_sama(&tokens[berikut..], akhiran))
+                {
+                    return Some(jawaban_hitung_analisis(*fitur, &target));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn izin_semua_target() -> [JenisTargetAnalisis; 5] {
+    use JenisTargetAnalisis as J;
+    [J::Kata, J::Frasa, J::Kalimat, J::Teks, J::Paragraf]
+}
+
+/// Pola awalan + target utuh sampai akhir kalimat.
+fn target_sesudah_awalan(
+    tokens: &[TokenAnalisis],
+    awalan_daftar: &[&[&str]],
+) -> Option<TargetAnalisis> {
+    for awalan in awalan_daftar {
+        if awalan_kunci_sama(tokens, awalan) {
+            if let Some((target, berikut)) =
+                urai_target_analisis(tokens, awalan.len(), &izin_semua_target())
+            {
+                if berikut == tokens.len() {
+                    return Some(target);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Pola target di depan + akhiran utuh sampai akhir kalimat.
+fn target_sebelum_akhiran(
+    tokens: &[TokenAnalisis],
+    akhiran_daftar: &[&[&str]],
+) -> Option<TargetAnalisis> {
+    let (target, berikut) = urai_target_analisis(tokens, 0, &izin_semua_target())?;
+    if akhiran_daftar
+        .iter()
+        .any(|akhiran| kunci_sama(&tokens[berikut..], akhiran))
+    {
+        Some(target)
+    } else {
+        None
+    }
+}
+
+fn jawab_eja_analisis(tokens: &[TokenAnalisis]) -> Option<String> {
+    let target = target_sesudah_awalan(
+        tokens,
+        &[
+            &["eja"],
+            &["bagaimana", "ejaan"],
+            &["apa", "ejaan"],
+            &["sebut", "ejaan"],
+            &["tulis", "ejaan"],
+            &["ejaan"],
+            &["bagaimana", "cara", "eja"],
+            &["cara", "eja"],
+        ],
+    )
+    .or_else(|| {
+        target_sebelum_akhiran(
+            tokens,
+            &[
+                &["bagaimana", "ejaan"],
+                &["ejaan", "bagaimana"],
+                &["eja", "bagaimana"],
+            ],
+        )
+    })
+    .or_else(|| {
+        // "ejaan kata X bagaimana"
+        if !awalan_kunci_sama(tokens, &["ejaan"]) {
+            return None;
+        }
+        let (target, berikut) = urai_target_analisis(tokens, 1, &izin_semua_target())?;
+        if kunci_sama(&tokens[berikut..], &["bagaimana"]) {
+            Some(target)
+        } else {
+            None
+        }
+    })?;
+    // Tiap kata dieja huruf demi huruf; tanda baca tidak dieja.
+    let ejaan_kata: Vec<String> = target
+        .teks
+        .split_whitespace()
+        .filter_map(|kata| {
+            let huruf: Vec<String> = kata
+                .chars()
+                .filter(|c| c.is_alphanumeric())
+                .map(|c| c.to_string())
+                .collect();
+            if huruf.is_empty() {
+                None
+            } else {
+                Some(huruf.join("-"))
+            }
+        })
+        .collect();
+    if ejaan_kata.is_empty() {
+        return None;
+    }
+    let label = label_target_analisis(&target, bawaan_kutip_kata_frasa(&target));
+    Some(format!(
+        "Ejaan {label} \"{}\": {}.",
+        target.teks,
+        ejaan_kata.join(" ")
+    ))
+}
+
+fn jawab_balik_analisis(tokens: &[TokenAnalisis]) -> Option<String> {
+    let target = target_sesudah_awalan(
+        tokens,
+        &[
+            &["balik"],
+            &["hasil", "balik"],
+            &["apa", "hasil", "balik"],
+            &["bagaimana", "hasil", "balik"],
+            &["kebalikan"],
+            &["apa", "kebalikan"],
+            &["sebut", "kebalikan"],
+            &["tulis", "kebalikan"],
+            &["balik", "urutan", "huruf"],
+            &["balik", "urutan"],
+        ],
+    )
+    .or_else(|| {
+        target_sebelum_akhiran(
+            tokens,
+            &[
+                &["dibalik", "jadi", "apa"],
+                &["kalau", "dibalik", "jadi", "apa"],
+                &["jika", "dibalik", "jadi", "apa"],
+                &["dibalik", "menjadi", "apa"],
+                &["hasil", "balik", "apa"],
+                &["dibalik", "hasil", "apa"],
+            ],
+        )
+    })?;
+    // Seluruh rangkaian karakter target dibalik apa adanya,
+    // termasuk spasi dan tanda baca di dalam kutip.
+    let terbalik: String = target.teks.chars().rev().collect();
+    let sebutan = sebutan_target_analisis(&target, bawaan_kutip_kata_frasa(&target));
+    Some(format!("{sebutan} dibalik menjadi \"{terbalik}\"."))
+}
+
+fn jawab_palindrom_analisis(tokens: &[TokenAnalisis]) -> Option<String> {
+    let akhiran_daftar: &[&[&str]] = &[
+        &["palindrom"],
+        &["termasuk", "palindrom"],
+        &["itu", "palindrom"],
+        &["adalah", "palindrom"],
+        &["merupakan", "palindrom"],
+        &["palindrom", "atau", "bukan"],
+        &["palindrom", "tidak"],
+        &["itu", "palindrom", "atau", "bukan"],
+        &["palindrom", "bukan"],
+        &["termasuk", "palindrom", "atau", "bukan"],
+    ];
+    let mut target = None;
+    for geser in [0usize, 1, 2] {
+        let awalan_ok = match geser {
+            0 => true,
+            1 => awalan_kunci_sama(tokens, &["apakah"]),
+            _ => {
+                awalan_kunci_sama(tokens, &["cek", "apakah"])
+                    || awalan_kunci_sama(tokens, &["apakah", "benar"])
+            }
+        };
+        if !awalan_ok {
+            continue;
+        }
+        if let Some((calon, berikut)) = urai_target_analisis(tokens, geser, &izin_semua_target()) {
+            if akhiran_daftar
+                .iter()
+                .any(|akhiran| kunci_sama(&tokens[berikut..], akhiran))
+            {
+                target = Some(calon);
+                break;
+            }
+        }
+    }
+    let target = target?;
+    // Spasi, tanda baca, dan kapital diabaikan.
+    let bersih: String = target
+        .teks
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect();
+    if bersih.is_empty() {
+        return None;
+    }
+    let label = label_target_analisis(&target, bawaan_kutip_kata_frasa(&target));
+    if bersih.chars().eq(bersih.chars().rev()) {
+        Some(format!(
+            "Ya, {label} \"{}\" adalah palindrom karena dibaca sama dari depan dan belakang.",
+            target.teks
+        ))
+    } else {
+        let terbalik: String = bersih.chars().rev().collect();
+        Some(format!(
+            "Bukan, {label} \"{}\" bukan palindrom karena urutan hurufnya dibalik menjadi \"{terbalik}\".",
+            target.teks
+        ))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UjungKataAnalisis {
+    Pertama,
+    Terakhir,
+    Keduanya,
+}
+
+fn jawab_huruf_ujung_analisis(tokens: &[TokenAnalisis]) -> Option<String> {
+    use UjungKataAnalisis as U;
+    let daftar: &[(U, &[&[&str]])] = &[
+        (
+            U::Keduanya,
+            &[
+                &["huruf", "pertama", "dan", "terakhir"],
+                &["huruf", "pertama", "dan", "huruf", "terakhir"],
+                &["huruf", "awal", "dan", "akhir"],
+            ],
+        ),
+        (U::Pertama, &[&["huruf", "pertama"], &["huruf", "awal"]]),
+        (U::Terakhir, &[&["huruf", "terakhir"], &["huruf", "akhir"]]),
+    ];
+    for (ujung, frasa_daftar) in daftar {
+        for frasa in *frasa_daftar {
+            let awalan_daftar: Vec<Vec<&str>> = vec![
+                frasa.to_vec(),
+                gabung_pola(&[&["apa"], frasa]),
+                gabung_pola(&[&["sebut"], frasa]),
+            ];
+            let mut target = None;
+            for awalan in &awalan_daftar {
+                if awalan_kunci_sama(tokens, awalan) {
+                    if let Some((calon, berikut)) =
+                        urai_target_analisis(tokens, awalan.len(), &izin_semua_target())
+                    {
+                        // "... kata X apa" sama maksudnya.
+                        if berikut == tokens.len() || kunci_sama(&tokens[berikut..], &["apa"]) {
+                            target = Some(calon);
+                            break;
+                        }
+                    }
+                }
+            }
+            if target.is_none() {
+                let akhiran_daftar: Vec<Vec<&str>> = vec![
+                    gabung_pola(&[frasa, &["apa"]]),
+                    gabung_pola(&[&["apa"], frasa]),
+                ];
+                if let Some((calon, berikut)) =
+                    urai_target_analisis(tokens, 0, &izin_semua_target())
+                {
+                    if akhiran_daftar
+                        .iter()
+                        .any(|akhiran| kunci_sama(&tokens[berikut..], akhiran))
+                    {
+                        target = Some(calon);
+                    }
+                }
+            }
+            let Some(target) = target else {
+                continue;
+            };
+            let huruf: Vec<char> = target.teks.chars().filter(|c| c.is_alphabetic()).collect();
+            let pertama = *huruf.first()?;
+            let terakhir = *huruf.last()?;
+            let label = label_target_analisis(&target, bawaan_kutip_kata_frasa(&target));
+            return Some(match ujung {
+                U::Pertama => format!(
+                    "Huruf pertama {label} \"{}\" adalah \"{pertama}\".",
+                    target.teks
+                ),
+                U::Terakhir => format!(
+                    "Huruf terakhir {label} \"{}\" adalah \"{terakhir}\".",
+                    target.teks
+                ),
+                U::Keduanya => format!(
+                    "Huruf pertama {label} \"{}\" adalah \"{pertama}\" dan huruf terakhirnya \"{terakhir}\".",
+                    target.teks
+                ),
+            });
+        }
+    }
+    None
+}
+
+fn jawab_kata_terpanjang_terpendek_analisis(tokens: &[TokenAnalisis]) -> Option<String> {
+    use JenisTargetAnalisis as J;
+    let izin = [J::Frasa, J::Kalimat, J::Teks, J::Paragraf];
+    // (frasa sifat, apakah terpanjang)
+    let daftar: &[(&[&str], bool)] = &[
+        (&["terpanjang"], true),
+        (&["paling", "panjang"], true),
+        (&["terpendek"], false),
+        (&["paling", "pendek"], false),
+    ];
+    for (sifat, terpanjang) in daftar {
+        let awalan_daftar: Vec<Vec<&str>> = vec![
+            gabung_pola(&[&["apa", "kata"], sifat]),
+            gabung_pola(&[&["kata"], sifat]),
+            gabung_pola(&[&["sebut", "kata"], sifat]),
+            gabung_pola(&[&["kata", "apa", "yang"], sifat]),
+            gabung_pola(&[&["apa", "kata", "yang"], sifat]),
+            gabung_pola(&[&["kata"], sifat, &["apa"]]),
+        ];
+        let mut target = None;
+        for awalan in &awalan_daftar {
+            if awalan_kunci_sama(tokens, awalan) {
+                if let Some((calon, berikut)) = urai_target_analisis(tokens, awalan.len(), &izin) {
+                    if berikut == tokens.len() || kunci_sama(&tokens[berikut..], &["apa"]) {
+                        target = Some(calon);
+                        break;
+                    }
+                }
+            }
+        }
+        if target.is_none() {
+            let akhiran_daftar: Vec<Vec<&str>> = vec![
+                gabung_pola(&[&["kata", "apa", "yang"], sifat]),
+                gabung_pola(&[&["kata"], sifat, &["apa"]]),
+                gabung_pola(&[&["apa", "kata"], sifat]),
+                gabung_pola(&[&["kata", "yang"], sifat, &["apa"]]),
+            ];
+            if let Some((calon, berikut)) = urai_target_analisis(tokens, 0, &izin) {
+                if akhiran_daftar
+                    .iter()
+                    .any(|akhiran| kunci_sama(&tokens[berikut..], akhiran))
+                {
+                    target = Some(calon);
+                }
+            }
+        }
+        let Some(target) = target else {
+            continue;
+        };
+        let kata_daftar = rangkaian_kata_analisis(&target.teks);
+        // Seri dimenangkan kata yang pertama muncul.
+        let mut terbaik: Option<&String> = None;
+        for kata in &kata_daftar {
+            let menang = match terbaik {
+                None => true,
+                Some(sekarang) => {
+                    if *terpanjang {
+                        kata.chars().count() > sekarang.chars().count()
+                    } else {
+                        kata.chars().count() < sekarang.chars().count()
+                    }
+                }
+            };
+            if menang {
+                terbaik = Some(kata);
+            }
+        }
+        let terbaik = terbaik?;
+        let panjang = terbaik.chars().count();
+        let seri = kata_daftar
+            .iter()
+            .filter(|kata| kata.chars().count() == panjang)
+            .count();
+        let label = label_target_analisis(&target, "teks");
+        let sifat_teks = if *terpanjang {
+            "terpanjang"
+        } else {
+            "terpendek"
+        };
+        let mut jawaban = format!(
+            "Kata {sifat_teks} dalam {label} \"{}\" adalah \"{terbaik}\" ({panjang} huruf).",
+            target.teks
+        );
+        if seri > 1 {
+            let sama = if *terpanjang { "panjang" } else { "pendek" };
+            jawaban.push_str(&format!(
+                " Ada {seri} kata sama {sama}; yang disebut yang pertama."
+            ));
+        }
+        return Some(jawaban);
+    }
+    None
+}
+
+fn urai_analisis_teks(tokens: &[TokenAnalisis]) -> Option<String> {
+    jawab_hitung_analisis(tokens)
+        .or_else(|| jawab_eja_analisis(tokens))
+        .or_else(|| jawab_balik_analisis(tokens))
+        .or_else(|| jawab_palindrom_analisis(tokens))
+        .or_else(|| jawab_huruf_ujung_analisis(tokens))
+        .or_else(|| jawab_kata_terpanjang_terpendek_analisis(tokens))
+}
+
+/// Jawab pertanyaan analisis teks Bahasa Indonesia secara lokal
+/// dan deterministik, tanpa API: jumlah huruf/kata/kalimat/
+/// vokal/konsonan, eja, balik, palindrom, huruf pertama/
+/// terakhir, dan kata terpanjang/terpendek.
+///
+/// Bingkainya ketat supaya tidak menelan perintah lain: target
+/// kata tanpa kutip hanya satu token sesudah kata "kata", target
+/// frasa/kalimat/teks wajib berkutip ('...' atau "..."), dan
+/// sisa kata yang tidak dikenal sesudah target membuat hasilnya
+/// None. Sapaan/partikel di awal atau akhir kalimat ("tolong",
+/// "dong", "ya", "bos", "semar") boleh ada.
+pub fn jawab_analisis_teks(teks: &str) -> Option<String> {
+    const SAPAAN: &[&str] = &[
+        "tolong", "dong", "ya", "yah", "deh", "nih", "sih", "plis", "please", "mohon", "coba",
+        "bos", "kak", "bang", "gan", "semar", "halo", "hai", "hei", "oke", "ok", "nah", "lah",
+        "saja", "aja", "kok", "kan",
+    ];
+    let tokens = token_analisis(teks)?;
+    if tokens.is_empty() {
+        return None;
+    }
+    let mut awal_sapaan = 0usize;
+    while awal_sapaan < tokens.len()
+        && !tokens[awal_sapaan].kutip
+        && SAPAAN.contains(&tokens[awal_sapaan].kecil.as_str())
+    {
+        awal_sapaan += 1;
+    }
+    let mut akhir_sapaan = tokens.len();
+    while akhir_sapaan > 0
+        && !tokens[akhir_sapaan - 1].kutip
+        && SAPAAN.contains(&tokens[akhir_sapaan - 1].kecil.as_str())
+    {
+        akhir_sapaan -= 1;
+    }
+    // Kalimat utuh dicoba dulu supaya kata sapaan yang memang
+    // menjadi target ("eja kata dong", "berapa huruf kata
+    // semar") tidak terbuang. Sesudahnya semua kombinasi buang
+    // sapaan awal/akhir dicoba dari yang paling sedikit dibuang,
+    // supaya "tolong ... kata SEMAR dong" tetap menemukan
+    // targetnya tanpa membuang kata SEMAR itu sendiri.
+    let mut rentang_daftar: Vec<(usize, usize)> = Vec::new();
+    for awal in 0..=awal_sapaan {
+        for akhir in akhir_sapaan..=tokens.len() {
+            if awal < akhir {
+                rentang_daftar.push((awal, akhir));
+            }
+        }
+    }
+    rentang_daftar.sort_by_key(|(awal, akhir)| awal + (tokens.len() - akhir));
+    for (awal, akhir) in rentang_daftar {
+        if let Some(jawaban) = urai_analisis_teks(&tokens[awal..akhir]) {
+            return Some(jawaban);
+        }
+    }
+    None
+}

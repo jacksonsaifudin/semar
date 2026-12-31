@@ -679,8 +679,48 @@ fn antitesis_bertentangan(intent: &str, teks: &str) -> bool {
                 || teks.to_ascii_lowercase().contains("apa saja"))
         }
         "status" => !(ada("status") || ada("kondisi") || ada("keadaan")),
-        "jam" => !(ada("jam") || ada("pukul")),
-        "tanggal_hari" => !(ada("tanggal") || ada("hari")),
+        // Soal berangka yang memuat kata jam/hari/tanggal
+        // ("dalam 8 jam berapa botol", "hari apa 100 hari
+        // lagi", "tanggal 29 Februari 2028 hari apa") bukan
+        // jam/tanggal sekarang, seberapa pun miripnya.
+        "jam" => {
+            !(ada("jam") || ada("pukul"))
+                || mentah
+                    .iter()
+                    .any(|t| t.chars().next().is_some_and(|c| c.is_ascii_digit()))
+                || ada("kecepatan")
+                || ada("jarak")
+        }
+        "tanggal_hari" => {
+            !(ada("tanggal") || ada("hari"))
+                || mentah
+                    .iter()
+                    .any(|t| t.chars().next().is_some_and(|c| c.is_ascii_digit()))
+                || ada_mentah("sesudah")
+                || ada_mentah("sebelum")
+                || ada_mentah("besok")
+                || ada_mentah("kemarin")
+        }
+        // "buku tulis" dalam soal harga bukan perintah
+        // ketik; soal persen "kue dipotong" bukan pintasan.
+        "ketik" => {
+            !ada_mentah("ketik")
+                && !ada_mentah("ketikkan")
+                && ada_mentah("berapa")
+                && mentah
+                    .iter()
+                    .any(|t| t.chars().next().is_some_and(|c| c.is_ascii_digit()))
+        }
+        "tekan" => {
+            ada_mentah("berapa")
+                && mentah
+                    .iter()
+                    .any(|t| t.chars().next().is_some_and(|c| c.is_ascii_digit()))
+                && !ada_mentah("pintasan")
+                && !ada_mentah("shortcut")
+                && !ada_mentah("keyboard")
+                && !ada_mentah("tombol")
+        }
         "baterai" => !(ada("baterai") || ada("daya")),
         "briefing" => !(ada("briefing") || ada("ringkasan")),
         // Pertahanan berlapis: selain gerbang TF-IDF mati
@@ -945,6 +985,21 @@ pub fn tafsir_klasifikasi(
     };
     if !gerbang_lolos(&prediksi.intent, prediksi.keyakinan, prediksi.margin) {
         return tolak("di_bawah_gerbang");
+    }
+    // Pertanyaan pola entitas yang jelas (ibu kota/mata
+    // uang/terbesar/berasal daerah/terjemahan) tidak boleh
+    // berubah jadi intent perintah oleh kemiripan TF-IDF
+    // yang longgar: itu akar jawaban/langkah basi entitas
+    // sebelumnya. Hanya intent pengetahuan/hitung/
+    // bukan_perintah yang boleh menilai; sisanya diteruskan
+    // ke jawaban deterministik subjeknya atau guru.
+    if crate::semantic::pola_entitas_jelas(teks)
+        && !matches!(
+            prediksi.intent.as_str(),
+            "pengetahuan" | "hitung" | "bukan_perintah"
+        )
+    {
+        return tolak("pola_entitas_bukan_perintah");
     }
     // Shutdown/restart tidak pernah lahir dari TF-IDF,
     // setinggi apa pun keyakinannya: pola deterministik

@@ -49,8 +49,11 @@ use crate::routing::{
 
 pub const MAX_GOAL_BYTES: usize = 2048;
 pub const MAX_STEPS: usize = 8;
-pub const MAX_RISKY_STEPS: usize = 2;
+pub const MAX_RISKY_STEPS: usize = 8;
 pub const MAX_SUMMARY_BYTES: usize = 500;
+/// Batas kata summary yang sama di kontrak prompt dan parser:
+/// cukup untuk jawaban info-only yang wajar, bukan 8 kata.
+pub const MAX_SUMMARY_KATA: usize = 60;
 pub const MAX_PLAN_RESPONSE_BYTES: usize = 64 * 1024;
 pub const DEFAULT_MANDOR_TIMEOUT_SECS: u64 = 60;
 /// Versi protokol SEMAR<->bridge yang dinyatakan eksplisit di tiap
@@ -353,6 +356,7 @@ pub const OFFERED_COMMANDS: &[&str] = &[
     "catat <isi...> (berisiko, langsung jalan)",
     "baca catatan terakhir",
     "cek baterai",
+    "cek wifi",
     "jam berapa",
     "kecerahan <0-100> persen",
 ];
@@ -475,10 +479,51 @@ pub fn offered_commands_for(goal: &str) -> Vec<&'static str> {
         "gelap",
         "terang",
     ]);
+    // Bentuk destruktif/eksternal/isi-teks hanya ditawarkan
+    // bila kata kerja risikonya eksplisit di tujuan Bos:
+    // subset alat (awal maupun patch) tidak mengundang
+    // langkah yang whitelist niat pasti menolaknya.
+    let kata_goal: Vec<String> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_string)
+        .collect();
+    let niat = |kata: &[&str]| {
+        kata_goal.iter().any(|w| kata.contains(&w.as_str()))
+            || kanonik.iter().any(|w| kata.contains(&w.as_str()))
+    };
+    let url_disebut = lower.contains("http://")
+        || lower.contains("https://")
+        || lower.contains("www.")
+        || niat(&["url", "tautan", "link", "situs", "website", "web"]);
     OFFERED_COMMANDS
         .iter()
         .copied()
         .filter(|command| {
+            let destruktif_sah = if command.starts_with("hapus ") {
+                niat(&["hapus", "delete", "erase"])
+            } else if command.starts_with("transfer|bayar ") {
+                niat(&["transfer", "bayar", "kirim"])
+            } else if command.starts_with("password|otp ") {
+                niat(&["password", "otp", "sandi"])
+            } else if command.starts_with("devtools") {
+                niat(&["devtools"])
+            } else if command.starts_with("berhenti|reset") {
+                niat(&["berhenti", "reset", "stop"])
+            } else if command.starts_with("ketik ") {
+                niat(&["ketik", "tulis", "isi"])
+            } else if command.starts_with("tutup ") {
+                niat(&["tutup", "close"])
+            } else if command.starts_with("buka <url") {
+                url_disebut
+            } else if command.starts_with("buat file ") {
+                niat(&["buat", "tulis", "catat"])
+            } else {
+                true
+            };
+            if !destruktif_sah {
+                return false;
+            }
             if command.starts_with("powershell ")
                 || command.starts_with("cmd ")
                 || command.starts_with("terminal ")
@@ -495,7 +540,7 @@ pub fn offered_commands_for(goal: &str) -> Vec<&'static str> {
                 reminder
             } else if command.starts_with("catat ") || command.starts_with("baca catatan") {
                 note
-            } else if command.starts_with("cek baterai") {
+            } else if command.starts_with("cek baterai") || command.starts_with("cek wifi") {
                 battery
             } else if command.starts_with("jam berapa") {
                 clock
@@ -696,6 +741,64 @@ pub struct PlanRequest {
     /// Konteks pilar: ringkasan episodik ter-ACL, observasi
     /// tak tepercaya, paket SoM (PNG hanya planner tertanam).
     pub konteks: crate::pilar::KonteksPilar,
+}
+
+/// Pangkas konteks per baris utuh sampai `maks` byte.
+/// Prioritas simpan: baris LARANGAN (tidak pernah hilang),
+/// kepala + dua baris pertama konsolidasi, lalu baris lain
+/// urutan asal. Hasil mempertahankan urutan asal baris
+/// terpilih supaya kepala bagian tetap mendahului isinya.
+pub fn pangkas_konteks_baris(teks: &str, maks: usize) -> String {
+    let baris: Vec<&str> = teks
+        .lines()
+        .filter(|b| !b.chars().any(|c| c.is_control()))
+        .collect();
+    let bersih = baris.join("\n");
+    if bersih.len() <= maks {
+        return bersih;
+    }
+    let mut peringkat: Vec<(usize, usize)> = Vec::new();
+    let mut di_konsolidasi = false;
+    let mut konsolidasi_ke = 0usize;
+    for (i, b) in baris.iter().enumerate() {
+        let rank = if b.contains("LARANGAN") {
+            0
+        } else if b.starts_with("Konsolidasi memori") {
+            di_konsolidasi = true;
+            1
+        } else if b.starts_with("Memori") {
+            di_konsolidasi = false;
+            2
+        } else if di_konsolidasi {
+            konsolidasi_ke += 1;
+            if konsolidasi_ke <= 2 {
+                1
+            } else {
+                3
+            }
+        } else {
+            2
+        };
+        peringkat.push((rank, i));
+    }
+    peringkat.sort();
+    let mut terpilih = vec![false; baris.len()];
+    let mut total = 0usize;
+    for (rank, i) in peringkat {
+        let tambah = baris[i].len() + usize::from(total > 0);
+        if total + tambah > maks && rank != 0 {
+            continue;
+        }
+        total += tambah;
+        terpilih[i] = true;
+    }
+    baris
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| terpilih[*i])
+        .map(|(_, b)| *b)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 impl PlanRequest {
@@ -921,11 +1024,16 @@ impl PlanRequest {
     }
 
     /// Lampirkan konteks pilar berbatas. Ringkasan episodik
-    /// dipotong 600 byte, daftar tanda SoM 1600 byte, PNG SoM
-    /// yang melebihi batas dibuang (daftar tandanya tetap).
+    /// dipangkas per baris utuh sampai 600 byte dengan baris
+    /// LARANGAN selalu dipertahankan lebih dulu (tidak pernah
+    /// hilang karena konteks kepanjangan); baris berkarakter
+    /// kontrol dibuang sendiri-sendiri, bukan seluruh konteks.
+    /// Daftar tanda SoM 1600 byte, PNG SoM yang melebihi
+    /// batas dibuang (daftar tandanya tetap).
     pub fn with_konteks(mut self, mut konteks: crate::pilar::KonteksPilar) -> Self {
         if let Some(episodik) = &mut konteks.ringkasan_episodik {
-            if episodik.len() > 600 || episodik.chars().any(|c| c.is_control() && c != '\n') {
+            *episodik = pangkas_konteks_baris(episodik, 600);
+            if episodik.trim().is_empty() {
                 konteks.ringkasan_episodik = None;
             }
         }
@@ -1053,6 +1161,27 @@ pub struct Plan {
     pub steps: Vec<String>,
 }
 
+/// Hasil rencana + identitas meter tugas ini dari panggilan
+/// yang benar-benar menjawab (bukan snapshot global per
+/// penyedia): jalur, provider, model penjawab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HasilRencanaPlanner {
+    pub plan: Plan,
+    pub jalur: String,
+    pub provider: String,
+    pub model_dipakai: String,
+}
+
+/// Hasil patch + identitas meter tugas ini, sama seperti
+/// [`HasilRencanaPlanner`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HasilPatchPlanner {
+    pub patch: PatchResponse,
+    pub jalur: String,
+    pub provider: String,
+    pub model_dipakai: String,
+}
+
 /// Perencana: bridge HTTP sungguhan, atau pencatat untuk tes/demo.
 pub trait Planner: Sync {
     fn plan(&self, request: &PlanRequest) -> Result<Plan, String>;
@@ -1061,6 +1190,12 @@ pub trait Planner: Sync {
     /// Mode Privasi tidak menutupnya karena nol data keluar.
     fn is_local(&self) -> bool {
         false
+    }
+
+    /// Identitas meter panel: (jalur, provider, model yang
+    /// benar-benar menjawab). Tanpa kunci/base_url/account.
+    fn identitas_meter(&self) -> (String, String, String) {
+        ("otak_ai".to_string(), String::new(), String::new())
     }
 
     /// Seperti `plan`, dengan cek egress yang dijalankan tepat
@@ -1091,6 +1226,41 @@ pub trait Planner: Sync {
         egress_check()?;
         self.patch(request)
     }
+
+    /// Rencana + model penjawab per tugas ini. Bawaan memakai
+    /// `identitas_meter` sesudah `plan_checked`; planner
+    /// tertanam menimpanya dengan kandidat yang benar-benar
+    /// menjawab panggilan ini.
+    fn plan_bermeter_checked(
+        &self,
+        request: &PlanRequest,
+        egress_check: &dyn Fn() -> Result<(), String>,
+    ) -> Result<HasilRencanaPlanner, String> {
+        let plan = self.plan_checked(request, egress_check)?;
+        let (jalur, provider, model_dipakai) = self.identitas_meter();
+        Ok(HasilRencanaPlanner {
+            plan,
+            jalur,
+            provider,
+            model_dipakai,
+        })
+    }
+
+    /// Patch + model penjawab per tugas ini.
+    fn patch_bermeter_checked(
+        &self,
+        request: &PatchRequest,
+        egress_check: &dyn Fn() -> Result<(), String>,
+    ) -> Result<HasilPatchPlanner, String> {
+        let patch = self.patch_checked(request, egress_check)?;
+        let (jalur, provider, model_dipakai) = self.identitas_meter();
+        Ok(HasilPatchPlanner {
+            patch,
+            jalur,
+            provider,
+            model_dipakai,
+        })
+    }
 }
 /// Permintaan patch replan ke bridge. Kosakata tertutup dan
 /// padat: ringkasan kegagalan terstruktur, jenis langkah (bukan
@@ -1116,6 +1286,11 @@ pub struct PatchRequest {
     pub ack_sesi: String,
     /// Konteks pilar replan: observasi tak tepercaya + SoM.
     pub konteks: crate::pilar::KonteksPilar,
+    /// Prompt patch mandiri: tujuan Bos + langkah
+    /// selesai/gagal (jenis saja) + observasi ringkas
+    /// tersaring + subset perintah + larangan. Kosong =
+    /// protokol lama kosakata tertutup saja.
+    pub prompt_mandiri: String,
 }
 
 impl PatchRequest {
@@ -1137,13 +1312,18 @@ impl PatchRequest {
                 escape_json(&self.konteks.teks_untuk_prompt())
             )
         };
+        let mandiri = if self.prompt_mandiri.trim().is_empty() {
+            String::new()
+        } else {
+            format!(",\"prompt_mandiri\":{}", escape_json(&self.prompt_mandiri))
+        };
         format!(
             "{{\"versi_protokol\":{PROTOCOL_VERSION},\"jenis\":\"permintaan_patch\",\
              \"id_tugas\":{},\"nonce\":{},\"hash_rencana\":{},\
              \"tingkat_model\":{},\"epoch_privasi\":{},\
              \"hash_konteks\":{},\"ack_sesi\":{},\
              \"anggaran\":{},\"ringkasan_kegagalan\":{},\"jenis_gagal\":{},\
-             \"jenis_sufiks\":[{}],\"jenis_amplop\":[{}]{konteks}}}",
+             \"jenis_sufiks\":[{}],\"jenis_amplop\":[{}]{konteks}{mandiri}}}",
             escape_json(&self.id_tugas),
             escape_json(&self.nonce),
             escape_json(&self.hash_rencana),
@@ -1248,6 +1428,7 @@ pub fn parse_patch_json(
     }
     let summary = summary.unwrap_or_default();
     if summary.len() > MAX_SUMMARY_BYTES
+        || summary.split_whitespace().count() > MAX_SUMMARY_KATA
         || summary
             .chars()
             .any(|c| (c.is_control() && c != ' ') || is_invisible_format(c))
@@ -1385,6 +1566,40 @@ impl crate::engine::ReplanHook for MandorReplanHook<'_> {
             },
         };
         let apps: Vec<String> = self.apps.iter().cloned().collect();
+        // Prompt patch mandiri: model tidak bergantung sesi
+        // rencana asal. Isinya tujuan Bos (tersaring rahasia),
+        // jenis langkah selesai/gagal, observasi ringkas
+        // tersaring (kosakata diff + label verifikasi, tanpa
+        // judul/isi layar mentah), larangan, subset perintah.
+        let subset_alat: Vec<String> = offered_commands_for(&request.goal)
+            .iter()
+            .map(|c| c.split(" (berisiko").next().unwrap_or(c).to_string())
+            .collect();
+        let larangan = self.engine.sasaran_terlarang_memori();
+        let prompt_mandiri = format!(
+            "Tujuan Bos: {}\nSelesai (jangan ulang): {}\nGagal: langkah {} {} ({})\nObservasi tersaring: {}{}\nSubset alat: {}\nSusun langkah pengganti maks {} dari subset alat; bebas memilih langkah lain.",
+            crate::receipt::sanitize_text(&request.goal),
+            if request.langkah_selesai.is_empty() {
+                "belum ada".to_string()
+            } else {
+                request.langkah_selesai.join(", ")
+            },
+            request.langkah_ke,
+            request.failed_kind,
+            request.jenis_kegagalan,
+            if request.observasi_ringkas.trim().is_empty() {
+                request.diff_kinds.join(", ")
+            } else {
+                crate::receipt::sanitize_text(&request.observasi_ringkas)
+            },
+            if larangan.is_empty() {
+                String::new()
+            } else {
+                format!("\nLARANGAN Bos: jangan pakai {}", larangan.join(", "))
+            },
+            subset_alat.join("; "),
+            request.sisa_langkah.clamp(1, MAX_STEPS),
+        );
         let hash_konteks = self
             .hash_konteks
             .clone()
@@ -1411,6 +1626,7 @@ impl crate::engine::ReplanHook for MandorReplanHook<'_> {
                 .unwrap_or_else(|| session_ack(&request.task_id, &hash_konteks, self.epoch)),
             hash_konteks,
             konteks: konteks.clone(),
+            prompt_mandiri,
         };
         // Reservasi anggaran tugas yang sama (tidak reset) sebelum
         // panggilan; habis = berhenti jujur, bagian lokal aman
@@ -1422,9 +1638,12 @@ impl crate::engine::ReplanHook for MandorReplanHook<'_> {
             patch_request.to_json().len(),
         )?;
         let started = Instant::now();
-        let response = self.planner.patch_checked(&patch_request, &|| {
+        // Patch + model penjawab panggilan ini (meter per
+        // tugas), bukan snapshot global percobaan penyedia.
+        let hasil_patch = self.planner.patch_bermeter_checked(&patch_request, &|| {
             self.engine.check_egress(Some(self.epoch)).map(|_| ())
         })?;
+        let response = hasil_patch.patch;
         let elapsed_ms = started.elapsed().as_millis() as u64;
         // Patch divalidasi sebagai rencana utuh lebih dulu (satu
         // langkah belum persis membatalkan seluruhnya);
@@ -1435,6 +1654,13 @@ impl crate::engine::ReplanHook for MandorReplanHook<'_> {
         };
         validate_plan_subset(&plan, &self.apps, &request.goal)
             .map_err(|reason| format!("patch belum sah menurut validasi rencana: {reason}"))?;
+        periksa_patch_tanpa_niat_dan_larangan(
+            &response.steps,
+            &request.goal,
+            &self.apps,
+            &larangan,
+        )
+        .map_err(|reason| format!("patch ditolak: {reason}"))?;
         // Pagar anti prompt-injection: langkah berisiko yang
         // hanya berasal dari observasi tak tepercaya ditolak.
         if let Some(observasi) = &konteks.observasi {
@@ -1455,6 +1681,8 @@ impl crate::engine::ReplanHook for MandorReplanHook<'_> {
         Ok(crate::engine::ReplanPatch {
             steps: response.steps,
             elapsed_ms,
+            provider: hasil_patch.provider,
+            model_dipakai: hasil_patch.model_dipakai,
         })
     }
 }
@@ -1838,6 +2066,10 @@ impl HttpPlanner {
 }
 
 impl Planner for HttpPlanner {
+    fn identitas_meter(&self) -> (String, String, String) {
+        ("bridge".to_string(), "bridge".to_string(), String::new())
+    }
+
     fn plan(&self, request: &PlanRequest) -> Result<Plan, String> {
         self.plan_checked(request, &|| Ok(()))
     }
@@ -1981,7 +2213,7 @@ pub fn parse_plan_json(body: &str) -> Result<Plan, String> {
         return Err("rencana Otak AI: ada sisa sesudah objek JSON".into());
     }
     let summary = summary.unwrap_or_default();
-    if summary.len() > MAX_SUMMARY_BYTES {
+    if summary.len() > MAX_SUMMARY_BYTES || summary.split_whitespace().count() > MAX_SUMMARY_KATA {
         return Err("ringkasan rencana Otak AI terlalu panjang, ditolak".into());
     }
     // Ringkasan AI tidak boleh menyelundupkan escape terminal atau
@@ -2487,6 +2719,16 @@ pub fn validate_plan_subset(
                 ));
             }
         }
+        // Whitelist niat risiko untuk setiap rencana planner
+        // (awal/susun ulang/patch, ada/tidak observasi):
+        // langkah destruktif/eksternal/isi-teks hanya sah
+        // bila kata kerja + objeknya eksplisit di tujuan Bos.
+        if crate::pilar::langkah_risiko_tanpa_niat_eksplisit(step, goal, apps) {
+            return Err(format!(
+                "langkah {} rencana Otak AI destruktif/eksternal tanpa niat eksplisit Bos di tujuannya; rencana dibatalkan, susun ulang tanpa langkah itu",
+                index + 1
+            ));
+        }
         // Unduh dan buka URL sama-sama open_url; yang digerbangi
         // subset adalah bentuk unduh eksplisitnya.
         let lower = step.trim().to_ascii_lowercase();
@@ -2499,6 +2741,36 @@ pub fn validate_plan_subset(
         }
     }
     Ok(validated)
+}
+
+/// Pemeriksaan patch replan untuk pemanggil di luar mandor
+/// (engine `validate_patch_bebas`): tiap langkah patch wajib
+/// lolos whitelist niat risiko tujuan Bos DAN tidak memakai
+/// sasaran terlarang memori (kecuali Bos menyebutnya
+/// eksplisit di tujuan). Patch tidak boleh menciptakan
+/// langkah destruktif/eksternal baru yang tidak diminta Bos.
+pub fn periksa_patch_tanpa_niat_dan_larangan(
+    steps: &[String],
+    goal: &str,
+    apps: &BTreeSet<String>,
+    sasaran_terlarang: &[String],
+) -> Result<(), String> {
+    for (index, step) in steps.iter().enumerate() {
+        if crate::pilar::langkah_risiko_tanpa_niat_eksplisit(step, goal, apps) {
+            return Err(format!(
+                "langkah patch {} destruktif/eksternal tanpa niat eksplisit Bos di tujuannya; patch dibatalkan",
+                index + 1
+            ));
+        }
+    }
+    if let Some(target) =
+        crate::otak::langkah_memakai_sasaran_terlarang(steps, sasaran_terlarang, goal)
+    {
+        return Err(format!(
+            "patch memakai sasaran terlarang {target}; patch dibatalkan"
+        ));
+    }
+    Ok(())
 }
 
 /// Validasi seluruh rencana sebelum langkah apa pun jalan. Satu
@@ -2775,6 +3047,10 @@ pub struct PlanReport {
     pub replans: usize,
     /// Jumlah langkah segmen rencana ini.
     pub step_total: usize,
+    /// Provider + model penjawab patch terakhir run ini
+    /// (meter per tugas); kosong bila belum ada patch.
+    pub provider_patch_terakhir: String,
+    pub model_patch_terakhir: String,
 }
 
 impl PlanReport {
@@ -2792,10 +3068,7 @@ impl PlanReport {
     pub fn display(&self) -> String {
         let mut out = String::new();
         if !self.summary.trim().is_empty() {
-            out.push_str(&format!(
-                "Otak AI: {}\n",
-                sanitize_line(self.summary.trim())
-            ));
+            out.push_str(&format!("Otak AI: {}\n", saring_summary(&self.summary)));
         }
         for step in &self.steps {
             out.push_str(&format!(
@@ -2856,14 +3129,35 @@ pub fn execute_plan_with_carry(
 pub fn execute_plan_replan(
     engine: &Engine,
     plan: &Plan,
-    mut carry: crate::engine::LoopCarry,
+    carry: crate::engine::LoopCarry,
     task_id: Option<&str>,
     goal: Option<&str>,
     hook: Option<&dyn crate::engine::ReplanHook>,
 ) -> Result<PlanReport, String> {
+    execute_plan_replan_progres(engine, plan, carry, task_id, goal, hook, None)
+}
+
+/// Seperti `execute_plan_replan`, dengan callback progres
+/// live per langkah (langkah ke, total, label verifikasi,
+/// replans) untuk meter panel. Callback hanya membaca
+/// keadaan; semantik eksekusi/Berhenti Darurat tidak berubah.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_plan_replan_progres(
+    engine: &Engine,
+    plan: &Plan,
+    mut carry: crate::engine::LoopCarry,
+    task_id: Option<&str>,
+    goal: Option<&str>,
+    hook: Option<&dyn crate::engine::ReplanHook>,
+    progres: Option<&crate::engine::ProgresLoop<'_>>,
+) -> Result<PlanReport, String> {
     if carry.goal.is_none() {
         carry.goal = goal.map(|g| g.to_string());
     }
+    // Sasaran terlarang memori segar tiap segmen produksi:
+    // larangan yang Bos titipkan sesudah rencana awal tetap
+    // mengikat patch berikutnya.
+    carry.sasaran_terlarang_memori = engine.sasaran_terlarang_memori();
     let apps = engine.app_names();
     let validated = validate_plan(plan, &apps)?;
     if engine.is_stopped() {
@@ -2879,7 +3173,8 @@ pub fn execute_plan_replan(
     if carry.attempts == 0 {
         engine.set_last_repeat_plan(&commands);
     }
-    let report = engine.run_plan_observed_replan(&task_id, &commands, carry, hook)?;
+    let report =
+        engine.run_plan_observed_replan_progres(&task_id, &commands, carry, hook, progres)?;
     let steps = report
         .steps
         .iter()
@@ -2924,6 +3219,8 @@ pub fn execute_plan_replan(
         goal: report.goal.clone(),
         replans: report.replans,
         step_total: validated.len(),
+        provider_patch_terakhir: report.provider_patch_terakhir.clone(),
+        model_patch_terakhir: report.model_patch_terakhir.clone(),
     })
 }
 
@@ -2949,6 +3246,12 @@ pub struct FetchedPlan {
     /// tier sensitif yang sudah kuat.
     pub jalur_hybrid: &'static str,
     pub alasan_hybrid: &'static str,
+    /// Meter jujur tugas ini: jalur (otak_ai/bridge),
+    /// provider, dan model snapshot percobaan yang
+    /// benar-benar menjawab. Tanpa kunci/base_url/account.
+    pub jalur: String,
+    pub provider: String,
+    pub model_dipakai: String,
 }
 
 /// Minta rencana ke Otak AI dan validasi bentuknya. Routing dulu:
@@ -3014,10 +3317,23 @@ pub fn fetch_plan_routed(
     {
         request.konteks.observasi = None;
     }
-    while request.to_json().len() > tier.max_payload_bytes()
-        && request.konteks.ringkasan_episodik.is_some()
-    {
-        request.konteks.ringkasan_episodik = None;
+    // Episodik dipangkas per baris non-larangan dari
+    // belakang; baris LARANGAN tidak pernah dilepas demi
+    // payload.
+    while request.to_json().len() > tier.max_payload_bytes() {
+        let Some(episodik) = &mut request.konteks.ringkasan_episodik else {
+            break;
+        };
+        let mut baris: Vec<&str> = episodik.lines().collect();
+        let Some(posisi) = baris.iter().rposition(|b| !b.contains("LARANGAN")) else {
+            break;
+        };
+        baris.remove(posisi);
+        if baris.is_empty() {
+            request.konteks.ringkasan_episodik = None;
+        } else {
+            *episodik = baris.join("\n");
+        }
     }
     let payload_bytes = request.to_json().len();
     engine.reserve_bridge_call(&request.id_tugas, tier, CallKind::Plan, payload_bytes)?;
@@ -3026,12 +3342,18 @@ pub fn fetch_plan_routed(
     // saklar yang berubah di antara reservasi/hello dan kirim
     // membatalkan panggilan sebelum badan egress.
     engine.check_egress_for(Some(epoch), planner.is_local())?;
-    let plan = planner.plan_checked(&request, &|| {
+    let hasil_awal = planner.plan_bermeter_checked(&request, &|| {
         engine
             .check_egress_for(Some(epoch), planner.is_local())
             .map(|_| ())
     })?;
-    let validated = validate_plan_subset(&plan, &engine.app_names(), goal)?;
+    let mut plan = hasil_awal.plan;
+    let (mut jalur, mut provider, mut model_dipakai) = (
+        hasil_awal.jalur,
+        hasil_awal.provider,
+        hasil_awal.model_dipakai,
+    );
+    let mut validated = validate_plan_subset(&plan, &engine.app_names(), goal)?;
     if let Some(observasi) = &request.konteks.observasi {
         if plan.steps.iter().any(|langkah| {
             crate::pilar::langkah_dari_observasi_ditolak(
@@ -3047,6 +3369,52 @@ pub fn fetch_plan_routed(
             );
         }
     }
+    // Validasi pasca-rencana larangan memori: langkah yang
+    // memakai sasaran terlarang membuat planner menyusun
+    // ulang sekali tanpa sasaran itu. Perintah eksplisit
+    // Bos yang menyebut sasaran itu tetap menang (dinilai
+    // di langkah_memakai_sasaran_terlarang), jadi ini bukan
+    // blokir terhadap Bos.
+    let sasaran = engine.sasaran_terlarang_memori();
+    if let Some(target) =
+        crate::otak::langkah_memakai_sasaran_terlarang(&plan.steps, &sasaran, goal)
+    {
+        let mut ulang = request.clone();
+        let catatan =
+            format!("LARANGAN Bos: jangan pakai {target}; susun ulang rencana tanpa sasaran itu.");
+        ulang.konteks.ringkasan_episodik = Some(match ulang.konteks.ringkasan_episodik.take() {
+            Some(ada) => format!("{catatan}\n{ada}"),
+            None => catatan,
+        });
+        engine.reserve_bridge_call(&ulang.id_tugas, tier, CallKind::Plan, ulang.to_json().len())?;
+        engine.check_egress_for(Some(epoch), planner.is_local())?;
+        let hasil_ulang = planner.plan_bermeter_checked(&ulang, &|| {
+            engine
+                .check_egress_for(Some(epoch), planner.is_local())
+                .map(|_| ())
+        })?;
+        plan = hasil_ulang.plan;
+        jalur = hasil_ulang.jalur;
+        provider = hasil_ulang.provider;
+        model_dipakai = hasil_ulang.model_dipakai;
+        // Sengaja tanpa panggilan ulang
+        // pilar::langkah_dari_observasi_ditolak di cabang
+        // susun ulang ini: validate_plan_subset sudah memuat
+        // whitelist pilar::langkah_risiko_tanpa_niat_eksplisit
+        // untuk tiap langkah, dan kedua predikat itu identik
+        // (predikat observasi mengabaikan isi observasi,
+        // vonisnya murni niat eksplisit Bos di goal). Cek
+        // observasi terpisah di sini hanya duplikat; yang
+        // tidak boleh hilang adalah whitelist di dalam
+        // validate_plan_subset itu sendiri (dikunci tes
+        // audit_dobel_mandor).
+        validated = validate_plan_subset(&plan, &engine.app_names(), goal)?;
+        if crate::otak::langkah_memakai_sasaran_terlarang(&plan.steps, &sasaran, goal).is_some() {
+            return Err(format!(
+                "rencana susun ulang masih memakai sasaran terlarang {target}; ulangi perintahnya atau sebut sasaran itu eksplisit bila memang mau dipakai, Bos"
+            ));
+        }
+    }
     Ok(FetchedPlan {
         plan,
         validated,
@@ -3059,6 +3427,9 @@ pub fn fetch_plan_routed(
         ack_sesi: request.ack_sesi.clone(),
         jalur_hybrid: hybrid.jalur.label(),
         alasan_hybrid: hybrid.alasan,
+        jalur,
+        provider,
+        model_dipakai,
     })
 }
 
@@ -3071,13 +3442,21 @@ pub fn fetch_plan(
     Ok((fetched.plan, fetched.validated))
 }
 
+/// Saring summary rencana sebelum tampil di panel/log:
+/// label rahasia (kata sandi, account_id, base_url, isi
+/// email, token, dsb.) beserta nilainya diredaksi, bukan
+/// hanya dibersihkan satu baris.
+pub fn saring_summary(summary: &str) -> String {
+    sanitize_line(&redact_sensitive(summary.trim()))
+}
+
 /// Tampilan rencana persis untuk laporan.
 pub fn plan_display(plan: &Plan, validated: &[ValidatedStep]) -> String {
     let mut out = String::new();
     if !plan.summary.trim().is_empty() {
         out.push_str(&format!(
             "Usulan Otak AI: {}\n",
-            sanitize_line(plan.summary.trim())
+            saring_summary(&plan.summary)
         ));
     }
     out.push_str("Rencana persisnya:\n");
@@ -3174,12 +3553,6 @@ pub fn patch_plan_after_failure(
     }
     // Sufiks = langkah gagal + sisa sesudahnya.
     let suffix_len = remaining.len() + 1;
-    let suffix_risky = usize::from(crate::engine::step_is_risky(failed_action))
-        + remaining
-            .iter()
-            .filter_map(|command| crate::command::parse_command(command, apps).ok())
-            .filter(crate::engine::step_is_risky)
-            .count();
     let request = crate::engine::ReplanRequest {
         task_id: task_id.to_string(),
         goal: goal.to_string(),
@@ -3197,10 +3570,15 @@ pub fn patch_plan_after_failure(
             .collect(),
         envelope_kinds: envelope.kinds.iter().copied().collect(),
         sisa_langkah: suffix_len.min(remaining_attempts),
-        sisa_berisiko: suffix_risky.min(remaining_risky),
+        sisa_berisiko: remaining_risky,
         sisa_waktu_ms: remaining_ms,
         plan_hash: envelope.plan_hash.clone(),
         replans_done: carry.replans,
+        langkah_selesai: Vec::new(),
+        observasi_ringkas: format!(
+            "verifikasi gagal; diff {}",
+            crate::engine::replan_diff_kinds(observation).join(", ")
+        ),
     };
     let hook = MandorReplanHook::new(
         planner,
@@ -3222,16 +3600,31 @@ pub fn patch_plan_after_failure(
     if !failed_retryable {
         excluded.push(crate::engine::action_tuple_key(failed_action));
     }
-    crate::engine::validate_patch_with_completed(
+    periksa_patch_tanpa_niat_dan_larangan(
+        &patch.steps,
+        goal,
+        apps,
+        &engine.sasaran_terlarang_memori(),
+    )
+    .map_err(|reason| format!("patch replan dibatalkan ({reason})"))?;
+    crate::engine::validate_patch_bebas(
         &patch.steps,
         apps,
-        &envelope,
+        goal,
         suffix_len.min(remaining_attempts),
-        suffix_risky.min(remaining_risky),
+        remaining_risky,
         &excluded,
+        &engine.sasaran_terlarang_memori(),
     )
     .map_err(|reason| format!("patch replan dibatalkan ({reason})"))?;
     let mut next_carry = carry.clone();
+    next_carry.sasaran_terlarang_memori = engine.sasaran_terlarang_memori();
+    if !patch.provider.is_empty() {
+        next_carry.provider_patch_terakhir = patch.provider.clone();
+    }
+    if !patch.model_dipakai.is_empty() {
+        next_carry.model_patch_terakhir = patch.model_dipakai.clone();
+    }
     next_carry.replans += 1;
     next_carry.tainted = true;
     next_carry.patch_from = Some(0);

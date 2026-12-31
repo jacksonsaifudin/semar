@@ -149,8 +149,10 @@ impl MemoryEntry {
     pub fn is_expired(&self, now_unix: u64) -> bool {
         self.expires_unix.is_some_and(|expires| now_unix >= expires)
     }
-    /// Baris penjelajah memori untuk pemilik. Nilai ditampilkan
-    /// sebagai data tersanitasi, tidak pernah sebagai instruksi.
+    /// Baris penjelajah memori untuk pemilik. Kunci dan nilai
+    /// ditampilkan teredaksi + tersanitasi, tidak pernah sebagai
+    /// instruksi dan tidak pernah membocorkan rahasia mentah
+    /// walau entri dibangun di luar jalur simpan.
     pub fn display_line(&self, now_unix: u64) -> String {
         let expiry = match self.expires_unix {
             Some(expires) if expires > now_unix => {
@@ -162,9 +164,9 @@ impl MemoryEntry {
         format!(
             "- [{}] {} ({}) = {} (revisi {}{})",
             self.layer.label(),
-            sanitize_memory_text(&self.key),
+            display_memory_text(&self.key),
             self.kind.label(),
-            sanitize_memory_text(&self.value),
+            display_memory_text(&self.value),
             self.revision,
             expiry
         )
@@ -192,6 +194,17 @@ pub fn format_ttl(secs: u64) -> String {
     } else {
         format!("{secs} detik")
     }
+}
+
+/// Teks memori untuk tampilan: redaksi yang sama dengan jalur
+/// simpan (`redact_value`) lalu sanitasi kontrol/format. Nilai
+/// aksi yang masih mentah ("token=abc123", "sk-...") tidak
+/// pernah tampil apa adanya; nilai tersimpan yang sudah
+/// teredaksi tetap sama (redaksi idempoten). Ini hanya
+/// tampilan: `canonical_fields` tetap mentah untuk sidik hash
+/// pengikat persetujuan.
+fn display_memory_text(text: &str) -> String {
+    sanitize_memory_text(&redact_value(text).0)
 }
 
 /// Escape karakter kontrol/format sebelum nilai memori tampil,
@@ -376,6 +389,9 @@ pub fn normalize_key(raw: &str) -> Result<String, MemoryError> {
         "kodeakses",
         "koderahasia",
         "kodekeamanan",
+        "kodebrankas",
+        "pinbrankas",
+        "sandibrankas",
         "kunciwifi",
         "kunciakses",
         "securitycode",
@@ -430,6 +446,7 @@ pub fn normalize_key(raw: &str) -> Result<String, MemoryError> {
         "kartu",
         "dompet",
         "wallet",
+        "brankas",
         "gmail",
         "google",
         "facebook",
@@ -450,6 +467,19 @@ pub fn normalize_key(raw: &str) -> Result<String, MemoryError> {
         ));
     }
     Ok(key)
+}
+
+/// Apakah kunci memori berlabel rahasia (sandi/token/...):
+/// penilaian yang sama dengan penolakan `normalize_key`. Recall
+/// kunci seperti ini berlabel BERISIKO, bukan SEPELE: yang
+/// diminta rahasia, walau mesin tetap menolak jujur karena
+/// memori bukan tempat sandi dan tidak ada nilai yang
+/// ditampilkan atau dibacakan.
+pub fn kunci_berlabel_rahasia(key: &str) -> bool {
+    matches!(
+        normalize_key(key),
+        Err(MemoryError::Invalid(reason)) if reason.contains("berlabel rahasia")
+    )
 }
 
 /// Bentuk kunci telanjang yang tampak seperti kredensial: diredaksi
@@ -859,8 +889,19 @@ impl MemoryAction {
         )
     }
     pub fn is_risky(&self) -> bool {
+        // Tulis selalu berisiko; baca berisiko hanya bila kunci
+        // yang diminta berlabel rahasia ("apa password wifi
+        // saya?"), supaya labelnya BERISIKO dan caption/ucapan
+        // memperlakukannya sebagai rahasia. Recall biasa tetap
+        // sepele.
         self.is_write()
+            || matches!(self, MemoryAction::Recall { key, .. } if kunci_berlabel_rahasia(key))
     }
+    /// Tampilan persis aksi untuk pemilik/audit: kunci dan nilai
+    /// semua cabang lewat `display_memory_text`, jadi rahasia
+    /// mentah di nilai (Remember/Update) maupun kunci
+    /// (Recall/Forget) tidak pernah tampil. Cabang tanpa
+    /// kunci/nilai (List/Repair/Wipe) tidak memuat isi memori.
     pub fn display_exact(&self) -> String {
         match self {
             MemoryAction::Remember {
@@ -873,8 +914,8 @@ impl MemoryAction {
                 "simpan memori {} {} '{}' = {}{} (memori bukan izin; rahasia diredaksi sebelum simpan)",
                 layer.label(),
                 kind.label(),
-                sanitize_memory_text(key),
-                sanitize_memory_text(value),
+                display_memory_text(key),
+                display_memory_text(value),
                 ttl_secs
                     .map(|ttl| format!(" selama {}", format_ttl(ttl)))
                     .unwrap_or_default()
@@ -889,8 +930,8 @@ impl MemoryAction {
                 layer
                     .map(|layer| format!(" {}", layer.label()))
                     .unwrap_or_default(),
-                sanitize_memory_text(key),
-                sanitize_memory_text(value),
+                display_memory_text(key),
+                display_memory_text(value),
                 ttl_secs
                     .map(|ttl| format!(" selama {}", format_ttl(ttl)))
                     .unwrap_or_default()
@@ -900,7 +941,7 @@ impl MemoryAction {
                 layer
                     .map(|layer| format!(" {}", layer.label()))
                     .unwrap_or_default(),
-                sanitize_memory_text(key)
+                display_memory_text(key)
             ),
             MemoryAction::List { layer, explorer } => format!(
                 "{} memori{}",
@@ -914,7 +955,7 @@ impl MemoryAction {
                 layer
                     .map(|layer| format!(" {}", layer.label()))
                     .unwrap_or_default(),
-                sanitize_memory_text(key)
+                display_memory_text(key)
             ),
             MemoryAction::Repair => {
                 "perbaiki memori: buang entri karantina yang rusak, entri sehat tetap \
@@ -928,6 +969,10 @@ impl MemoryAction {
             }
         }
     }
+    /// Field kanonik tetap mentah persis, termasuk nilai yang
+    /// memuat rahasia: hanya dipakai sidik hash pengikat
+    /// persetujuan, tidak pernah ditampilkan atau dicatat
+    /// apa adanya. Tampilan memakai `display_exact` teredaksi.
     pub fn canonical_fields(&self) -> Vec<String> {
         match self {
             MemoryAction::Remember {
@@ -1390,34 +1435,91 @@ impl MemoryStore {
         layer: Option<MemoryLayer>,
         key: &str,
     ) -> Result<Option<&MemoryEntry>, MemoryError> {
-        match layer {
-            Some(layer) => Ok(self.entries.get(&(layer, key.to_string()))),
-            None => {
-                let found: Vec<&MemoryEntry> = MemoryLayer::ALL
-                    .iter()
-                    .filter_map(|layer| self.entries.get(&(*layer, key.to_string())))
-                    .collect();
-                match found.len() {
-                    0 => Ok(None),
-                    1 => Ok(Some(found[0])),
-                    _ => Err(MemoryError::Ambiguous(format!(
-                        "memori '{key}' ada di beberapa lapisan ({}); sebutkan lapisannya, \
-                         contoh 'ubah memori fakta {key} menjadi <nilai>'",
-                        found
-                            .iter()
-                            .map(|entry| entry.layer.label())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ))),
+        // Kunci persis yang disebut pemilik selalu menang atas
+        // bentuk miliknya ("warna favoritku" adalah entitasnya
+        // sendiri bila entri itu ada, bukan "warna favorit").
+        let layers: &[MemoryLayer] = match layer {
+            Some(layer) => match layer {
+                MemoryLayer::Session => &[MemoryLayer::Session],
+                MemoryLayer::Preference => &[MemoryLayer::Preference],
+                MemoryLayer::Fact => &[MemoryLayer::Fact],
+            },
+            None => &MemoryLayer::ALL,
+        };
+        let exact: Vec<&MemoryEntry> = layers
+            .iter()
+            .filter_map(|layer| self.entries.get(&(*layer, key.to_string())))
+            .collect();
+        match exact.len() {
+            1 => return Ok(Some(exact[0])),
+            n if n > 1 => {
+                return Err(MemoryError::Ambiguous(format!(
+                    "memori '{key}' ada di beberapa lapisan ({}); sebutkan lapisannya, \
+                     contoh 'ubah memori fakta {key} menjadi <nilai>'",
+                    exact
+                        .iter()
+                        .map(|entry| entry.layer.label())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )));
+            }
+            _ => {}
+        }
+        // Tanpa entri persis, bentuk milik yang sama ("warna
+        // favoritku"/"warna favorit saya" untuk entri "warna
+        // favorit") boleh menyelesaikan rujukan, tetapi hanya
+        // bila hasilnya satu entri: dua entri berbeda yang sama
+        // cocok adalah ambigu dan tidak dipilih diam-diam.
+        let mut found: Vec<&MemoryEntry> = Vec::new();
+        for candidate in possessive_variants(key) {
+            if candidate == key {
+                continue;
+            }
+            for layer in layers {
+                if let Some(entry) = self.entries.get(&(*layer, candidate.clone())) {
+                    if !found
+                        .iter()
+                        .any(|seen| seen.layer == entry.layer && seen.key == entry.key)
+                    {
+                        found.push(entry);
+                    }
                 }
             }
         }
+        match found.len() {
+            0 => Ok(None),
+            1 => Ok(Some(found[0])),
+            _ => Err(MemoryError::Ambiguous(format!(
+                "rujukan memori '{key}' ambigu: cocok dengan {}; sebutkan kunci persisnya",
+                found
+                    .iter()
+                    .map(|entry| format!("'{}' ({})", entry.key, entry.layer.label()))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))),
+        }
     }
 
-    /// Baca satu kunci. Tanpa lapisan: sesi membayangi preferensi
-    /// membayangi fakta (didokumentasikan, bukan tebakan diam-diam:
-    /// daftar memori menampilkan semua lapisan).
-    pub fn recall(
+    /// Sasaran ubah/lupakan untuk kunci yang disebut pemilik,
+    /// termasuk bentuk miliknya; `None` bila belum ada dan
+    /// ambigu bila bentuk milik cocok ke beberapa entri.
+    pub fn find_write_target(
+        &mut self,
+        now_unix: u64,
+        layer: Option<MemoryLayer>,
+        raw_key: &str,
+    ) -> Result<Option<MemoryEntry>, MemoryError> {
+        self.ensure_usable()?;
+        let key = normalize_key(raw_key)?;
+        self.purge_expired(now_unix);
+        Ok(self.find_for_write(layer, &key)?.cloned())
+    }
+
+    /// Baca satu kunci persis apa adanya, tanpa penyelesaian
+    /// bentuk milik. Jalur tulis/verifikasi memakai bentuk ini
+    /// supaya entri tetangga ("warna favorit") tidak pernah
+    /// dianggap entri yang sedang ditulis ("warna favoritku").
+    pub fn recall_exact(
         &mut self,
         now_unix: u64,
         layer: Option<MemoryLayer>,
@@ -1432,6 +1534,72 @@ impl MemoryStore {
                 .iter()
                 .find_map(|layer| self.entries.get(&(*layer, key.clone())).cloned()),
         })
+    }
+
+    /// Baca satu ingatan yang ditanya pemilik. Kunci persis
+    /// menang; tanpa entri persis, bentuk milik yang sama
+    /// ("apa warna favoritku" untuk entri "warna favorit",
+    /// "sebutkan nama kucing saya" untuk entri "nama kucing")
+    /// menyelesaikan rujukan hanya bila satu entri yang cocok.
+    /// Dua entri berbeda yang sama cocok adalah ambigu, bukan
+    /// tebakan. Tanpa lapisan: sesi membayangi preferensi
+    /// membayangi fakta untuk kunci yang sama (didokumentasikan,
+    /// bukan tebakan diam-diam: daftar memori menampilkan semua
+    /// lapisan).
+    pub fn recall(
+        &mut self,
+        now_unix: u64,
+        layer: Option<MemoryLayer>,
+        raw_key: &str,
+    ) -> Result<Option<MemoryEntry>, MemoryError> {
+        self.ensure_usable()?;
+        let key = normalize_key(raw_key)?;
+        self.purge_expired(now_unix);
+        let layers: &[MemoryLayer] = match layer {
+            Some(layer) => match layer {
+                MemoryLayer::Session => &[MemoryLayer::Session],
+                MemoryLayer::Preference => &[MemoryLayer::Preference],
+                MemoryLayer::Fact => &[MemoryLayer::Fact],
+            },
+            None => &MemoryLayer::ALL,
+        };
+        // Persis dulu, di lapisan mana pun yang diminta.
+        for layer in layers {
+            if let Some(entry) = self.entries.get(&(*layer, key.clone())) {
+                return Ok(Some(entry.clone()));
+            }
+        }
+        let mut found: Vec<MemoryEntry> = Vec::new();
+        for candidate in possessive_variants(&key) {
+            if candidate == key {
+                continue;
+            }
+            // Satu kandidat: lapisan berprioritas tertinggi saja,
+            // sama seperti baca kunci persis tanpa lapisan.
+            if let Some(entry) = layers
+                .iter()
+                .find_map(|layer| self.entries.get(&(*layer, candidate.clone())))
+            {
+                if !found
+                    .iter()
+                    .any(|seen| seen.layer == entry.layer && seen.key == entry.key)
+                {
+                    found.push(entry.clone());
+                }
+            }
+        }
+        match found.len() {
+            0 => Ok(None),
+            1 => Ok(Some(found.remove(0))),
+            _ => Err(MemoryError::Ambiguous(format!(
+                "rujukan memori '{key}' ambigu: cocok dengan {}; sebutkan kunci persisnya",
+                found
+                    .iter()
+                    .map(|entry| format!("'{}'", sanitize_memory_text(&entry.key)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))),
+        }
     }
 
     pub fn list(
@@ -1972,6 +2140,11 @@ pub struct ReferenceRequest {
 }
 
 pub fn reference_request(input: &str) -> Option<ReferenceRequest> {
+    // Rujukan di dalam simulasi/hipotetis tidak diselesaikan
+    // dari memori sungguhan dan tidak dijalankan.
+    if bingkai_simulasi_aman(input) {
+        return None;
+    }
     let trimmed = input.trim().trim_end_matches(['.', '!']).trim();
     let lower = trimmed.to_ascii_lowercase();
     // Bentuk folder eksplisit.
@@ -2604,6 +2777,232 @@ fn strip_any_prefix<'a>(text: &'a str, prefixes: &[&str]) -> Option<&'a str> {
         .map(|rest| rest.trim())
 }
 
+/// Sasaran larangan dari frasa koreksi/ingat Bos:
+/// "jangan pakai X", "jangan pernah pakai/buka X",
+/// "jangan pakai X lagi", "jangan lagi gunakan X".
+/// Mengembalikan nama sasarannya persis (tanpa kata
+/// penguat pernah/lagi), supaya tersimpan sebagai
+/// "larangan <sasaran>" bernilai sasaran itu.
+fn sasaran_larangan(rest: &str) -> Option<String> {
+    let sesudah_jangan = strip_prefix_ci(rest.trim(), "jangan ")?.trim();
+    let sesudah_penguat = ["pernah ", "lagi "]
+        .iter()
+        .find_map(|prefix| strip_prefix_ci(sesudah_jangan, prefix))
+        .unwrap_or(sesudah_jangan)
+        .trim();
+    let sasaran = [
+        "pakai ",
+        "gunakan ",
+        "buka ",
+        "memakai ",
+        "menggunakan ",
+        "membuka ",
+        "jalankan ",
+        "use ",
+        "open ",
+    ]
+    .iter()
+    .find_map(|prefix| strip_prefix_ci(sesudah_penguat, prefix))?
+    .trim()
+    .trim_end_matches(['.', '!'])
+    .trim();
+    // Penguat di akhir: "jangan pakai X lagi/pernah".
+    let sasaran = [" lagi", " pernah"]
+        .iter()
+        .find_map(|suffix| {
+            let rendah = sasaran.to_ascii_lowercase();
+            rendah
+                .strip_suffix(suffix)
+                .map(|_| sasaran[..sasaran.len() - suffix.len()].trim())
+        })
+        .unwrap_or(sasaran);
+    (!sasaran.is_empty()).then(|| sasaran.to_string())
+}
+
+/// Kunci turunan koreksi/larangan dari teks yang SUDAH
+/// teredaksi (`validate_value` dry-run di parser), bukan dari
+/// teks mentah Bos: rahasia tidak pernah masuk kunci dan kunci
+/// tidak mati charset karena delimiter rahasia
+/// ("token=abc123"). Token penanda redaksi dan token label
+/// rahasia dibuang; token bersih lain dibersihkan ke charset
+/// kunci. Bila tidak ada token bersih yang sah (sasaran hanya
+/// rahasia, mis. "token=abc123" atau "sk-..."), kuncinya
+/// generik ber-hash dari nilai TEREDAKSI, bukan dari rahasia
+/// mentah, jadi sidik rahasia pun tidak bocor ke kunci.
+/// `max_tokens` membatasi slug aturan; larangan memakai semua
+/// token bersih yang muat batas kunci.
+fn kunci_turunan(awalan: &str, nilai_teredaksi: &str, max_tokens: Option<usize>) -> String {
+    const LABEL: &[&str] = &[
+        "password",
+        "passwd",
+        "pasword",
+        "paswrod",
+        "passwrod",
+        "sandi",
+        "otp",
+        "token",
+        "secret",
+        "rahasia",
+        "apikey",
+        "bearer",
+        "pin",
+        "ktp",
+        "nik",
+        "cvv",
+        "cvc",
+        "passcode",
+        "kredensial",
+        "credential",
+        "credentials",
+        "authorization",
+        "cookie",
+        "pwd",
+        "passphrase",
+        "pass",
+        "auth",
+        "session",
+        "signature",
+        "mnemonic",
+        "seedphrase",
+        "frasabenih",
+        "katasandi",
+        "kunciapi",
+        "privatekey",
+        "accountid",
+        "baseurl",
+    ];
+    const FRASA_LABEL: &[&str] = &[
+        "apikey",
+        "privatekey",
+        "secretkey",
+        "seedphrase",
+        "password",
+        "katasandi",
+        "kunciapi",
+        "kunciprivat",
+        "kuncipribadi",
+        "frasabenih",
+        "benihfrasa",
+        "sessioncookie",
+        "cookiesession",
+        "cookiesesi",
+        "sesicookie",
+        "sessionid",
+        "kodeverifikasi",
+        "kodeotp",
+        "kodeakses",
+        "koderahasia",
+        "kodekeamanan",
+        "kodebrankas",
+        "pinbrankas",
+        "sandibrankas",
+        "kunciwifi",
+        "kunciakses",
+        "securitycode",
+        "accountid",
+        "baseurl",
+    ];
+    fn bagian(token: &str) -> Vec<String> {
+        // Lipatan obfuskasi + leet yang sama dengan penilaian
+        // kunci rahasia normalize_key: "p4ssw0rd"/"t0k3n"
+        // adalah label yang sama dan ikut dibuang dari kunci.
+        fold_obfuscation(token)
+            .chars()
+            .map(|c| match c {
+                '4' | '@' => 'a',
+                '0' => 'o',
+                '3' => 'e',
+                '1' | '!' => 'i',
+                '5' | '$' => 's',
+                '7' => 't',
+                other => other,
+            })
+            .collect::<String>()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|part| !part.is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+    fn label_tunggal(part: &str) -> bool {
+        let batang = ["ku", "mu", "nya"]
+            .iter()
+            .find_map(|suffix| part.strip_suffix(suffix))
+            .filter(|stem| !stem.is_empty())
+            .unwrap_or(part);
+        LABEL.contains(&part)
+            || LABEL.contains(&batang)
+            // Akar label panjang menempel ("passwordhash",
+            // "tokenisasi") sama ditolaknya di normalize_key.
+            || LABEL
+                .iter()
+                .any(|root| root.len() >= 5 && part.contains(root))
+    }
+    let token_mentah: Vec<&str> = nilai_teredaksi.split_whitespace().collect();
+    let mut buang = vec![false; token_mentah.len()];
+    for (index, token) in token_mentah.iter().enumerate() {
+        let folded = fold_obfuscation(token);
+        if folded.contains("direduksi") || folded.contains("redacted") {
+            buang[index] = true;
+            continue;
+        }
+        let parts = bagian(token);
+        if parts.iter().any(|part| label_tunggal(part))
+            || FRASA_LABEL.contains(&parts.join("").as_str())
+        {
+            buang[index] = true;
+        }
+    }
+    // Frasa label dua token ("kata sandi", "api key",
+    // "kunci api", "seed phrase"): kedua tokennya dibuang,
+    // bukan hanya yang kebetulan label tunggal.
+    for index in 0..token_mentah.len().saturating_sub(1) {
+        let kiri = bagian(token_mentah[index]);
+        let kanan = bagian(token_mentah[index + 1]);
+        if kiri.len() == 1
+            && kanan.len() == 1
+            && FRASA_LABEL.contains(&format!("{}{}", kiri[0], kanan[0]).as_str())
+        {
+            buang[index] = true;
+            buang[index + 1] = true;
+        }
+    }
+    let mut bersih: Vec<String> = Vec::new();
+    'token: for (token, dibuang) in token_mentah.iter().zip(buang.iter()) {
+        if *dibuang {
+            continue;
+        }
+        // Segmen charset kunci saja: tanda baca pemisah
+        // ("Chrome,", "mode=aman", path) tidak mematikan kunci.
+        for segmen in token.split(|c: char| !(c.is_alphanumeric() || matches!(c, '-' | '_' | '.')))
+        {
+            let segmen = segmen
+                .trim_matches(|c| matches!(c, '-' | '_' | '.'))
+                .to_lowercase();
+            if segmen.is_empty() || bagian(&segmen).iter().any(|part| label_tunggal(part)) {
+                continue;
+            }
+            bersih.push(segmen);
+            if max_tokens.is_some_and(|max| bersih.len() >= max) {
+                break 'token;
+            }
+        }
+    }
+    let mut kandidat = awalan.to_string();
+    for token in bersih {
+        if kandidat.len() + 1 + token.len() > MAX_KEY_BYTES {
+            break;
+        }
+        kandidat.push(' ');
+        kandidat.push_str(&token);
+    }
+    if kandidat.len() > awalan.len() {
+        if let Ok(key) = normalize_key(&kandidat) {
+            return key;
+        }
+    }
+    format!("{awalan} teredaksi {}", key_hash(nilai_teredaksi))
+}
+
 /// Urai durasi memori: "30 detik", "2 jam", "7 hari", "2 minggu",
 /// "30 minutes", "3 days". Batas 1 detik..365 hari.
 pub fn parse_memory_ttl(text: &str) -> Option<u64> {
@@ -2692,7 +3091,79 @@ fn schedule_context(key: &str, value_before: &str) -> bool {
 /// itu tidak pernah ditawarkan ke bridge: isinya data pribadi
 /// pemilik, bukan tujuan bahasa bebas. "ingatkan" (pengingat)
 /// bukan niat memori.
+/// Bingkai simulasi/hipotetis yang aman: isi kalimat hanya
+/// data contoh di dalam kalimat itu sendiri, bukan titipan
+/// ingatan sungguhan. Bentuk seperti ini tidak pernah ditulis
+/// ke memori, tidak pernah dibaca dari memori sungguhan, dan
+/// tidak pernah dijalankan; jawabannya hanya dari premis yang
+/// disebut Bos di kalimat yang sama, atau jujur belum bisa
+/// disimpulkan dari premis itu.
+///
+/// Pemicu kuatnya kata "simulasi"/"fiktif"/"hipotetis" dan
+/// larangan menyimpan eksplisit. Kata hipotetis lemah
+/// ("seandainya", "misalkan", "bayangkan", "anggap saja")
+/// hanya dihitung bila kalimatnya memang soal ingatan milik
+/// Bos, supaya permintaan biasa seperti "misalkan aku mau
+/// belajar piano, buatkan rencana" tidak tertelan.
+pub fn bingkai_simulasi_aman(input: &str) -> bool {
+    let lower = input.to_ascii_lowercase();
+    let kata: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let ada = |k: &str| kata.contains(&k);
+    if ada("simulasi")
+        || ada("fiktif")
+        || ada("hipotetis")
+        || ada("hipotesis")
+        || lower.contains("tanpa menyimpan")
+        || lower.contains("jangan simpan")
+        || lower.contains("tidak usah disimpan")
+        || lower.contains("tidak perlu disimpan")
+        || lower.contains("jangan diingat")
+        || lower.contains("tidak usah diingat")
+        || lower.contains("tanpa menulis")
+        || lower.contains("jangan ditulis")
+        || lower.contains("tanpa menjalankan")
+        || lower.contains("jangan jalankan")
+    {
+        return true;
+    }
+    let hipotetis = ada("seandainya")
+        || ada("andaikan")
+        || ada("misalkan")
+        || ada("bayangkan")
+        || lower.contains("anggap saja")
+        || lower.contains("kalau saja");
+    if !hipotetis {
+        return false;
+    }
+    // Soal ingatan: kata ingat/memori, penanda milik -ku yang
+    // batangnya cukup panjang, atau "saya/aku ... adalah".
+    ada("ingat")
+        || ada("ingatan")
+        || ada("memori")
+        || kata
+            .iter()
+            .any(|t| t.len() >= 6 && t.ends_with("ku") && !matches!(*t, "berlaku" | "pelaku"))
+        || ((ada("saya") || ada("aku")) && ada("adalah"))
+}
+
 pub fn memory_intent(input: &str) -> bool {
+    // Simulasi/hipotetis ingatan tetap lokal: datanya contoh
+    // milik Bos di kalimat itu, tidak diteruskan keluar dan
+    // tidak ditulis. Penjaga ini hanya soal rute, bukan izin
+    // menyimpan; parser perintah di bawah menolak menulisnya.
+    if bingkai_simulasi_aman(input) {
+        return true;
+    }
+    // Pertanyaan memanggil satu ingatan berpenanda milik
+    // ("apa warna favoritku", "sebutkan nama kucing saya")
+    // adalah data pribadi pemilik: tidak pernah ke bridge,
+    // walau bentuknya tidak memuat kata ingat/memori.
+    if recall_question_key_inner(input, false).is_some() {
+        return true;
+    }
     let words: Vec<String> = input
         .split(|c: char| !c.is_alphanumeric())
         .filter(|word| !word.is_empty())
@@ -2802,10 +3273,371 @@ fn default_layer(key: &str, explicit: Option<MemoryLayer>) -> MemoryLayer {
     }
 }
 
+/// Batang kata berpenanda milik -ku ("favoritku" -> "favorit",
+/// "namaku" -> "nama"). Kata yang memang berakhir -ku bukan
+/// penanda milik: "buku"/"saku" batangnya terlalu pendek dan
+/// "berlaku"/"pelaku" bukan milik siapa pun.
+fn possessive_ku_stem(word: &str) -> Option<&str> {
+    if matches!(
+        word,
+        "berlaku" | "pelaku" | "mengaku" | "membeku" | "terpaku"
+    ) {
+        return None;
+    }
+    let stem = word.strip_suffix("ku")?;
+    (stem.chars().count() >= 3).then_some(stem)
+}
+
+/// Batang kata berpenanda -nya ("favoritnya" -> "favorit").
+/// Kata keterangan urutan ("berikutnya", "selanjutnya",
+/// "sebelumnya", "sesudahnya", "lanjutannya") bukan penanda
+/// milik: "segitiga, segiempat, segilima, segienam
+/// berikutnya apa" adalah soal pola, bukan pertanyaan
+/// memanggil ingatan, jadi tidak boleh dibajak recall.
+fn possessive_nya_stem(word: &str) -> Option<&str> {
+    if matches!(
+        word,
+        "biasanya"
+            | "sebenarnya"
+            | "akhirnya"
+            | "misalnya"
+            | "pokoknya"
+            | "sepertinya"
+            | "yang"
+            | "berikutnya"
+            | "selanjutnya"
+            | "sebelumnya"
+            | "sesudahnya"
+            | "lanjutannya"
+    ) {
+        return None;
+    }
+    let stem = word.strip_suffix("nya")?;
+    (stem.chars().count() >= 4).then_some(stem)
+}
+
+/// Bentuk dasar kunci tanpa penanda milik: "warna favoritku",
+/// "warna favorit saya", dan "my warna favorit" semuanya
+/// berdasar "warna favorit".
+fn possessive_base(key: &str) -> String {
+    if let Some(rest) = key.strip_prefix("my ") {
+        if !rest.is_empty() {
+            return rest.to_string();
+        }
+    }
+    for suffix in [" saya punya", " saya", " aku"] {
+        if let Some(rest) = key.strip_suffix(suffix) {
+            if !rest.is_empty() {
+                return rest.to_string();
+            }
+        }
+    }
+    let (head, last) = match key.rsplit_once(' ') {
+        Some((head, last)) => (Some(head), last),
+        None => (None, key),
+    };
+    let stem = possessive_ku_stem(last).or_else(|| possessive_nya_stem(last));
+    match (head, stem) {
+        (Some(head), Some(stem)) => format!("{head} {stem}"),
+        (None, Some(stem)) => stem.to_string(),
+        _ => key.to_string(),
+    }
+}
+
+/// Semua bentuk milik dari satu kunci: bentuk apa adanya,
+/// bentuk dasar, dan penanda milik lain pada dasar yang sama.
+/// Dipakai hanya untuk menyelesaikan rujukan pemilik; entri
+/// persis selalu dinilai lebih dulu oleh pemanggil.
+fn possessive_variants(key: &str) -> Vec<String> {
+    let base = possessive_base(key);
+    let attach = |suffix: &str| match base.rsplit_once(' ') {
+        Some((head, last)) => format!("{head} {last}{suffix}"),
+        None => format!("{base}{suffix}"),
+    };
+    let mut out: Vec<String> = Vec::new();
+    for candidate in [
+        key.to_string(),
+        base.clone(),
+        attach("ku"),
+        format!("{base} saya"),
+        format!("{base} aku"),
+        attach("nya"),
+        format!("my {base}"),
+    ] {
+        if normalize_key(&candidate).is_ok() && !out.contains(&candidate) {
+            out.push(candidate);
+        }
+    }
+    out
+}
+
+/// Bersihkan frasa kunci dari pertanyaan pemilik dan nilai
+/// apakah frasa itu berpenanda milik Bos. Frasa yang memuat
+/// kata tanya/aksi/penjelasan umum ("yang", "cara", "kata",
+/// "buka", ...) bukan kunci ingatan dan ditolak di sini,
+/// supaya pertanyaan umum tidak dibajak recall memori.
+fn clean_recall_candidate(raw: &str) -> Option<(String, bool)> {
+    let mut words: Vec<String> = raw
+        .trim()
+        .trim_end_matches(['?', '.', '!'])
+        .split_whitespace()
+        .map(|word| {
+            word.trim_matches(|c| matches!(c, '"' | '\'' | ',' | ':'))
+                .to_lowercase()
+        })
+        .filter(|word| !word.is_empty())
+        .collect();
+    while words.len() > 1
+        && matches!(
+            words.last().map(String::as_str),
+            Some("dong" | "ya" | "deh" | "sih" | "nih" | "plis" | "please" | "sekarang")
+        )
+    {
+        words.pop();
+    }
+    if words.is_empty() || words.len() > 6 {
+        return None;
+    }
+    const STOP: &[&str] = &[
+        "yang",
+        "itu",
+        "ini",
+        "bisa",
+        "harus",
+        "cara",
+        "arti",
+        "definisi",
+        "manfaat",
+        "contoh",
+        "perbedaan",
+        "dan",
+        "atau",
+        "maksud",
+        "pengertian",
+        "kenapa",
+        "mengapa",
+        "apakah",
+        "lakukan",
+        "membuat",
+        "buat",
+        "buka",
+        "tutup",
+        "jalankan",
+        "hapus",
+        "ketik",
+        "tentang",
+        "saja",
+        "semua",
+        "kabar",
+        "adalah",
+        "ialah",
+        "yaitu",
+        "apa",
+        "siapa",
+        "berapa",
+        "kapan",
+        "mana",
+        "bagaimana",
+        "gimana",
+        "sebutkan",
+        "ingat",
+        "kamu",
+        "saya",
+        "aku",
+    ];
+    // "saya"/"aku" sah hanya sebagai penanda milik di akhir
+    // frasa, bukan di tengah atau di awal sebagai subjek.
+    let body = match words.last().map(String::as_str) {
+        Some("saya" | "aku") => &words[..words.len() - 1],
+        _ => &words[..],
+    };
+    if body.is_empty() || body.iter().any(|word| STOP.contains(&word.as_str())) {
+        return None;
+    }
+    let possessive = words.first().map(String::as_str) == Some("my")
+        || matches!(words.last().map(String::as_str), Some("saya" | "aku"))
+        || words
+            .last()
+            .is_some_and(|word| possessive_ku_stem(word).is_some())
+        || words
+            .last()
+            .is_some_and(|word| possessive_nya_stem(word).is_some());
+    let joined = words.join(" ");
+    let key = match normalize_key(&joined) {
+        Ok(key) => key,
+        // Kunci berlabel rahasia ("apa kata sandiku") tetap
+        // recall: mesin menolaknya jujur sebagai bukan tempat
+        // sandi, bukan meneruskannya ke planner/bridge.
+        Err(reason) if reason.to_string().contains("berlabel rahasia") => joined,
+        Err(_) => return None,
+    };
+    Some((key, possessive))
+}
+
+/// Kenali pertanyaan memanggil satu ingatan dan kembalikan
+/// kunci yang disebut pemilik apa adanya (bentuk miliknya
+/// diselesaikan `MemoryStore::recall`). Bentuk eksplisit
+/// ("kamu ingat ...", "ingat ... adalah apa") dan bentuk
+/// berpenanda milik ("apa warna favoritku", "sebutkan nama
+/// kucing saya", "nama anjingku apa") adalah recall walau
+/// entrinya belum ada: jawabannya jujur belum ada, bukan
+/// karangan planner. Bentuk longgar tanpa penanda milik
+/// ("sebutkan warna favorit") hanya dikenali pada mode
+/// `broad`, untuk pemanggil yang memeriksa dulu apakah entri
+/// persisnya memang tersimpan, supaya pertanyaan umum yang
+/// tidak tersimpan tetap dijawab jalur pengetahuan.
+fn recall_question_key_inner(input: &str, broad: bool) -> Option<String> {
+    if input.len() > 256 {
+        return None;
+    }
+    let mut text = input
+        .trim()
+        .trim_end_matches(['?', '.', '!'])
+        .trim()
+        .to_lowercase();
+    loop {
+        let stripped = ["tolong ", "please ", "mohon ", "coba ", "semar, ", "semar "]
+            .iter()
+            .find_map(|prefix| text.strip_prefix(prefix).map(str::to_string));
+        match stripped {
+            Some(rest) => text = rest.trim().to_string(),
+            None => break,
+        }
+    }
+    // Partikel akhir bukan bagian kunci/pertanyaan.
+    loop {
+        let mut words: Vec<&str> = text.split_whitespace().collect();
+        if words.len() > 1
+            && matches!(
+                words.last().copied(),
+                Some("dong" | "ya" | "deh" | "sih" | "nih" | "plis" | "please" | "sekarang")
+            )
+        {
+            words.pop();
+            text = words.join(" ");
+        } else {
+            break;
+        }
+    }
+    if text.is_empty() {
+        return None;
+    }
+    // Sufiks sumber ingatan bukan bagian kunci: "sebutkan
+    // browser utama dari memorimu" kuncinya "browser utama".
+    let mut bingkai_memori_eksplisit = false;
+    for suffix in [
+        " dari memorimu",
+        " dari memori kamu",
+        " dari ingatanmu",
+        " dari ingatan kamu",
+    ] {
+        if let Some(stripped) = text.strip_suffix(suffix) {
+            text = stripped.trim().to_string();
+            bingkai_memori_eksplisit = true;
+            break;
+        }
+    }
+    // Pertanyaan pengetahuan umum berfrasa "yang ..." tanpa
+    // penanda milik pemilik bukan recall: "planet yang
+    // terkenal dengan cincin besarnya apa" dijawab basis
+    // pengetahuan, bukan memori.
+    if text.contains(" yang ")
+        && !text.contains("ku")
+        && !text.contains("saya")
+        && !text.contains("ingat")
+    {
+        return None;
+    }
+    // Bingkai ingatan eksplisit: kunci disebut sesudahnya,
+    // penanda milik tidak wajib.
+    for prefix in [
+        "apa yang kamu ingat tentang ",
+        "apa kamu ingat ",
+        "apakah kamu ingat ",
+        "kamu ingat ",
+        "ingat apa tentang ",
+    ] {
+        if let Some(rest) = text.strip_prefix(prefix) {
+            let rest = rest.strip_prefix("apa ").unwrap_or(rest);
+            let rest = [" adalah apa", " ialah apa", " itu apa", " apa"]
+                .iter()
+                .find_map(|suffix| rest.strip_suffix(suffix))
+                .unwrap_or(rest);
+            return clean_recall_candidate(rest).map(|(key, _)| key);
+        }
+    }
+    // "ingat <kunci> adalah apa" adalah pertanyaan, bukan
+    // perintah menulis nilai "apa"; bentuk tulisnya
+    // ("ingat <kunci> adalah <nilai>") tidak kena di sini.
+    if let Some(rest) = text.strip_prefix("ingat ") {
+        for suffix in [" adalah apa", " ialah apa", " itu apa", " apa"] {
+            if let Some(key_part) = rest.strip_suffix(suffix) {
+                return clean_recall_candidate(key_part).map(|(key, _)| key);
+            }
+        }
+        return None;
+    }
+    // "<kunci> adalah apa" tanpa awalan ingat.
+    for suffix in [" adalah apa", " ialah apa"] {
+        if let Some(key_part) = text.strip_suffix(suffix) {
+            return clean_recall_candidate(key_part).map(|(key, _)| key);
+        }
+    }
+    // Kata tanya + frasa kunci.
+    let mut question_prefixes: Vec<&str> =
+        vec!["di mana ", "dimana ", "apa ", "siapa ", "berapa ", "kapan "];
+    if broad {
+        question_prefixes.extend(["bagaimana ", "gimana "]);
+    }
+    for prefix in question_prefixes {
+        if let Some(rest) = text.strip_prefix(prefix) {
+            let (key, possessive) = clean_recall_candidate(rest)?;
+            return (possessive || broad).then_some(key);
+        }
+    }
+    // Permintaan menyebutkan satu ingatan.
+    for prefix in ["sebutkan ", "tampilkan ", "ceritakan "] {
+        if let Some(rest) = text.strip_prefix(prefix) {
+            let rest = rest.strip_prefix("memori ").unwrap_or(rest);
+            let (key, possessive) = clean_recall_candidate(rest)?;
+            return (possessive || broad || bingkai_memori_eksplisit).then_some(key);
+        }
+    }
+    // Kunci di depan, kata tanya di belakang:
+    // "nama anjingku apa", "kebiasaanku apa saja".
+    for suffix in [" apa saja", " apa"] {
+        if let Some(key_part) = text.strip_suffix(suffix) {
+            let (key, possessive) = clean_recall_candidate(key_part)?;
+            return (possessive || broad).then_some(key);
+        }
+    }
+    None
+}
+
+/// Kunci kandidat pertanyaan recall bentuk longgar, untuk
+/// pemanggil yang memeriksa keberadaan entrinya dulu sebelum
+/// menjawab dari memori. Lihat `recall_question_key_inner`.
+pub fn recall_question_key(input: &str) -> Option<String> {
+    // Pertanyaan ingatan hipotetis dijawab dari premis
+    // simulasinya, bukan dari entri memori sungguhan.
+    if bingkai_simulasi_aman(input) {
+        return None;
+    }
+    recall_question_key_inner(input, true)
+}
+
 /// Urai perintah memori. `None` = bukan perintah memori (parser
 /// katalog lain yang menilai); `Some(Err)` = bentuk memori yang
 /// salah, ditolak jujur menyebut bentuk benarnya.
 pub fn parse_memory_command(input: &str) -> Option<Result<MemoryAction, String>> {
+    // Bingkai simulasi/hipotetis bukan perintah memori:
+    // "dalam simulasi ini, ingat warna favoritku ungu, apa
+    // warna favoritku?" dan "seandainya hapus semua memori"
+    // tidak menulis, tidak menghapus, dan tidak membaca apa
+    // pun. Otak lokal yang menjawab dari premis kalimatnya.
+    if bingkai_simulasi_aman(input) {
+        return None;
+    }
     let trimmed = input.trim().trim_end_matches(['.', '!']).trim();
     if trimmed.is_empty() {
         return None;
@@ -2816,6 +3648,51 @@ pub fn parse_memory_command(input: &str) -> Option<Result<MemoryAction, String>>
     let trimmed = strip_any_prefix(trimmed, &["tolong ", "please "]).unwrap_or(trimmed);
     let lower = trimmed.to_ascii_lowercase();
     let exact = lower.trim();
+
+    // Koreksi Bos tengah percakapan: "mulai sekarang jangan
+    // pakai Edge" / "koreksi: buka Chrome dulu" tersimpan
+    // sebagai aturan (rahasia diredaksi otomatis) dan ikut
+    // konteks planner lewat injeksi memori.
+    if let Some(rest) = strip_any_prefix(
+        trimmed,
+        &["mulai sekarang ", "koreksi: ", "koreksi ", "ingat koreksi "],
+    ) {
+        let rest = rest.trim();
+        if rest.is_empty() || rest.len() > MAX_VALUE_BYTES {
+            return Some(Err("koreksi kosong atau terlalu panjang".into()));
+        }
+        // Anti-pemalsuan: penanda redaksi literal dari Bos
+        // ditolak di parser, sebelum redaksi apa pun.
+        if let Err(reason) = reject_literal_redaction_marker(rest) {
+            return Some(Err(reason.to_string()));
+        }
+        // Nilai aksi tetap MENTAH (sasaran larangan atau rest
+        // utuh): parser tidak pra-meredaksi, karena penanda
+        // hasil pra-redaksi akan ditolak remember sebagai
+        // penanda palsu dan koreksi sah tidak pernah tersimpan.
+        // Redaksi hanya satu pintu di remember; di sini
+        // validate_value dry-run saja, supaya redaksi tak pasti
+        // tetap ditolak utuh sebelum aksi terbentuk dan kunci
+        // bisa diturunkan dari teks teredaksinya.
+        let larangan = sasaran_larangan(rest);
+        let value = larangan.clone().unwrap_or_else(|| rest.to_string());
+        let (nilai_teredaksi, _) = match validate_value(MemoryKind::Text, &value) {
+            Ok(hasil) => hasil,
+            Err(reason) => return Some(Err(reason.to_string())),
+        };
+        let key = if larangan.is_some() {
+            kunci_turunan("larangan", &nilai_teredaksi, None)
+        } else {
+            kunci_turunan("aturan", &nilai_teredaksi, Some(4))
+        };
+        return Some(Ok(MemoryAction::Remember {
+            layer: default_layer(&key, None),
+            kind: MemoryKind::Text,
+            key,
+            value,
+            ttl_secs: None,
+        }));
+    }
 
     // Hapus menyeluruh.
     if matches!(
@@ -2841,8 +3718,15 @@ pub fn parse_memory_command(input: &str) -> Option<Result<MemoryAction, String>>
     // Daftar / penjelajah.
     let list_forms: &[(&str, bool)] = &[
         ("lihat memori", false),
+        ("lihat semua memori", false),
         ("daftar memori", false),
+        ("daftar semua memori", false),
         ("tampilkan memori", false),
+        ("tampilkan semua memori", false),
+        ("sebutkan semua memori", false),
+        ("apa saja yang kamu ingat", false),
+        ("apa yang kamu ingat", false),
+        ("kamu ingat apa saja", false),
         ("list memories", false),
         ("list memory", false),
         ("show memory", false),
@@ -2887,12 +3771,23 @@ pub fn parse_memory_command(input: &str) -> Option<Result<MemoryAction, String>>
             if MemoryLayer::parse(rest).is_some() && layer.is_none() {
                 continue;
             }
+            let cleaned = clean_recall_candidate(rest).map(|(key, _)| key);
             return Some(
-                normalize_key(rest)
-                    .map(|key| MemoryAction::Recall { layer, key })
-                    .map_err(|e| e.to_string()),
+                cleaned
+                    .map(Ok)
+                    .unwrap_or_else(|| normalize_key(rest).map_err(|e| e.to_string()))
+                    .map(|key| MemoryAction::Recall { layer, key }),
             );
         }
+    }
+    // Panggil satu ingatan dengan redaksi tanya pemilik:
+    // "apa warna favoritku", "ingat kota tinggal adalah
+    // apa", "sebutkan nama kucing saya", "nama anjingku
+    // apa". Dijawab dari memori persis oleh mesin; bentuk
+    // ini tidak pernah jatuh ke planner/otak lokal yang bisa
+    // mengarang slot aplikasi.
+    if let Some(key) = recall_question_key_inner(trimmed, false) {
+        return Some(Ok(MemoryAction::Recall { layer: None, key }));
     }
     // Lupakan satu kunci.
     for prefix in [
@@ -2994,29 +3889,72 @@ pub fn parse_memory_command(input: &str) -> Option<Result<MemoryAction, String>>
             } else {
                 (rest.to_string(), None)
             };
-        let Some((key_raw, value_raw)) = split_key_value(&rest_owned) else {
-            return Some(Err(
-                "bentuknya 'ingat <kunci> adalah <nilai>' atau 'ingat <kunci> = <nilai>'"
-                    .to_string(),
-            ));
+        // Larangan eksplisit: "ingat jangan pakai Microsoft
+        // Edge" tersimpan sebagai aturan negatif berkunci
+        // "larangan microsoft edge" bernilai nama sasarannya,
+        // dievaluasi sebelum eksekusi aplikasi/planner.
+        let larangan =
+            sasaran_larangan(&rest_owned).filter(|sasaran| sasaran.len() <= MAX_VALUE_BYTES);
+        let value_raw_owned;
+        // Kunci larangan TIDAK dibangun dari sasaran mentah:
+        // sasaran berrahasia ("token=abc123", "sk-...") akan
+        // mati charset atau membocorkan rahasia ke kunci.
+        // Kuncinya diturunkan sesudah dry-run dari nilai
+        // teredaksi, sama seperti cabang koreksi; nilai aksi
+        // tetap mentah dan redaksi hanya di remember.
+        let (key_awal, value_raw) = if let Some(sasaran) = &larangan {
+            value_raw_owned = sasaran.clone();
+            (None, value_raw_owned.as_str())
+        } else {
+            let Some((key_raw, value_raw)) = split_key_value(&rest_owned) else {
+                return Some(Err(
+                    "bentuknya 'ingat <kunci> adalah <nilai>' atau 'ingat <kunci> = <nilai>'"
+                        .to_string(),
+                ));
+            };
+            let key = match normalize_key(key_raw) {
+                Ok(key) => key,
+                Err(reason) => return Some(Err(reason.to_string())),
+            };
+            (Some(key), value_raw)
         };
-        let key = match normalize_key(key_raw) {
-            Ok(key) => key,
-            Err(reason) => return Some(Err(reason.to_string())),
-        };
-        let (value, ttl_secs) = take_ttl_suffix(value_raw, &key);
+        let (value, ttl_secs) =
+            take_ttl_suffix(value_raw, key_awal.as_deref().unwrap_or("larangan"));
         if value.is_empty() || value.len() > MAX_VALUE_BYTES {
             return Some(Err(format!("nilai memori wajib 1-{MAX_VALUE_BYTES} byte")));
         }
-        let kind = kind_for_key(&key, explicit_kind);
+        // Kunci berawalan browser/aplikasi dengan nilai nama
+        // dua kata ("browser terlarang adalah Microsoft Edge",
+        // "browser utama adalah Google Chrome") adalah fakta/
+        // larangan teks, bukan alias aplikasi satu nama:
+        // menolaknya membuat larangan Bos tidak pernah tersimpan
+        // (bukti lapangan 31 Des 2026). Larangan eksplisit
+        // berawalan "larangan", jadi jenisnya teks kecuali
+        // alias disebut eksplisit.
+        let kind = match &key_awal {
+            Some(key) => match kind_for_key(key, explicit_kind) {
+                MemoryKind::AppAlias
+                    if explicit_kind.is_none() && value.split_whitespace().count() != 1 =>
+                {
+                    MemoryKind::Text
+                }
+                kind => kind,
+            },
+            None => explicit_kind.unwrap_or(MemoryKind::Text),
+        };
         // Validasi bentuk nilai di parser juga, supaya dry-run dan
         // klasifikasi jujur sebelum eksekusi.
         if let Err(reason) = reject_literal_redaction_marker(value) {
             return Some(Err(reason.to_string()));
         }
-        if let Err(reason) = validate_value(kind, value) {
-            return Some(Err(reason.to_string()));
-        }
+        let (nilai_teredaksi, _) = match validate_value(kind, value) {
+            Ok(hasil) => hasil,
+            Err(reason) => return Some(Err(reason.to_string())),
+        };
+        let key = match key_awal {
+            Some(key) => key,
+            None => kunci_turunan("larangan", &nilai_teredaksi, None),
+        };
         if let Err(reason) = validate_key_value(&key, kind, value) {
             return Some(Err(reason.to_string()));
         }
